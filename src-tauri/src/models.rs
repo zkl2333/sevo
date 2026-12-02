@@ -1,0 +1,336 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overview {
+    pub pending_count: usize,
+    pub clue_count: usize,
+    pub personal_note_count: usize,
+    pub team_note_count: usize,
+    pub habit_count: usize,
+    pub last_synced_at: String,
+    pub host_mode: bool,
+    pub data_dir: String,
+    pub mcp_binary_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Proposal {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub project: String,
+    pub target_note_id: String,
+    pub target_file_path: String,
+    pub source_context: String,
+    pub before_text: String,
+    pub after_text: String,
+    pub status: String,
+    pub reject_reason: Option<String>,
+    pub revision_count: u32,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfCheckItem {
+    pub key: String,
+    pub label: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfCheckResult {
+    pub proposal_id: String,
+    pub all_passed: bool,
+    pub simulated_issue: bool,
+    pub items: Vec<SelfCheckItem>,
+    pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Habit {
+    pub id: i64,
+    pub rule_text: String,
+    pub source_reason: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteSummary {
+    pub id: String,
+    pub scope: String,
+    pub project: String,
+    pub slug: String,
+    pub title: String,
+    pub excerpt: String,
+    pub file_path: String,
+    pub version: u32,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteDetail {
+    pub id: String,
+    pub scope: String,
+    pub project: String,
+    pub slug: String,
+    pub title: String,
+    pub content: String,
+    pub file_path: String,
+    pub version: u32,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteRevision {
+    pub id: i64,
+    pub note_id: String,
+    pub version: u32,
+    pub content: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInboxItem {
+    pub id: String,
+    pub note_id: String,
+    pub project: String,
+    pub slug: String,
+    pub title: String,
+    pub content: String,
+    pub summary: String,
+    pub author: String,
+    pub status: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamState {
+    pub host_mode: bool,
+    pub last_synced_at: String,
+    pub team_note_count: usize,
+    pub host_address: String,
+    pub inbox: Vec<TeamInboxItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveResult {
+    pub proposal: Proposal,
+    pub updated_note: NoteDetail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishResult {
+    pub released_count: usize,
+    pub team_state: TeamState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareChangeNote {
+    pub id: String,
+    pub title: String,
+    pub project: String,
+    pub slug: String,
+    pub file_path: String,
+    pub excerpt: String,
+    pub content_snippet: String,
+    pub version: u32,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedProposalHint {
+    pub proposal_id: String,
+    pub kind: String,
+    pub title: String,
+    pub project: String,
+    pub target_note_id: String,
+    pub reject_reason: String,
+    pub after_text: String,
+    pub revision_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareChangeResult {
+    pub project: String,
+    pub habits: Vec<Habit>,
+    pub existing_notes: Vec<PrepareChangeNote>,
+    pub rejected_proposals: Vec<RejectedProposalHint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitChangeInput {
+    pub project: String,
+    pub kind: String,
+    pub title: String,
+    pub scene: String,
+    pub note_id: Option<String>,
+    pub target_slug: Option<String>,
+    pub before_text: Option<String>,
+    pub after_text: String,
+    pub force_draft: Option<bool>,
+    #[serde(default, alias = "source_clue_ids")]
+    pub source_clue_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitChangeResult {
+    pub proposal: Proposal,
+    pub self_check: SelfCheckResult,
+    pub forced_draft: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResubmitRejectedResult {
+    pub proposal: Proposal,
+    pub self_check: SelfCheckResult,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFileInput {
+    pub filename: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Clue {
+    pub id: String,
+    pub source: String,
+    pub canonical_thread_id: Option<String>,
+    pub project_path: Option<String>,
+    pub project: String,
+    pub signal_kind: String,
+    pub title: String,
+    pub summary: String,
+    pub anchors: Vec<String>,
+    pub snippet: String,
+    pub status: String,
+    pub proposal_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropClueInput {
+    pub project: String,
+    #[serde(default, alias = "project_path")]
+    pub project_path: Option<String>,
+    #[serde(default, alias = "signal_kind")]
+    pub signal_kind: Option<String>,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub anchors: Vec<String>,
+    #[serde(default)]
+    pub snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceCursor {
+    pub source: String,
+    pub locator: String,
+    pub mtime_ms: i64,
+    pub byte_offset: i64,
+    pub last_seq: i64,
+    pub extra_json: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSourceStat {
+    pub source: String,
+    pub scanned_files: usize,
+    pub added_clues: usize,
+    pub skipped_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSessionsResult {
+    pub total_added: usize,
+    pub pending_clue_count: usize,
+    pub sources: Vec<ScanSourceStat>,
+    pub scanned_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CuratorEngineInfo {
+    pub id: String,
+    pub label: String,
+    pub binary_path: String,
+    pub available: bool,
+    pub preferred: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurateResult {
+    pub processed_count: usize,
+    pub created_proposal_count: usize,
+    pub dismissed_count: usize,
+    pub engine_used: String,
+    pub created_proposal_ids: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBoundPath {
+    pub id: i64,
+    pub dir_path: String,
+    pub is_git: bool,
+    pub exists: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRuleGroup {
+    pub project: String,
+    pub paths: Vec<ProjectBoundPath>,
+    pub note_count: usize,
+    pub clue_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredRepo {
+    pub dir_path: String,
+    pub repo_name: String,
+    pub mapped_project: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMappingRecord {
+    pub id: i64,
+    pub project: String,
+    pub dir_path: String,
+    pub is_git: bool,
+    pub created_at: String,
+}

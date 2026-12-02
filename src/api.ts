@@ -1,0 +1,120 @@
+import { invoke } from '@tauri-apps/api/core'
+import { runBrowserFallback } from './browserFallback'
+import type {
+  ApproveResult,
+  Clue,
+  CurateResult,
+  CuratorEngineInfo,
+  DiscoveredRepo,
+  DropClueInput,
+  Habit,
+  ImportFileInput,
+  NoteDetail,
+  NoteRevision,
+  NoteSummary,
+  Overview,
+  ProjectRuleGroup,
+  Proposal,
+  PublishResult,
+  ScanSessionsResult,
+  SelfCheckResult,
+  TeamInboxItem,
+  TeamState,
+} from './types'
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+async function callCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (isTauriRuntime()) {
+    return invoke<T>(cmd, args)
+  }
+  return runBrowserFallback(cmd, args) as Promise<T>
+}
+
+export const api = {
+  getOverview: () => callCommand<Overview>('get_overview'),
+  listProposals: () => callCommand<Proposal[]>('list_proposals'),
+  runSelfCheck: (proposalId: string, simulateIssue: boolean) =>
+    callCommand<SelfCheckResult>('run_self_check', { proposalId, simulateIssue }),
+  approveProposal: (proposalId: string) =>
+    callCommand<ApproveResult>('approve_proposal', { proposalId }),
+  rejectProposal: (proposalId: string, reason: string) =>
+    callCommand<Proposal>('reject_proposal', { proposalId, reason }),
+  dismissProposal: (proposalId: string) =>
+    callCommand<void>('dismiss_proposal', { proposalId }),
+  clearApprovedProposals: () => callCommand<number>('clear_approved_proposals'),
+
+  listHabits: () => callCommand<Habit[]>('list_habits'),
+  addHabit: (ruleText: string) => callCommand<Habit>('add_habit', { ruleText }),
+  updateHabit: (id: number, ruleText: string) =>
+    callCommand<Habit>('update_habit', { id, ruleText }),
+  deleteHabit: (id: number) => callCommand<void>('delete_habit', { id }),
+
+  listProjects: () => callCommand<string[]>('list_projects'),
+  listProjectMappings: () => callCommand<ProjectRuleGroup[]>('list_project_mappings'),
+  addProjectPath: (project: string, dirPath: string) =>
+    callCommand<ProjectRuleGroup>('add_project_path', { project, dirPath }),
+  removeProjectPath: (id: number) => callCommand<void>('remove_project_path', { id }),
+  renameProject: (oldProject: string, newProject: string) =>
+    callCommand<void>('rename_project', { oldProject, newProject }),
+  discoverGitRepos: (rootDir?: string, maxDepth?: number) =>
+    callCommand<DiscoveredRepo[]>('discover_git_repos', {
+      rootDir: rootDir ?? null,
+      maxDepth: maxDepth ?? null,
+    }),
+  pickDirectory: () => callCommand<string | null>('pick_directory'),
+  searchNotes: (query?: string, scope?: string, project?: string) =>
+    callCommand<NoteSummary[]>('search_notes', {
+      query: query ?? null,
+      scope: scope ?? null,
+      project: project ?? null,
+    }),
+  readNote: (noteId: string) => callCommand<NoteDetail>('read_note', { noteId }),
+  saveNote: (noteId: string, title: string, content: string, summary?: string) =>
+    callCommand<NoteDetail>('save_note', {
+      noteId,
+      title,
+      content,
+      summary: summary ?? null,
+    }),
+  createNote: (project: string, title: string, content: string) =>
+    callCommand<NoteDetail>('create_note', { project, title, content }),
+  deleteNote: (noteId: string) => callCommand<void>('delete_note', { noteId }),
+  moveNoteProject: (noteId: string, project: string) =>
+    callCommand<NoteDetail>('move_note_project', { noteId, project }),
+  importMarkdownFiles: (project: string, files: ImportFileInput[]) =>
+    callCommand<NoteDetail[]>('import_markdown_files', { project, files }),
+  revealInExplorer: (path: string) => callCommand<void>('reveal_in_explorer', { path }),
+  listRevisions: (noteId: string) =>
+    callCommand<NoteRevision[]>('list_revisions', { noteId }),
+  rollbackNote: (noteId: string, revisionId: number) =>
+    callCommand<NoteDetail>('rollback_note', { noteId, revisionId }),
+
+  promoteToTeam: (noteId: string, summary?: string) =>
+    callCommand<TeamInboxItem>('promote_to_team', {
+      noteId,
+      summary: summary ?? null,
+    }),
+  getTeamState: () => callCommand<TeamState>('get_team_state'),
+  toggleHostMode: (enabled: boolean) =>
+    callCommand<TeamState>('toggle_host_mode', { enabled }),
+  checkTeamSync: () => callCommand<TeamState>('check_team_sync'),
+  publishTeamRelease: () => callCommand<PublishResult>('publish_team_release'),
+
+  listClues: (status?: string) =>
+    callCommand<Clue[]>('list_clues', { status: status ?? null }),
+  dropClue: (input: DropClueInput) => callCommand<Clue>('drop_clue', { input }),
+  dismissClue: (clueId: string) => callCommand<void>('dismiss_clue', { clueId }),
+  clearProcessedClues: () => callCommand<number>('clear_processed_clues'),
+  scanSessions: (sources?: string[]) =>
+    callCommand<ScanSessionsResult>('scan_sessions', { sources: sources ?? null }),
+  listCuratorEngines: () =>
+    callCommand<CuratorEngineInfo[]>('list_curator_engines'),
+  curateClues: (clueIds?: string[], engine?: string) =>
+    callCommand<CurateResult>('curate_clues', {
+      clueIds: clueIds ?? null,
+      engine: engine ?? null,
+    }),
+}

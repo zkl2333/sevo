@@ -1,0 +1,972 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::collector::INTERNAL_RUN_MARKER;
+use crate::models::{Clue, CurateResult, CuratorEngineInfo, Habit, SubmitChangeInput};
+use crate::store::{truncate_chars, SevoStore};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+const MAX_CLUES_PER_BATCH: usize = 8;
+const PROBE_TIMEOUT_SECS: u64 = 5;
+const CURATE_HARD_TIMEOUT_SECS: u64 = 180;
+
+static CURATING: AtomicBool = AtomicBool::new(false);
+
+struct SingleFlightGuard;
+
+impl SingleFlightGuard {
+    fn acquire() -> Result<Self, String> {
+        if CURATING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("正在提炼线索中，请稍候".to_string());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for SingleFlightGuard {
+    fn drop(&mut self) {
+        CURATING.store(false, Ordering::SeqCst);
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CuratorOutput {
+    #[serde(default)]
+    pub actions: Vec<CuratorAction>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CuratorAction {
+    pub decision: String,
+    #[serde(default)]
+    pub source_clue_ids: Vec<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub reason: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub scene: String,
+    #[serde(default)]
+    pub target_note_id: String,
+    #[serde(default)]
+    pub target_slug: String,
+    #[serde(default)]
+    pub before_text: String,
+    #[serde(default)]
+    pub after_text: String,
+}
+
+fn configure_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(i32, String, String), String> {
+    configure_no_window(&mut cmd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动本机 CLI 进程失败: {e}"))?;
+
+    if let Some(payload) = stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            let bytes = payload.to_vec();
+            thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+                let _ = stdin.flush();
+            });
+        }
+    }
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).to_string()
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).to_string()
+        })
+    });
+
+    let start = Instant::now();
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("本机 CLI 总编执行超时（超过 {} 秒）", timeout.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("等待本机 CLI 退出失败: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok((exit_code, stdout, stderr))
+}
+
+fn find_in_path(candidates: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in candidates {
+            let full = dir.join(name);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+fn find_agy_binary() -> Option<PathBuf> {
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local_app).join("agy").join("bin").join("agy.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let p = PathBuf::from(home)
+            .join("AppData")
+            .join("Local")
+            .join("agy")
+            .join("bin")
+            .join("agy.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    find_in_path(if cfg!(windows) {
+        &["agy.exe", "agy"]
+    } else {
+        &["agy"]
+    })
+}
+
+fn find_codex_binary() -> Option<PathBuf> {
+    // Prefer native vendor codex.exe over .cmd shim on Windows
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let tools_dir = PathBuf::from(&home).join(".canvas-dev").join("tools");
+        if let Ok(entries) = fs::read_dir(&tools_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("node-") {
+                    let vendor_exe = entry
+                        .path()
+                        .join("node_modules")
+                        .join("@openai")
+                        .join("codex-win32-x64")
+                        .join("vendor")
+                        .join("x86_64-pc-windows-msvc")
+                        .join("bin")
+                        .join("codex.exe");
+                    if vendor_exe.is_file() {
+                        return Some(vendor_exe);
+                    }
+                    let cmd_shim = entry.path().join("codex.cmd");
+                    if cmd_shim.is_file() {
+                        return Some(cmd_shim);
+                    }
+                }
+            }
+        }
+    }
+    find_in_path(if cfg!(windows) {
+        &["codex.exe", "codex.cmd", "codex"]
+    } else {
+        &["codex"]
+    })
+}
+
+fn find_claude_binary() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let bin = if cfg!(windows) { "claude.exe" } else { "claude" };
+        let p = PathBuf::from(home).join(".local").join("bin").join(bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    find_in_path(if cfg!(windows) {
+        &["claude.exe", "claude"]
+    } else {
+        &["claude"]
+    })
+}
+
+fn probe_binary_version(path: &Path) -> Option<String> {
+    let is_cmd_shim = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        .unwrap_or(false);
+
+    let cmd = if cfg!(windows) && is_cmd_shim {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/C").arg(path).arg("--version");
+        c
+    } else {
+        let mut c = Command::new(path);
+        c.arg("--version");
+        c
+    };
+
+    let Ok((code, stdout, stderr)) =
+        run_command_with_timeout(cmd, None, Duration::from_secs(PROBE_TIMEOUT_SECS))
+    else {
+        return None;
+    };
+    if code != 0 {
+        return None;
+    }
+    let out = if !stdout.trim().is_empty() {
+        stdout.trim().lines().next().unwrap_or("").trim().to_string()
+    } else {
+        stderr.trim().lines().next().unwrap_or("").trim().to_string()
+    };
+    Some(out)
+}
+
+pub fn list_curator_engines() -> Vec<CuratorEngineInfo> {
+    let specs: [(&str, &str, Option<PathBuf>, &str); 3] = [
+        (
+            "agy",
+            "Antigravity CLI (agy)",
+            find_agy_binary(),
+            "原生 exe，支持只读沙盒与 JSON Schema",
+        ),
+        (
+            "codex",
+            "Codex CLI (codex)",
+            find_codex_binary(),
+            "只读沙盒 + --ephemeral 零自污染 + 结构化输出",
+        ),
+        (
+            "claude",
+            "Claude Code CLI (claude)",
+            find_claude_binary(),
+            "需已登录或配置 ANTHROPIC_API_KEY",
+        ),
+    ];
+
+    let mut engines = Vec::with_capacity(specs.len());
+    let mut preferred_assigned = false;
+
+    for (id, label, path_opt, default_note) in specs {
+        match path_opt {
+            Some(path) => {
+                let version_opt = probe_binary_version(&path);
+                let available = version_opt.is_some();
+                let preferred = if available && !preferred_assigned {
+                    preferred_assigned = true;
+                    true
+                } else {
+                    false
+                };
+                let note = match version_opt {
+                    Some(ver) if !ver.is_empty() => format!("{ver} · {default_note}"),
+                    Some(_) => default_note.to_string(),
+                    None => "已发现二进制但 --version 探测未通过".to_string(),
+                };
+                engines.push(CuratorEngineInfo {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    binary_path: path.to_string_lossy().to_string(),
+                    available,
+                    preferred,
+                    note,
+                });
+            }
+            None => {
+                engines.push(CuratorEngineInfo {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    binary_path: String::new(),
+                    available: false,
+                    preferred: false,
+                    note: "本机未检测到可执行文件".to_string(),
+                });
+            }
+        }
+    }
+
+    engines
+}
+
+fn build_curator_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["actions"],
+        "additionalProperties": false,
+        "properties": {
+            "actions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": [
+                        "decision",
+                        "source_clue_ids",
+                        "reason",
+                        "kind",
+                        "project",
+                        "title",
+                        "scene",
+                        "target_note_id",
+                        "target_slug",
+                        "before_text",
+                        "after_text"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                        "decision": {
+                            "type": "string",
+                            "enum": ["propose", "dismiss"]
+                        },
+                        "source_clue_ids": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "reason": { "type": "string" },
+                        "kind": {
+                            "type": "string",
+                            "enum": ["修正", "新增", "清理", "转脚本", ""]
+                        },
+                        "project": { "type": "string" },
+                        "title": { "type": "string" },
+                        "scene": { "type": "string" },
+                        "target_note_id": { "type": "string" },
+                        "target_slug": { "type": "string" },
+                        "before_text": { "type": "string" },
+                        "after_text": { "type": "string" }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn build_curator_prompt(
+    clues: &[Clue],
+    habits: &[Habit],
+    existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
+) -> String {
+    let mut prompt = String::with_capacity(8192);
+    prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
+    prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
+    prompt.push_str("## 审编规则\n");
+    prompt.push_str("1. 逐条审视线索：若只是日常琐事、一次性临时操作、无跨会话复用价值的噪音，输出 `decision: \"dismiss\"`，其余提案字段留空字符串 `\"\"`，在 `reason` 中简述丢弃原因。\n");
+    prompt.push_str("2. 若确有跨会话复用的排障锚点、架构边界、用户明确纠正或防坑价值，合并同类线索输出 `decision: \"propose\"`，并填齐 `kind`（修正/新增/清理/转脚本）、`project`、`title`、`scene`、`after_text`、`source_clue_ids`。\n");
+    prompt.push_str("3. 若已有高度相关的个人笔记，填写对应的 `target_note_id` 与精准的 `before_text`（必须与下方现有笔记原文完全一致，若为文末追加则 `before_text` 留空）；若无相关笔记则 `kind` 用 `新增`、`target_note_id` 留空。\n");
+    prompt.push_str("4. 严守用户整理习惯：结论先行、精简不超 240 字、保留真实源码路径/字段名/日志索引，PC 与移动端严格分端隔离不串词。\n");
+    prompt.push_str("5. 每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n\n");
+
+    prompt.push_str("## 用户整理习惯 (Habits)\n");
+    if habits.is_empty() {
+        prompt.push_str("- （暂无自定义习惯，默认保持简洁、结论先行、附带源码或日志锚点）\n");
+    } else {
+        for h in habits {
+            prompt.push_str(&format!("- {}\n", h.rule_text));
+        }
+    }
+
+    prompt.push_str("\n## 相关项目现有个人笔记 (Existing Notes)\n");
+    if existing_notes.is_empty() {
+        prompt.push_str("- （相关项目暂无已有个人笔记，可按需使用 kind=\"新增\" 创建新笔记）\n");
+    } else {
+        for (id, project, title, snippet) in existing_notes {
+            prompt.push_str(&format!(
+                "### [{project}] {title} (note_id: `{id}`)\n```\n{}\n```\n",
+                truncate_chars(snippet, 800)
+            ));
+        }
+    }
+
+    prompt.push_str("\n## 待提炼原始线索 (Pending Clues)\n");
+    for clue in clues {
+        let anchors_str = if clue.anchors.is_empty() {
+            "无".to_string()
+        } else {
+            clue.anchors.join(", ")
+        };
+        prompt.push_str(&format!(
+            "- **clue_id**: `{}`\n  - 来源: `{}` | 信号: `{}` | 项目: `{}`\n  - 标题: {}\n  - 摘要: {}\n  - 锚点: {}\n  - 摘录:\n```\n{}\n```\n",
+            clue.id,
+            clue.source,
+            clue.signal_kind,
+            clue.project,
+            clue.title,
+            clue.summary,
+            anchors_str,
+            truncate_chars(&clue.snippet, 800),
+        ));
+    }
+
+    prompt
+}
+
+fn strip_code_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .find('\n')
+            .map(|i| &rest[i + 1..])
+            .unwrap_or(rest);
+        if let Some(end) = after_lang.rfind("```") {
+            return after_lang[..end].trim();
+        }
+    }
+    trimmed
+}
+
+fn extract_json_object_slice(raw: &str) -> Option<&str> {
+    let clean = strip_code_fences(raw);
+    let start = clean.find('{')?;
+    let end = clean.rfind('}')?;
+    if end >= start {
+        Some(&clean[start..=end])
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_curator_output(raw: &str) -> Result<CuratorOutput, String> {
+    let trimmed = strip_code_fences(raw);
+
+    // 1. Direct parse
+    if let Ok(parsed) = serde_json::from_str::<CuratorOutput>(trimmed) {
+        if raw.contains("\"actions\"") {
+            return Ok(parsed);
+        }
+    }
+
+    // 2. Parse as generic JSON value and unwrap common CLI envelopes (agy/claude/codex)
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if val.get("actions").is_some() {
+            if let Ok(parsed) = serde_json::from_value::<CuratorOutput>(val.clone()) {
+                return Ok(parsed);
+            }
+        }
+        for key in [
+            "structured_output",
+            "result",
+            "response",
+            "output",
+            "text",
+            "content",
+            "message",
+        ] {
+            if let Some(inner) = val.get(key) {
+                if inner.is_object() && inner.get("actions").is_some() {
+                    if let Ok(parsed) = serde_json::from_value::<CuratorOutput>(inner.clone()) {
+                        return Ok(parsed);
+                    }
+                }
+                if let Some(inner_str) = inner.as_str() {
+                    if let Ok(parsed) = parse_curator_output(inner_str) {
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: extract outermost {...} block from mixed stdout logs
+    if let Some(slice) = extract_json_object_slice(trimmed) {
+        if slice != trimmed {
+            if let Ok(parsed) = parse_curator_output(slice) {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    Err("未能从本机 CLI 输出中解析出合法的 JSON 审编结果".to_string())
+}
+
+fn save_editor_error_log(data_dir: &Path, engine: &str, detail: &str) {
+    let log_dir = data_dir.join("logs");
+    if fs::create_dir_all(&log_dir).is_ok() {
+        let log_path = log_dir.join("editor_last_error.txt");
+        let content = format!(
+            "[{}] engine={engine}\n{detail}\n",
+            Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        let _ = fs::write(log_path, content);
+    }
+}
+
+fn invoke_curator_cli(
+    engine: &CuratorEngineInfo,
+    workdir: &Path,
+    schema_path: &Path,
+    schema_compact: &str,
+    prompt: &str,
+) -> Result<(String, String), String> {
+    let timeout = Duration::from_secs(CURATE_HARD_TIMEOUT_SECS);
+    let bin_path = Path::new(&engine.binary_path);
+
+    match engine.id.as_str() {
+        "agy" => {
+            let mut cmd = Command::new(bin_path);
+            cmd.current_dir(workdir)
+                .arg("--print")
+                .arg("--input-format")
+                .arg("text")
+                .arg("--output-format")
+                .arg("json")
+                .arg("--json-schema")
+                .arg(schema_path)
+                .arg("--disable-slash-commands")
+                .arg("--sandbox")
+                .arg("--print-timeout")
+                .arg("150s");
+
+            let (code, stdout, stderr) =
+                run_command_with_timeout(cmd, Some(prompt.as_bytes()), timeout)?;
+            if code != 0 && stdout.trim().is_empty() {
+                return Err(format!("agy 执行失败 (exit {code}): {}", truncate_chars(&stderr, 400)));
+            }
+            Ok((stdout, stderr))
+        }
+        "codex" => {
+            let out_path = workdir.join("curator_output.json");
+            let is_cmd_shim = bin_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+                .unwrap_or(false);
+
+            let mut cmd = if cfg!(windows) && is_cmd_shim {
+                let mut c = Command::new("cmd.exe");
+                c.arg("/C").arg(bin_path);
+                c
+            } else {
+                Command::new(bin_path)
+            };
+
+            cmd.current_dir(workdir)
+                .arg("exec")
+                .arg("-C")
+                .arg(workdir)
+                .arg("-s")
+                .arg("read-only")
+                .arg("--ephemeral")
+                .arg("--skip-git-repo-check")
+                .arg("--color")
+                .arg("never")
+                .arg("--output-schema")
+                .arg(schema_path)
+                .arg("-o")
+                .arg(&out_path)
+                .arg("-");
+
+            let (code, stdout, stderr) =
+                run_command_with_timeout(cmd, Some(prompt.as_bytes()), timeout)?;
+
+            if let Ok(file_out) = fs::read_to_string(&out_path) {
+                if !file_out.trim().is_empty() {
+                    return Ok((file_out, stderr));
+                }
+            }
+            if code != 0 {
+                return Err(format!(
+                    "codex 执行失败 (exit {code}): {}",
+                    truncate_chars(&stderr, 400)
+                ));
+            }
+            Ok((stdout, stderr))
+        }
+        "claude" => {
+            let mut cmd = Command::new(bin_path);
+            cmd.current_dir(workdir)
+                .arg("-p")
+                .arg("--output-format")
+                .arg("json")
+                .arg("--json-schema")
+                .arg(schema_compact)
+                .arg("--no-session-persistence")
+                .arg("--tools")
+                .arg("")
+                .arg("--permission-mode")
+                .arg("dontAsk")
+                .arg("--disable-slash-commands");
+
+            let (code, stdout, stderr) =
+                run_command_with_timeout(cmd, Some(prompt.as_bytes()), timeout)?;
+            if code != 0 && stdout.trim().is_empty() {
+                return Err(format!(
+                    "claude 执行失败 (exit {code}): {}",
+                    truncate_chars(&stderr, 400)
+                ));
+            }
+            Ok((stdout, stderr))
+        }
+        other => Err(format!("不支持的总编引擎: {other}")),
+    }
+}
+
+pub fn curate_clues_with_cli(
+    data_dir: PathBuf,
+    clue_ids: Option<Vec<String>>,
+    engine: Option<String>,
+) -> Result<CurateResult, String> {
+    let _guard = SingleFlightGuard::acquire()?;
+
+    let store = SevoStore::open(data_dir.clone())?;
+    let pending_all = store.list_clues(Some("pending"))?;
+    let batch: Vec<Clue> = match clue_ids {
+        Some(ref ids) if !ids.is_empty() => {
+            let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+            pending_all
+                .into_iter()
+                .filter(|c| id_set.contains(c.id.as_str()))
+                .take(MAX_CLUES_PER_BATCH)
+                .collect()
+        }
+        _ => pending_all.into_iter().take(MAX_CLUES_PER_BATCH).collect(),
+    };
+
+    if batch.is_empty() {
+        return Err("当前没有待提炼的线索".to_string());
+    }
+
+    let engines = list_curator_engines();
+    let chosen_engine = match engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(req_id) => engines
+            .into_iter()
+            .find(|e| e.id.eq_ignore_ascii_case(req_id) && e.available)
+            .ok_or_else(|| format!("指定的总编引擎 `{req_id}` 不可用，请检查本机 CLI 安装与登录状态"))?,
+        None => engines
+            .into_iter()
+            .find(|e| e.preferred && e.available)
+            .ok_or_else(|| "本机未检测到可用的强模型 CLI（agy / codex / claude）".to_string())?,
+    };
+
+    let habits = store.list_habits()?;
+
+    // Gather existing personal notes for the projects present in this batch
+    let mut projects_seen: HashSet<String> = HashSet::new();
+    let mut existing_notes: Vec<(String, String, String, String)> = Vec::new();
+    let mut valid_note_ids: HashSet<String> = HashSet::new();
+
+    for clue in &batch {
+        if projects_seen.insert(clue.project.clone()) {
+            if let Ok(summaries) = store.search_notes(None, Some("personal"), Some(&clue.project)) {
+                for s in summaries.into_iter().take(6) {
+                    if let Ok(detail) = store.read_note(&s.id) {
+                        valid_note_ids.insert(detail.id.clone());
+                        existing_notes.push((
+                            detail.id,
+                            detail.project,
+                            detail.title,
+                            detail.content,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let prompt = build_curator_prompt(&batch, &habits, &existing_notes);
+    let schema = build_curator_json_schema();
+    let schema_pretty =
+        serde_json::to_string_pretty(&schema).map_err(|e| format!("序列化 Schema 失败: {e}"))?;
+    let schema_compact =
+        serde_json::to_string(&schema).map_err(|e| format!("序列化紧凑 Schema 失败: {e}"))?;
+
+    let temp_dir = data_dir
+        .join("temp")
+        .join(format!("curator-{}", Local::now().timestamp_millis()));
+    fs::create_dir_all(&temp_dir).map_err(|e| format!("创建总编临时工作目录失败: {e}"))?;
+    let _temp_guard = TempDirGuard {
+        path: temp_dir.clone(),
+    };
+
+    let schema_path = temp_dir.join("curator_schema.json");
+    fs::write(&schema_path, &schema_pretty).map_err(|e| format!("写入 Schema 文件失败: {e}"))?;
+
+    let (raw_stdout, raw_stderr) = match invoke_curator_cli(
+        &chosen_engine,
+        &temp_dir,
+        &schema_path,
+        &schema_compact,
+        &prompt,
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            save_editor_error_log(&data_dir, &chosen_engine.id, &err);
+            return Err(err);
+        }
+    };
+
+    let parsed = match parse_curator_output(&raw_stdout) {
+        Ok(p) => p,
+        Err(err) => {
+            save_editor_error_log(
+                &data_dir,
+                &chosen_engine.id,
+                &format!("ERR: {err}\n--- STDOUT ---\n{raw_stdout}\n--- STDERR ---\n{raw_stderr}"),
+            );
+            return Err(format!(
+                "{err}（原始输出已保存至 logs/editor_last_error.txt，可切换引擎重试）"
+            ));
+        }
+    };
+
+    let batch_map: HashMap<&str, &Clue> = batch.iter().map(|c| (c.id.as_str(), c)).collect();
+    let mut processed_ids: HashSet<String> = HashSet::new();
+    let mut created_proposal_ids: Vec<String> = Vec::new();
+    let mut dismissed_count = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
+
+    for action in parsed.actions {
+        let valid_cids: Vec<String> = action
+            .source_clue_ids
+            .into_iter()
+            .filter(|id| batch_map.contains_key(id.as_str()) && !processed_ids.contains(id))
+            .collect();
+
+        if valid_cids.is_empty() {
+            continue;
+        }
+
+        match action.decision.trim().to_ascii_lowercase().as_str() {
+            "dismiss" => {
+                for cid in valid_cids {
+                    if store.dismiss_clue(&cid).is_ok() {
+                        dismissed_count += 1;
+                        processed_ids.insert(cid);
+                    }
+                }
+            }
+            "propose" => {
+                let first_clue = batch_map.get(valid_cids[0].as_str()).copied();
+                let project = if !action.project.trim().is_empty() {
+                    action.project.trim().to_string()
+                } else {
+                    first_clue
+                        .map(|c| c.project.clone())
+                        .unwrap_or_else(|| "通用".to_string())
+                };
+                let title = if !action.title.trim().is_empty() {
+                    action.title.trim().to_string()
+                } else {
+                    first_clue
+                        .map(|c| c.title.clone())
+                        .unwrap_or_else(|| "线索提炼建议".to_string())
+                };
+                let scene = if !action.scene.trim().is_empty() {
+                    action.scene.trim().to_string()
+                } else {
+                    first_clue
+                        .map(|c| c.summary.clone())
+                        .unwrap_or_else(|| "由本机 CLI 总编从线索池提炼".to_string())
+                };
+
+                let mut note_id = action
+                    .target_note_id
+                    .trim()
+                    .to_string();
+                let mut kind = match action.kind.trim() {
+                    "修正" | "新增" | "清理" | "转脚本" => action.kind.trim().to_string(),
+                    _ => {
+                        if note_id.is_empty() {
+                            "新增".to_string()
+                        } else {
+                            "修正".to_string()
+                        }
+                    }
+                };
+                let mut before_text = action.before_text.clone();
+                let after_text = action.after_text.trim().to_string();
+
+                // Guard against hallucinated target_note_id
+                if !note_id.is_empty() && !valid_note_ids.contains(&note_id) {
+                    warnings.push(format!(
+                        "提案《{title}》引用的目标笔记 `{note_id}` 不存在，已自动转为新增笔记草稿"
+                    ));
+                    note_id.clear();
+                    kind = "新增".to_string();
+                    before_text.clear();
+                }
+
+                let make_input = |force_draft: bool| SubmitChangeInput {
+                    project: project.clone(),
+                    kind: kind.clone(),
+                    title: title.clone(),
+                    scene: scene.clone(),
+                    note_id: if note_id.is_empty() {
+                        None
+                    } else {
+                        Some(note_id.clone())
+                    },
+                    target_slug: if action.target_slug.trim().is_empty() {
+                        None
+                    } else {
+                        Some(action.target_slug.trim().to_string())
+                    },
+                    before_text: if before_text.trim().is_empty() {
+                        None
+                    } else {
+                        Some(before_text.clone())
+                    },
+                    after_text: after_text.clone(),
+                    force_draft: Some(force_draft),
+                    source_clue_ids: Some(valid_cids.clone()),
+                };
+
+                match store.submit_change(make_input(false)) {
+                    Ok(res) => {
+                        created_proposal_ids.push(res.proposal.id);
+                        for cid in valid_cids {
+                            processed_ids.insert(cid);
+                        }
+                    }
+                    Err(first_err) => {
+                        // Retry as draft if self-check failed so user can inspect in UI
+                        match store.submit_change(make_input(true)) {
+                            Ok(res) => {
+                                warnings.push(format!(
+                                    "提案《{title}》以草稿入库，需人工复核自检项：{first_err}"
+                                ));
+                                created_proposal_ids.push(res.proposal.id);
+                                for cid in valid_cids {
+                                    processed_ids.insert(cid);
+                                }
+                            }
+                            Err(second_err) => {
+                                warnings.push(format!("提案《{title}》入库失败：{second_err}"));
+                            }
+                        }
+                    }
+                }
+            }
+            other => {
+                warnings.push(format!("忽略未知总编决策类型: {other}"));
+            }
+        }
+    }
+
+    Ok(CurateResult {
+        processed_count: processed_ids.len(),
+        created_proposal_count: created_proposal_ids.len(),
+        dismissed_count,
+        engine_used: chosen_engine.id,
+        created_proposal_ids,
+        warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_curator_output_direct_envelope_and_fences() {
+        // 1. Direct JSON
+        let direct = r#"{"actions":[{"decision":"dismiss","source_clue_ids":["clue-1"],"reason":"琐事","kind":"","project":"","title":"","scene":"","target_note_id":"","target_slug":"","before_text":"","after_text":""}]}"#;
+        let parsed = parse_curator_output(direct).expect("parse direct");
+        assert_eq!(parsed.actions.len(), 1);
+        assert_eq!(parsed.actions[0].decision, "dismiss");
+
+        // 2. Wrapped CLI JSON envelope with markdown code fence inside result string
+        let wrapped = json!({
+            "type": "result",
+            "result": "```json\n{\"actions\":[{\"decision\":\"propose\",\"source_clue_ids\":[\"clue-2\"],\"reason\":\"\",\"kind\":\"新增\",\"project\":\"Sevo\",\"title\":\"测试提案\",\"scene\":\"排障沉淀\",\"target_note_id\":\"\",\"target_slug\":\"test-slug\",\"before_text\":\"\",\"after_text\":\"- 结论先行\"}]}\n```"
+        })
+        .to_string();
+        let parsed2 = parse_curator_output(&wrapped).expect("parse wrapped");
+        assert_eq!(parsed2.actions.len(), 1);
+        assert_eq!(parsed2.actions[0].decision, "propose");
+        assert_eq!(parsed2.actions[0].title, "测试提案");
+    }
+
+    #[test]
+    fn test_single_flight_guard_blocks_concurrent_and_releases() {
+        {
+            let _g1 = SingleFlightGuard::acquire().expect("first acquire");
+            let err = SingleFlightGuard::acquire()
+                .err()
+                .expect("second acquire must fail");
+            assert!(err.contains("正在提炼线索中"));
+        }
+        // Released after drop
+        let _g2 = SingleFlightGuard::acquire().expect("re-acquire after drop");
+    }
+
+    #[test]
+    fn test_list_curator_engines_probes_local_clis_without_panic() {
+        let engines = list_curator_engines();
+        assert_eq!(engines.len(), 3);
+        assert_eq!(engines[0].id, "agy");
+        assert_eq!(engines[1].id, "codex");
+        assert_eq!(engines[2].id, "claude");
+        let preferred_count = engines.iter().filter(|e| e.preferred).count();
+        assert!(preferred_count <= 1);
+    }
+}

@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+
+# Frontend build outputs
+dist/
+dist-ssr/
+
+# Rust / Tauri build outputs & binaries
+src-tauri/target/
+*.exe
+*.msi
+*.pdb
+
+# Local Sevo runtime data & SQLite databases
+.sevo/
+.knowhub-data/
+*.db
+*.db-wal
+*.db-shm
+
+# Logs & OS files
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Local env & secrets
+.env
+.env.*
+!.env.example
+*.secret
+*.local

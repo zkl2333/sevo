@@ -1,0 +1,985 @@
+import type {
+  ApproveResult,
+  Clue,
+  CurateResult,
+  CuratorEngineInfo,
+  DiscoveredRepo,
+  DropClueInput,
+  Habit,
+  ImportFileInput,
+  NoteDetail,
+  NoteRevision,
+  NoteSummary,
+  Overview,
+  ProjectBoundPath,
+  ProjectRuleGroup,
+  Proposal,
+  PublishResult,
+  ScanSessionsResult,
+  SelfCheckResult,
+  TeamInboxItem,
+  TeamState,
+} from './types'
+
+const notesDb: NoteDetail[] = [
+  {
+    id: 'personal-desktop-client-client-identity',
+    scope: 'personal',
+    project: '桌面客户端',
+    slug: 'client-identity',
+    title: '客户端上报标识说明',
+    content:
+      '# 客户端上报标识说明\n\n排查掉线和登录异常时，先核对日志里的上报字段：\n\n- 统一使用 `client_id` 区分终端来源\n- 旧字段 `device_tag` 已废弃，不再用于新版本统计\n- 核对日志索引：`gateway-client-*`\n',
+    filePath: '.sevo/personal/desktop-client/client-identity.md',
+    version: 1,
+    updatedAt: '2026-12-02 10:00:00',
+  },
+  {
+    id: 'personal-cloud-console-elk-domains',
+    scope: 'personal',
+    project: '云端控制台',
+    slug: 'elk-domains',
+    title: '常用日志查询入口',
+    content:
+      '# 常用日志查询入口\n\n排查多区域与异步订单问题时，按环境选择对应入口：\n\n- 主集群正式环境：`logs.internal.example`\n- 旧版备用入口：`legacy-logs.internal.example`（历史兼容说明，遇到超时可切换）\n- 华东集群环境：`logs-east.internal.example`\n- 华西集群环境：`logs-west.internal.example`\n',
+    filePath: '.sevo/personal/cloud-console/elk-domains.md',
+    version: 1,
+    updatedAt: '2026-12-02 10:00:00',
+  },
+  {
+    id: 'personal-mobile-app-gray-release-check',
+    scope: 'personal',
+    project: '移动端 App',
+    slug: 'gray-release-check',
+    title: '灰度上线核查步骤',
+    content:
+      '# 灰度上线核查步骤\n\n每次发版后需人工打开后台逐项核对以下指标：\n\n1. 进入日志平台筛选 `app_version`\n2. 手动对比近 30 分钟错误率与崩溃率\n3. 确认无批量 `401` 掉线告警后通知群里放量\n',
+    filePath: '.sevo/personal/mobile-app/gray-release-check.md',
+    version: 1,
+    updatedAt: '2026-12-02 10:00:00',
+  },
+  {
+    id: 'team-desktop-client-ws-error-codes',
+    scope: 'team',
+    project: '桌面客户端',
+    slug: 'ws-error-codes',
+    title: 'WebSocket 常见错误码对照',
+    content:
+      '# WebSocket 常见错误码对照\n\n- `4001`：登录态过期，需重新扫码\n- `4003`：同一账号在其他设备抢占登录\n- `4008`：心跳超时，检查本地代理或休眠策略\n',
+    filePath: '.sevo/team/desktop-client/ws-error-codes.md',
+    version: 1,
+    updatedAt: '2026-12-02 10:00:00',
+  },
+]
+
+const proposalsDb: Proposal[] = [
+  {
+    id: 'prop-client-identity',
+    kind: '修正',
+    title: '桌面客户端与移动端上报标识分开写',
+    project: '桌面客户端',
+    targetNoteId: 'personal-desktop-client-client-identity',
+    targetFilePath: '.sevo/personal/desktop-client/client-identity.md',
+    sourceContext:
+      '排查移动端掉线工单时，按笔记里的 client_id 未查到记录；核对源码后确认 PC 端用 pc_client_id，移动端用 mobile_device_id。',
+    beforeText: '- 统一使用 `client_id` 区分终端来源',
+    afterText:
+      '- PC 端日志请筛选 `pc_client_id`（对应前端采集模块中的 PC 上报逻辑，详见 `src/main/telemetry.ts`）\n- 移动端日志请筛选 `mobile_device_id`（移动端使用独立上报通道，排查时请勿与 PC 字段混查）',
+    status: 'pending',
+    rejectReason: null,
+    revisionCount: 0,
+    createdAt: '2026-12-02 10:00:00',
+  },
+  {
+    id: 'prop-remove-old-domain',
+    kind: '清理',
+    title: '移除已停用的旧域名排查说明',
+    project: '云端控制台',
+    targetNoteId: 'personal-cloud-console-elk-domains',
+    targetFilePath: '.sevo/personal/cloud-console/elk-domains.md',
+    sourceContext:
+      '同事按笔记访问 legacy-logs.internal.example 持续超时；运维确认该旧域名上月已下线，移除避免误导。',
+    beforeText: '- 旧版备用入口：`legacy-logs.internal.example`（历史兼容说明，遇到超时可切换）',
+    afterText: '',
+    status: 'pending',
+    rejectReason: null,
+    revisionCount: 0,
+    createdAt: '2026-12-02 10:00:00',
+  },
+  {
+    id: 'prop-gray-script',
+    kind: '转脚本',
+    title: '灰度上线核查查询固化为命令',
+    project: '移动端 App',
+    targetNoteId: 'personal-mobile-app-gray-release-check',
+    targetFilePath: '.sevo/personal/mobile-app/gray-release-check.md',
+    sourceContext:
+      '本周连续 3 次发版都在手工筛选 app_version 并统计 401；将固定查询固化为单条核查命令。',
+    beforeText:
+      '1. 进入日志平台筛选 `app_version`\n2. 手动对比近 30 分钟错误率与崩溃率\n3. 确认无批量 `401` 掉线告警后通知群里放量',
+    afterText:
+      '发版后执行一键核查脚本检查最近 30 分钟的错误率、崩溃率与 401 告警情况：\n```bash\npnpm check:gray --version <版本号> --window 30m\n```\n当脚本返回错误率低于 0.5% 且无批量 401 掉线记录时，即可通知群内继续放量。',
+    status: 'pending',
+    rejectReason: null,
+    revisionCount: 0,
+    createdAt: '2026-12-02 10:00:00',
+  },
+]
+
+const habitsDb: Habit[] = [
+  { id: 2, ruleText: '涉及多端差异时，PC 与移动端分点写清', sourceReason: '初始习惯', createdAt: '2026-12-02 10:00:00' },
+  { id: 1, ruleText: '结论直接给字段名或命令，不写铺垫废话', sourceReason: '初始习惯', createdAt: '2026-12-02 10:00:00' },
+]
+
+const cluesDb: Clue[] = [
+  {
+    id: 'clue-tspace-demo-1',
+    source: 'tspace',
+    canonicalThreadId: 'e53ef675-fb5a-4f10-811a-0001',
+    projectPath: 'E:\\workspace\\work\\desktop-client',
+    project: '桌面客户端',
+    signalKind: '用户纠正',
+    title: '用户纠正：PC 客户端重连超时应查 ws_heartbeat_timeout 而非 http_timeout',
+    summary: '用户在排查掉线工单时纠正了旧日志字段名，明确 PC 端心跳超时字段为 ws_heartbeat_timeout。',
+    anchors: ['src/main/ws/heartbeat.ts', 'gateway-client-*', 'ws_heartbeat_timeout'],
+    snippet: '[用户纠正]\n不对，PC 端掉线超时不是查 http_timeout，应该是 ws_heartbeat_timeout，看 src/main/ws/heartbeat.ts。\n\n[助手结论]\n已核对 src/main/ws/heartbeat.ts，PC 端 WebSocket 心跳超时事件固定上报 ws_heartbeat_timeout。',
+    status: 'pending',
+    proposalId: null,
+    createdAt: '2026-12-02 18:10:00',
+  },
+  {
+    id: 'clue-cursor-demo-2',
+    source: 'cursor',
+    canonicalThreadId: 'cursor-comp-9012',
+    projectPath: 'E:\\workspace\\work\\sevo',
+    project: 'Sevo',
+    signalKind: '踩坑排障',
+    title: '排障修复：Cursor 新版 state.vscdb 必须用 bubbleId 前缀范围索引读取',
+    summary: '连续 2 次按 fullConversationHeadersOnly 读取返回空数组后，改用 cursorDiskKV 主键前缀范围查询成功提取全部气泡。',
+    anchors: ['src-tauri/src/collector.rs', 'cursorDiskKV', 'composerHeaders'],
+    snippet: '[连续报错(2次)]\ncursor_tool: fullConversationHeadersOnly returned []\ncursor_tool: LIKE query timed out on 1.97GB state.vscdb\n\n[最终修复]\n改为 SELECT key, value FROM cursorDiskKV WHERE key >= \'bubbleId:\' || ?1 || \':\' AND key < \'bubbleId:\' || ?1 || \';\' 命中主键 B-tree 索引，毫秒级返回。',
+    status: 'pending',
+    proposalId: null,
+    createdAt: '2026-12-02 18:25:00',
+  },
+  {
+    id: 'clue-codex-demo-3',
+    source: 'codex',
+    canonicalThreadId: 'codex-sess-7741',
+    projectPath: 'E:\\workspace\\work\\cloud-console',
+    project: '云端控制台',
+    signalKind: '踩坑排障',
+    title: '排障修复：批量订单导出偶发 504 需检查 logs-east 慢查询索引',
+    summary: '连续 2 次导出接口压测超时后定位到缺失分片时间范围条件，补齐日期范围后恢复 300ms 内响应。',
+    anchors: ['src/services/orderExport.ts', 'logs-east.internal.example'],
+    snippet: '[连续报错(2次)]\ncodex_cmd: Process exited with code 1 (504 Gateway Timeout)\n\n[最终修复]\n在 src/services/orderExport.ts 补齐默认 7 天时间窗口过滤后接口恢复正常。',
+    status: 'pending',
+    proposalId: null,
+    createdAt: '2026-12-02 18:40:00',
+  },
+  {
+    id: 'clue-mcp-demo-4',
+    source: 'mcp',
+    canonicalThreadId: null,
+    projectPath: 'E:\\workspace\\work\\mobile-app',
+    project: '移动端 App',
+    signalKind: '主动上报',
+    title: 'iOS 后台切回前台后需延迟 500ms 再重连长连接通道',
+    summary: 'iOS 刚从后台唤醒时网络栈尚未就绪，立即重连容易触发连续 401，延迟 500ms 重连可避免误判掉线。',
+    anchors: ['lib/services/realtime_socket.dart', 'mobile_device_id'],
+    snippet: '移动端切回前台生命周期事件监听中增加 500ms 防抖后再发起重连握手，已在线上灰度验证通过。',
+    status: 'pending',
+    proposalId: null,
+    createdAt: '2026-12-02 19:00:00',
+  },
+]
+
+const curatorEnginesMock: CuratorEngineInfo[] = [
+  {
+    id: 'agy',
+    label: 'Antigravity CLI (agy)',
+    binaryPath: 'C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe',
+    available: true,
+    preferred: true,
+    note: '1.5.22 · 原生 exe，支持只读沙盒与 JSON Schema（预览模式）',
+  },
+  {
+    id: 'codex',
+    label: 'Codex CLI (codex)',
+    binaryPath: 'C:\\Users\\dev\\.local\\bin\\codex.cmd',
+    available: true,
+    preferred: false,
+    note: '0.166.0 · 只读沙盒 + --ephemeral 零自污染（预览模式）',
+  },
+  {
+    id: 'claude',
+    label: 'Claude Code CLI (claude)',
+    binaryPath: 'C:\\Users\\dev\\.local\\bin\\claude.exe',
+    available: false,
+    preferred: false,
+    note: '未登录（预览模式）',
+  },
+]
+
+const revisionsDb: NoteRevision[] = notesDb.map((n, i) => ({
+  id: i + 1,
+  noteId: n.id,
+  version: n.version,
+  content: n.content,
+  summary: '初始版本',
+  createdAt: n.updatedAt,
+}))
+
+function nowHhmm(): string {
+  const d = new Date()
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${hh}:${mm}`
+}
+
+let hostMode = false
+let lastSyncedAt = nowHhmm()
+const inboxDb: TeamInboxItem[] = []
+
+interface MockProjectMapping {
+  id: number
+  project: string
+  dirPath: string
+  isGit: boolean
+  createdAt: string
+}
+
+let nextMappingId = 5
+const projectMappingsDb: MockProjectMapping[] = [
+  {
+    id: 1,
+    project: '桌面客户端',
+    dirPath: 'E:/workspace/work/desktop-client',
+    isGit: true,
+    createdAt: '2026-12-02 09:50:00',
+  },
+  {
+    id: 2,
+    project: '桌面客户端',
+    dirPath: 'E:/workspace/work/shared-client-sdk',
+    isGit: true,
+    createdAt: '2026-12-02 09:52:00',
+  },
+  {
+    id: 3,
+    project: 'Sevo',
+    dirPath: 'E:/workspace/work/sevo',
+    isGit: true,
+    createdAt: '2026-12-02 10:00:00',
+  },
+  {
+    id: 4,
+    project: '前端设计规范',
+    dirPath: 'E:/workspace/docs/design-specs',
+    isGit: false,
+    createdAt: '2026-12-02 10:05:00',
+  },
+]
+
+function normalizeDirPath(raw: string): string {
+  const cleaned = raw.trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/').replace(/\/+/g, '/')
+  if (!cleaned) return ''
+  const upperDrive = /^[a-z]:/.test(cleaned) ? cleaned[0].toUpperCase() + cleaned.slice(1) : cleaned
+  if (upperDrive === '/' || /^[A-Z]:\/$/.test(upperDrive)) return upperDrive
+  return upperDrive.replace(/\/+$/, '')
+}
+
+function buildRuleGroups(): ProjectRuleGroup[] {
+  const byProject = new Map<string, ProjectBoundPath[]>()
+  for (const m of projectMappingsDb) {
+    const arr = byProject.get(m.project) ?? []
+    arr.push({
+      id: m.id,
+      dirPath: m.dirPath,
+      isGit: m.isGit,
+      exists: true,
+      createdAt: m.createdAt,
+    })
+    byProject.set(m.project, arr)
+  }
+  return Array.from(byProject.entries())
+    .map(([project, paths]) => ({
+      project,
+      paths,
+      noteCount: notesDb.filter((n) => n.project === project).length,
+      clueCount: cluesDb.filter((c) => c.project === project).length,
+    }))
+    .sort((a, b) => b.noteCount - a.noteCount || a.project.localeCompare(b.project))
+}
+
+function projectFolder(project: string): string {
+  const cleaned = project
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-')
+    .replace(/[/\\:*?"<>|]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+  return cleaned || 'general'
+}
+
+function slugify(input: string): string {
+  const cleaned = input
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-')
+    .replace(/[/\\:]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  return cleaned || `note-${Date.now()}`
+}
+
+function stripMarkdownExt(filename: string): string {
+  const base = filename.split(/[/\\]/).pop()?.trim() ?? ''
+  return base.replace(/\.(markdown|md|txt)$/i, '').trim()
+}
+
+function extractImportTitle(content: string, fileStem: string): string {
+  const firstLine = content.split(/\r?\n/, 1)[0] ?? ''
+  if (firstLine.startsWith('# ')) {
+    const heading = firstLine.slice(2).trim()
+    if (heading) return heading
+  }
+  return fileStem || '未命名导入笔记'
+}
+
+export async function runBrowserFallback(cmd: string, args: Record<string, unknown> = {}): Promise<unknown> {
+  switch (cmd) {
+    case 'get_overview':
+      return {
+        pendingCount: proposalsDb.filter((p) => p.status === 'pending').length,
+        clueCount: cluesDb.filter((c) => c.status === 'pending').length,
+        personalNoteCount: notesDb.filter((n) => n.scope === 'personal').length,
+        teamNoteCount: notesDb.filter((n) => n.scope === 'team').length,
+        habitCount: habitsDb.length,
+        lastSyncedAt,
+        hostMode,
+        dataDir: '.sevo（浏览器预览模式）',
+        mcpBinaryPath: 'sevo-mcp.exe',
+      } satisfies Overview
+    case 'list_proposals':
+      return [...proposalsDb]
+    case 'run_self_check': {
+      const pid = String(args.proposalId)
+      const sim = Boolean(args.simulateIssue)
+      return {
+        proposalId: pid,
+        allPassed: !sim,
+        simulatedIssue: sim,
+        checkedAt: '刚刚',
+        items: [
+          {
+            key: 'isolation',
+            label: '端隔离串词检查',
+            passed: !sim,
+            detail: sim ? '发现跨端混写风险：DesktopClient.exe' : 'PC 与移动端标识、路径边界清晰，无串词',
+          },
+          { key: 'length', label: '篇幅检查', passed: true, detail: '符合简洁标准' },
+          { key: 'regression', label: '回归检查', passed: true, detail: `通过 ${habitsDb.length} 条整理习惯校验` },
+        ],
+      } satisfies SelfCheckResult
+    }
+    case 'approve_proposal': {
+      const p = proposalsDb.find((x) => x.id === args.proposalId)!
+      const n = notesDb.find((x) => x.id === p.targetNoteId)!
+      p.status = 'approved'
+      n.content = p.afterText ? n.content.replace(p.beforeText, p.afterText) : n.content.replace(p.beforeText, '')
+      n.version += 1
+      revisionsDb.unshift({
+        id: revisionsDb.length + 1,
+        noteId: n.id,
+        version: n.version,
+        content: n.content,
+        summary: `采纳建议：${p.title}`,
+        createdAt: '刚刚',
+      })
+      return { proposal: { ...p }, updatedNote: { ...n } } satisfies ApproveResult
+    }
+    case 'reject_proposal': {
+      const p = proposalsDb.find((x) => x.id === args.proposalId)!
+      const reason = String(args.reason || '')
+      habitsDb.unshift({ id: Date.now(), ruleText: `遵循要求：${reason}`, sourceReason: reason, createdAt: '刚刚' })
+      p.rejectReason = reason
+      p.revisionCount += 1
+      if (p.id === 'prop-client-identity') {
+        p.afterText = '- PC 端：`pc_client_id`（`src/main/telemetry.ts`）\n- 移动端：`mobile_device_id`（独立通道，勿混查）'
+      }
+      return { ...p }
+    }
+    case 'list_habits':
+      return [...habitsDb]
+    case 'add_habit': {
+      const item: Habit = {
+        id: Date.now(),
+        ruleText: String(args.ruleText),
+        sourceReason: '手动添加',
+        createdAt: '刚刚',
+      }
+      habitsDb.unshift(item)
+      return item
+    }
+    case 'delete_habit': {
+      const idx = habitsDb.findIndex((h) => h.id === args.id)
+      if (idx >= 0) habitsDb.splice(idx, 1)
+      return undefined
+    }
+    case 'update_habit': {
+      const id = Number(args.id)
+      const trimmed = String(args.ruleText ?? '').trim()
+      if (!trimmed) {
+        throw new Error('习惯内容不能为空')
+      }
+      if (habitsDb.some((h) => h.ruleText === trimmed && h.id !== id)) {
+        throw new Error('已存在相同的整理习惯')
+      }
+      const habit = habitsDb.find((h) => h.id === id)
+      if (!habit) {
+        throw new Error(`未找到对应整理习惯: ${id}`)
+      }
+      habit.ruleText = trimmed
+      return { ...habit }
+    }
+    case 'dismiss_proposal': {
+      const pid = String(args.proposalId ?? '')
+      const idx = proposalsDb.findIndex((p) => p.id === pid)
+      if (idx < 0) {
+        throw new Error(`未找到对应建议: ${pid}`)
+      }
+      proposalsDb.splice(idx, 1)
+      return undefined
+    }
+    case 'clear_approved_proposals': {
+      let removed = 0
+      for (let i = proposalsDb.length - 1; i >= 0; i -= 1) {
+        if (proposalsDb[i].status === 'approved') {
+          proposalsDb.splice(i, 1)
+          removed += 1
+        }
+      }
+      return removed
+    }
+    case 'list_projects': {
+      const counts = new Map<string, number>()
+      const mapped = new Set<string>()
+      for (const note of notesDb) {
+        const proj = note.project.trim()
+        if (!proj) continue
+        counts.set(proj, (counts.get(proj) ?? 0) + 1)
+      }
+      for (const m of projectMappingsDb) {
+        const proj = m.project.trim()
+        if (!proj) continue
+        mapped.add(proj)
+        if (!counts.has(proj)) counts.set(proj, 0)
+      }
+      for (const clue of cluesDb) {
+        const proj = clue.project.trim()
+        if (!proj) continue
+        if (!counts.has(proj)) counts.set(proj, 0)
+      }
+      return Array.from(counts.entries())
+        .sort((a, b) => {
+          if (b[1] !== a[1]) return b[1] - a[1]
+          const ma = mapped.has(a[0]) ? 1 : 0
+          const mb = mapped.has(b[0]) ? 1 : 0
+          if (mb !== ma) return mb - ma
+          return a[0].localeCompare(b[0])
+        })
+        .map(([proj]) => proj)
+    }
+    case 'list_project_mappings':
+      return buildRuleGroups()
+    case 'add_project_path': {
+      const cleanProject = String(args.project ?? '').trim()
+      const normPath = normalizeDirPath(String(args.dirPath ?? ''))
+      if (!cleanProject) throw new Error('项目名称不能为空')
+      if (!normPath) throw new Error('绑定目录路径不能为空')
+      const existing = projectMappingsDb.find(
+        (m) => m.dirPath.toLowerCase() === normPath.toLowerCase(),
+      )
+      if (existing) {
+        existing.project = cleanProject
+        existing.dirPath = normPath
+      } else {
+        projectMappingsDb.push({
+          id: nextMappingId++,
+          project: cleanProject,
+          dirPath: normPath,
+          isGit: !normPath.toLowerCase().includes('docs'),
+          createdAt: '刚刚',
+        })
+      }
+      return (
+        buildRuleGroups().find((g) => g.project === cleanProject) ?? {
+          project: cleanProject,
+          paths: [],
+          noteCount: 0,
+          clueCount: 0,
+        }
+      )
+    }
+    case 'remove_project_path': {
+      const id = Number(args.id)
+      const idx = projectMappingsDb.findIndex((m) => m.id === id)
+      if (idx < 0) throw new Error(`未找到对应项目路径绑定: ${id}`)
+      projectMappingsDb.splice(idx, 1)
+      return undefined
+    }
+    case 'rename_project': {
+      const oldName = String(args.oldProject ?? '').trim()
+      const newName = String(args.newProject ?? '').trim()
+      if (!oldName || !newName) throw new Error('原项目名称和新项目名称均不能为空')
+      if (oldName === newName) return undefined
+      for (const m of projectMappingsDb) {
+        if (m.project === oldName) m.project = newName
+      }
+      for (const n of notesDb) {
+        if (n.project === oldName) {
+          n.project = newName
+          n.filePath = `.sevo/${n.scope}/${projectFolder(newName)}/${n.slug}.md`
+        }
+      }
+      for (const p of proposalsDb) {
+        if (p.project === oldName) p.project = newName
+      }
+      for (const c of cluesDb) {
+        if (c.project === oldName) c.project = newName
+      }
+      for (const item of inboxDb) {
+        if (item.project === oldName) item.project = newName
+      }
+      return undefined
+    }
+    case 'discover_git_repos': {
+      const base = normalizeDirPath(String(args.rootDir ?? '')) || 'E:/workspace/work'
+      const mockRepos = [
+        `${base}/sevo`,
+        `${base}/desktop-client`,
+        `${base}/cloud-web`,
+        `${base}/cloud-api`,
+        `${base}/cloud-worker`,
+      ]
+      return mockRepos.map<DiscoveredRepo>((dirPath) => {
+        const repoName = dirPath.split('/').pop() || dirPath
+        const mapped =
+          projectMappingsDb.find((m) => m.dirPath.toLowerCase() === dirPath.toLowerCase())
+            ?.project ?? null
+        return { dirPath, repoName, mappedProject: mapped }
+      })
+    }
+    case 'pick_directory':
+      return null
+    case 'delete_note': {
+      const noteId = String(args.noteId ?? '')
+      const idx = notesDb.findIndex((n) => n.id === noteId)
+      if (idx < 0) {
+        throw new Error(`未找到笔记: ${noteId}`)
+      }
+      if (notesDb[idx].scope !== 'personal') {
+        throw new Error('团队镜像为只读笔记，不能直接删除')
+      }
+      notesDb.splice(idx, 1)
+      for (let i = revisionsDb.length - 1; i >= 0; i -= 1) {
+        if (revisionsDb[i].noteId === noteId) {
+          revisionsDb.splice(i, 1)
+        }
+      }
+      for (let i = inboxDb.length - 1; i >= 0; i -= 1) {
+        if (inboxDb[i].noteId === noteId) {
+          inboxDb.splice(i, 1)
+        }
+      }
+      return undefined
+    }
+    case 'move_note_project': {
+      const noteId = String(args.noteId ?? '')
+      const cleanProject = String(args.project ?? '').trim()
+      const note = notesDb.find((n) => n.id === noteId)
+      if (!note) {
+        throw new Error(`未找到笔记: ${noteId}`)
+      }
+      if (note.scope !== 'personal') {
+        throw new Error('团队镜像为只读笔记，不能调整项目分类')
+      }
+      if (!cleanProject) {
+        throw new Error('目标分类不能为空')
+      }
+      if (note.project === cleanProject) {
+        return { ...note }
+      }
+      const baseSlug = note.slug.trim() || slugify(note.title)
+      let targetSlug = baseSlug
+      let suffix = 2
+      while (
+        notesDb.some(
+          (other) =>
+            other.id !== note.id &&
+            other.scope === 'personal' &&
+            other.project === cleanProject &&
+            other.slug === targetSlug,
+        )
+      ) {
+        targetSlug = `${baseSlug}-${suffix}`
+        suffix += 1
+      }
+      note.project = cleanProject
+      note.slug = targetSlug
+      note.filePath = `.sevo/personal/${projectFolder(cleanProject)}/${targetSlug}.md`
+      note.version += 1
+      note.updatedAt = '刚刚'
+      revisionsDb.unshift({
+        id: revisionsDb.length + 1,
+        noteId: note.id,
+        version: note.version,
+        content: note.content,
+        summary: `调整分类至「${cleanProject}」`,
+        createdAt: '刚刚',
+      })
+      return { ...note }
+    }
+    case 'import_markdown_files': {
+      const cleanProject = String(args.project ?? '').trim()
+      if (!cleanProject) {
+        throw new Error('导入目标分类不能为空')
+      }
+      const rawFiles = Array.isArray(args.files) ? (args.files as ImportFileInput[]) : []
+      if (rawFiles.length === 0) {
+        throw new Error('请至少选择一个 Markdown 文件')
+      }
+      const created: NoteDetail[] = []
+      const folder = projectFolder(cleanProject)
+      for (const file of rawFiles) {
+        const normalized = String(file.content ?? '').replace(/^\uFEFF/, '')
+        if (!normalized.trim()) continue
+        const fileStem = stripMarkdownExt(String(file.filename ?? ''))
+        const title = extractImportTitle(normalized, fileStem)
+        const baseSlug = slugify(fileStem || title)
+        let slug = baseSlug
+        let suffix = 2
+        while (
+          notesDb.some(
+            (n) =>
+              (n.scope === 'personal' && n.project === cleanProject && n.slug === slug) ||
+              n.id === `personal-${folder}-${slug}`,
+          )
+        ) {
+          slug = `${baseSlug}-${suffix}`
+          suffix += 1
+        }
+        const id = `personal-${folder}-${slug}`
+        const detail: NoteDetail = {
+          id,
+          scope: 'personal',
+          project: cleanProject,
+          slug,
+          title,
+          content: normalized,
+          filePath: `.sevo/personal/${folder}/${slug}.md`,
+          version: 1,
+          updatedAt: '刚刚',
+        }
+        notesDb.unshift(detail)
+        revisionsDb.unshift({
+          id: revisionsDb.length + 1,
+          noteId: id,
+          version: 1,
+          content: normalized,
+          summary: '本地导入 Markdown',
+          createdAt: '刚刚',
+        })
+        created.push({ ...detail })
+      }
+      if (created.length === 0) {
+        throw new Error('所选文件内容均为空，未导入任何笔记')
+      }
+      return created
+    }
+    case 'reveal_in_explorer': {
+      const targetPath = String(args.path ?? '').trim()
+      if (!targetPath) {
+        throw new Error('目标路径不能为空')
+      }
+      return undefined
+    }
+    case 'search_notes': {
+      const q = String(args.query || '').trim().toLowerCase()
+      const scope = args.scope ? String(args.scope) : null
+      const project = args.project ? String(args.project) : null
+      return notesDb
+        .filter((n) => (!scope || scope === 'all' || n.scope === scope))
+        .filter((n) => (!project || project === '全部' || n.project === project))
+        .filter((n) => !q || n.title.toLowerCase().includes(q) || n.content.toLowerCase().includes(q))
+        .map<NoteSummary>((n) => ({
+          id: n.id,
+          scope: n.scope,
+          project: n.project,
+          slug: n.slug,
+          title: n.title,
+          excerpt: n.content.split('\n').find((l) => l && !l.startsWith('#')) || '',
+          filePath: n.filePath,
+          version: n.version,
+          updatedAt: n.updatedAt,
+        }))
+    }
+    case 'read_note':
+      return { ...notesDb.find((n) => n.id === args.noteId)! }
+    case 'save_note': {
+      const n = notesDb.find((x) => x.id === args.noteId)!
+      n.title = String(args.title)
+      n.content = String(args.content)
+      n.version += 1
+      revisionsDb.unshift({
+        id: revisionsDb.length + 1,
+        noteId: n.id,
+        version: n.version,
+        content: n.content,
+        summary: String(args.summary || '手动编辑保存'),
+        createdAt: '刚刚',
+      })
+      return { ...n }
+    }
+    case 'create_note': {
+      const id = `personal-${Date.now()}`
+      const n: NoteDetail = {
+        id,
+        scope: 'personal',
+        project: String(args.project),
+        slug: `note-${Date.now()}`,
+        title: String(args.title),
+        content: String(args.content),
+        filePath: `.sevo/personal/${Date.now()}.md`,
+        version: 1,
+        updatedAt: '刚刚',
+      }
+      notesDb.unshift(n)
+      revisionsDb.unshift({ id: revisionsDb.length + 1, noteId: id, version: 1, content: n.content, summary: '新建笔记', createdAt: '刚刚' })
+      return { ...n }
+    }
+    case 'list_revisions':
+      return revisionsDb.filter((r) => r.noteId === args.noteId)
+    case 'rollback_note': {
+      const n = notesDb.find((x) => x.id === args.noteId)!
+      const r = revisionsDb.find((x) => x.id === args.revisionId)!
+      n.content = r.content
+      n.version += 1
+      revisionsDb.unshift({
+        id: revisionsDb.length + 1,
+        noteId: n.id,
+        version: n.version,
+        content: n.content,
+        summary: `回滚至 v${r.version}`,
+        createdAt: '刚刚',
+      })
+      return { ...n }
+    }
+    case 'promote_to_team': {
+      const n = notesDb.find((x) => x.id === args.noteId)!
+      const item: TeamInboxItem = {
+        id: `inbox-${Date.now()}`,
+        noteId: n.id,
+        project: n.project,
+        slug: n.slug,
+        title: n.title,
+        content: n.content,
+        summary: String(args.summary || `分享《${n.title}》给团队`),
+        author: '我（本机）',
+        status: 'queued',
+        createdAt: '刚刚',
+      }
+      const dupIdx = inboxDb.findIndex((i) => i.noteId === n.id && i.status === 'queued')
+      if (dupIdx >= 0) {
+        inboxDb.splice(dupIdx, 1)
+      }
+      inboxDb.unshift(item)
+      return item
+    }
+    case 'get_team_state':
+      return {
+        hostMode,
+        lastSyncedAt,
+        teamNoteCount: notesDb.filter((n) => n.scope === 'team').length,
+        hostAddress: 'http://192.168.31.88:7340/sevo',
+        inbox: inboxDb.filter((i) => i.status === 'queued'),
+      } satisfies TeamState
+    case 'toggle_host_mode':
+      hostMode = Boolean(args.enabled)
+      return runBrowserFallback('get_team_state')
+    case 'check_team_sync':
+      lastSyncedAt = nowHhmm()
+      return runBrowserFallback('get_team_state')
+    case 'publish_team_release': {
+      const queued = inboxDb.filter((i) => i.status === 'queued')
+      for (const item of queued) {
+        const teamId = `team-${item.project}-${item.slug}`
+        const existing = notesDb.find((n) => n.id === teamId)
+        if (existing) {
+          existing.title = item.title
+          existing.content = item.content
+          existing.updatedAt = nowHhmm()
+        } else {
+          notesDb.unshift({
+            id: teamId,
+            scope: 'team',
+            project: item.project,
+            slug: item.slug,
+            title: item.title,
+            content: item.content,
+            filePath: `.sevo/team/${item.slug}.md`,
+            version: 1,
+            updatedAt: nowHhmm(),
+          })
+        }
+      }
+      for (let i = inboxDb.length - 1; i >= 0; i -= 1) {
+        if (inboxDb[i].status === 'queued') {
+          inboxDb.splice(i, 1)
+        }
+      }
+      lastSyncedAt = nowHhmm()
+      return {
+        releasedCount: queued.length,
+        teamState: (await runBrowserFallback('get_team_state')) as TeamState,
+      } satisfies PublishResult
+    }
+    case 'list_clues': {
+      const status = args.status ? String(args.status) : null
+      if (status && status !== 'all') {
+        return cluesDb.filter((c) => c.status === status).map((c) => ({ ...c, anchors: [...c.anchors] }))
+      }
+      return cluesDb.map((c) => ({ ...c, anchors: [...c.anchors] }))
+    }
+    case 'drop_clue': {
+      const input = (args.input ?? {}) as DropClueInput
+      const title = String(input.title ?? '').trim()
+      const summary = String(input.summary ?? '').trim()
+      const anchors = Array.isArray(input.anchors)
+        ? input.anchors.map((a) => String(a).trim()).filter(Boolean)
+        : []
+      if (!title) throw new Error('线索标题不能为空')
+      if (!summary) throw new Error('线索摘要不能为空')
+      if (anchors.length === 0) throw new Error('至少需要提供 1 项证据锚点')
+      const created: Clue = {
+        id: `clue-mcp-${Date.now()}`,
+        source: 'mcp',
+        canonicalThreadId: null,
+        projectPath: input.projectPath ?? null,
+        project: String(input.project || '通用').trim() || '通用',
+        signalKind: input.signalKind || '主动上报',
+        title,
+        summary,
+        anchors,
+        snippet: String(input.snippet ?? '').trim(),
+        status: 'pending',
+        proposalId: null,
+        createdAt: '刚刚',
+      }
+      cluesDb.unshift(created)
+      return { ...created, anchors: [...created.anchors] }
+    }
+    case 'dismiss_clue': {
+      const clueId = String(args.clueId ?? '')
+      const target = cluesDb.find((c) => c.id === clueId)
+      if (!target) {
+        throw new Error(`未找到对应线索: ${clueId}`)
+      }
+      target.status = 'dismissed'
+      return undefined
+    }
+    case 'clear_processed_clues': {
+      let removed = 0
+      for (let i = cluesDb.length - 1; i >= 0; i -= 1) {
+        if (cluesDb[i].status === 'curated' || cluesDb[i].status === 'dismissed') {
+          cluesDb.splice(i, 1)
+          removed += 1
+        }
+      }
+      return removed
+    }
+    case 'scan_sessions': {
+      const reqSources = Array.isArray(args.sources) && args.sources.length > 0
+        ? (args.sources as string[])
+        : ['antigravity', 'codex', 'cursor', 'tspace']
+      const addedId = `clue-antigravity-scan-${Date.now()}`
+      const alreadyHasScanned = cluesDb.some((c) => c.source === 'antigravity')
+      let added = 0
+      if (!alreadyHasScanned && reqSources.includes('antigravity')) {
+        cluesDb.unshift({
+          id: addedId,
+          source: 'antigravity',
+          canonicalThreadId: 'ag-conv-preview-01',
+          projectPath: 'E:\\workspace\\work\\sevo',
+          project: 'Sevo',
+          signalKind: '用户纠正',
+          title: '用户纠正：Windows 启动外部 CLI 必须加 CREATE_NO_WINDOW 防黑框闪出',
+          summary: '桌面端调用 agy/codex 子进程时需设置 creation_flags(0x08000000)，避免 Windows 控制台弹窗。',
+          anchors: ['src-tauri/src/curator.rs', 'CREATE_NO_WINDOW'],
+          snippet: '[用户纠正]\n不要直接 Command::new 就 spawn，Windows 下会闪黑框，必须加 creation_flags(0x08000000)。',
+          status: 'pending',
+          proposalId: null,
+          createdAt: '刚刚',
+        })
+        added = 1
+      }
+      return {
+        totalAdded: added,
+        pendingClueCount: cluesDb.filter((c) => c.status === 'pending').length,
+        sources: reqSources.map((src) => ({
+          source: src,
+          scannedFiles: src === 'cursor' ? 2 : 3,
+          addedClues: src === 'antigravity' ? added : 0,
+          skippedReason: null,
+        })),
+        scannedAt: nowHhmm(),
+      } satisfies ScanSessionsResult
+    }
+    case 'list_curator_engines':
+      return curatorEnginesMock.map((e) => ({ ...e }))
+    case 'curate_clues': {
+      const clueIds = Array.isArray(args.clueIds) ? (args.clueIds as string[]) : null
+      const engine = args.engine ? String(args.engine) : 'agy'
+      const batch = cluesDb
+        .filter((c) => c.status === 'pending' && (!clueIds || clueIds.length === 0 || clueIds.includes(c.id)))
+        .slice(0, 8)
+      if (batch.length === 0) {
+        throw new Error('当前没有待提炼的线索')
+      }
+      const createdIds: string[] = []
+      for (const clue of batch) {
+        const pid = `prop-curated-${Date.now()}-${createdIds.length + 1}`
+        proposalsDb.unshift({
+          id: pid,
+          kind: '新增',
+          title: clue.title.replace(/^(用户纠正：|排障修复：)/, ''),
+          project: clue.project,
+          targetNoteId: '',
+          targetFilePath: `.sevo/personal/${projectFolder(clue.project)}/${slugify(clue.title)}.md`,
+          sourceContext: clue.summary,
+          beforeText: '',
+          afterText: `- ${clue.summary}\n- 参考锚点：${clue.anchors.map((a) => `\`${a}\``).join('、')}`,
+          status: 'pending',
+          rejectReason: null,
+          revisionCount: 0,
+          createdAt: '刚刚',
+        })
+        clue.status = 'curated'
+        clue.proposalId = pid
+        createdIds.push(pid)
+      }
+      return {
+        processedCount: batch.length,
+        createdProposalCount: createdIds.length,
+        dismissedCount: 0,
+        engineUsed: engine,
+        createdProposalIds: createdIds,
+        warnings: [],
+      } satisfies CurateResult
+    }
+    default:
+      throw new Error(`Unknown command: ${cmd}`)
+  }
+}

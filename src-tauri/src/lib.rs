@@ -1,0 +1,408 @@
+pub mod collector;
+pub mod curator;
+pub mod models;
+#[cfg(test)]
+mod seed;
+pub mod store;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use tauri::State;
+
+use crate::models::{
+    ApproveResult, Clue, CurateResult, CuratorEngineInfo, DiscoveredRepo, DropClueInput, Habit,
+    ImportFileInput, NoteDetail, NoteRevision, NoteSummary, Overview, ProjectRuleGroup, Proposal,
+    PublishResult, ScanSessionsResult, SelfCheckResult, TeamInboxItem, TeamState,
+};
+use crate::store::{normalize_dir_path, resolve_data_dir, SevoStore};
+
+struct AppState {
+    data_dir: PathBuf,
+    store: Mutex<SevoStore>,
+}
+
+fn lock_store<'a>(state: &'a State<'a, AppState>) -> Result<std::sync::MutexGuard<'a, SevoStore>, String> {
+    state
+        .store
+        .lock()
+        .map_err(|_| "内部状态锁异常，请重试".to_string())
+}
+
+#[tauri::command]
+fn get_overview(state: State<AppState>) -> Result<Overview, String> {
+    lock_store(&state)?.get_overview()
+}
+
+#[tauri::command]
+fn list_proposals(state: State<AppState>) -> Result<Vec<Proposal>, String> {
+    lock_store(&state)?.list_proposals()
+}
+
+#[tauri::command]
+fn run_self_check(
+    state: State<AppState>,
+    proposal_id: String,
+    simulate_issue: bool,
+) -> Result<SelfCheckResult, String> {
+    lock_store(&state)?.run_self_check(&proposal_id, simulate_issue)
+}
+
+#[tauri::command]
+fn approve_proposal(state: State<AppState>, proposal_id: String) -> Result<ApproveResult, String> {
+    lock_store(&state)?.approve_proposal(&proposal_id)
+}
+
+#[tauri::command]
+fn reject_proposal(
+    state: State<AppState>,
+    proposal_id: String,
+    reason: String,
+) -> Result<Proposal, String> {
+    lock_store(&state)?.reject_proposal(&proposal_id, &reason)
+}
+
+#[tauri::command]
+fn list_habits(state: State<AppState>) -> Result<Vec<Habit>, String> {
+    lock_store(&state)?.list_habits()
+}
+
+#[tauri::command]
+fn add_habit(state: State<AppState>, rule_text: String) -> Result<Habit, String> {
+    lock_store(&state)?.add_habit(&rule_text)
+}
+
+#[tauri::command]
+fn delete_habit(state: State<AppState>, id: i64) -> Result<(), String> {
+    lock_store(&state)?.delete_habit(id)
+}
+
+#[tauri::command]
+fn search_notes(
+    state: State<AppState>,
+    query: Option<String>,
+    scope: Option<String>,
+    project: Option<String>,
+) -> Result<Vec<NoteSummary>, String> {
+    lock_store(&state)?.search_notes(query.as_deref(), scope.as_deref(), project.as_deref())
+}
+
+#[tauri::command]
+fn read_note(state: State<AppState>, note_id: String) -> Result<NoteDetail, String> {
+    lock_store(&state)?.read_note(&note_id)
+}
+
+#[tauri::command]
+fn save_note(
+    state: State<AppState>,
+    note_id: String,
+    title: String,
+    content: String,
+    summary: Option<String>,
+) -> Result<NoteDetail, String> {
+    lock_store(&state)?.save_note(&note_id, &title, &content, summary.as_deref())
+}
+
+#[tauri::command]
+fn create_note(
+    state: State<AppState>,
+    project: String,
+    title: String,
+    content: String,
+) -> Result<NoteDetail, String> {
+    lock_store(&state)?.create_note(&project, &title, &content)
+}
+
+#[tauri::command]
+fn list_revisions(state: State<AppState>, note_id: String) -> Result<Vec<NoteRevision>, String> {
+    lock_store(&state)?.list_revisions(&note_id)
+}
+
+#[tauri::command]
+fn rollback_note(
+    state: State<AppState>,
+    note_id: String,
+    revision_id: i64,
+) -> Result<NoteDetail, String> {
+    lock_store(&state)?.rollback_note(&note_id, revision_id)
+}
+
+#[tauri::command]
+fn promote_to_team(
+    state: State<AppState>,
+    note_id: String,
+    summary: Option<String>,
+) -> Result<TeamInboxItem, String> {
+    lock_store(&state)?.promote_to_team(&note_id, summary.as_deref())
+}
+
+#[tauri::command]
+fn get_team_state(state: State<AppState>) -> Result<TeamState, String> {
+    lock_store(&state)?.get_team_state()
+}
+
+#[tauri::command]
+fn toggle_host_mode(state: State<AppState>, enabled: bool) -> Result<TeamState, String> {
+    lock_store(&state)?.toggle_host_mode(enabled)
+}
+
+#[tauri::command]
+fn check_team_sync(state: State<AppState>) -> Result<TeamState, String> {
+    lock_store(&state)?.check_team_sync()
+}
+
+#[tauri::command]
+fn publish_team_release(state: State<AppState>) -> Result<PublishResult, String> {
+    lock_store(&state)?.publish_team_release()
+}
+
+#[tauri::command]
+fn list_projects(state: State<AppState>) -> Result<Vec<String>, String> {
+    lock_store(&state)?.list_projects()
+}
+
+#[tauri::command]
+fn delete_note(state: State<AppState>, note_id: String) -> Result<(), String> {
+    lock_store(&state)?.delete_note(&note_id)
+}
+
+#[tauri::command]
+fn move_note_project(
+    state: State<AppState>,
+    note_id: String,
+    project: String,
+) -> Result<NoteDetail, String> {
+    lock_store(&state)?.move_note_project(&note_id, &project)
+}
+
+#[tauri::command]
+fn import_markdown_files(
+    state: State<AppState>,
+    project: String,
+    files: Vec<ImportFileInput>,
+) -> Result<Vec<NoteDetail>, String> {
+    lock_store(&state)?.import_markdown_files(&project, files)
+}
+
+#[tauri::command]
+fn reveal_in_explorer(state: State<AppState>, path: String) -> Result<(), String> {
+    lock_store(&state)?.reveal_in_explorer(&path)
+}
+
+#[tauri::command]
+fn dismiss_proposal(state: State<AppState>, proposal_id: String) -> Result<(), String> {
+    lock_store(&state)?.dismiss_proposal(&proposal_id)
+}
+
+#[tauri::command]
+fn clear_approved_proposals(state: State<AppState>) -> Result<usize, String> {
+    lock_store(&state)?.clear_approved_proposals()
+}
+
+#[tauri::command]
+fn update_habit(state: State<AppState>, id: i64, rule_text: String) -> Result<Habit, String> {
+    lock_store(&state)?.update_habit(id, &rule_text)
+}
+
+#[tauri::command]
+fn list_clues(state: State<AppState>, status: Option<String>) -> Result<Vec<Clue>, String> {
+    lock_store(&state)?.list_clues(status.as_deref())
+}
+
+#[tauri::command]
+fn drop_clue(state: State<AppState>, input: DropClueInput) -> Result<Clue, String> {
+    lock_store(&state)?.drop_clue(input)
+}
+
+#[tauri::command]
+fn dismiss_clue(state: State<AppState>, clue_id: String) -> Result<(), String> {
+    lock_store(&state)?.dismiss_clue(&clue_id)
+}
+
+#[tauri::command]
+fn clear_processed_clues(state: State<AppState>) -> Result<usize, String> {
+    lock_store(&state)?.clear_processed_clues()
+}
+
+#[tauri::command]
+async fn scan_sessions(
+    state: State<'_, AppState>,
+    sources: Option<Vec<String>>,
+) -> Result<ScanSessionsResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        collector::scan_sessions(&data_dir, sources.as_deref())
+    })
+    .await
+    .map_err(|e| format!("后台扫描会话任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn list_curator_engines() -> Result<Vec<CuratorEngineInfo>, String> {
+    tauri::async_runtime::spawn_blocking(curator::list_curator_engines)
+        .await
+        .map_err(|e| format!("探测本机总编引擎异常: {e}"))
+}
+
+#[tauri::command]
+fn list_project_mappings(state: State<AppState>) -> Result<Vec<ProjectRuleGroup>, String> {
+    lock_store(&state)?.list_project_mappings()
+}
+
+#[tauri::command]
+fn add_project_path(
+    state: State<AppState>,
+    project: String,
+    dir_path: String,
+) -> Result<ProjectRuleGroup, String> {
+    lock_store(&state)?.add_project_path(&project, &dir_path)
+}
+
+#[tauri::command]
+fn remove_project_path(state: State<AppState>, id: i64) -> Result<(), String> {
+    lock_store(&state)?.remove_project_path(id)
+}
+
+#[tauri::command]
+fn rename_project(
+    state: State<AppState>,
+    old_project: String,
+    new_project: String,
+) -> Result<(), String> {
+    lock_store(&state)?.rename_project(&old_project, &new_project)
+}
+
+#[tauri::command]
+async fn discover_git_repos(
+    state: State<'_, AppState>,
+    root_dir: Option<String>,
+    max_depth: Option<usize>,
+) -> Result<Vec<DiscoveredRepo>, String> {
+    let data_dir = state.data_dir.clone();
+    let depth = max_depth.unwrap_or(3);
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.discover_git_repos(root_dir.as_deref(), depth)
+    })
+    .await
+    .map_err(|e| format!("后台扫描 Git 仓库任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn pick_directory() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::process::Command;
+
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = '选择要绑定到项目的目录（Git 仓库或普通目录）'
+$dlg.ShowNewFolderButton = $false
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Write($dlg.SelectedPath)
+}
+"#;
+            let output = Command::new("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+                .output()
+                .map_err(|e| format!("打开目录选择框失败: {e}"))?;
+
+            if !output.status.success() {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    "打开系统目录选择框失败".to_string()
+                } else {
+                    format!("打开系统目录选择框失败: {err}")
+                });
+            }
+            let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if selected.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(normalize_dir_path(&selected)))
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| format!("目录选择任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn curate_clues(
+    state: State<'_, AppState>,
+    clue_ids: Option<Vec<String>>,
+    engine: Option<String>,
+) -> Result<CurateResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        curator::curate_clues_with_cli(data_dir, clue_ids, engine)
+    })
+    .await
+    .map_err(|e| format!("后台总编提炼任务异常: {e}"))?
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let data_dir = resolve_data_dir();
+    let store = SevoStore::open(data_dir.clone()).expect("初始化 Sevo 本地存储失败");
+
+    tauri::Builder::default()
+        .manage(AppState {
+            data_dir,
+            store: Mutex::new(store),
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_overview,
+            list_proposals,
+            run_self_check,
+            approve_proposal,
+            reject_proposal,
+            list_habits,
+            add_habit,
+            delete_habit,
+            search_notes,
+            read_note,
+            save_note,
+            create_note,
+            list_revisions,
+            rollback_note,
+            promote_to_team,
+            get_team_state,
+            toggle_host_mode,
+            check_team_sync,
+            publish_team_release,
+            list_projects,
+            delete_note,
+            move_note_project,
+            import_markdown_files,
+            reveal_in_explorer,
+            dismiss_proposal,
+            clear_approved_proposals,
+            update_habit,
+            list_clues,
+            drop_clue,
+            dismiss_clue,
+            clear_processed_clues,
+            scan_sessions,
+            list_curator_engines,
+            curate_clues,
+            list_project_mappings,
+            add_project_path,
+            remove_project_path,
+            rename_project,
+            discover_git_repos,
+            pick_directory,
+        ])
+        .run(tauri::generate_context!())
+        .expect("运行 Sevo 桌面应用失败");
+}

@@ -1,0 +1,896 @@
+use std::io::{self, BufRead, BufWriter, Write};
+
+use serde_json::{json, Value};
+
+use sevo_lib::collector;
+use sevo_lib::models::{DropClueInput, SubmitChangeInput};
+use sevo_lib::store::{resolve_data_dir, SevoStore};
+
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+
+fn write_json_line(out: &mut impl Write, payload: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, payload).map_err(io::Error::other)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+fn jsonrpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        },
+    })
+}
+
+fn tool_ok(payload: Value) -> Value {
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": text,
+            }
+        ],
+        "isError": false,
+    })
+}
+
+fn tool_err(message: impl Into<String>) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": message.into(),
+            }
+        ],
+        "isError": true,
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "sevo_search",
+            "description": "搜索 Sevo 本地个人与团队知识库笔记，返回命中笔记的 id、title、project、scope、excerpt 与 filePath。开始排障或写文档前优先检索。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "检索关键词（支持中文词组与英文标识符，留空则按项目/范围列出笔记）"
+                    },
+                    "project": {
+                        "type": "string",
+                        "description": "按项目过滤，例如：my-app、backend-api、frontend-web"
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "可选，本地工作目录或仓库路径；传入后会自动按 Sevo 项目映射或 Git 仓库归属对齐规范项目名"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["personal", "team"],
+                        "description": "笔记范围：personal（个人笔记）或 team（团队镜像），不传则搜全部"
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sevo_read",
+            "description": "按 note_id 读取 Sevo 笔记的完整 Markdown 正文与元信息，供排查或修改前核对原文。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "note_id": {
+                        "type": "string",
+                        "description": "笔记唯一 ID（由 sevo_search 或 sevo_prepare_change 返回）"
+                    }
+                },
+                "required": ["note_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sevo_prepare_change",
+            "description": "自进化前置上下文拉取：在踩坑、发现旧知识有误或被用户纠正时先调用此工具。一次性返回用户全部整理习惯（habits）、该项目现有个人笔记片段（便于决定修正/新增/清理/转脚本，避免重复新建），以及界面被打回待重写的提案与打回原因。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "所属项目名称，例如：my-app、backend-api、frontend-web（若已传 project_path 可留空自动解析）"
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "可选，本地目录或 Git 仓库路径；传入后自动通过项目映射与 Git/Worktree 规则对齐规范项目名"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "可选检索关键词，用于优先匹配相关现有笔记"
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sevo_submit_change",
+            "description": "提交知识库变更提案（修正/新增/清理/转脚本）。入库前会执行硬自检（PC/移动端端隔离串词、篇幅与整理习惯、原文命中校验）；自检不通过将直接拦截并返回具体原因，需修正后再提交。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "项目名称，例如：my-app、backend-api、frontend-web"
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["修正", "新增", "清理", "转脚本"],
+                        "description": "变更类型：修正、新增、清理、转脚本"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "提案或新笔记标题"
+                    },
+                    "scene": {
+                        "type": "string",
+                        "description": "触发此次沉淀的现场原因/排障背景"
+                    },
+                    "note_id": {
+                        "type": "string",
+                        "description": "已有个人笔记 ID；为空且 kind 为「新增」时，采纳后自动创建新 .md 笔记"
+                    },
+                    "target_slug": {
+                        "type": "string",
+                        "description": "新建笔记时的期望文件名 slug（仅 note_id 为空时生效，可选）"
+                    },
+                    "before_text": {
+                        "type": "string",
+                        "description": "修改或清理已有笔记时的待替换原文精确片段"
+                    },
+                    "after_text": {
+                        "type": "string",
+                        "description": "替换后的新内容或新增笔记正文（清理类型可传空字符串）"
+                    },
+                    "force_draft": {
+                        "type": "boolean",
+                        "description": "是否强制暂存草稿（默认 false；仅在特殊情况下显式设为 true 才跳过拦截）"
+                    },
+                    "source_clue_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选，该提案提炼自哪些待处理线索 ID；提交成功后会自动将对应线索标记为 curated 并关联本提案"
+                    }
+                },
+                "required": ["project", "kind", "title", "scene", "after_text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sevo_resubmit_rejected",
+            "description": "重写被打回的待处理建议：在读取用户打回原因与最新整理习惯后，提交重新精炼后的 after_text 并执行自检。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "proposal_id": {
+                        "type": "string",
+                        "description": "被打回的待处理建议 ID"
+                    },
+                    "after_text": {
+                        "type": "string",
+                        "description": "按打回原因和整理习惯重写后的正文内容"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "可选，同步更新后的提案标题"
+                    }
+                },
+                "required": ["proposal_id", "after_text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sevo_drop_clue",
+            "description": "一线 Agent 轻量投递踩坑/纠偏原始线索至 Sevo 线索池（会执行本地文件路径确定性验真）。一线干活模型请优先使用本工具留存带真实文件路径/日志锚点的客观线索，除非用户要求直接起草完整笔记提案，否则不要直接调用 sevo_submit_change。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "可选，项目名称（若已传 project_path 可留空，Sevo 会自动按显式目录映射或 Git/Worktree 规则解析并对齐规范项目名）"
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "可选，本地仓库或工作目录路径，用于自动解析项目归属并核验相对路径锚点是否存在"
+                    },
+                    "signal_kind": {
+                        "type": "string",
+                        "enum": ["主动上报", "用户纠正", "踩坑排障"],
+                        "description": "线索类型，默认「主动上报」"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "简短客观的线索标题"
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "核心现象、纠偏要点或根因结论摘要"
+                    },
+                    "anchors": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "至少 1 项真实证据锚点（真实文件路径、函数符号、日志索引或排查命令）"
+                    },
+                    "snippet": {
+                        "type": "string",
+                        "description": "可选，关键上下文摘录（自动截断在 1200 字以内）"
+                    }
+                },
+                "required": ["title", "summary", "anchors"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sevo_list_clues",
+            "description": "总编 Agent 拉取待提炼线索列表，同时返回全部用户整理习惯（habits），便于核对源码后调用 sevo_submit_change(source_clue_ids) 生成正式提案或用 sevo_dismiss_clue 丢弃噪音。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "curated", "dismissed", "all"],
+                        "description": "按线索状态过滤，默认 pending"
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sevo_dismiss_clue",
+            "description": "总编 Agent 将无复用价值或一次性琐事线索标记为 dismissed（已丢弃）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clue_id": {
+                        "type": "string",
+                        "description": "待丢弃的线索 ID"
+                    }
+                },
+                "required": ["clue_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sevo_scan_sessions",
+            "description": "触发一次本机四大会话源（TSpace / Antigravity / Codex / Cursor）只读增量采集，筛出用户纠正与反复报错修通的高价值片段入库线索池，并返回新增统计。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sources": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["tspace", "antigravity", "codex", "cursor"]
+                        },
+                        "description": "可选，指定要扫描的会话源列表；不传则扫描全部四源"
+                    }
+                },
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("缺少必填字符串参数: {key}"))
+}
+
+fn optional_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn optional_str_vec(args: &Value, key: &str) -> Option<Vec<String>> {
+    args.get(key).and_then(|v| v.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(|item| item.as_str().map(|s| s.to_string()))
+            .collect()
+    })
+}
+
+fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "sevo_search" => {
+            let query = optional_str(args, "query");
+            let project_raw = optional_str(args, "project");
+            let project_path = optional_str(args, "project_path");
+            let resolved = store.resolve_project_with_optional_path(
+                project_raw.as_deref(),
+                project_path.as_deref(),
+                &[],
+            );
+            let project = if resolved.trim().is_empty() {
+                None
+            } else {
+                Some(resolved)
+            };
+            let scope = optional_str(args, "scope");
+            if let Some(ref s) = scope {
+                if !s.is_empty() && s != "personal" && s != "team" {
+                    return Ok(tool_err("scope 参数只支持 personal 或 team"));
+                }
+            }
+            match store.search_notes(query.as_deref(), scope.as_deref(), project.as_deref()) {
+                Ok(items) => {
+                    let notes: Vec<Value> = items
+                        .into_iter()
+                        .map(|n| {
+                            json!({
+                                "id": n.id,
+                                "title": n.title,
+                                "project": n.project,
+                                "scope": n.scope,
+                                "excerpt": n.excerpt,
+                                "filePath": n.file_path,
+                                "version": n.version,
+                                "updatedAt": n.updated_at,
+                            })
+                        })
+                        .collect();
+                    Ok(tool_ok(json!({
+                        "count": notes.len(),
+                        "notes": notes,
+                    })))
+                }
+                Err(err) => Ok(tool_err(err)),
+            }
+        }
+        "sevo_read" => {
+            let note_id = match required_str(args, "note_id") {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_err(e)),
+            };
+            match store.read_note(note_id) {
+                Ok(note) => Ok(tool_ok(json!(note))),
+                Err(err) => Ok(tool_err(err)),
+            }
+        }
+        "sevo_prepare_change" => {
+            let project = optional_str(args, "project");
+            let project_path = optional_str(args, "project_path");
+            if project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                && project_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                return Ok(tool_err("缺少必填参数：请提供 project 或 project_path"));
+            }
+            let query = optional_str(args, "query");
+            match store.prepare_change_with_path(
+                project.as_deref(),
+                project_path.as_deref(),
+                query.as_deref(),
+            ) {
+                Ok(res) => Ok(tool_ok(json!(res))),
+                Err(err) => Ok(tool_err(err)),
+            }
+        }
+        "sevo_submit_change" => {
+            let project = match required_str(args, "project") {
+                Ok(v) => v.to_string(),
+                Err(e) => return Ok(tool_err(e)),
+            };
+            let kind = match required_str(args, "kind") {
+                Ok(v) => v.to_string(),
+                Err(e) => return Ok(tool_err(e)),
+            };
+            let title = match required_str(args, "title") {
+                Ok(v) => v.to_string(),
+                Err(e) => return Ok(tool_err(e)),
+            };
+            let scene = match required_str(args, "scene") {
+                Ok(v) => v.to_string(),
+                Err(e) => return Ok(tool_err(e)),
+            };
+            let after_text = match required_str(args, "after_text") {
+                Ok(v) => v.to_string(),
+                Err(e) => return Ok(tool_err(e)),
+            };
+            let input = SubmitChangeInput {
+                project,
+                kind,
+                title,
+                scene,
+                note_id: optional_str(args, "note_id"),
+                target_slug: optional_str(args, "target_slug"),
+                before_text: optional_str(args, "before_text"),
+                after_text,
+                force_draft: args.get("force_draft").and_then(|v| v.as_bool()),
+                source_clue_ids: optional_str_vec(args, "source_clue_ids"),
+            };
+            match store.submit_change(input) {
+                Ok(res) => Ok(tool_ok(json!(res))),
+                Err(err) => Ok(tool_err(err)),
+            }
+        }
+        "sevo_resubmit_rejected" => {
+            let proposal_id = match required_str(args, "proposal_id") {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_err(e)),
+            };
+            let after_text = match required_str(args, "after_text") {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_err(e)),
+            };
+            let title = optional_str(args, "title");
+            match store.resubmit_rejected(proposal_id, after_text, title.as_deref()) {
+                Ok(res) => Ok(tool_ok(json!(res))),
+                Err(err) => Ok(tool_err(err)),
+            }
+        }
+        "sevo_drop_clue" => {
+            let project = optional_str(args, "project").unwrap_or_default();
+            let project_path = optional_str(args, "project_path");
+            if project.trim().is_empty()
+                && project_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                return Ok(tool_err("缺少必填参数：请提供 project 或 project_path"));
+            }
+            let title = match required_str(args, "title") {
+                Ok(v) => v.to_string(),
+                Err(e) => return Ok(tool_err(e)),
+            };
+            let summary = match required_str(args, "summary") {
+                Ok(v) => v.to_string(),
+                Err(e) => return Ok(tool_err(e)),
+            };
+            let anchors = match optional_str_vec(args, "anchors") {
+                Some(v) => v,
+                None => return Ok(tool_err("缺少必填数组参数: anchors")),
+            };
+            let input = DropClueInput {
+                project,
+                project_path,
+                signal_kind: optional_str(args, "signal_kind"),
+                title,
+                summary,
+                anchors,
+                snippet: optional_str(args, "snippet"),
+            };
+            match store.drop_clue(input) {
+                Ok(clue) => Ok(tool_ok(json!(clue))),
+                Err(err) => Ok(tool_err(err)),
+            }
+        }
+        "sevo_list_clues" => {
+            let status = optional_str(args, "status").unwrap_or_else(|| "pending".to_string());
+            let clues = match store.list_clues(Some(status.as_str())) {
+                Ok(list) => list,
+                Err(err) => return Ok(tool_err(err)),
+            };
+            let habits = match store.list_habits() {
+                Ok(list) => list,
+                Err(err) => return Ok(tool_err(err)),
+            };
+            Ok(tool_ok(json!({
+                "status": status,
+                "count": clues.len(),
+                "clues": clues,
+                "habits": habits,
+            })))
+        }
+        "sevo_dismiss_clue" => {
+            let clue_id = match required_str(args, "clue_id") {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_err(e)),
+            };
+            match store.dismiss_clue(clue_id) {
+                Ok(()) => Ok(tool_ok(json!({
+                    "clueId": clue_id,
+                    "status": "dismissed"
+                }))),
+                Err(err) => Ok(tool_err(err)),
+            }
+        }
+        "sevo_scan_sessions" => {
+            let sources = optional_str_vec(args, "sources");
+            match collector::scan_sessions(store.data_dir(), sources.as_deref()) {
+                Ok(res) => Ok(tool_ok(json!(res))),
+                Err(err) => Ok(tool_err(err)),
+            }
+        }
+        _ => Err(format!("未知工具: {name}")),
+    }
+}
+
+fn negotiate_protocol_version(params: Option<&Value>) -> &'static str {
+    if let Some(requested) = params
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(|v| v.as_str())
+    {
+        for &supported in SUPPORTED_PROTOCOL_VERSIONS {
+            if supported == requested {
+                return supported;
+            }
+        }
+    }
+    DEFAULT_PROTOCOL_VERSION
+}
+
+fn process_request(store: &SevoStore, req: &Value) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = match req.get("method").and_then(|v| v.as_str()) {
+        Some(m) => m,
+        None => {
+            return id.map(|req_id| jsonrpc_error(req_id, -32600, "Invalid Request: missing method"));
+        }
+    };
+
+    // Notifications do not have an id and must not receive a response.
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+
+    let req_id = id.unwrap();
+    let params = req.get("params");
+
+    let response = match method {
+        "initialize" => {
+            let version = negotiate_protocol_version(params);
+            jsonrpc_result(
+                req_id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": false
+                        }
+                    },
+                    "serverInfo": {
+                        "name": "sevo-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": "Sevo 本地知识库与双轨自进化工具集。干活前先调用 sevo_search / sevo_read；一线干活模型踩坑或被纠正时，优先调用 sevo_drop_clue 投递带真实路径/日志锚点的原始线索（不要直接调用 sevo_submit_change，除非用户明确要求）；总编模型可调用 sevo_scan_sessions 增量采集本机四源会话，并用 sevo_list_clues + sevo_prepare_change 核对源码后调用 sevo_submit_change(source_clue_ids) 或 sevo_dismiss_clue；被打回项请用 sevo_resubmit_rejected 重写提交。"
+                }),
+            )
+        }
+        "ping" => jsonrpc_result(req_id, json!({})),
+        "tools/list" => jsonrpc_result(
+            req_id,
+            json!({
+                "tools": tool_definitions()
+            }),
+        ),
+        "tools/call" => {
+            let tool_name = params
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if tool_name.is_empty() {
+                jsonrpc_error(req_id, -32602, "Invalid params: missing tool name")
+            } else {
+                let empty_args = json!({});
+                let args = params
+                    .and_then(|p| p.get("arguments"))
+                    .unwrap_or(&empty_args);
+                match handle_tool_call(store, tool_name, args) {
+                    Ok(result) => jsonrpc_result(req_id, result),
+                    Err(msg) => jsonrpc_error(req_id, -32602, msg),
+                }
+            }
+        }
+        _ => jsonrpc_error(req_id, -32601, format!("Method not found: {method}")),
+    };
+
+    Some(response)
+}
+
+fn main() {
+    let data_dir = resolve_data_dir();
+    let store = match SevoStore::open(data_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[sevo-mcp] 初始化存储失败: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("[sevo-mcp] 读取 stdin 失败: {err}");
+                break;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let resp = jsonrpc_error(Value::Null, -32700, format!("Parse error: {err}"));
+                if let Err(werr) = write_json_line(&mut out, &resp) {
+                    eprintln!("[sevo-mcp] 写入 stdout 失败: {werr}");
+                    break;
+                }
+                continue;
+            }
+        };
+
+        if let Some(resp) = process_request(&store, &req) {
+            if let Err(werr) = write_json_line(&mut out, &resp) {
+                eprintln!("[sevo-mcp] 写入 stdout 失败: {werr}");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static MCP_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            let id = MCP_TEST_SEQ.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir().join(format!(
+                "sevo-mcp-test-{name}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_mcp_tools_list_and_clue_to_proposal_workflow() {
+        let tmp = TempDirGuard::new("clues-mcp");
+        let store = SevoStore::open(tmp.0.clone()).expect("open store");
+
+        // 1. tools/list exposes all 9 tools
+        let list_resp = process_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names.len(), 9);
+        for expected in [
+            "sevo_search",
+            "sevo_read",
+            "sevo_prepare_change",
+            "sevo_submit_change",
+            "sevo_resubmit_rejected",
+            "sevo_drop_clue",
+            "sevo_list_clues",
+            "sevo_dismiss_clue",
+            "sevo_scan_sessions",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+
+        // 2. sevo_drop_clue -> sevo_list_clues -> sevo_submit_change(source_clue_ids)
+        let drop_resp = process_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_drop_clue",
+                    "arguments": {
+                        "project": "Sevo",
+                        "title": "MCP 线索流转验证",
+                        "summary": "验证一线投递线索后总编可拉取并转为提案",
+                        "anchors": ["gateway-client-*"]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(drop_resp["result"]["isError"], false);
+        let clue_val: Value =
+            serde_json::from_str(drop_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let clue_id = clue_val["id"].as_str().unwrap().to_string();
+
+        let clues_resp = process_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_list_clues",
+                    "arguments": { "status": "pending" }
+                }
+            }),
+        )
+        .unwrap();
+        let clues_payload: Value =
+            serde_json::from_str(clues_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(clues_payload["count"], 1);
+        assert!(clues_payload["habits"].is_array());
+
+        let submit_resp = process_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_submit_change",
+                    "arguments": {
+                        "project": "Sevo",
+                        "kind": "新增",
+                        "title": "MCP 线索闭环说明",
+                        "scene": "由线索提炼",
+                        "after_text": "- 先用 sevo_drop_clue 上报锚点线索，再由总编提炼提案",
+                        "source_clue_ids": [clue_id]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(submit_resp["result"]["isError"], false);
+
+        let updated = store.get_clue(&clue_id).unwrap();
+        assert_eq!(updated.status, "curated");
+        assert!(updated.proposal_id.is_some());
+    }
+
+    #[test]
+    fn test_mcp_project_path_auto_resolves_mapped_and_git_projects() {
+        let tmp = TempDirGuard::new("mcp-project-path");
+        let store = SevoStore::open(tmp.0.join("sevo-data")).expect("open store");
+
+        let repo_web = tmp.0.join("suite-web");
+        let repo_api = tmp.0.join("suite-api");
+        let repo_unmapped = tmp.0.join("solo-tool");
+        fs::create_dir_all(repo_web.join(".git")).unwrap();
+        fs::create_dir_all(repo_web.join("src")).unwrap();
+        fs::write(repo_web.join("src").join("app.ts"), "export {}").unwrap();
+        fs::create_dir_all(repo_api.join(".git")).unwrap();
+        fs::create_dir_all(repo_unmapped.join(".git")).unwrap();
+
+        // Merge suite-web & suite-api into one canonical project name
+        store
+            .add_project_path("统一业务套件", &repo_web.to_string_lossy())
+            .expect("bind suite-web");
+        store
+            .add_project_path("统一业务套件", &repo_api.to_string_lossy())
+            .expect("bind suite-api");
+        store
+            .create_note(
+                "统一业务套件",
+                "接口鉴权说明",
+                "# 接口鉴权说明\n\n请求头必须携带 `X-Suite-Token`。\n",
+            )
+            .expect("create note");
+
+        // 1. sevo_drop_clue passing only directory name + project_path -> aligned to mapped project
+        let drop_resp = process_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_drop_clue",
+                    "arguments": {
+                        "project": "suite-web",
+                        "project_path": repo_web.to_string_lossy(),
+                        "title": "自动对齐合并项目",
+                        "summary": "验证传入子仓目录名也能对齐到映射的逻辑项目",
+                        "anchors": ["src/app.ts"]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(drop_resp["result"]["isError"], false);
+        let clue_val: Value =
+            serde_json::from_str(drop_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(clue_val["project"], "统一业务套件");
+
+        // 2. sevo_prepare_change omitting `project` and passing `project_path` of second repo -> fetches merged project's notes!
+        let prep_resp = process_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_prepare_change",
+                    "arguments": {
+                        "project_path": repo_api.to_string_lossy(),
+                        "query": "X-Suite-Token"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(prep_resp["result"]["isError"], false);
+        let prep_val: Value =
+            serde_json::from_str(prep_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(prep_val["project"], "统一业务套件");
+        assert_eq!(prep_val["existingNotes"].as_array().unwrap().len(), 1);
+
+        // 3. Unmapped Git repo with omitted `project` resolves to its Git repo directory name
+        let prep_unmapped = process_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_prepare_change",
+                    "arguments": {
+                        "project_path": repo_unmapped.to_string_lossy()
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(prep_unmapped["result"]["isError"], false);
+        let prep_unmapped_val: Value = serde_json::from_str(
+            prep_unmapped["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prep_unmapped_val["project"], "solo-tool");
+    }
+}

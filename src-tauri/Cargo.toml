@@ -1,0 +1,29 @@
+[package]
+name = "sevo"
+version = "0.1.1"
+description = "Sevo 桌面知识工作台"
+authors = ["zkl <i@zkl2333.com>"]
+edition = "2021"
+default-run = "sevo"
+
+[lib]
+name = "sevo_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "sevo"
+path = "src/main.rs"
+
+[[bin]]
+name = "sevo-mcp"
+path = "src/bin/sevo-mcp.rs"
+
+[build-dependencies]
+tauri-build = { version = ">=2.0.0, <=2.3.0", features = [] }
+
+[dependencies]
+tauri = { version = ">=2.0.0, <=2.6.0", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["clock"] }

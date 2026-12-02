@@ -1,0 +1,5321 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::Local;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::models::{
+    ApproveResult, Clue, DiscoveredRepo, DropClueInput, Habit, ImportFileInput, NoteDetail,
+    NoteRevision, NoteSummary, Overview, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath,
+    ProjectMappingRecord, ProjectRuleGroup, Proposal, PublishResult, RejectedProposalHint,
+    ResubmitRejectedResult, SelfCheckItem, SelfCheckResult, SourceCursor, SubmitChangeInput,
+    SubmitChangeResult, TeamInboxItem, TeamState,
+};
+#[cfg(test)]
+use crate::seed::{seed_habits, seed_notes, seed_proposals};
+
+static PROPOSAL_SEQ: AtomicU64 = AtomicU64::new(1);
+static CLUE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn resolve_mcp_binary_path() -> String {
+    let bin_name = if cfg!(windows) {
+        "sevo-mcp.exe"
+    } else {
+        "sevo-mcp"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.exists() {
+                return sibling.to_string_lossy().to_string();
+            }
+            let resources_sibling = dir.join("resources").join(bin_name);
+            if resources_sibling.exists() {
+                return resources_sibling.to_string_lossy().to_string();
+            }
+            if let Some(parent) = dir.parent() {
+                let release_sibling = parent.join("release").join(bin_name);
+                if release_sibling.exists() {
+                    return release_sibling.to_string_lossy().to_string();
+                }
+            }
+            return sibling.to_string_lossy().to_string();
+        }
+    }
+    bin_name.to_string()
+}
+
+pub fn resolve_data_dir() -> PathBuf {
+    if let Ok(val) = std::env::var("SEVO_DATA_DIR") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        return PathBuf::from(home).join(".sevo");
+    }
+
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".sevo")
+}
+
+fn now_str() -> String {
+    Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn now_hhmm() -> String {
+    Local::now().format("%H:%M").to_string()
+}
+
+fn project_folder(project: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in project.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if ch == ' ' || ch == '_' || ch == '-' {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else if !ch.is_control()
+            && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
+            out.push(ch);
+            prev_dash = false;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        "general".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+const GENERIC_TOP_DIRS: &[&str] = &[
+    "work",
+    "workspace",
+    "workspaces",
+    "users",
+    "desktop",
+    "temp",
+    "tmp",
+    "documents",
+    "home",
+    "downloads",
+    "code",
+    "projects",
+    "repos",
+];
+
+const DISCOVER_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    "vendor",
+    ".idea",
+    ".vscode",
+    "coverage",
+    ".gradle",
+    "pods",
+    "appdata",
+];
+
+/// Normalize a directory or file path into a clean forward-slash form:
+/// - strips surrounding quotes/whitespace and `\\?\` / `//?/` verbatim prefixes
+/// - converts `\` to `/` and collapses duplicate slashes (preserving UNC `//`)
+/// - normalizes Windows drive letter to uppercase (`e:/foo` -> `E:/foo`)
+/// - trims trailing slashes except root `/` or drive root `E:/`
+pub fn normalize_dir_path(path: &str) -> String {
+    let mut s = path
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        return String::new();
+    }
+
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+
+    let replaced = s.replace('\\', "/");
+    let is_unc = replaced.starts_with("//");
+    let mut collapsed = String::with_capacity(replaced.len());
+    let mut prev_slash = false;
+    for (idx, ch) in replaced.chars().enumerate() {
+        if ch == '/' {
+            if is_unc && idx < 2 {
+                collapsed.push('/');
+            } else if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+
+    // Normalize leading Windows drive letter to uppercase (e.g. `e:/work` -> `E:/work`, `e:` -> `E:/`)
+    let mut bytes = collapsed.into_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        bytes[0] = bytes[0].to_ascii_uppercase();
+    }
+    let mut out = String::from_utf8(bytes).unwrap_or_default();
+
+    // Trim trailing slash unless it's `/` or `X:/`
+    while out.ends_with('/') {
+        let is_root = out == "/";
+        let is_drive_root =
+            out.len() == 3 && out.as_bytes()[0].is_ascii_alphabetic() && out.as_bytes()[1] == b':';
+        if is_root || is_drive_root {
+            break;
+        }
+        out.pop();
+    }
+    if out.len() == 2 && out.as_bytes()[0].is_ascii_alphabetic() && out.as_bytes()[1] == b':' {
+        out.push('/');
+    }
+    out
+}
+
+/// Normalize path for case-insensitive comparison on Windows (or Windows drive paths).
+pub fn normalize_path_for_compare(path: &str) -> String {
+    let norm = normalize_dir_path(path);
+    let is_windows_drive =
+        norm.len() >= 2 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':';
+    if cfg!(windows) || is_windows_drive {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+/// Path-boundary-aware prefix check on already compare-normalized paths.
+/// `/foo/bar` matches `/foo/bar` and `/foo/bar/baz`, NEVER `/foo/bar2`.
+pub fn path_matches_prefix(candidate_cmp: &str, prefix_cmp: &str) -> bool {
+    if candidate_cmp.is_empty() || prefix_cmp.is_empty() {
+        return false;
+    }
+    if candidate_cmp == prefix_cmp {
+        return true;
+    }
+    if prefix_cmp.ends_with('/') {
+        candidate_cmp.starts_with(prefix_cmp)
+    } else {
+        candidate_cmp.starts_with(prefix_cmp)
+            && candidate_cmp.as_bytes().get(prefix_cmp.len()) == Some(&b'/')
+    }
+}
+
+/// Lexically resolve `.` and `..` components without requiring the path to exist.
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn is_git_repo_dir(dir: &Path) -> bool {
+    dir.join(".git").exists()
+}
+
+/// When `.git` is a regular file (Git Worktree), read `gitdir: <path>`.
+/// If it points to `.../<main-repo>/.git/worktrees/<wt-name>`, resolve `<main-repo>`.
+pub fn resolve_git_worktree_main_repo(git_file: &Path) -> Option<PathBuf> {
+    if !git_file.is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(git_file).ok()?;
+    let first_line = content
+        .lines()
+        .next()?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    let lower = first_line.to_ascii_lowercase();
+    if !lower.starts_with("gitdir:") {
+        return None;
+    }
+    let raw_target = first_line["gitdir:".len()..].trim();
+    if raw_target.is_empty() {
+        return None;
+    }
+    let target_path = PathBuf::from(raw_target);
+    let resolved = if target_path.is_absolute() {
+        lexical_clean_path(&target_path)
+    } else if let Some(base) = git_file.parent() {
+        lexical_clean_path(&base.join(target_path))
+    } else {
+        lexical_clean_path(&target_path)
+    };
+
+    // Walk up the gitdir components looking for `.../<main-repo>/.git/worktrees/<wt-name>`
+    let mut cur = Some(resolved.as_path());
+    while let Some(p) = cur {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase());
+        if name.as_deref() == Some("worktrees") {
+            if let Some(dot_git_dir) = p.parent() {
+                let dot_git_name = dot_git_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_ascii_lowercase());
+                if dot_git_name.as_deref() == Some(".git") {
+                    if let Some(main_repo) = dot_git_dir.parent() {
+                        if !main_repo.as_os_str().is_empty() {
+                            return Some(main_repo.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// Walk upward from `path` to find the nearest `.git` directory or worktree `.git` file.
+/// For worktrees, returns the main repository root directory.
+pub fn find_git_root(path: &Path) -> Option<PathBuf> {
+    let start = if path.is_file() {
+        path.parent()?.to_path_buf()
+    } else if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        // Non-existent path: walk up until an existing ancestor or inspect parent if it looks like a file
+        let mut p = path.to_path_buf();
+        if path.extension().is_some() {
+            if let Some(parent) = path.parent() {
+                p = parent.to_path_buf();
+            }
+        }
+        p
+    };
+
+    let mut cur = Some(start.as_path());
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        if dot_git.is_file() {
+            if let Some(main_repo) = resolve_git_worktree_main_repo(&dot_git) {
+                return Some(main_repo);
+            }
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Match `path` against explicit `project_mappings` using longest path-boundary prefix match.
+pub fn match_longest_mapping(mappings: &[ProjectMappingRecord], path: &str) -> Option<String> {
+    let cand_cmp = normalize_path_for_compare(path);
+    if cand_cmp.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, &str)> = None;
+    for m in mappings {
+        let prefix_cmp = normalize_path_for_compare(&m.dir_path);
+        if prefix_cmp.is_empty() {
+            continue;
+        }
+        if path_matches_prefix(&cand_cmp, &prefix_cmp) {
+            let len = prefix_cmp.len();
+            if best.map(|(best_len, _)| len > best_len).unwrap_or(true) {
+                best = Some((len, m.project.as_str()));
+            }
+        }
+    }
+    best.map(|(_, proj)| proj.to_string())
+}
+
+fn dir_name_from_path(raw: &str) -> Option<String> {
+    let norm = normalize_dir_path(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    let p = Path::new(&norm);
+    let dir_str = if p.is_file() {
+        p.parent()
+            .map(|parent| normalize_dir_path(&parent.to_string_lossy()))
+            .unwrap_or_default()
+    } else {
+        norm
+    };
+    let trimmed = dir_str.trim_end_matches('/');
+    let last_seg = trimmed.rsplit('/').next().map(str::trim).unwrap_or("");
+    if last_seg.is_empty() || last_seg.ends_with(':') {
+        return None;
+    }
+    let clean_seg = if let Some(stem) = last_seg.strip_suffix(".code-workspace") {
+        stem.trim()
+    } else {
+        last_seg
+    };
+    if clean_seg.is_empty() {
+        return None;
+    }
+    let lower = clean_seg.to_ascii_lowercase();
+    if GENERIC_TOP_DIRS.contains(&lower.as_str()) {
+        return None;
+    }
+    Some(clean_seg.to_string())
+}
+
+/// Extract existing local file/directory paths from anchor strings (resolving relative anchors against `base_dir`).
+pub fn extract_existing_anchor_paths(anchors: &[String], base_dir: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let base_path = base_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.exists());
+
+    for anchor in anchors {
+        if !is_path_like_anchor(anchor) {
+            continue;
+        }
+        let clean = normalize_anchor_path(anchor);
+        if clean.is_empty() {
+            continue;
+        }
+        let resolved = if is_absolute_disk_path(&clean) {
+            let p = PathBuf::from(&clean);
+            if p.exists() {
+                Some(p)
+            } else {
+                None
+            }
+        } else if let Some(ref base) = base_path {
+            let joined = base.join(&clean);
+            if joined.exists() {
+                Some(joined)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(p) = resolved {
+            let norm = normalize_dir_path(&p.to_string_lossy());
+            let cmp = normalize_path_for_compare(&norm);
+            if !norm.is_empty() && seen.insert(cmp) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+/// Three-tier universal project resolver.
+/// Candidate paths should be ordered with real existing anchor file paths first, and session `cwd` last.
+/// 1. Explicit `project_mappings` longest path-boundary prefix match
+/// 2. Git auto-discovery upward (`.git` dir or worktree `.git` file -> main repo -> check mappings -> repo dir name)
+/// 3. Non-Git fallback (inspect from `cwd` backward for non-generic leaf directory name, else `"通用"`)
+pub fn resolve_project_for_paths(
+    mappings: &[ProjectMappingRecord],
+    candidate_paths: &[String],
+) -> String {
+    let clean_candidates: Vec<String> = candidate_paths
+        .iter()
+        .map(|p| normalize_dir_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    if clean_candidates.is_empty() {
+        return "通用".to_string();
+    }
+
+    // Tier 1: Longest-prefix match against explicit project_mappings (anchors first, then cwd)
+    for cand in &clean_candidates {
+        if let Some(mapped) = match_longest_mapping(mappings, cand) {
+            return mapped;
+        }
+    }
+
+    // Tier 2: Git auto-discovery + Worktree main-repo resolution
+    for cand in &clean_candidates {
+        if let Some(git_root) = find_git_root(Path::new(cand)) {
+            let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
+            if let Some(mapped) = match_longest_mapping(mappings, &git_root_str) {
+                return mapped;
+            }
+            if let Some(repo_name) = git_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return repo_name.to_string();
+            }
+        }
+    }
+
+    // Tier 3: Non-Git fallback (prefer cwd / directory candidate at the tail)
+    for cand in clean_candidates.iter().rev() {
+        if let Some(name) = dir_name_from_path(cand) {
+            return name;
+        }
+    }
+
+    "通用".to_string()
+}
+
+fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if ch == '-' || ch == '_' || ch.is_whitespace() {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else if !ch.is_control() && ch != '/' && ch != '\\' && ch != ':' {
+            out.push(ch);
+            prev_dash = false;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("note-{}", Local::now().timestamp())
+    } else {
+        trimmed
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF
+    )
+}
+
+/// Build space-separated tokens so SQLite FTS5 `unicode61` matches both ASCII identifiers
+/// and 2+ character Chinese queries cleanly.
+fn build_search_tokens(text: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_chars: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            out.push(buf.to_ascii_lowercase());
+            buf.clear();
+        }
+    };
+
+    let flush_cjk = |chars: &mut Vec<char>, out: &mut Vec<String>| {
+        if chars.is_empty() {
+            return;
+        }
+        for &c in chars.iter() {
+            out.push(c.to_string());
+        }
+        for pair in chars.windows(2) {
+            out.push(format!("{}{}", pair[0], pair[1]));
+        }
+        chars.clear();
+    };
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            flush_cjk(&mut cjk_chars, &mut tokens);
+            ascii_buf.push(ch);
+        } else if is_cjk(ch) {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            cjk_chars.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            flush_cjk(&mut cjk_chars, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut tokens);
+    flush_cjk(&mut cjk_chars, &mut tokens);
+
+    tokens.join(" ")
+}
+
+fn build_fts_query(raw: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_chars: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            let safe = buf.replace('"', "");
+            if !safe.is_empty() {
+                out.push(format!("\"{}\"*", safe.to_ascii_lowercase()));
+            }
+            buf.clear();
+        }
+    };
+
+    let flush_cjk = |chars: &mut Vec<char>, out: &mut Vec<String>| {
+        if chars.len() == 1 {
+            out.push(format!("\"{}\"", chars[0]));
+        } else if chars.len() >= 2 {
+            for pair in chars.windows(2) {
+                out.push(format!("\"{}{}\"", pair[0], pair[1]));
+            }
+        }
+        chars.clear();
+    };
+
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            flush_cjk(&mut cjk_chars, &mut parts);
+            ascii_buf.push(ch);
+        } else if is_cjk(ch) {
+            flush_ascii(&mut ascii_buf, &mut parts);
+            cjk_chars.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut parts);
+            flush_cjk(&mut cjk_chars, &mut parts);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut parts);
+    flush_cjk(&mut cjk_chars, &mut parts);
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" AND "))
+    }
+}
+
+fn make_excerpt(content: &str) -> String {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("```") {
+            continue;
+        }
+        let clean = trimmed.trim_start_matches('-').trim_start_matches('*').trim();
+        if !clean.is_empty() {
+            let mut chars = clean.chars();
+            let snippet: String = chars.by_ref().take(68).collect();
+            return if chars.next().is_some() {
+                format!("{snippet}…")
+            } else {
+                snippet
+            };
+        }
+    }
+    "暂无摘要".to_string()
+}
+
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn normalize_anchor_path(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == '\'' || c == '(' || c == ')');
+    let without_hash = trimmed.split('#').next().unwrap_or(trimmed);
+    let mut s = without_hash;
+    loop {
+        if let Some((prefix, suffix)) = s.rsplit_once(':') {
+            if prefix.len() > 1
+                && !suffix.is_empty()
+                && suffix.chars().all(|c| c.is_ascii_digit() || c == '-')
+            {
+                s = prefix;
+                continue;
+            }
+        }
+        break;
+    }
+    s.trim().to_string()
+}
+
+fn is_path_like_anchor(anchor: &str) -> bool {
+    let clean = normalize_anchor_path(anchor);
+    if clean.is_empty() || clean.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
+        || lower.starts_with("file://")
+        || lower.starts_with("http/")
+    {
+        return false;
+    }
+    if clean.contains('*') || clean.contains('?') {
+        return false;
+    }
+    if clean.contains('/') || clean.contains('\\') {
+        return true;
+    }
+    const CODE_EXTS: &[&str] = &[
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".py", ".go", ".java",
+        ".json", ".toml", ".md", ".yaml", ".yml", ".sql", ".css", ".scss", ".html", ".sh", ".ps1",
+    ];
+    CODE_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn is_absolute_disk_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    if s.starts_with("\\\\") || s.starts_with('/') {
+        return true;
+    }
+    Path::new(s).is_absolute()
+}
+
+fn normalize_fingerprint(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn text_highly_similar(a: &str, b: &str) -> bool {
+    let na = normalize_fingerprint(a);
+    let nb = normalize_fingerprint(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    let (shorter, longer) = if na.chars().count() <= nb.chars().count() {
+        (&na, &nb)
+    } else {
+        (&nb, &na)
+    };
+    let short_len = shorter.chars().count();
+    let long_len = longer.chars().count();
+    if short_len >= 12 && longer.contains(shorter.as_str()) {
+        return true;
+    }
+    // Bigram Jaccard similarity for Chinese & English strings
+    if short_len < 4 || long_len < 4 {
+        return false;
+    }
+    let bigrams = |s: &str| -> std::collections::HashSet<(char, char)> {
+        let chars: Vec<char> = s.chars().collect();
+        chars.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let sa = bigrams(&na);
+    let sb = bigrams(&nb);
+    let inter = sa.intersection(&sb).count();
+    let union = sa.union(&sb).count();
+    union > 0 && (inter * 100 >= union * 75)
+}
+
+fn apply_text_patch(content: &str, before_text: &str, after_text: &str) -> Result<String, String> {
+    if !content.contains(before_text) {
+        return Err("原笔记内容已变化，未找到待替换片段".to_string());
+    }
+    let replaced = if after_text.trim().is_empty() {
+        let removed = content.replacen(before_text, "", 1);
+        // Collapse triple newlines left behind after line deletion
+        let mut collapsed = removed.replace("\r\n", "\n");
+        while collapsed.contains("\n\n\n") {
+            collapsed = collapsed.replace("\n\n\n", "\n\n");
+        }
+        collapsed
+    } else {
+        content.replacen(before_text, after_text, 1)
+    };
+    Ok(replaced)
+}
+
+pub struct SevoStore {
+    data_dir: PathBuf,
+    conn: Connection,
+}
+
+impl SevoStore {
+    pub fn open(data_dir: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+        fs::create_dir_all(data_dir.join("personal"))
+            .map_err(|e| format!("创建个人笔记目录失败: {e}"))?;
+        fs::create_dir_all(data_dir.join("team"))
+            .map_err(|e| format!("创建团队笔记目录失败: {e}"))?;
+
+        let db_path = data_dir.join("sevo.db");
+        let conn = Connection::open(&db_path).map_err(|e| format!("打开数据库失败: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;",
+        )
+        .map_err(|e| format!("配置 SQLite 并发模式失败: {e}"))?;
+
+        let store = Self { data_dir, conn };
+        store.init_schema()?;
+        store.init_default_settings()?;
+        Ok(store)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn note_disk_path(&self, scope: &str, project: &str, slug: &str) -> PathBuf {
+        self.data_dir
+            .join(scope)
+            .join(project_folder(project))
+            .join(format!("{slug}.md"))
+    }
+
+    fn write_note_file(&self, path: &Path, content: &str) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建笔记子目录失败: {e}"))?;
+        }
+        fs::write(path, content).map_err(|e| format!("写入 Markdown 文件失败: {e}"))
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE IF NOT EXISTS notes (
+                    id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(scope, project, slug)
+                );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+                    note_id UNINDEXED,
+                    scope UNINDEXED,
+                    project,
+                    title,
+                    content,
+                    tokens,
+                    tokenize='unicode61'
+                );
+
+                CREATE TABLE IF NOT EXISTS revisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    note_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS proposals (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    target_note_id TEXT NOT NULL,
+                    target_slug TEXT NOT NULL DEFAULT '',
+                    source_context TEXT NOT NULL,
+                    before_text TEXT NOT NULL,
+                    after_text TEXT NOT NULL,
+                    compact_after_text TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    reject_reason TEXT,
+                    needs_rewrite INTEGER NOT NULL DEFAULT 0,
+                    revision_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS habits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rule_text TEXT NOT NULL UNIQUE,
+                    source_reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS team_inbox (
+                    id TEXT PRIMARY KEY,
+                    note_id TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS source_cursors (
+                    source TEXT NOT NULL,
+                    locator TEXT NOT NULL,
+                    mtime_ms INTEGER NOT NULL DEFAULT 0,
+                    byte_offset INTEGER NOT NULL DEFAULT 0,
+                    last_seq INTEGER NOT NULL DEFAULT 0,
+                    extra_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(source, locator)
+                );
+
+                CREATE TABLE IF NOT EXISTS clues (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    canonical_thread_id TEXT,
+                    project_path TEXT,
+                    project TEXT NOT NULL,
+                    signal_kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    anchors_json TEXT NOT NULL DEFAULT '[]',
+                    snippet TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    proposal_id TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS project_mappings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project TEXT NOT NULL,
+                    dir_path TEXT NOT NULL UNIQUE,
+                    is_git INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_clues_status ON clues(status);
+                CREATE INDEX IF NOT EXISTS idx_clues_thread ON clues(canonical_thread_id);
+                CREATE INDEX IF NOT EXISTS idx_project_mappings_project ON project_mappings(project);
+                ",
+            )
+            .map_err(|e| format!("初始化表结构失败: {e}"))?;
+        self.ensure_proposal_columns()
+    }
+
+    fn ensure_proposal_columns(&self) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(proposals)")
+            .map_err(|e| format!("检查 proposals 表结构失败: {e}"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("读取 proposals 字段失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析 proposals 字段失败: {e}"))?;
+
+        if !cols.iter().any(|c| c == "target_slug") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN target_slug TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.target_slug 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "needs_rewrite") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN needs_rewrite INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.needs_rewrite 失败: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn upsert_fts(&self, id: &str, scope: &str, project: &str, title: &str, content: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM notes_fts WHERE note_id = ?1", params![id])
+            .map_err(|e| format!("清理旧全文索引失败: {e}"))?;
+
+        let combined = format!("{project} {title} {content}");
+        let tokens = build_search_tokens(&combined);
+        self.conn
+            .execute(
+                "INSERT INTO notes_fts (note_id, scope, project, title, content, tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, scope, project, title, content, tokens],
+            )
+            .map_err(|e| format!("更新全文索引失败: {e}"))?;
+        Ok(())
+    }
+
+    fn init_default_settings(&self) -> Result<(), String> {
+        let hhmm = now_hhmm();
+        for (k, v) in [
+            ("host_mode", "false"),
+            ("team_version", "0"),
+            ("last_synced_at", hhmm.as_str()),
+            ("host_address", "http://192.168.31.88:7340/sevo"),
+        ] {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+                    params![k, v],
+                )
+                .map_err(|e| format!("初始化设置失败: {e}"))?;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn seed_demo_data(&self) -> Result<(), String> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))
+            .map_err(|e| format!("查询笔记数量失败: {e}"))?;
+
+        if count > 0 {
+            return Ok(());
+        }
+
+        let now = now_str();
+        for note in seed_notes() {
+            let disk_path = self.note_disk_path(note.scope, note.project, note.slug);
+            self.write_note_file(&disk_path, note.content)?;
+            let path_str = disk_path.to_string_lossy().to_string();
+
+            self.conn
+                .execute(
+                    "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        note.id,
+                        note.scope,
+                        note.project,
+                        note.slug,
+                        note.title,
+                        note.content,
+                        path_str,
+                        note.version,
+                        now
+                    ],
+                )
+                .map_err(|e| format!("初始化笔记失败: {e}"))?;
+
+            self.upsert_fts(note.id, note.scope, note.project, note.title, note.content)?;
+
+            self.conn
+                .execute(
+                    "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![note.id, note.version, note.content, "初始版本", now],
+                )
+                .map_err(|e| format!("初始化版本记录失败: {e}"))?;
+        }
+
+        for p in seed_proposals() {
+            self.conn
+                .execute(
+                    "INSERT INTO proposals (id, kind, title, project, target_note_id, source_context, before_text, after_text, compact_after_text, status, revision_count, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', 0, ?10)",
+                    params![
+                        p.id,
+                        p.kind,
+                        p.title,
+                        p.project,
+                        p.target_note_id,
+                        p.source_context,
+                        p.before_text,
+                        p.after_text,
+                        p.compact_after_text,
+                        now
+                    ],
+                )
+                .map_err(|e| format!("初始化待处理建议失败: {e}"))?;
+        }
+
+        for (rule, reason) in seed_habits() {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO habits (rule_text, source_reason, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![rule, reason, now],
+                )
+                .map_err(|e| format!("初始化整理习惯失败: {e}"))?;
+        }
+
+        self.set_setting("team_version", "14")?;
+        Ok(())
+    }
+
+    fn current_last_synced_at(&self) -> Result<String, String> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'last_synced_at'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("读取同步时间失败: {e}"))?;
+        match existing {
+            Some(val) if !val.trim().is_empty() => Ok(val),
+            _ => {
+                let hhmm = now_hhmm();
+                self.set_setting("last_synced_at", &hhmm)?;
+                Ok(hhmm)
+            }
+        }
+    }
+
+    fn get_setting(&self, key: &str, default_val: &str) -> Result<String, String> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("读取设置失败: {e}"))?;
+        Ok(val.unwrap_or_else(|| default_val.to_string()))
+    }
+
+    fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(|e| format!("保存设置失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_overview(&self) -> Result<Overview, String> {
+        let pending_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM proposals WHERE status = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计待处理失败: {e}"))?;
+        let clue_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM clues WHERE status = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计待提炼线索失败: {e}"))?;
+        let personal_note_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE scope = 'personal'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计个人笔记失败: {e}"))?;
+        let team_note_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE scope = 'team'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计团队笔记失败: {e}"))?;
+        let habit_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM habits", [], |row| row.get(0))
+            .map_err(|e| format!("统计整理习惯失败: {e}"))?;
+        let last_synced_at = self.current_last_synced_at()?;
+        let host_mode = self.get_setting("host_mode", "false")? == "true";
+
+        Ok(Overview {
+            pending_count: pending_count as usize,
+            clue_count: clue_count as usize,
+            personal_note_count: personal_note_count as usize,
+            team_note_count: team_note_count as usize,
+            habit_count: habit_count as usize,
+            last_synced_at,
+            host_mode,
+            data_dir: self.data_dir.to_string_lossy().to_string(),
+            mcp_binary_path: resolve_mcp_binary_path(),
+        })
+    }
+
+    fn resolve_proposal_file_path(
+        &self,
+        db_file_path: String,
+        target_note_id: &str,
+        target_slug: &str,
+        project: &str,
+        title: &str,
+    ) -> String {
+        if !db_file_path.is_empty() || !target_note_id.trim().is_empty() {
+            return db_file_path;
+        }
+        let slug_hint = if target_slug.trim().is_empty() {
+            slugify(title)
+        } else {
+            slugify(target_slug)
+        };
+        self.note_disk_path("personal", project, &slug_hint)
+            .to_string_lossy()
+            .to_string()
+    }
+
+    pub fn list_proposals(&self) -> Result<Vec<Proposal>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT p.id, p.kind, p.title, p.project, p.target_note_id,
+                        COALESCE(n.file_path, ''), p.target_slug, p.source_context, p.before_text,
+                        p.after_text, p.status, p.reject_reason, p.revision_count, p.created_at
+                 FROM proposals p
+                 LEFT JOIN notes n ON n.id = p.target_note_id
+                 ORDER BY CASE p.status WHEN 'pending' THEN 0 ELSE 1 END, p.rowid ASC",
+            )
+            .map_err(|e| format!("查询待处理建议失败: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let project: String = row.get(3)?;
+                let title: String = row.get(2)?;
+                let target_note_id: String = row.get(4)?;
+                let db_file_path: String = row.get(5)?;
+                let target_slug: String = row.get(6)?;
+                Ok(Proposal {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    title: title.clone(),
+                    project: project.clone(),
+                    target_note_id: target_note_id.clone(),
+                    target_file_path: self.resolve_proposal_file_path(
+                        db_file_path,
+                        &target_note_id,
+                        &target_slug,
+                        &project,
+                        &title,
+                    ),
+                    source_context: row.get(7)?,
+                    before_text: row.get(8)?,
+                    after_text: row.get(9)?,
+                    status: row.get(10)?,
+                    reject_reason: row.get(11)?,
+                    revision_count: row.get::<_, u32>(12)?,
+                    created_at: row.get(13)?,
+                })
+            })
+            .map_err(|e| format!("映射建议列表失败: {e}"))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("读取建议行失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    fn get_proposal_raw(&self, proposal_id: &str) -> Result<(Proposal, String, String), String> {
+        self.conn
+            .query_row(
+                "SELECT p.id, p.kind, p.title, p.project, p.target_note_id,
+                        COALESCE(n.file_path, ''), p.target_slug, p.source_context, p.before_text,
+                        p.after_text, p.status, p.reject_reason, p.revision_count,
+                        p.created_at, p.compact_after_text
+                 FROM proposals p
+                 LEFT JOIN notes n ON n.id = p.target_note_id
+                 WHERE p.id = ?1",
+                params![proposal_id],
+                |row| {
+                    let project: String = row.get(3)?;
+                    let title: String = row.get(2)?;
+                    let target_note_id: String = row.get(4)?;
+                    let db_file_path: String = row.get(5)?;
+                    let target_slug: String = row.get(6)?;
+                    Ok((
+                        Proposal {
+                            id: row.get(0)?,
+                            kind: row.get(1)?,
+                            title: title.clone(),
+                            project: project.clone(),
+                            target_note_id: target_note_id.clone(),
+                            target_file_path: self.resolve_proposal_file_path(
+                                db_file_path,
+                                &target_note_id,
+                                &target_slug,
+                                &project,
+                                &title,
+                            ),
+                            source_context: row.get(7)?,
+                            before_text: row.get(8)?,
+                            after_text: row.get(9)?,
+                            status: row.get(10)?,
+                            reject_reason: row.get(11)?,
+                            revision_count: row.get::<_, u32>(12)?,
+                            created_at: row.get(13)?,
+                        },
+                        row.get::<_, String>(14)?,
+                        target_slug,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| format!("查询建议失败: {e}"))?
+            .ok_or_else(|| format!("未找到对应建议: {proposal_id}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_self_check(
+        &self,
+        proposal_id: &str,
+        project: &str,
+        kind: &str,
+        target_note_id: &str,
+        before_text: &str,
+        after_text: &str,
+        simulate_issue: bool,
+    ) -> Result<SelfCheckResult, String> {
+        let target_note = if target_note_id.trim().is_empty() {
+            None
+        } else {
+            Some(self.read_note(target_note_id)?)
+        };
+        let habits = self.list_habits()?;
+
+        let checked_text = if simulate_issue {
+            format!(
+                "{}\n[模拟异常] 移动端同步检查注册表 HKEY_LOCAL_MACHINE\\Software\\DesktopClient.exe",
+                after_text
+            )
+        } else {
+            after_text.to_string()
+        };
+
+        // 1. 通用端隔离串词检查（按项目名语义与用户隔离习惯检查，不硬编码特定产品名）
+        let mut isolation_hits: Vec<String> = Vec::new();
+        let project_lower = project.to_ascii_lowercase();
+        let mentions_mobile = project.contains("移动")
+            || project_lower.contains("mobile")
+            || project_lower.contains("ios")
+            || project_lower.contains("android")
+            || project_lower.contains("flutter");
+        let mentions_desktop = project_lower.contains("pc")
+            || project.contains("桌面")
+            || project_lower.contains("desktop")
+            || project_lower.contains("electron");
+        let is_mobile_project = mentions_mobile && !mentions_desktop;
+        let is_desktop_project = mentions_desktop && !mentions_mobile;
+        let has_isolation_habit = habits.iter().any(|h| {
+            h.rule_text.contains("分端")
+                || h.rule_text.contains("隔离")
+                || h.rule_text.contains("混写")
+        });
+
+        if simulate_issue {
+            isolation_hits.push("HKEY_LOCAL_MACHINE\\Software\\DesktopClient.exe".to_string());
+        } else if is_mobile_project {
+            for term in ["HKEY_LOCAL_MACHINE", ".exe", "pc_client_id"] {
+                if checked_text.contains(term) {
+                    isolation_hits.push(term.to_string());
+                }
+            }
+        } else if is_desktop_project {
+            for term in ["AndroidManifest", "Info.plist", "AppDelegate"] {
+                if checked_text.contains(term) {
+                    isolation_hits.push(term.to_string());
+                }
+            }
+            if checked_text.contains("mobile_device_id")
+                && !checked_text.contains("移动端")
+                && !checked_text.to_ascii_lowercase().contains("mobile")
+            {
+                isolation_hits.push("未标明移动端专用字段".to_string());
+            }
+        } else if has_isolation_habit
+            && checked_text.contains("HKEY_LOCAL_MACHINE")
+            && (checked_text.contains("AndroidManifest") || checked_text.contains("Info.plist"))
+        {
+            isolation_hits.push("桌面端与移动端专属路径混写".to_string());
+        }
+
+        let isolation_ok = isolation_hits.is_empty();
+        let isolation_item = SelfCheckItem {
+            key: "isolation".to_string(),
+            label: "端隔离串词检查".to_string(),
+            passed: isolation_ok,
+            detail: if isolation_ok {
+                "平台与项目边界清晰，无跨端串词".to_string()
+            } else {
+                format!("发现跨端混写风险：{}", isolation_hits.join("、"))
+            },
+        };
+
+        // 2. 篇幅检查
+        let char_count = checked_text.chars().count();
+        let line_count = if checked_text.is_empty() {
+            0
+        } else {
+            checked_text.lines().count()
+        };
+        let length_ok = char_count <= 400 && line_count <= 12;
+        let length_item = SelfCheckItem {
+            key: "length".to_string(),
+            label: "篇幅检查".to_string(),
+            passed: length_ok,
+            detail: if length_ok {
+                format!("共 {char_count} 字 / {line_count} 行，符合简洁标准")
+            } else {
+                format!("共 {char_count} 字 / {line_count} 行，超出 400 字精简上限")
+            },
+        };
+
+        // 3. 回归检查（核对原文件可命中 + 已记住的整理习惯）
+        let mut reg_issues: Vec<String> = Vec::new();
+        if let Some(note) = &target_note {
+            if note.scope != "personal" {
+                reg_issues.push("团队镜像为只读文件，不能直接修改".to_string());
+            }
+            if !before_text.is_empty() && !note.content.contains(before_text) {
+                reg_issues.push("目标笔记中未找到待替换原文".to_string());
+            }
+        } else {
+            if kind == "清理" {
+                reg_issues.push("清理型建议必须关联已有笔记".to_string());
+            }
+            if after_text.trim().is_empty() {
+                reg_issues.push("新增笔记正文不能为空".to_string());
+            }
+        }
+
+        let has_source_habit = habits
+            .iter()
+            .any(|h| h.rule_text.contains("源码") || h.rule_text.contains("出处"));
+        if has_source_habit
+            && !checked_text.trim().is_empty()
+            && !["src/", "scripts/", ".ts", ".rs", ".py"]
+                .iter()
+                .any(|marker| checked_text.contains(marker))
+        {
+            reg_issues.push("当前习惯要求标明源码或脚本出处".to_string());
+        }
+        let has_concise_habit = habits
+            .iter()
+            .any(|h| h.rule_text.contains("精简") || h.rule_text.contains("铺垫"));
+        if has_concise_habit && char_count > 260 {
+            reg_issues.push("当前习惯要求正文不超过 260 字".to_string());
+        }
+        let regression_ok = reg_issues.is_empty();
+        let regression_item = SelfCheckItem {
+            key: "regression".to_string(),
+            label: "回归检查".to_string(),
+            passed: regression_ok,
+            detail: if regression_ok {
+                if target_note.is_some() {
+                    format!("命中原文片段，且通过 {} 条整理习惯校验", habits.len())
+                } else {
+                    format!("新增笔记校验通过，且符合 {} 条整理习惯", habits.len())
+                }
+            } else {
+                reg_issues.join("；")
+            },
+        };
+
+        let items = vec![isolation_item, length_item, regression_item];
+        let all_passed = items.iter().all(|item| item.passed);
+
+        Ok(SelfCheckResult {
+            proposal_id: proposal_id.to_string(),
+            all_passed,
+            simulated_issue: simulate_issue,
+            items,
+            checked_at: now_str(),
+        })
+    }
+
+    pub fn run_self_check(
+        &self,
+        proposal_id: &str,
+        simulate_issue: bool,
+    ) -> Result<SelfCheckResult, String> {
+        let (proposal, _, _) = self.get_proposal_raw(proposal_id)?;
+        self.evaluate_self_check(
+            &proposal.id,
+            &proposal.project,
+            &proposal.kind,
+            &proposal.target_note_id,
+            &proposal.before_text,
+            &proposal.after_text,
+            simulate_issue,
+        )
+    }
+
+    pub fn approve_proposal(&self, proposal_id: &str) -> Result<ApproveResult, String> {
+        let (proposal, _, target_slug) = self.get_proposal_raw(proposal_id)?;
+        if proposal.status == "approved" {
+            let note = self.read_note(&proposal.target_note_id)?;
+            return Ok(ApproveResult {
+                proposal,
+                updated_note: note,
+            });
+        }
+
+        if proposal.target_note_id.trim().is_empty() {
+            if proposal.after_text.trim().is_empty() {
+                return Err("新增笔记正文不能为空".to_string());
+            }
+            let preferred_slug = if target_slug.trim().is_empty() {
+                slugify(&proposal.title)
+            } else {
+                slugify(&target_slug)
+            };
+            let final_content = if proposal.after_text.trim_start().starts_with('#') {
+                format!("{}\n", proposal.after_text.trim_end())
+            } else {
+                format!(
+                    "# {}\n\n{}\n",
+                    proposal.title.trim(),
+                    proposal.after_text.trim_end()
+                )
+            };
+            let created_note = self.create_note_internal(
+                &proposal.project,
+                &proposal.title,
+                &final_content,
+                Some(&preferred_slug),
+                &format!("采纳建议：{}", proposal.title),
+            )?;
+
+            self.conn
+                .execute(
+                    "UPDATE proposals
+                     SET status = 'approved', target_note_id = ?1, needs_rewrite = 0
+                     WHERE id = ?2",
+                    params![created_note.id, proposal.id],
+                )
+                .map_err(|e| format!("更新建议状态失败: {e}"))?;
+
+            let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
+            return Ok(ApproveResult {
+                proposal: updated_proposal,
+                updated_note: created_note,
+            });
+        }
+
+        let note = self.read_note(&proposal.target_note_id)?;
+        if note.scope != "personal" {
+            return Err("团队镜像为只读文件，请先在个人笔记修改后推送".to_string());
+        }
+        let updated_content = if proposal.before_text.is_empty() {
+            if proposal.after_text.trim().is_empty() {
+                return Err("待替换原文与新内容不能同时为空".to_string());
+            }
+            let base = note.content.trim_end_matches('\n');
+            format!("{base}\n\n{}\n", proposal.after_text.trim_end())
+        } else {
+            apply_text_patch(&note.content, &proposal.before_text, &proposal.after_text)?
+        };
+        let next_version = note.version + 1;
+        let now = now_str();
+
+        self.write_note_file(Path::new(&note.file_path), &updated_content)?;
+
+        self.conn
+            .execute(
+                "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3 WHERE id = ?4",
+                params![updated_content, next_version, now, note.id],
+            )
+            .map_err(|e| format!("更新笔记失败: {e}"))?;
+
+        self.upsert_fts(
+            &note.id,
+            &note.scope,
+            &note.project,
+            &note.title,
+            &updated_content,
+        )?;
+
+        self.conn
+            .execute(
+                "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    note.id,
+                    next_version,
+                    updated_content,
+                    format!("采纳建议：{}", proposal.title),
+                    now
+                ],
+            )
+            .map_err(|e| format!("记录历史快照失败: {e}"))?;
+
+        self.conn
+            .execute(
+                "UPDATE proposals SET status = 'approved', needs_rewrite = 0 WHERE id = ?1",
+                params![proposal.id],
+            )
+            .map_err(|e| format!("更新建议状态失败: {e}"))?;
+
+        let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
+        let updated_note = self.read_note(&note.id)?;
+        Ok(ApproveResult {
+            proposal: updated_proposal,
+            updated_note,
+        })
+    }
+
+    pub fn reject_proposal(&self, proposal_id: &str, reason: &str) -> Result<Proposal, String> {
+        let trimmed_reason = reason.trim();
+        if trimmed_reason.is_empty() {
+            return Err("请填写或选择打回原因".to_string());
+        }
+
+        let (proposal, compact_template, _) = self.get_proposal_raw(proposal_id)?;
+        let rule_text = normalize_habit_rule(trimmed_reason);
+        let now = now_str();
+
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO habits (rule_text, source_reason, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![rule_text, trimmed_reason, now],
+            )
+            .map_err(|e| format!("保存整理习惯失败: {e}"))?;
+
+        let rewritten = rewrite_proposal_after_text(
+            &proposal.id,
+            &proposal.after_text,
+            &compact_template,
+            trimmed_reason,
+        );
+
+        let next_rev = proposal.revision_count + 1;
+        self.conn
+            .execute(
+                "UPDATE proposals
+                 SET after_text = ?1, reject_reason = ?2, needs_rewrite = 1, revision_count = ?3, status = 'pending'
+                 WHERE id = ?4",
+                params![rewritten, trimmed_reason, next_rev, proposal.id],
+            )
+            .map_err(|e| format!("重写建议失败: {e}"))?;
+
+        let (updated, _, _) = self.get_proposal_raw(proposal_id)?;
+        Ok(updated)
+    }
+
+    pub fn list_habits(&self) -> Result<Vec<Habit>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, rule_text, source_reason, created_at FROM habits ORDER BY id DESC")
+            .map_err(|e| format!("查询整理习惯失败: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Habit {
+                    id: row.get(0)?,
+                    rule_text: row.get(1)?,
+                    source_reason: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })
+            .map_err(|e| format!("映射习惯列表失败: {e}"))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("读取习惯行失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn add_habit(&self, rule_text: &str) -> Result<Habit, String> {
+        let trimmed = rule_text.trim();
+        if trimmed.is_empty() {
+            return Err("习惯内容不能为空".to_string());
+        }
+        let now = now_str();
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO habits (rule_text, source_reason, created_at)
+                 VALUES (?1, '手动添加', ?2)",
+                params![trimmed, now],
+            )
+            .map_err(|e| format!("添加整理习惯失败: {e}"))?;
+
+        self.conn
+            .query_row(
+                "SELECT id, rule_text, source_reason, created_at FROM habits WHERE rule_text = ?1",
+                params![trimmed],
+                |row| {
+                    Ok(Habit {
+                        id: row.get(0)?,
+                        rule_text: row.get(1)?,
+                        source_reason: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("读取新增习惯失败: {e}"))
+    }
+
+    pub fn delete_habit(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM habits WHERE id = ?1", params![id])
+            .map_err(|e| format!("删除整理习惯失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn search_notes(
+        &self,
+        query: Option<&str>,
+        scope: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Vec<NoteSummary>, String> {
+        let q_trimmed = query.unwrap_or("").trim();
+        let scope_filter = scope.filter(|s| !s.is_empty() && *s != "all");
+        let project_filter = project.filter(|p| !p.is_empty() && *p != "全部");
+
+        let mut results = Vec::new();
+
+        if let Some(fts_expr) = build_fts_query(q_trimmed) {
+            let mut sql = String::from(
+                "SELECT n.id, n.scope, n.project, n.slug, n.title, n.content, n.file_path, n.version, n.updated_at
+                 FROM notes_fts f
+                 JOIN notes n ON n.id = f.note_id
+                 WHERE notes_fts MATCH ?1",
+            );
+            let mut param_values: Vec<String> = vec![fts_expr];
+            let mut idx = 2;
+
+            if let Some(s) = scope_filter {
+                sql.push_str(&format!(" AND n.scope = ?{idx}"));
+                param_values.push(s.to_string());
+                idx += 1;
+            }
+            if let Some(p) = project_filter {
+                sql.push_str(&format!(" AND n.project = ?{idx}"));
+                param_values.push(p.to_string());
+            }
+            sql.push_str(" ORDER BY bm25(notes_fts), n.updated_at DESC");
+
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("准备全文搜索失败: {e}"))?;
+            let params_refs: Vec<&dyn rusqlite::ToSql> =
+                param_values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+
+            let rows = stmt
+                .query_map(params_refs.as_slice(), |row| {
+                    let content: String = row.get(5)?;
+                    Ok(NoteSummary {
+                        id: row.get(0)?,
+                        scope: row.get(1)?,
+                        project: row.get(2)?,
+                        slug: row.get(3)?,
+                        title: row.get(4)?,
+                        excerpt: make_excerpt(&content),
+                        file_path: row.get(6)?,
+                        version: row.get(7)?,
+                        updated_at: row.get(8)?,
+                    })
+                })
+                .map_err(|e| format!("执行全文搜索失败: {e}"))?;
+
+            for row in rows {
+                results.push(row.map_err(|e| format!("读取搜索结果失败: {e}"))?);
+            }
+            return Ok(results);
+        }
+
+        let mut sql = String::from(
+            "SELECT id, scope, project, slug, title, content, file_path, version, updated_at
+             FROM notes WHERE 1=1",
+        );
+        let mut param_values: Vec<String> = Vec::new();
+        let mut idx = 1;
+
+        if let Some(s) = scope_filter {
+            sql.push_str(&format!(" AND scope = ?{idx}"));
+            param_values.push(s.to_string());
+            idx += 1;
+        }
+        if let Some(p) = project_filter {
+            sql.push_str(&format!(" AND project = ?{idx}"));
+            param_values.push(p.to_string());
+        }
+        sql.push_str(" ORDER BY updated_at DESC, rowid ASC");
+
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("准备笔记列表查询失败: {e}"))?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            param_values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+
+        let rows = stmt
+            .query_map(params_refs.as_slice(), |row| {
+                let content: String = row.get(5)?;
+                Ok(NoteSummary {
+                    id: row.get(0)?,
+                    scope: row.get(1)?,
+                    project: row.get(2)?,
+                    slug: row.get(3)?,
+                    title: row.get(4)?,
+                    excerpt: make_excerpt(&content),
+                    file_path: row.get(6)?,
+                    version: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            })
+            .map_err(|e| format!("查询笔记列表失败: {e}"))?;
+
+        for row in rows {
+            results.push(row.map_err(|e| format!("读取笔记失败: {e}"))?);
+        }
+        Ok(results)
+    }
+
+    pub fn read_note(&self, note_id: &str) -> Result<NoteDetail, String> {
+        let mut detail: NoteDetail = self
+            .conn
+            .query_row(
+                "SELECT id, scope, project, slug, title, content, file_path, version, updated_at
+                 FROM notes WHERE id = ?1",
+                params![note_id],
+                |row| {
+                    Ok(NoteDetail {
+                        id: row.get(0)?,
+                        scope: row.get(1)?,
+                        project: row.get(2)?,
+                        slug: row.get(3)?,
+                        title: row.get(4)?,
+                        content: row.get(5)?,
+                        file_path: row.get(6)?,
+                        version: row.get(7)?,
+                        updated_at: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("读取笔记失败: {e}"))?
+            .ok_or_else(|| format!("未找到笔记: {note_id}"))?;
+
+        if let Ok(disk_content) = fs::read_to_string(&detail.file_path) {
+            detail.content = disk_content;
+        }
+        Ok(detail)
+    }
+
+    pub fn save_note(
+        &self,
+        note_id: &str,
+        title: &str,
+        content: &str,
+        summary: Option<&str>,
+    ) -> Result<NoteDetail, String> {
+        let existing = self.read_note(note_id)?;
+        if existing.scope != "personal" {
+            return Err("团队镜像为只读文件，请先在个人笔记修改后推送".to_string());
+        }
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err("笔记标题不能为空".to_string());
+        }
+        let next_version = existing.version + 1;
+        let now = now_str();
+
+        self.write_note_file(Path::new(&existing.file_path), content)?;
+
+        self.conn
+            .execute(
+                "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4 WHERE id = ?5",
+                params![clean_title, content, next_version, now, existing.id],
+            )
+            .map_err(|e| format!("保存笔记失败: {e}"))?;
+
+        self.upsert_fts(
+            &existing.id,
+            &existing.scope,
+            &existing.project,
+            clean_title,
+            content,
+        )?;
+
+        self.conn
+            .execute(
+                "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    existing.id,
+                    next_version,
+                    content,
+                    summary.unwrap_or("手动编辑保存"),
+                    now
+                ],
+            )
+            .map_err(|e| format!("写入版本历史失败: {e}"))?;
+
+        self.read_note(note_id)
+    }
+
+    pub fn create_note(
+        &self,
+        project: &str,
+        title: &str,
+        content: &str,
+    ) -> Result<NoteDetail, String> {
+        self.create_note_internal(project, title, content, None, "新建笔记")
+    }
+
+    fn create_note_internal(
+        &self,
+        project: &str,
+        title: &str,
+        content: &str,
+        preferred_slug: Option<&str>,
+        revision_summary: &str,
+    ) -> Result<NoteDetail, String> {
+        let clean_title = title.trim();
+        let clean_project = if project.trim().is_empty() {
+            "通用"
+        } else {
+            project.trim()
+        };
+        if clean_title.is_empty() {
+            return Err("请输入笔记标题".to_string());
+        }
+
+        let base_slug = match preferred_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => slugify(s),
+            None => slugify(clean_title),
+        };
+        let mut slug = base_slug.clone();
+        let mut suffix = 2;
+        loop {
+            let db_conflict = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM notes WHERE (scope = 'personal' AND project = ?1 AND slug = ?2) OR id = ?3",
+                    params![
+                        clean_project,
+                        slug,
+                        format!("personal-{}-{slug}", project_folder(clean_project))
+                    ],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| format!("校验文件名失败: {e}"))?
+                .is_some();
+            let disk_conflict = self.note_disk_path("personal", clean_project, &slug).exists();
+            if !db_conflict && !disk_conflict {
+                break;
+            }
+            slug = format!("{base_slug}-{suffix}");
+            suffix += 1;
+        }
+
+        let id = format!("personal-{}-{slug}", project_folder(clean_project));
+        let disk_path = self.note_disk_path("personal", clean_project, &slug);
+        let final_content = if content.trim().is_empty() {
+            format!("# {clean_title}\n\n- 待补充排查要点\n")
+        } else {
+            content.to_string()
+        };
+        let now = now_str();
+
+        self.write_note_file(&disk_path, &final_content)?;
+        let path_str = disk_path.to_string_lossy().to_string();
+
+        self.conn
+            .execute(
+                "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at)
+                 VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                params![
+                    id,
+                    clean_project,
+                    slug,
+                    clean_title,
+                    final_content,
+                    path_str,
+                    now
+                ],
+            )
+            .map_err(|e| format!("新建笔记失败: {e}"))?;
+
+        self.upsert_fts(&id, "personal", clean_project, clean_title, &final_content)?;
+
+        self.conn
+            .execute(
+                "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                 VALUES (?1, 1, ?2, ?3, ?4)",
+                params![id, final_content, revision_summary, now],
+            )
+            .map_err(|e| format!("记录初始版本失败: {e}"))?;
+
+        self.read_note(&id)
+    }
+
+    pub fn prepare_change(
+        &self,
+        project: &str,
+        query: Option<&str>,
+    ) -> Result<PrepareChangeResult, String> {
+        self.prepare_change_with_path(Some(project), None, query)
+    }
+
+    pub fn prepare_change_with_path(
+        &self,
+        project: Option<&str>,
+        project_path: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<PrepareChangeResult, String> {
+        let resolved_project = self.resolve_project_with_optional_path(project, project_path, &[]);
+        let clean_project = resolved_project.trim();
+        let habits = self.list_habits()?;
+
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut candidate_summaries = Vec::new();
+
+        if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+            let matched = self.search_notes(
+                Some(q),
+                Some("personal"),
+                if clean_project.is_empty() {
+                    None
+                } else {
+                    Some(clean_project)
+                },
+            )?;
+            for item in matched {
+                if seen_ids.insert(item.id.clone()) {
+                    candidate_summaries.push(item);
+                }
+            }
+        }
+
+        // Always supplement with existing personal notes of the project so AI can avoid duplicates
+        let project_notes = self.search_notes(
+            None,
+            Some("personal"),
+            if clean_project.is_empty() {
+                None
+            } else {
+                Some(clean_project)
+            },
+        )?;
+        for item in project_notes {
+            if candidate_summaries.len() >= 8 {
+                break;
+            }
+            if seen_ids.insert(item.id.clone()) {
+                candidate_summaries.push(item);
+            }
+        }
+
+        let mut existing_notes = Vec::with_capacity(candidate_summaries.len());
+        for summary in candidate_summaries {
+            let detail = self.read_note(&summary.id)?;
+            let mut chars = detail.content.chars();
+            let snippet: String = chars.by_ref().take(1500).collect();
+            let content_snippet = if chars.next().is_some() {
+                format!("{snippet}\n...(已截断，完整内容请调用 sevo_read)")
+            } else {
+                snippet
+            };
+            existing_notes.push(PrepareChangeNote {
+                id: detail.id,
+                title: detail.title,
+                project: detail.project,
+                slug: detail.slug,
+                file_path: detail.file_path,
+                excerpt: summary.excerpt,
+                content_snippet,
+                version: detail.version,
+                updated_at: detail.updated_at,
+            });
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, kind, title, project, target_note_id, COALESCE(reject_reason, ''), after_text, revision_count
+                 FROM proposals
+                 WHERE status = 'pending'
+                   AND needs_rewrite = 1
+                   AND reject_reason IS NOT NULL
+                   AND TRIM(reject_reason) != ''
+                 ORDER BY CASE WHEN project = ?1 THEN 0 ELSE 1 END, rowid DESC",
+            )
+            .map_err(|e| format!("查询被打回提案失败: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![clean_project], |row| {
+                Ok(RejectedProposalHint {
+                    proposal_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    title: row.get(2)?,
+                    project: row.get(3)?,
+                    target_note_id: row.get(4)?,
+                    reject_reason: row.get(5)?,
+                    after_text: row.get(6)?,
+                    revision_count: row.get::<_, u32>(7)?,
+                })
+            })
+            .map_err(|e| format!("映射被打回提案失败: {e}"))?;
+
+        let mut rejected_proposals = Vec::new();
+        for row in rows {
+            rejected_proposals.push(row.map_err(|e| format!("读取被打回提案失败: {e}"))?);
+        }
+
+        Ok(PrepareChangeResult {
+            project: clean_project.to_string(),
+            habits,
+            existing_notes,
+            rejected_proposals,
+        })
+    }
+
+    pub fn submit_change(&self, input: SubmitChangeInput) -> Result<SubmitChangeResult, String> {
+        let project = input.project.trim();
+        let kind = input.kind.trim();
+        let title = input.title.trim();
+        let scene = input.scene.trim();
+        let note_id = input.note_id.as_deref().unwrap_or("").trim();
+        let target_slug = input.target_slug.as_deref().unwrap_or("").trim();
+        let before_text = input.before_text.as_deref().unwrap_or("");
+        let after_text = &input.after_text;
+        let force_draft = input.force_draft.unwrap_or(false);
+
+        if project.is_empty() {
+            return Err("project 不能为空".to_string());
+        }
+        if !["修正", "新增", "清理", "转脚本"].contains(&kind) {
+            return Err("kind 必须是「修正」「新增」「清理」「转脚本」之一".to_string());
+        }
+        if title.is_empty() {
+            return Err("title 不能为空".to_string());
+        }
+        if scene.is_empty() {
+            return Err("scene 不能为空，请说明触发此次沉淀的现场原因".to_string());
+        }
+        if note_id.is_empty() && kind != "新增" {
+            return Err("未指定 note_id 时，仅支持提交「新增」型建议；修改或清理已有笔记请传入 note_id".to_string());
+        }
+
+        let seq = PROPOSAL_SEQ.fetch_add(1, Ordering::SeqCst);
+        let proposal_id = format!("prop-mcp-{}-{seq}", Local::now().timestamp_millis());
+
+        let self_check = self.evaluate_self_check(
+            &proposal_id,
+            project,
+            kind,
+            note_id,
+            before_text,
+            after_text,
+            false,
+        )?;
+
+        if !self_check.all_passed && !force_draft {
+            let failed_reasons: Vec<String> = self_check
+                .items
+                .iter()
+                .filter(|item| !item.passed)
+                .map(|item| format!("【{}】{}", item.label, item.detail))
+                .collect();
+            return Err(format!(
+                "自检未通过，已拦截入库（请修正后重新提交，或仅在确需暂存草稿时传入 force_draft: true）：\n{}",
+                failed_reasons.join("\n")
+            ));
+        }
+
+        let now = now_str();
+        let clean_slug = if note_id.is_empty() {
+            if target_slug.is_empty() {
+                slugify(title)
+            } else {
+                slugify(target_slug)
+            }
+        } else {
+            String::new()
+        };
+
+        self.conn
+            .execute(
+                "INSERT INTO proposals (
+                    id, kind, title, project, target_note_id, target_slug,
+                    source_context, before_text, after_text, compact_after_text,
+                    status, reject_reason, needs_rewrite, revision_count, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', 'pending', NULL, 0, 0, ?10)",
+                params![
+                    proposal_id,
+                    kind,
+                    title,
+                    project,
+                    note_id,
+                    clean_slug,
+                    scene,
+                    before_text,
+                    after_text,
+                    now
+                ],
+            )
+            .map_err(|e| format!("写入待处理建议失败: {e}"))?;
+
+        if let Some(ref clue_ids) = input.source_clue_ids {
+            if !clue_ids.is_empty() {
+                self.mark_clues_curated(clue_ids, &proposal_id)?;
+            }
+        }
+
+        let forced_draft = !self_check.all_passed && force_draft;
+        let (proposal, _, _) = self.get_proposal_raw(&proposal_id)?;
+        Ok(SubmitChangeResult {
+            proposal,
+            self_check,
+            forced_draft,
+        })
+    }
+
+    pub fn resubmit_rejected(
+        &self,
+        proposal_id: &str,
+        after_text: &str,
+        title: Option<&str>,
+    ) -> Result<ResubmitRejectedResult, String> {
+        let (proposal, _, _) = self.get_proposal_raw(proposal_id)?;
+        if proposal.status == "approved" {
+            return Err("该建议已采纳落盘，无法重新提交".to_string());
+        }
+
+        let next_title = title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&proposal.title)
+            .to_string();
+
+        let self_check = self.evaluate_self_check(
+            &proposal.id,
+            &proposal.project,
+            &proposal.kind,
+            &proposal.target_note_id,
+            &proposal.before_text,
+            after_text,
+            false,
+        )?;
+
+        if !self_check.all_passed {
+            let failed_reasons: Vec<String> = self_check
+                .items
+                .iter()
+                .filter(|item| !item.passed)
+                .map(|item| format!("【{}】{}", item.label, item.detail))
+                .collect();
+            return Err(format!(
+                "重写内容自检未通过，请按提示修改后重新调用 sevo_resubmit_rejected：\n{}",
+                failed_reasons.join("\n")
+            ));
+        }
+
+        let next_rev = proposal.revision_count + 1;
+        self.conn
+            .execute(
+                "UPDATE proposals
+                 SET title = ?1, after_text = ?2, needs_rewrite = 0, revision_count = ?3, status = 'pending'
+                 WHERE id = ?4",
+                params![next_title, after_text, next_rev, proposal.id],
+            )
+            .map_err(|e| format!("更新重写建议失败: {e}"))?;
+
+        let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
+        Ok(ResubmitRejectedResult {
+            proposal: updated_proposal,
+            self_check,
+        })
+    }
+
+    pub fn list_revisions(&self, note_id: &str) -> Result<Vec<NoteRevision>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, note_id, version, content, summary, created_at
+                 FROM revisions WHERE note_id = ?1 ORDER BY version DESC, id DESC",
+            )
+            .map_err(|e| format!("查询历史版本失败: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![note_id], |row| {
+                Ok(NoteRevision {
+                    id: row.get(0)?,
+                    note_id: row.get(1)?,
+                    version: row.get(2)?,
+                    content: row.get(3)?,
+                    summary: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| format!("映射历史版本失败: {e}"))?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| format!("读取历史版本失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn rollback_note(&self, note_id: &str, revision_id: i64) -> Result<NoteDetail, String> {
+        let existing = self.read_note(note_id)?;
+        if existing.scope != "personal" {
+            return Err("团队只读镜像不支持直接回滚".to_string());
+        }
+
+        let (rev_version, rev_content): (u32, String) = self
+            .conn
+            .query_row(
+                "SELECT version, content FROM revisions WHERE id = ?1 AND note_id = ?2",
+                params![revision_id, note_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("查询目标版本失败: {e}"))?
+            .ok_or_else(|| "未找到指定的历史版本".to_string())?;
+
+        let next_version = existing.version + 1;
+        let now = now_str();
+        self.write_note_file(Path::new(&existing.file_path), &rev_content)?;
+
+        self.conn
+            .execute(
+                "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3 WHERE id = ?4",
+                params![rev_content, next_version, now, note_id],
+            )
+            .map_err(|e| format!("回滚笔记失败: {e}"))?;
+
+        self.upsert_fts(
+            &existing.id,
+            &existing.scope,
+            &existing.project,
+            &existing.title,
+            &rev_content,
+        )?;
+
+        self.conn
+            .execute(
+                "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    existing.id,
+                    next_version,
+                    rev_content,
+                    format!("回滚至 v{rev_version}"),
+                    now
+                ],
+            )
+            .map_err(|e| format!("记录回滚快照失败: {e}"))?;
+
+        self.read_note(note_id)
+    }
+
+    pub fn promote_to_team(
+        &self,
+        note_id: &str,
+        summary: Option<&str>,
+    ) -> Result<TeamInboxItem, String> {
+        let note = self.read_note(note_id)?;
+        let clean_summary = summary
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("分享《{}》给团队", note.title));
+
+        let id = format!("inbox-{}", Local::now().timestamp_millis());
+        let now = now_str();
+
+        // Replace existing queued item for same note to avoid duplicate noise
+        self.conn
+            .execute(
+                "DELETE FROM team_inbox WHERE note_id = ?1 AND status = 'queued'",
+                params![note.id],
+            )
+            .map_err(|e| format!("清理重复待发布项失败: {e}"))?;
+
+        self.conn
+            .execute(
+                "INSERT INTO team_inbox (id, note_id, project, slug, title, content, summary, author, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '我（本机）', 'queued', ?8)",
+                params![
+                    id,
+                    note.id,
+                    note.project,
+                    note.slug,
+                    note.title,
+                    note.content,
+                    clean_summary,
+                    now
+                ],
+            )
+            .map_err(|e| format!("加入团队待发布队列失败: {e}"))?;
+
+        self.conn
+            .query_row(
+                "SELECT id, note_id, project, slug, title, content, summary, author, status, created_at
+                 FROM team_inbox WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(TeamInboxItem {
+                        id: row.get(0)?,
+                        note_id: row.get(1)?,
+                        project: row.get(2)?,
+                        slug: row.get(3)?,
+                        title: row.get(4)?,
+                        content: row.get(5)?,
+                        summary: row.get(6)?,
+                        author: row.get(7)?,
+                        status: row.get(8)?,
+                        created_at: row.get(9)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("读取待发布项失败: {e}"))
+    }
+
+    pub fn get_team_state(&self) -> Result<TeamState, String> {
+        let host_mode = self.get_setting("host_mode", "false")? == "true";
+        let last_synced_at = self.current_last_synced_at()?;
+        let team_note_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE scope = 'team'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计团队笔记失败: {e}"))?;
+        let host_address =
+            self.get_setting("host_address", "http://192.168.31.88:7340/sevo")?;
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, note_id, project, slug, title, content, summary, author, status, created_at
+                 FROM team_inbox
+                 WHERE status = 'queued'
+                 ORDER BY rowid DESC
+                 LIMIT 20",
+            )
+            .map_err(|e| format!("查询团队投稿收件箱失败: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(TeamInboxItem {
+                    id: row.get(0)?,
+                    note_id: row.get(1)?,
+                    project: row.get(2)?,
+                    slug: row.get(3)?,
+                    title: row.get(4)?,
+                    content: row.get(5)?,
+                    summary: row.get(6)?,
+                    author: row.get(7)?,
+                    status: row.get(8)?,
+                    created_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| format!("映射团队收件箱失败: {e}"))?;
+
+        let mut inbox = Vec::new();
+        for row in rows {
+            inbox.push(row.map_err(|e| format!("读取收件箱条目失败: {e}"))?);
+        }
+
+        Ok(TeamState {
+            host_mode,
+            last_synced_at,
+            team_note_count: team_note_count as usize,
+            host_address,
+            inbox,
+        })
+    }
+
+    pub fn toggle_host_mode(&self, enabled: bool) -> Result<TeamState, String> {
+        self.set_setting("host_mode", if enabled { "true" } else { "false" })?;
+        self.get_team_state()
+    }
+
+    pub fn check_team_sync(&self) -> Result<TeamState, String> {
+        self.set_setting("last_synced_at", &now_hhmm())?;
+        self.get_team_state()
+    }
+
+    pub fn publish_team_release(&self) -> Result<PublishResult, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, note_id, project, slug, title, content, summary
+                 FROM team_inbox WHERE status = 'queued' ORDER BY rowid ASC",
+            )
+            .map_err(|e| format!("查询待发布提案失败: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(|e| format!("读取待发布提案失败: {e}"))?;
+
+        let mut queued = Vec::new();
+        for row in rows {
+            queued.push(row.map_err(|e| format!("解析待发布提案失败: {e}"))?);
+        }
+
+        if queued.is_empty() {
+            return Err("当前没有待合并发布的团队提案".to_string());
+        }
+
+        let current_ver: u32 = self
+            .get_setting("team_version", "0")?
+            .parse()
+            .unwrap_or(0);
+        let next_ver = current_ver + 1;
+        let now = now_str();
+        let released_count = queued.len();
+
+        for (inbox_id, _src_note_id, project, slug, title, content, summary) in queued {
+            let team_note_id = format!("team-{}-{slug}", project_folder(&project));
+            let disk_path = self.note_disk_path("team", &project, &slug);
+            self.write_note_file(&disk_path, &content)?;
+            let path_str = disk_path.to_string_lossy().to_string();
+
+            self.conn
+                .execute(
+                    "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at)
+                     VALUES (?1, 'team', ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        content = excluded.content,
+                        file_path = excluded.file_path,
+                        version = excluded.version,
+                        updated_at = excluded.updated_at",
+                    params![
+                        team_note_id,
+                        project,
+                        slug,
+                        title,
+                        content,
+                        path_str,
+                        next_ver,
+                        now
+                    ],
+                )
+                .map_err(|e| format!("写入团队镜像笔记失败: {e}"))?;
+
+            self.upsert_fts(&team_note_id, "team", &project, &title, &content)?;
+
+            self.conn
+                .execute(
+                    "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![team_note_id, next_ver, content, summary, now],
+                )
+                .map_err(|e| format!("记录团队发布快照失败: {e}"))?;
+
+            self.conn
+                .execute("DELETE FROM team_inbox WHERE id = ?1", params![inbox_id])
+                .map_err(|e| format!("清理已发布收件箱条目失败: {e}"))?;
+        }
+
+        self.set_setting("team_version", &next_ver.to_string())?;
+        self.set_setting("last_synced_at", &now_hhmm())?;
+        let team_state = self.get_team_state()?;
+        Ok(PublishResult {
+            released_count,
+            team_state,
+        })
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<String>, String> {
+        let mut note_counts: HashMap<String, usize> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT project, COUNT(*)
+                     FROM notes
+                     WHERE TRIM(project) != ''
+                     GROUP BY project",
+                )
+                .map_err(|e| format!("查询笔记项目列表失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
+                })
+                .map_err(|e| format!("映射笔记项目列表失败: {e}"))?;
+            for item in rows {
+                let (proj, cnt) = item.map_err(|e| format!("读取笔记项目名称失败: {e}"))?;
+                let trimmed = proj.trim();
+                if !trimmed.is_empty() {
+                    *note_counts.entry(trimmed.to_string()).or_insert(0) += cnt;
+                }
+            }
+        }
+
+        let mut all_projects: HashSet<String> = note_counts.keys().cloned().collect();
+        let mut mapped_projects: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT DISTINCT project FROM project_mappings WHERE TRIM(project) != ''",
+                )
+                .map_err(|e| format!("查询映射项目列表失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("映射项目规则名称失败: {e}"))?;
+            for item in rows {
+                let proj = item.map_err(|e| format!("读取映射项目名称失败: {e}"))?;
+                let trimmed = proj.trim();
+                if !trimmed.is_empty() {
+                    mapped_projects.insert(trimmed.to_string());
+                    all_projects.insert(trimmed.to_string());
+                }
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT project FROM clues WHERE TRIM(project) != ''")
+                .map_err(|e| format!("查询线索项目列表失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("映射线索项目名称失败: {e}"))?;
+            for item in rows {
+                let proj = item.map_err(|e| format!("读取线索项目名称失败: {e}"))?;
+                let trimmed = proj.trim();
+                if !trimmed.is_empty() {
+                    all_projects.insert(trimmed.to_string());
+                }
+            }
+        }
+
+        let mut list: Vec<String> = all_projects.into_iter().collect();
+        list.sort_by(|a, b| {
+            let ca = note_counts.get(a).copied().unwrap_or(0);
+            let cb = note_counts.get(b).copied().unwrap_or(0);
+            let ma = mapped_projects.contains(a);
+            let mb = mapped_projects.contains(b);
+            cb.cmp(&ca).then_with(|| mb.cmp(&ma)).then_with(|| a.cmp(b))
+        });
+        Ok(list)
+    }
+
+    pub fn delete_note(&self, note_id: &str) -> Result<(), String> {
+        let note = self.read_note(note_id)?;
+        if note.scope != "personal" {
+            return Err("团队镜像为只读笔记，不能直接删除".to_string());
+        }
+
+        let disk_path = Path::new(&note.file_path);
+        match fs::remove_file(disk_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("删除本地 Markdown 文件失败: {err}")),
+        }
+
+        self.conn
+            .execute("DELETE FROM notes_fts WHERE note_id = ?1", params![note.id])
+            .map_err(|e| format!("清理全文索引失败: {e}"))?;
+        self.conn
+            .execute("DELETE FROM revisions WHERE note_id = ?1", params![note.id])
+            .map_err(|e| format!("清理版本历史失败: {e}"))?;
+        self.conn
+            .execute(
+                "DELETE FROM team_inbox WHERE note_id = ?1",
+                params![note.id],
+            )
+            .map_err(|e| format!("清理团队待发布队列失败: {e}"))?;
+        self.conn
+            .execute("DELETE FROM notes WHERE id = ?1", params![note.id])
+            .map_err(|e| format!("删除笔记记录失败: {e}"))?;
+
+        Ok(())
+    }
+
+    pub fn move_note_project(&self, note_id: &str, project: &str) -> Result<NoteDetail, String> {
+        let existing = self.read_note(note_id)?;
+        if existing.scope != "personal" {
+            return Err("团队镜像为只读笔记，不能调整项目分类".to_string());
+        }
+        let clean_project = project.trim();
+        if clean_project.is_empty() {
+            return Err("目标分类不能为空".to_string());
+        }
+        if clean_project == existing.project {
+            return Ok(existing);
+        }
+
+        let base_slug = if existing.slug.trim().is_empty() {
+            slugify(&existing.title)
+        } else {
+            existing.slug.clone()
+        };
+        let old_disk_path = PathBuf::from(&existing.file_path);
+        let mut target_slug = base_slug.clone();
+        let mut suffix = 2;
+        let mut target_disk_path = self.note_disk_path("personal", clean_project, &target_slug);
+
+        loop {
+            let slug_conflict = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM notes WHERE scope = 'personal' AND project = ?1 AND slug = ?2 AND id != ?3",
+                    params![clean_project, target_slug, existing.id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| format!("校验目标分类重名失败: {e}"))?
+                .is_some();
+
+            let file_conflict = target_disk_path.exists() && target_disk_path != old_disk_path;
+            if !slug_conflict && !file_conflict {
+                break;
+            }
+            target_slug = format!("{base_slug}-{suffix}");
+            target_disk_path = self.note_disk_path("personal", clean_project, &target_slug);
+            suffix += 1;
+        }
+
+        if target_disk_path != old_disk_path {
+            if let Some(parent) = target_disk_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目标分类目录失败: {e}"))?;
+            }
+            if old_disk_path.exists() {
+                if fs::rename(&old_disk_path, &target_disk_path).is_err() {
+                    self.write_note_file(&target_disk_path, &existing.content)?;
+                    let _ = fs::remove_file(&old_disk_path);
+                }
+            } else {
+                self.write_note_file(&target_disk_path, &existing.content)?;
+            }
+        }
+
+        let next_version = existing.version + 1;
+        let now = now_str();
+        let path_str = target_disk_path.to_string_lossy().to_string();
+
+        self.conn
+            .execute(
+                "UPDATE notes
+                 SET project = ?1, slug = ?2, file_path = ?3, version = ?4, updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    clean_project,
+                    target_slug,
+                    path_str,
+                    next_version,
+                    now,
+                    existing.id
+                ],
+            )
+            .map_err(|e| format!("更新笔记分类失败: {e}"))?;
+
+        self.upsert_fts(
+            &existing.id,
+            &existing.scope,
+            clean_project,
+            &existing.title,
+            &existing.content,
+        )?;
+
+        self.conn
+            .execute(
+                "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    existing.id,
+                    next_version,
+                    existing.content,
+                    format!("调整分类至「{clean_project}」"),
+                    now
+                ],
+            )
+            .map_err(|e| format!("记录分类调整快照失败: {e}"))?;
+
+        self.read_note(&existing.id)
+    }
+
+    pub fn import_markdown_files(
+        &self,
+        project: &str,
+        files: Vec<ImportFileInput>,
+    ) -> Result<Vec<NoteDetail>, String> {
+        let clean_project = project.trim();
+        if clean_project.is_empty() {
+            return Err("导入目标分类不能为空".to_string());
+        }
+        if files.is_empty() {
+            return Err("请至少选择一个 Markdown 文件".to_string());
+        }
+
+        let mut created = Vec::new();
+        for file in files {
+            let normalized = file
+                .content
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&file.content);
+            if normalized.trim().is_empty() {
+                continue;
+            }
+
+            let file_stem = strip_markdown_ext(&file.filename);
+            let title = extract_import_title(normalized, &file_stem);
+            let preferred_slug = if file_stem.is_empty() {
+                None
+            } else {
+                Some(file_stem.as_str())
+            };
+
+            let note = self.create_note_internal(
+                clean_project,
+                &title,
+                normalized,
+                preferred_slug,
+                "本地导入 Markdown",
+            )?;
+            created.push(note);
+        }
+
+        if created.is_empty() {
+            return Err("所选文件内容均为空，未导入任何笔记".to_string());
+        }
+
+        Ok(created)
+    }
+
+    pub fn resolve_safe_data_path(&self, path: &str) -> Result<PathBuf, String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("目标路径不能为空".to_string());
+        }
+
+        let candidate = Path::new(trimmed);
+        let full_path = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            self.data_dir.join(candidate)
+        };
+
+        if !full_path.exists() {
+            return Err(format!("目标路径不存在: {trimmed}"));
+        }
+
+        let canonical_base = fs::canonicalize(&self.data_dir)
+            .map_err(|e| format!("解析 Sevo 数据目录失败: {e}"))?;
+        let canonical_target = fs::canonicalize(&full_path)
+            .map_err(|e| format!("解析目标路径失败: {e}"))?;
+
+        if !canonical_target.starts_with(&canonical_base) {
+            return Err("安全校验未通过：仅允许访问 Sevo 数据目录内的文件或目录".to_string());
+        }
+
+        Ok(canonical_target)
+    }
+
+    pub fn reveal_in_explorer(&self, path: &str) -> Result<(), String> {
+        let canonical_target = self.resolve_safe_data_path(path)?;
+
+        #[cfg(target_os = "windows")]
+        {
+            let display_path = strip_windows_verbatim_prefix(&canonical_target);
+            let mut cmd = Command::new("explorer");
+            if canonical_target.is_dir() {
+                cmd.arg(&display_path);
+            } else {
+                cmd.arg("/select,").arg(&display_path);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("打开系统资源管理器失败: {e}"))?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = Command::new("open");
+            if !canonical_target.is_dir() {
+                cmd.arg("-R");
+            }
+            cmd.arg(&canonical_target);
+            cmd.spawn().map_err(|e| format!("打开访达失败: {e}"))?;
+            Ok(())
+        }
+
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            let target = if canonical_target.is_dir() {
+                canonical_target.as_path()
+            } else {
+                canonical_target.parent().unwrap_or(self.data_dir.as_path())
+            };
+            Command::new("xdg-open")
+                .arg(target)
+                .spawn()
+                .map_err(|e| format!("打开文件管理器失败: {e}"))?;
+            Ok(())
+        }
+    }
+
+    pub fn dismiss_proposal(&self, proposal_id: &str) -> Result<(), String> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM proposals WHERE id = ?1", params![proposal_id])
+            .map_err(|e| format!("忽略待处理建议失败: {e}"))?;
+        if affected == 0 {
+            return Err(format!("未找到对应建议: {proposal_id}"));
+        }
+        Ok(())
+    }
+
+    pub fn clear_approved_proposals(&self) -> Result<usize, String> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM proposals WHERE status = 'approved'", [])
+            .map_err(|e| format!("清理已采纳建议失败: {e}"))?;
+        Ok(affected)
+    }
+
+    pub fn update_habit(&self, id: i64, rule_text: &str) -> Result<Habit, String> {
+        let trimmed = rule_text.trim();
+        if trimmed.is_empty() {
+            return Err("习惯内容不能为空".to_string());
+        }
+
+        let duplicate = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM habits WHERE rule_text = ?1 AND id != ?2",
+                params![trimmed, id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("校验重复整理习惯失败: {e}"))?
+            .is_some();
+        if duplicate {
+            return Err("已存在相同的整理习惯".to_string());
+        }
+
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE habits SET rule_text = ?1 WHERE id = ?2",
+                params![trimmed, id],
+            )
+            .map_err(|e| format!("更新整理习惯失败: {e}"))?;
+        if affected == 0 {
+            return Err(format!("未找到对应整理习惯: {id}"));
+        }
+
+        self.conn
+            .query_row(
+                "SELECT id, rule_text, source_reason, created_at FROM habits WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(Habit {
+                        id: row.get(0)?,
+                        rule_text: row.get(1)?,
+                        source_reason: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("读取更新后的整理习惯失败: {e}"))
+    }
+
+    // ==================== 线索池与增量游标 ====================
+
+    fn parse_clue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clue> {
+        let anchors_json: String = row.get(8)?;
+        let anchors: Vec<String> = serde_json::from_str(&anchors_json).unwrap_or_default();
+        Ok(Clue {
+            id: row.get(0)?,
+            source: row.get(1)?,
+            canonical_thread_id: row.get(2)?,
+            project_path: row.get(3)?,
+            project: row.get(4)?,
+            signal_kind: row.get(5)?,
+            title: row.get(6)?,
+            summary: row.get(7)?,
+            anchors,
+            snippet: row.get(9)?,
+            status: row.get(10)?,
+            proposal_id: row.get(11)?,
+            created_at: row.get(12)?,
+        })
+    }
+
+    fn find_duplicate_clue_in_project(
+        &self,
+        project: &str,
+        title: &str,
+        summary: &str,
+    ) -> Result<Option<Clue>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at
+                 FROM clues
+                 WHERE project = ?1 AND status != 'dismissed'
+                 ORDER BY rowid DESC
+                 LIMIT 200",
+            )
+            .map_err(|e| format!("检查重复线索失败: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![project], Self::parse_clue_row)
+            .map_err(|e| format!("映射重复线索查询失败: {e}"))?;
+
+        let norm_title = normalize_fingerprint(title);
+        for row in rows {
+            let clue = row.map_err(|e| format!("读取线索行失败: {e}"))?;
+            if normalize_fingerprint(&clue.title) == norm_title
+                || text_highly_similar(&clue.summary, summary)
+            {
+                return Ok(Some(clue));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_duplicate_clue_in_thread(
+        &self,
+        canonical_thread_id: &str,
+        signal_kind: &str,
+        title: &str,
+        summary: &str,
+    ) -> Result<Option<Clue>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at
+                 FROM clues
+                 WHERE canonical_thread_id = ?1
+                 ORDER BY rowid DESC
+                 LIMIT 100",
+            )
+            .map_err(|e| format!("按会话 ID 检查重复线索失败: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![canonical_thread_id], Self::parse_clue_row)
+            .map_err(|e| format!("映射会话重复线索失败: {e}"))?;
+
+        let norm_title = normalize_fingerprint(title);
+        for row in rows {
+            let clue = row.map_err(|e| format!("读取会话线索行失败: {e}"))?;
+            if clue.signal_kind == signal_kind
+                && (normalize_fingerprint(&clue.title) == norm_title
+                    || text_highly_similar(&clue.title, title)
+                    || text_highly_similar(&clue.summary, summary))
+            {
+                return Ok(Some(clue));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn drop_clue(&self, input: DropClueInput) -> Result<Clue, String> {
+        let title = input.title.trim();
+        let summary = input.summary.trim();
+        let snippet = input.snippet.as_deref().unwrap_or("").trim();
+        let project_path = input
+            .project_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_dir_path)
+            .filter(|s| !s.is_empty());
+        let signal_kind = match input.signal_kind.as_deref().map(str::trim) {
+            Some("用户纠正") => "用户纠正",
+            Some("踩坑排障") => "踩坑排障",
+            _ => "主动上报",
+        };
+
+        if title.is_empty() {
+            return Err("线索标题不能为空".to_string());
+        }
+        if summary.is_empty() {
+            return Err("线索摘要不能为空".to_string());
+        }
+
+        // 1. 整理去重证据锚点并确保至少包含 1 项非空证据锚点
+        let mut anchors_clean: Vec<String> = Vec::new();
+        for a in &input.anchors {
+            let trimmed = a.trim();
+            if !trimmed.is_empty() && !anchors_clean.iter().any(|x| x == trimmed) {
+                anchors_clean.push(trimmed.to_string());
+            }
+        }
+
+        if anchors_clean.is_empty() {
+            return Err("至少需要提供 1 项证据锚点（如文件路径、函数符号、日志索引或命令）".to_string());
+        }
+
+        let resolved_project = self.resolve_project_with_optional_path(
+            Some(input.project.as_str()),
+            project_path.as_deref(),
+            &anchors_clean,
+        );
+        let project = if resolved_project.trim().is_empty() {
+            "通用".to_string()
+        } else {
+            resolved_project
+        };
+
+        // 2. 确定性路径核验（防模型空口瞎编文件路径）
+        let project_path_exists = project_path
+            .as_deref()
+            .map(|p| Path::new(p).exists())
+            .unwrap_or(false);
+        let mut verifiable_paths: Vec<String> = Vec::new();
+        let mut verified_any = false;
+
+        for anchor in &anchors_clean {
+            if !is_path_like_anchor(anchor) {
+                continue;
+            }
+            let clean_path = normalize_anchor_path(anchor);
+            if is_absolute_disk_path(&clean_path) {
+                verifiable_paths.push(clean_path.clone());
+                if Path::new(&clean_path).exists() {
+                    verified_any = true;
+                }
+            } else if project_path_exists {
+                if let Some(ref base) = project_path {
+                    verifiable_paths.push(clean_path.clone());
+                    if Path::new(base).join(&clean_path).exists() {
+                        verified_any = true;
+                    }
+                }
+            }
+        }
+
+        if !verifiable_paths.is_empty() && !verified_any {
+            return Err(format!(
+                "锚点路径核验未通过：本地未找到 {}，请核实真实源码路径后再上报",
+                verifiable_paths[0]
+            ));
+        }
+
+        // 3. 指纹去重
+        if let Some(existing) = self.find_duplicate_clue_in_project(&project, title, summary)? {
+            return Ok(existing);
+        }
+
+        let seq = CLUE_SEQ.fetch_add(1, Ordering::SeqCst);
+        let id = format!("clue-mcp-{}-{seq}", Local::now().timestamp_millis());
+        let now = now_str();
+        let anchors_json =
+            serde_json::to_string(&anchors_clean).map_err(|e| format!("序列化锚点失败: {e}"))?;
+        let snippet_trimmed = truncate_chars(snippet, 1200);
+
+        self.conn
+            .execute(
+                "INSERT INTO clues (
+                    id, source, canonical_thread_id, project_path, project, signal_kind,
+                    title, summary, anchors_json, snippet, status, proposal_id, created_at
+                 ) VALUES (?1, 'mcp', NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', NULL, ?9)",
+                params![
+                    id,
+                    project_path,
+                    project,
+                    signal_kind,
+                    title,
+                    summary,
+                    anchors_json,
+                    snippet_trimmed,
+                    now
+                ],
+            )
+            .map_err(|e| format!("写入线索失败: {e}"))?;
+
+        self.get_clue(&id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_collected_clue(
+        &self,
+        source: &str,
+        canonical_thread_id: Option<&str>,
+        project_path: Option<&str>,
+        project: &str,
+        signal_kind: &str,
+        title: &str,
+        summary: &str,
+        anchors: &[String],
+        snippet: &str,
+    ) -> Result<Option<Clue>, String> {
+        let clean_title = truncate_chars(title.trim(), 80);
+        let clean_summary = truncate_chars(summary.trim(), 320);
+        if clean_title.is_empty() || clean_summary.is_empty() {
+            return Ok(None);
+        }
+        let clean_project = if project.trim().is_empty() {
+            "通用"
+        } else {
+            project.trim()
+        };
+        let clean_snippet = truncate_chars(snippet.trim(), 1200);
+
+        let mut clean_anchors = Vec::new();
+        for a in anchors {
+            let trimmed = a.trim();
+            if !trimmed.is_empty() && !clean_anchors.iter().any(|x| x == trimmed) {
+                clean_anchors.push(trimmed.to_string());
+            }
+        }
+
+        // 1. 跨源按 canonical_thread_id 去重
+        if let Some(tid) = canonical_thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if self
+                .find_duplicate_clue_in_thread(tid, signal_kind, &clean_title, &clean_summary)?
+                .is_some()
+            {
+                return Ok(None);
+            }
+        }
+
+        // 2. 同项目指纹去重
+        if self
+            .find_duplicate_clue_in_project(clean_project, &clean_title, &clean_summary)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+
+        let seq = CLUE_SEQ.fetch_add(1, Ordering::SeqCst);
+        let id = format!("clue-{source}-{}-{seq}", Local::now().timestamp_millis());
+        let now = now_str();
+        let anchors_json =
+            serde_json::to_string(&clean_anchors).map_err(|e| format!("序列化线索锚点失败: {e}"))?;
+
+        self.conn
+            .execute(
+                "INSERT INTO clues (
+                    id, source, canonical_thread_id, project_path, project, signal_kind,
+                    title, summary, anchors_json, snippet, status, proposal_id, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11)",
+                params![
+                    id,
+                    source,
+                    canonical_thread_id,
+                    project_path,
+                    clean_project,
+                    signal_kind,
+                    clean_title,
+                    clean_summary,
+                    anchors_json,
+                    clean_snippet,
+                    now
+                ],
+            )
+            .map_err(|e| format!("写入采集线索失败: {e}"))?;
+
+        Ok(Some(self.get_clue(&id)?))
+    }
+
+    pub fn get_clue(&self, clue_id: &str) -> Result<Clue, String> {
+        self.conn
+            .query_row(
+                "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at
+                 FROM clues WHERE id = ?1",
+                params![clue_id],
+                Self::parse_clue_row,
+            )
+            .optional()
+            .map_err(|e| format!("查询线索失败: {e}"))?
+            .ok_or_else(|| format!("未找到对应线索: {clue_id}"))
+    }
+
+    pub fn list_clues(&self, status: Option<&str>) -> Result<Vec<Clue>, String> {
+        let status_filter = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+
+        let mut list = Vec::new();
+        if let Some(st) = status_filter {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                            title, summary, anchors_json, snippet, status, proposal_id, created_at
+                     FROM clues
+                     WHERE status = ?1
+                     ORDER BY rowid DESC",
+                )
+                .map_err(|e| format!("查询线索列表失败: {e}"))?;
+            let rows = stmt
+                .query_map(params![st], Self::parse_clue_row)
+                .map_err(|e| format!("映射线索列表失败: {e}"))?;
+            for r in rows {
+                list.push(r.map_err(|e| format!("读取线索失败: {e}"))?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                            title, summary, anchors_json, snippet, status, proposal_id, created_at
+                     FROM clues
+                     ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'curated' THEN 1 ELSE 2 END, rowid DESC",
+                )
+                .map_err(|e| format!("查询全部线索列表失败: {e}"))?;
+            let rows = stmt
+                .query_map([], Self::parse_clue_row)
+                .map_err(|e| format!("映射全部线索列表失败: {e}"))?;
+            for r in rows {
+                list.push(r.map_err(|e| format!("读取线索失败: {e}"))?);
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn get_clues_by_ids(&self, clue_ids: &[String]) -> Result<Vec<Clue>, String> {
+        let mut out = Vec::new();
+        for id in clue_ids {
+            if let Ok(clue) = self.get_clue(id) {
+                out.push(clue);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn dismiss_clue(&self, clue_id: &str) -> Result<(), String> {
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE clues SET status = 'dismissed' WHERE id = ?1",
+                params![clue_id],
+            )
+            .map_err(|e| format!("忽略线索失败: {e}"))?;
+        if affected == 0 {
+            return Err(format!("未找到对应线索: {clue_id}"));
+        }
+        Ok(())
+    }
+
+    pub fn mark_clues_curated(&self, clue_ids: &[String], proposal_id: &str) -> Result<usize, String> {
+        let mut updated = 0;
+        for clue_id in clue_ids {
+            let trimmed = clue_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let affected = self
+                .conn
+                .execute(
+                    "UPDATE clues SET status = 'curated', proposal_id = ?1 WHERE id = ?2",
+                    params![proposal_id, trimmed],
+                )
+                .map_err(|e| format!("更新线索提炼状态失败: {e}"))?;
+            updated += affected;
+        }
+        Ok(updated)
+    }
+
+    pub fn clear_processed_clues(&self) -> Result<usize, String> {
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM clues WHERE status IN ('curated', 'dismissed')",
+                [],
+            )
+            .map_err(|e| format!("清理已处理线索失败: {e}"))?;
+        Ok(affected)
+    }
+
+    pub fn count_source_cursors(&self, source: &str) -> Result<usize, String> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM source_cursors WHERE source = ?1",
+                params![source],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计源游标失败: {e}"))?;
+        Ok(count as usize)
+    }
+
+    pub fn get_source_cursor(
+        &self,
+        source: &str,
+        locator: &str,
+    ) -> Result<Option<SourceCursor>, String> {
+        self.conn
+            .query_row(
+                "SELECT source, locator, mtime_ms, byte_offset, last_seq, extra_json, updated_at
+                 FROM source_cursors WHERE source = ?1 AND locator = ?2",
+                params![source, locator],
+                |row| {
+                    Ok(SourceCursor {
+                        source: row.get(0)?,
+                        locator: row.get(1)?,
+                        mtime_ms: row.get(2)?,
+                        byte_offset: row.get(3)?,
+                        last_seq: row.get(4)?,
+                        extra_json: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("读取源游标失败: {e}"))
+    }
+
+    pub fn upsert_source_cursor(&self, cursor: &SourceCursor) -> Result<(), String> {
+        let updated_at = if cursor.updated_at.trim().is_empty() {
+            now_str()
+        } else {
+            cursor.updated_at.clone()
+        };
+        self.conn
+            .execute(
+                "INSERT INTO source_cursors (source, locator, mtime_ms, byte_offset, last_seq, extra_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(source, locator) DO UPDATE SET
+                    mtime_ms = excluded.mtime_ms,
+                    byte_offset = excluded.byte_offset,
+                    last_seq = excluded.last_seq,
+                    extra_json = excluded.extra_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    cursor.source,
+                    cursor.locator,
+                    cursor.mtime_ms,
+                    cursor.byte_offset,
+                    cursor.last_seq,
+                    cursor.extra_json,
+                    updated_at
+                ],
+            )
+            .map_err(|e| format!("保存源游标失败: {e}"))?;
+        Ok(())
+    }
+
+    // ==================== Project Mappings & Discovery ====================
+
+    pub fn list_project_mapping_records(&self) -> Result<Vec<ProjectMappingRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, project, dir_path, is_git, created_at
+                 FROM project_mappings
+                 ORDER BY project ASC, id ASC",
+            )
+            .map_err(|e| format!("查询项目路径映射失败: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ProjectMappingRecord {
+                    id: row.get(0)?,
+                    project: row.get(1)?,
+                    dir_path: row.get(2)?,
+                    is_git: row.get::<_, i64>(3)? != 0,
+                    created_at: row.get(4)?,
+                })
+            })
+            .map_err(|e| format!("映射项目路径记录失败: {e}"))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("读取项目路径记录失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    fn count_by_project(&self, table: &str) -> Result<HashMap<String, usize>, String> {
+        let sql = format!(
+            "SELECT project, COUNT(*) FROM {table} WHERE TRIM(project) != '' GROUP BY project"
+        );
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("统计 {table} 项目计数失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
+            })
+            .map_err(|e| format!("映射 {table} 项目计数失败: {e}"))?;
+        let mut map = HashMap::new();
+        for item in rows {
+            let (proj, cnt) = item.map_err(|e| format!("读取 {table} 项目计数失败: {e}"))?;
+            map.insert(proj, cnt);
+        }
+        Ok(map)
+    }
+
+    fn build_project_rule_group(&self, project: &str) -> Result<ProjectRuleGroup, String> {
+        let records = self.list_project_mapping_records()?;
+        let note_counts = self.count_by_project("notes")?;
+        let clue_counts = self.count_by_project("clues")?;
+        let mut paths = Vec::new();
+        for rec in records {
+            if rec.project == project {
+                let p = Path::new(&rec.dir_path);
+                let exists = p.exists();
+                let is_git = if exists {
+                    is_git_repo_dir(p)
+                } else {
+                    rec.is_git
+                };
+                paths.push(ProjectBoundPath {
+                    id: rec.id,
+                    dir_path: rec.dir_path,
+                    is_git,
+                    exists,
+                    created_at: rec.created_at,
+                });
+            }
+        }
+        Ok(ProjectRuleGroup {
+            project: project.to_string(),
+            paths,
+            note_count: note_counts.get(project).copied().unwrap_or(0),
+            clue_count: clue_counts.get(project).copied().unwrap_or(0),
+        })
+    }
+
+    pub fn list_project_mappings(&self) -> Result<Vec<ProjectRuleGroup>, String> {
+        let records = self.list_project_mapping_records()?;
+        let note_counts = self.count_by_project("notes")?;
+        let clue_counts = self.count_by_project("clues")?;
+
+        let mut grouped: BTreeMap<String, Vec<ProjectBoundPath>> = BTreeMap::new();
+        for rec in records {
+            let p = Path::new(&rec.dir_path);
+            let exists = p.exists();
+            let is_git = if exists {
+                is_git_repo_dir(p)
+            } else {
+                rec.is_git
+            };
+            grouped
+                .entry(rec.project)
+                .or_default()
+                .push(ProjectBoundPath {
+                    id: rec.id,
+                    dir_path: rec.dir_path,
+                    is_git,
+                    exists,
+                    created_at: rec.created_at,
+                });
+        }
+
+        let mut groups: Vec<ProjectRuleGroup> = grouped
+            .into_iter()
+            .map(|(project, paths)| ProjectRuleGroup {
+                note_count: note_counts.get(&project).copied().unwrap_or(0),
+                clue_count: clue_counts.get(&project).copied().unwrap_or(0),
+                project,
+                paths,
+            })
+            .collect();
+
+        groups.sort_by(|a, b| {
+            b.note_count
+                .cmp(&a.note_count)
+                .then_with(|| b.paths.len().cmp(&a.paths.len()))
+                .then_with(|| a.project.cmp(&b.project))
+        });
+
+        Ok(groups)
+    }
+
+    pub fn add_project_path(
+        &self,
+        project: &str,
+        dir_path: &str,
+    ) -> Result<ProjectRuleGroup, String> {
+        let clean_project = project.trim();
+        if clean_project.is_empty() {
+            return Err("项目名称不能为空".to_string());
+        }
+        let norm_path = normalize_dir_path(dir_path);
+        if norm_path.is_empty() {
+            return Err("绑定目录路径不能为空".to_string());
+        }
+
+        let cmp_target = normalize_path_for_compare(&norm_path);
+        let is_git = if is_git_repo_dir(Path::new(&norm_path)) {
+            1
+        } else {
+            0
+        };
+        let now = now_str();
+
+        // Case-insensitive duplicate check on Windows so `e:/foo` and `E:/foo` stay unified
+        let existing_records = self.list_project_mapping_records()?;
+        if let Some(existing) = existing_records
+            .iter()
+            .find(|r| normalize_path_for_compare(&r.dir_path) == cmp_target)
+        {
+            self.conn
+                .execute(
+                    "UPDATE project_mappings
+                     SET project = ?1, dir_path = ?2, is_git = ?3
+                     WHERE id = ?4",
+                    params![clean_project, norm_path, is_git, existing.id],
+                )
+                .map_err(|e| format!("更新项目路径绑定失败: {e}"))?;
+        } else {
+            self.conn
+                .execute(
+                    "INSERT INTO project_mappings (project, dir_path, is_git, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![clean_project, norm_path, is_git, now],
+                )
+                .map_err(|e| format!("保存项目路径绑定失败: {e}"))?;
+        }
+
+        self.build_project_rule_group(clean_project)
+    }
+
+    pub fn remove_project_path(&self, id: i64) -> Result<(), String> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM project_mappings WHERE id = ?1", params![id])
+            .map_err(|e| format!("删除项目路径绑定失败: {e}"))?;
+        if affected == 0 {
+            return Err(format!("未找到对应项目路径绑定: {id}"));
+        }
+        Ok(())
+    }
+
+    pub fn rename_project(&self, old_project: &str, new_project: &str) -> Result<(), String> {
+        let old_clean = old_project.trim();
+        let new_clean = new_project.trim();
+        if old_clean.is_empty() || new_clean.is_empty() {
+            return Err("原项目名称和新项目名称均不能为空".to_string());
+        }
+        if old_clean == new_clean {
+            return Ok(());
+        }
+
+        // 1. Update project_mappings
+        self.conn
+            .execute(
+                "UPDATE project_mappings SET project = ?1 WHERE project = ?2",
+                params![new_clean, old_clean],
+            )
+            .map_err(|e| format!("更新项目路径映射名称失败: {e}"))?;
+
+        // 2. Move all notes (personal & team) on disk, update DB & rebuild FTS
+        let notes_to_move: Vec<(String, String, String, String, String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, scope, slug, title, content, file_path
+                     FROM notes
+                     WHERE project = ?1",
+                )
+                .map_err(|e| format!("查询待重命名笔记失败: {e}"))?;
+            let rows = stmt
+                .query_map(params![old_clean], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(|e| format!("映射待重命名笔记失败: {e}"))?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item.map_err(|e| format!("读取待重命名笔记失败: {e}"))?);
+            }
+            out
+        };
+
+        let mut old_dirs_to_cleanup: Vec<PathBuf> = Vec::new();
+        for (note_id, scope, slug, title, content, old_file_path) in notes_to_move {
+            let base_slug = if slug.trim().is_empty() {
+                slugify(&title)
+            } else {
+                slug
+            };
+            let old_disk_path = PathBuf::from(&old_file_path);
+            if let Some(parent) = old_disk_path.parent() {
+                old_dirs_to_cleanup.push(parent.to_path_buf());
+            }
+
+            let mut target_slug = base_slug.clone();
+            let mut suffix = 2;
+            let mut target_disk_path = self.note_disk_path(&scope, new_clean, &target_slug);
+
+            loop {
+                let slug_conflict = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM notes WHERE scope = ?1 AND project = ?2 AND slug = ?3 AND id != ?4",
+                        params![scope, new_clean, target_slug, note_id],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map_err(|e| format!("校验重命名后笔记重名失败: {e}"))?
+                    .is_some();
+
+                let file_conflict = target_disk_path.exists() && target_disk_path != old_disk_path;
+                if !slug_conflict && !file_conflict {
+                    break;
+                }
+                target_slug = format!("{base_slug}-{suffix}");
+                target_disk_path = self.note_disk_path(&scope, new_clean, &target_slug);
+                suffix += 1;
+            }
+
+            if target_disk_path != old_disk_path {
+                if let Some(parent) = target_disk_path.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("创建重命名目标目录失败: {e}"))?;
+                }
+                if old_disk_path.exists() {
+                    if fs::rename(&old_disk_path, &target_disk_path).is_err() {
+                        self.write_note_file(&target_disk_path, &content)?;
+                        let _ = fs::remove_file(&old_disk_path);
+                    }
+                } else {
+                    self.write_note_file(&target_disk_path, &content)?;
+                }
+            }
+
+            let new_path_str = target_disk_path.to_string_lossy().to_string();
+            self.conn
+                .execute(
+                    "UPDATE notes SET project = ?1, slug = ?2, file_path = ?3 WHERE id = ?4",
+                    params![new_clean, target_slug, new_path_str, note_id],
+                )
+                .map_err(|e| format!("更新笔记项目名失败: {e}"))?;
+
+            self.upsert_fts(&note_id, &scope, new_clean, &title, &content)?;
+        }
+
+        // Best-effort remove now-empty old project folders
+        for dir in old_dirs_to_cleanup {
+            let _ = fs::remove_dir(&dir);
+        }
+
+        // 3. Update proposals, clues, and team_inbox
+        self.conn
+            .execute(
+                "UPDATE proposals SET project = ?1 WHERE project = ?2",
+                params![new_clean, old_clean],
+            )
+            .map_err(|e| format!("更新提案项目名失败: {e}"))?;
+        self.conn
+            .execute(
+                "UPDATE clues SET project = ?1 WHERE project = ?2",
+                params![new_clean, old_clean],
+            )
+            .map_err(|e| format!("更新线索项目名失败: {e}"))?;
+        self.conn
+            .execute(
+                "UPDATE team_inbox SET project = ?1 WHERE project = ?2",
+                params![new_clean, old_clean],
+            )
+            .map_err(|e| format!("更新团队发布队列项目名失败: {e}"))?;
+
+        Ok(())
+    }
+
+    pub fn resolve_project_with_optional_path(
+        &self,
+        explicit_project: Option<&str>,
+        project_path: Option<&str>,
+        anchors: &[String],
+    ) -> String {
+        let explicit_clean = explicit_project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let mut candidates = extract_existing_anchor_paths(anchors, project_path);
+        if let Some(pp) = project_path.map(normalize_dir_path).filter(|s| !s.is_empty()) {
+            let cmp = normalize_path_for_compare(&pp);
+            if !candidates
+                .iter()
+                .any(|c| normalize_path_for_compare(c) == cmp)
+            {
+                candidates.push(pp);
+            }
+        }
+
+        if candidates.is_empty() {
+            return explicit_clean.unwrap_or_default();
+        }
+
+        let mappings = self.list_project_mapping_records().unwrap_or_default();
+
+        // If any candidate (or its resolved Git main repo) explicitly matches a user-configured mapping,
+        // always align to that canonical mapped project name.
+        for cand in &candidates {
+            if let Some(mapped) = match_longest_mapping(&mappings, cand) {
+                return mapped;
+            }
+        }
+        for cand in &candidates {
+            if let Some(git_root) = find_git_root(Path::new(cand)) {
+                let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
+                if let Some(mapped) = match_longest_mapping(&mappings, &git_root_str) {
+                    return mapped;
+                }
+            }
+        }
+
+        // Otherwise respect explicit project if provided; fall back to full 3-tier resolution when empty.
+        if let Some(proj) = explicit_clean {
+            return proj;
+        }
+        resolve_project_for_paths(&mappings, &candidates)
+    }
+
+    fn infer_default_scan_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        fn push_root(roots: &mut Vec<PathBuf>, seen: &mut HashSet<String>, p: PathBuf) {
+            if p.is_dir() {
+                let norm = normalize_dir_path(&p.to_string_lossy());
+                let cmp = normalize_path_for_compare(&norm);
+                if !cmp.is_empty() && seen.insert(cmp) {
+                    roots.push(p);
+                }
+            }
+        }
+
+        // 1. Parent directories of already-mapped paths
+        if let Ok(records) = self.list_project_mapping_records() {
+            for rec in records {
+                let p = PathBuf::from(&rec.dir_path);
+                if let Some(parent) = p.parent() {
+                    if parent.parent().is_some() {
+                        push_root(&mut roots, &mut seen, parent.to_path_buf());
+                    }
+                }
+            }
+        }
+
+        // 2. Parent directories inferred from collected clues
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT DISTINCT project_path FROM clues
+             WHERE project_path IS NOT NULL AND TRIM(project_path) != ''
+             LIMIT 30",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                for row in rows.flatten() {
+                    let p = PathBuf::from(normalize_dir_path(&row));
+                    if is_git_repo_dir(&p) {
+                        if let Some(parent) = p.parent() {
+                            if parent.parent().is_some() {
+                                push_root(&mut roots, &mut seen, parent.to_path_buf());
+                            }
+                        }
+                    } else if p.is_dir() {
+                        push_root(&mut roots, &mut seen, p);
+                    }
+                }
+            }
+        }
+
+        // 3. Common developer workspace roots under home directory (fallback if nothing inferred yet)
+        if roots.is_empty() {
+            if let Ok(cwd) = std::env::current_dir() {
+                if let Some(parent) = cwd.parent() {
+                    push_root(&mut roots, &mut seen, parent.to_path_buf());
+                } else {
+                    push_root(&mut roots, &mut seen, cwd);
+                }
+            }
+            if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                let home_path = PathBuf::from(home);
+                for sub in ["workspace", "workspaces", "projects", "code", "dev", "repos"] {
+                    push_root(&mut roots, &mut seen, home_path.join(sub));
+                }
+            }
+        }
+
+        roots
+    }
+
+    pub fn discover_git_repos(
+        &self,
+        root_dir: Option<&str>,
+        max_depth: usize,
+    ) -> Result<Vec<DiscoveredRepo>, String> {
+        let depth_limit = if max_depth == 0 { 3 } else { max_depth.min(6) };
+        let mappings = self.list_project_mapping_records().unwrap_or_default();
+
+        let scan_roots: Vec<PathBuf> = match root_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let norm = normalize_dir_path(raw);
+                let p = PathBuf::from(&norm);
+                if !p.exists() {
+                    return Err(format!("扫描目录不存在: {norm}"));
+                }
+                if !p.is_dir() {
+                    return Err(format!("目标路径不是目录: {norm}"));
+                }
+                vec![p]
+            }
+            None => self.infer_default_scan_roots(),
+        };
+
+        let mut results: Vec<DiscoveredRepo> = Vec::new();
+        let mut seen_repos: HashSet<String> = HashSet::new();
+        const MAX_DISCOVERED: usize = 200;
+
+        fn walk_dir(
+            dir: &Path,
+            depth: usize,
+            max_depth: usize,
+            mappings: &[ProjectMappingRecord],
+            results: &mut Vec<DiscoveredRepo>,
+            seen_repos: &mut HashSet<String>,
+        ) {
+            if results.len() >= MAX_DISCOVERED {
+                return;
+            }
+            if is_git_repo_dir(dir) {
+                let norm = normalize_dir_path(&dir.to_string_lossy());
+                let cmp = normalize_path_for_compare(&norm);
+                if !cmp.is_empty() && seen_repos.insert(cmp) {
+                    let repo_name = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&norm)
+                        .to_string();
+                    let mapped_project = match_longest_mapping(mappings, &norm);
+                    results.push(DiscoveredRepo {
+                        dir_path: norm,
+                        repo_name,
+                        mapped_project,
+                    });
+                }
+                // Stop descending once a git repo root is found
+                return;
+            }
+            if depth >= max_depth {
+                return;
+            }
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                if results.len() >= MAX_DISCOVERED {
+                    break;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() || ft.is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with('.') || DISCOVER_SKIP_DIRS.contains(&lower.as_str()) {
+                    continue;
+                }
+                walk_dir(
+                    &entry.path(),
+                    depth + 1,
+                    max_depth,
+                    mappings,
+                    results,
+                    seen_repos,
+                );
+            }
+        }
+
+        for root in scan_roots {
+            walk_dir(
+                &root,
+                0,
+                depth_limit,
+                &mappings,
+                &mut results,
+                &mut seen_repos,
+            );
+        }
+
+        results.sort_by(|a, b| {
+            a.repo_name
+                .to_ascii_lowercase()
+                .cmp(&b.repo_name.to_ascii_lowercase())
+                .then_with(|| a.dir_path.cmp(&b.dir_path))
+        });
+
+        Ok(results)
+    }
+}
+
+fn strip_markdown_ext(filename: &str) -> String {
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    let lower = base.to_ascii_lowercase();
+    let stripped = if lower.ends_with(".markdown") {
+        &base[..base.len() - ".markdown".len()]
+    } else if lower.ends_with(".md") {
+        &base[..base.len() - ".md".len()]
+    } else if lower.ends_with(".txt") {
+        &base[..base.len() - ".txt".len()]
+    } else {
+        base
+    };
+    stripped.trim().to_string()
+}
+
+fn extract_import_title(content: &str, file_stem: &str) -> String {
+    if let Some(first_line) = content.lines().next() {
+        if let Some(heading) = first_line.strip_prefix("# ") {
+            let trimmed = heading.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if !file_stem.is_empty() {
+        file_stem.to_string()
+    } else {
+        "未命名导入笔记".to_string()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn strip_windows_verbatim_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn normalize_habit_rule(reason: &str) -> String {
+    if reason.contains("太啰嗦") || reason.contains("精简") || reason.contains("太长") {
+        "改动描述保持精简，不超过 3 行，去掉铺垫词".to_string()
+    } else if reason.contains("源码") || reason.contains("出处") {
+        "涉及字段或脚本改动时，必须标明源码或脚本文件路径".to_string()
+    } else if reason.contains("分端") || reason.contains("混") {
+        "PC 与移动端差异必须分条列明，避免混写".to_string()
+    } else {
+        format!("遵循要求：{}", reason.trim())
+    }
+}
+
+fn rewrite_proposal_after_text(
+    proposal_id: &str,
+    current_after: &str,
+    compact_template: &str,
+    reason: &str,
+) -> String {
+    if proposal_id == "prop-remove-old-domain" && current_after.trim().is_empty() {
+        return String::new();
+    }
+
+    let mut next = if (reason.contains("太啰嗦") || reason.contains("精简") || reason.contains("太长"))
+        && !compact_template.trim().is_empty()
+    {
+        compact_template.to_string()
+    } else {
+        // Condense verbose filler words even for custom reasons
+        current_after
+            .replace("对应前端采集模块中的 PC 上报逻辑，详见", "来源：")
+            .replace("移动端使用独立上报通道，排查时请勿与 PC 字段混查", "独立通道，勿混查")
+            .replace("发版后执行一键核查脚本检查最近 30 分钟的错误率、崩溃率与 401 告警情况：", "执行核查命令：")
+            .replace("当脚本返回错误率低于 0.5% 且无批量 401 掉线记录时，即可通知群内继续放量。", "错误率 `< 0.5%` 且无批量 `401` 即放量。")
+    };
+
+    if (reason.contains("源码") || reason.contains("出处"))
+        && !["src/", "scripts/", ".ts", ".rs", ".py"]
+            .iter()
+            .any(|m| next.contains(m))
+    {
+        let source_ref = if proposal_id == "prop-gray-script" {
+            "（来源：`scripts/check_gray_release.py`）"
+        } else {
+            "（来源：`src/main/telemetry.ts`）"
+        };
+        next = if next.trim().is_empty() {
+            source_ref.to_string()
+        } else {
+            format!("{next}\n{source_ref}")
+        };
+    } else if !reason.contains("太啰嗦")
+        && !reason.contains("精简")
+        && !reason.contains("源码")
+        && !reason.contains("出处")
+        && !next.contains(reason)
+    {
+        // Shorten and attach concise note matching custom feedback
+        let base = if !compact_template.trim().is_empty() && next.len() > compact_template.len() {
+            compact_template.to_string()
+        } else {
+            next
+        };
+        next = format!("{base}\n- 补充约束：{reason}");
+    }
+
+    next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "sevo-test-{name}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self { path: dir }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn test_init_creates_clean_empty_store() {
+        let tmp = TempDirGuard::new("init-clean");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        assert!(tmp.path.join("sevo.db").exists());
+        assert!(tmp.path.join("personal").is_dir());
+        assert!(tmp.path.join("team").is_dir());
+
+        let overview = store.get_overview().expect("overview");
+        assert_eq!(overview.pending_count, 0);
+        assert_eq!(overview.personal_note_count, 0);
+        assert_eq!(overview.team_note_count, 0);
+        assert_eq!(overview.habit_count, 0);
+        assert_eq!(overview.last_synced_at.len(), 5);
+        assert_eq!(overview.last_synced_at.as_bytes()[2], b':');
+        assert_eq!(store.get_setting("team_version", "0").unwrap(), "0");
+        assert!(store.list_proposals().unwrap().is_empty());
+        assert!(store.list_habits().unwrap().is_empty());
+        assert!(store.search_notes(None, None, None).unwrap().is_empty());
+        assert!(store.get_team_state().unwrap().inbox.is_empty());
+    }
+
+    #[test]
+    fn test_seed_demo_data_writes_markdown_files_and_db() {
+        let tmp = TempDirGuard::new("init");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        store.seed_demo_data().expect("seed demo data");
+
+        assert!(tmp.path.join("sevo.db").exists());
+        assert!(tmp
+            .path
+            .join("personal/桌面客户端/client-identity.md")
+            .exists());
+        assert!(tmp
+            .path
+            .join("personal/云端控制台/elk-domains.md")
+            .exists());
+        assert!(tmp
+            .path
+            .join("team/桌面客户端/ws-error-codes.md")
+            .exists());
+
+        let overview = store.get_overview().expect("overview");
+        assert_eq!(overview.pending_count, 3);
+        assert_eq!(overview.personal_note_count, 4);
+        assert_eq!(overview.team_note_count, 2);
+        assert_eq!(overview.last_synced_at.len(), 5);
+        assert_eq!(overview.last_synced_at.as_bytes()[2], b':');
+        assert_eq!(store.get_setting("team_version", "0").unwrap(), "14");
+    }
+
+    #[test]
+    fn test_fts5_search_chinese_and_english() {
+        let tmp = TempDirGuard::new("fts5");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        store.seed_demo_data().expect("seed demo data");
+
+        let zh_hits = store
+            .search_notes(Some("上报"), Some("personal"), None)
+            .expect("search zh");
+        assert!(!zh_hits.is_empty());
+        assert_eq!(zh_hits[0].id, "personal-desktop-client-client-identity");
+
+        let en_hits = store
+            .search_notes(Some("ws_heartbeat_timeout"), None, None)
+            .expect("search en");
+        assert_eq!(en_hits.len(), 1);
+        assert_eq!(en_hits[0].id, "personal-desktop-client-reconnect-guide");
+
+        let team_hits = store
+            .search_notes(Some("抢占"), Some("team"), Some("桌面客户端"))
+            .expect("search team");
+        assert_eq!(team_hits.len(), 1);
+        assert_eq!(team_hits[0].id, "team-desktop-client-ws-error-codes");
+    }
+
+    #[test]
+    fn test_self_check_normal_and_simulated_issue() {
+        let tmp = TempDirGuard::new("selfcheck");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        store.seed_demo_data().expect("seed demo data");
+
+        let clean = store
+            .run_self_check("prop-client-identity", false)
+            .expect("clean self check");
+        assert!(clean.all_passed, "expected clean check to pass: {:?}", clean.items);
+        assert_eq!(clean.items.len(), 3);
+        assert!(clean.items.iter().all(|i| i.key != "sensitive"));
+
+        let flagged = store
+            .run_self_check("prop-client-identity", true)
+            .expect("flagged self check");
+        assert!(!flagged.all_passed);
+        assert_eq!(flagged.items.len(), 3);
+        let isolation = flagged.items.iter().find(|i| i.key == "isolation").unwrap();
+        assert!(!isolation.passed);
+    }
+
+    #[test]
+    fn test_approve_proposal_updates_disk_revision_and_fts() {
+        let tmp = TempDirGuard::new("approve");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        store.seed_demo_data().expect("seed demo data");
+
+        let res = store
+            .approve_proposal("prop-client-identity")
+            .expect("approve");
+        assert_eq!(res.proposal.status, "approved");
+        assert_eq!(res.updated_note.version, 2);
+
+        let disk_text = fs::read_to_string(&res.updated_note.file_path).expect("read disk");
+        assert!(disk_text.contains("pc_client_id"));
+        assert!(!disk_text.contains("统一使用 `client_id`"));
+
+        let revs = store
+            .list_revisions("personal-desktop-client-client-identity")
+            .expect("revisions");
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[0].version, 2);
+
+        let hits = store
+            .search_notes(Some("pc_client_id"), Some("personal"), None)
+            .expect("fts after approve");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "personal-desktop-client-client-identity");
+    }
+
+    #[test]
+    fn test_reject_proposal_records_habit_and_rewrites_draft() {
+        let tmp = TempDirGuard::new("reject");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        store.seed_demo_data().expect("seed demo data");
+
+        let before = store.list_proposals().unwrap();
+        let orig = before
+            .iter()
+            .find(|p| p.id == "prop-client-identity")
+            .unwrap()
+            .clone();
+
+        let updated = store
+            .reject_proposal("prop-client-identity", "太啰嗦")
+            .expect("reject");
+        assert_eq!(updated.status, "pending");
+        assert_eq!(updated.revision_count, 1);
+        assert!(updated.after_text.chars().count() < orig.after_text.chars().count());
+
+        let habits = store.list_habits().expect("habits");
+        assert!(habits.iter().any(|h| h.source_reason == "太啰嗦"));
+    }
+
+    #[test]
+    fn test_create_save_and_rollback_note() {
+        let tmp = TempDirGuard::new("rollback");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        let created = store
+            .create_note("云端控制台", "打印队列卡顿排查", "# 打印队列卡顿排查\n\n- 初始版本内容\n")
+            .expect("create");
+        assert_eq!(created.version, 1);
+        assert!(Path::new(&created.file_path).exists());
+
+        let saved = store
+            .save_note(
+                &created.id,
+                "打印队列卡顿排查",
+                "# 打印队列卡顿排查\n\n- 第二版补充内容\n",
+                Some("补充队列积压阈值"),
+            )
+            .expect("save");
+        assert_eq!(saved.version, 2);
+
+        let revs = store.list_revisions(&created.id).expect("revs");
+        assert_eq!(revs.len(), 2);
+        let v1_id = revs.last().unwrap().id;
+
+        let rolled = store.rollback_note(&created.id, v1_id).expect("rollback");
+        assert_eq!(rolled.version, 3);
+        assert!(rolled.content.contains("初始版本内容"));
+        let disk_text = fs::read_to_string(&rolled.file_path).unwrap();
+        assert!(disk_text.contains("初始版本内容"));
+    }
+
+    #[test]
+    fn test_team_host_and_publish_release() {
+        let tmp = TempDirGuard::new("team");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        store.seed_demo_data().expect("seed demo data");
+
+        let toggled = store.toggle_host_mode(true).expect("toggle host");
+        assert!(toggled.host_mode);
+        assert_eq!(toggled.team_note_count, 2);
+
+        store
+            .set_setting("last_synced_at", "08:00")
+            .expect("seed old sync time");
+        let synced = store.check_team_sync().expect("check sync");
+        assert_eq!(synced.last_synced_at, now_hhmm());
+
+        let item = store
+            .promote_to_team(
+                "personal-desktop-client-reconnect-guide",
+                Some("共享断线重连排查要点"),
+            )
+            .expect("promote");
+        assert_eq!(item.status, "queued");
+
+        store
+            .set_setting("last_synced_at", "08:05")
+            .expect("seed stale sync time before publish");
+        let published = store.publish_team_release().expect("publish");
+        assert_eq!(published.released_count, 1);
+        assert_eq!(published.team_state.team_note_count, 3);
+        assert!(published.team_state.inbox.is_empty());
+        assert_eq!(published.team_state.last_synced_at, now_hhmm());
+        assert_eq!(store.get_setting("team_version", "0").unwrap(), "15");
+        assert!(tmp
+            .path
+            .join("team/桌面客户端/reconnect-guide.md")
+            .exists());
+
+        let team_notes = store
+            .search_notes(Some("ws_heartbeat_timeout"), Some("team"), None)
+            .expect("search published team note");
+        assert_eq!(team_notes.len(), 1);
+    }
+
+    #[test]
+    fn test_submit_new_note_proposal_self_check_and_approve_creates_file_and_fts() {
+        let tmp = TempDirGuard::new("mcp-new-note");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        let submitted = store
+            .submit_change(SubmitChangeInput {
+                project: "桌面客户端".to_string(),
+                kind: "新增".to_string(),
+                title: "本地端口占用排查指南".to_string(),
+                scene: "用户启动客户端提示 7340 端口冲突".to_string(),
+                note_id: None,
+                target_slug: Some("port-conflict-guide".to_string()),
+                before_text: None,
+                after_text: "- 使用 `netstat -ano | findstr 7340` 定位占用进程\n- 确认无代理残留后重启 PC 客户端".to_string(),
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .expect("submit clean new note proposal");
+
+        assert!(submitted.self_check.all_passed);
+        assert_eq!(submitted.proposal.kind, "新增");
+        assert_eq!(submitted.proposal.status, "pending");
+        assert!(submitted.proposal.target_note_id.is_empty());
+
+        let check = store
+            .run_self_check(&submitted.proposal.id, false)
+            .expect("run self check on new note proposal");
+        assert!(check.all_passed);
+
+        let approved = store
+            .approve_proposal(&submitted.proposal.id)
+            .expect("approve new note proposal");
+        assert_eq!(approved.proposal.status, "approved");
+        assert_eq!(
+            approved.updated_note.id,
+            "personal-桌面客户端-port-conflict-guide"
+        );
+        assert_eq!(
+            approved.proposal.target_note_id,
+            approved.updated_note.id
+        );
+
+        let expected_path = tmp
+            .path
+            .join("personal/桌面客户端/port-conflict-guide.md");
+        assert!(expected_path.exists());
+        let disk_text = fs::read_to_string(&expected_path).expect("read created md");
+        assert!(disk_text.contains("netstat -ano"));
+
+        let hits = store
+            .search_notes(Some("端口占用"), Some("personal"), Some("桌面客户端"))
+            .expect("fts search newly approved note");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "personal-桌面客户端-port-conflict-guide");
+    }
+
+    #[test]
+    fn test_submit_change_allows_config_examples_and_blocks_cross_platform_mixing() {
+        let tmp = TempDirGuard::new("mcp-block");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        let before_count = store.list_proposals().unwrap().len();
+
+        // 1. Cross-platform mixing interception (mobile note mentioning .exe / pc_client_id)
+        let err_mix = store
+            .submit_change(SubmitChangeInput {
+                project: "移动端 App".to_string(),
+                kind: "新增".to_string(),
+                title: "移动端设备标识排查".to_string(),
+                scene: "排查移动端上报缺失".to_string(),
+                note_id: None,
+                target_slug: Some("mobile-id-check".to_string()),
+                before_text: None,
+                after_text: "- 先检查 pc_client_id 与 DesktopClient.exe 注册表项".to_string(),
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .expect_err("cross-platform mixing must be blocked");
+        assert!(err_mix.contains("端隔离串词检查"));
+        assert_eq!(store.list_proposals().unwrap().len(), before_count);
+
+        // 2. Config examples (Bearer / secret= / 11-digit order no.) are no longer falsely blocked
+        let submitted = store
+            .submit_change(SubmitChangeInput {
+                project: "云端控制台".to_string(),
+                kind: "新增".to_string(),
+                title: "接口鉴权与单号排查示例".to_string(),
+                scene: "记录测试单号与鉴权头示例".to_string(),
+                note_id: None,
+                target_slug: Some("auth-order-example".to_string()),
+                before_text: None,
+                after_text: "- 请求头 `Authorization: Bearer demo_token`，配置 `secret=demo`，测试单号 `13800138000`".to_string(),
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .expect("config example should not be blocked by redaction rules");
+        assert!(submitted.self_check.all_passed);
+        assert_eq!(submitted.self_check.items.len(), 3);
+        assert_eq!(store.list_proposals().unwrap().len(), before_count + 1);
+    }
+
+    #[test]
+    fn test_prepare_change_and_resubmit_rejected_with_concurrent_connections() {
+        let tmp = TempDirGuard::new("mcp-concurrent");
+        let store_desktop = SevoStore::open(tmp.path.clone()).expect("open desktop store");
+        store_desktop.seed_demo_data().expect("seed demo data");
+        let store_mcp = SevoStore::open(tmp.path.clone()).expect("open mcp store");
+
+        let mode: String = store_mcp
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("query journal mode");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+        let timeout: i64 = store_mcp
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .expect("query busy_timeout");
+        assert_eq!(timeout, 5000);
+
+        // Desktop rejects a proposal
+        let rejected = store_desktop
+            .reject_proposal("prop-client-identity", "缺源码出处")
+            .expect("reject proposal");
+        assert_eq!(rejected.revision_count, 1);
+
+        // MCP prepare_change sees both habits, existing notes, and the rejected proposal
+        let prep = store_mcp
+            .prepare_change("桌面客户端", Some("上报"))
+            .expect("prepare change");
+        assert!(!prep.habits.is_empty());
+        assert!(!prep.existing_notes.is_empty());
+        assert!(prep
+            .rejected_proposals
+            .iter()
+            .any(|r| r.proposal_id == "prop-client-identity" && r.reject_reason == "缺源码出处"));
+
+        // Resubmit missing source ref must fail self-check
+        let err_missing_src = store_mcp
+            .resubmit_rejected(
+                "prop-client-identity",
+                "- PC 端：`pc_client_id`\n- 移动端：`mobile_device_id`（移动端独立通道）",
+                None,
+            )
+            .expect_err("missing source reference should fail");
+        assert!(err_missing_src.contains("源码或脚本出处"));
+
+        // Resubmit with source ref succeeds and clears needs_rewrite
+        let resubmitted = store_mcp
+            .resubmit_rejected(
+                "prop-client-identity",
+                "- PC 端：`pc_client_id`（`src/main/telemetry.ts`）\n- 移动端：`mobile_device_id`（移动端独立通道）",
+                None,
+            )
+            .expect("resubmit valid rewrite");
+        assert!(resubmitted.self_check.all_passed);
+        assert_eq!(resubmitted.proposal.revision_count, 2);
+
+        let prep_after = store_mcp
+            .prepare_change("桌面客户端", None)
+            .expect("prepare change after resubmit");
+        assert!(!prep_after
+            .rejected_proposals
+            .iter()
+            .any(|r| r.proposal_id == "prop-client-identity"));
+    }
+
+    #[test]
+    fn test_list_projects_sorted_by_count_desc_then_name_asc() {
+        let tmp = TempDirGuard::new("list-projects");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        assert!(store.list_projects().unwrap().is_empty());
+
+        store.create_note("B项目", "B1", "# B1\n\n内容").unwrap();
+        store.create_note("A项目", "A1", "# A1\n\n内容").unwrap();
+        store.create_note("C项目", "C1", "# C1\n\n内容").unwrap();
+        store.create_note("C项目", "C2", "# C2\n\n内容").unwrap();
+        store.create_note("C项目", "C3", "# C3\n\n内容").unwrap();
+        store.create_note("B项目", "B2", "# B2\n\n内容").unwrap();
+
+        let projects = store.list_projects().expect("list projects");
+        assert_eq!(projects, vec!["C项目", "B项目", "A项目"]);
+
+        // 再加一篇 A项目，与 B项目同为 2 篇，应按名称升序 A项目 在 B项目 之前
+        store.create_note("A项目", "A2", "# A2\n\n内容").unwrap();
+        let projects = store.list_projects().expect("list projects tie break");
+        assert_eq!(projects, vec!["C项目", "A项目", "B项目"]);
+    }
+
+    #[test]
+    fn test_delete_note_cleans_disk_db_fts_revisions_inbox_and_blocks_team() {
+        let tmp = TempDirGuard::new("delete-note");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        store.seed_demo_data().expect("seed demo data");
+
+        // 1. 禁止删除团队只读笔记
+        let team_err = store
+            .delete_note("team-desktop-client-ws-error-codes")
+            .expect_err("team note must not be deleted");
+        assert!(team_err.contains("团队"));
+        assert!(store.read_note("team-desktop-client-ws-error-codes").is_ok());
+        assert!(tmp
+            .path
+            .join("team/桌面客户端/ws-error-codes.md")
+            .exists());
+
+        // 2. 删除个人笔记：先推送到 team_inbox，确认同步清理磁盘、notes、revisions、FTS、team_inbox
+        let personal_id = "personal-desktop-client-reconnect-guide";
+        let note = store.read_note(personal_id).expect("read personal note");
+        assert!(Path::new(&note.file_path).exists());
+        store
+            .promote_to_team(personal_id, Some("待删测试队列"))
+            .expect("promote");
+        assert_eq!(store.get_team_state().unwrap().inbox.len(), 1);
+
+        store.delete_note(personal_id).expect("delete personal note");
+
+        assert!(!Path::new(&note.file_path).exists());
+        assert!(store.read_note(personal_id).is_err());
+        assert!(store.list_revisions(personal_id).unwrap().is_empty());
+        assert!(store.get_team_state().unwrap().inbox.is_empty());
+        assert!(store
+            .search_notes(Some("ws_heartbeat_timeout"), Some("personal"), None)
+            .unwrap()
+            .is_empty());
+
+        // 3. 磁盘文件预先缺失时删除个人笔记不应报错
+        let created = store
+            .create_note("云端控制台", "缺文件删除测试", "# 缺文件删除测试\n\n正文")
+            .expect("create");
+        fs::remove_file(&created.file_path).expect("remove disk file manually");
+        store
+            .delete_note(&created.id)
+            .expect("delete note when disk file already missing");
+        assert!(store.read_note(&created.id).is_err());
+    }
+
+    #[test]
+    fn test_move_note_project_moves_file_handles_collision_and_records_revision() {
+        let tmp = TempDirGuard::new("move-project");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        store.seed_demo_data().expect("seed demo data");
+
+        // 禁止移动团队只读笔记
+        let team_err = store
+            .move_note_project("team-desktop-client-ws-error-codes", "云端控制台")
+            .expect_err("team note cannot be moved");
+        assert!(team_err.contains("团队"));
+
+        // 禁止空分类
+        let empty_err = store
+            .move_note_project("personal-cloud-console-elk-domains", "   ")
+            .expect_err("empty project must fail");
+        assert!(empty_err.contains("不能为空"));
+
+        // 预先在目标目录制造同名文件/slug 冲突
+        let blocker = store
+            .create_note_internal(
+                "桌面客户端",
+                "已有同名日志入口",
+                "# 已有同名日志入口\n\n占坑内容\n",
+                Some("elk-domains"),
+                "新建笔记",
+            )
+            .expect("create blocker");
+        assert_eq!(blocker.slug, "elk-domains");
+
+        let before = store
+            .read_note("personal-cloud-console-elk-domains")
+            .expect("read source");
+        let old_path = PathBuf::from(&before.file_path);
+        assert!(old_path.exists());
+
+        let moved = store
+            .move_note_project("personal-cloud-console-elk-domains", "桌面客户端")
+            .expect("move project");
+
+        assert_eq!(moved.id, before.id);
+        assert_eq!(moved.project, "桌面客户端");
+        assert_eq!(moved.slug, "elk-domains-2");
+        assert_eq!(moved.version, before.version + 1);
+        assert!(!old_path.exists());
+        assert!(Path::new(&moved.file_path).exists());
+        assert!(moved.file_path.contains("桌面客户端"));
+        // 确认占坑文件未被覆盖
+        let blocker_disk = fs::read_to_string(&blocker.file_path).unwrap();
+        assert!(blocker_disk.contains("占坑内容"));
+
+        // 校验版本快照摘要
+        let revs = store.list_revisions(&moved.id).expect("revisions");
+        assert_eq!(revs[0].version, moved.version);
+        assert_eq!(revs[0].summary, "调整分类至「桌面客户端」");
+
+        // 校验 FTS 新分类命中、旧分类不命中
+        let new_hits = store
+            .search_notes(Some("legacy"), Some("personal"), Some("桌面客户端"))
+            .expect("fts new project");
+        assert!(new_hits.iter().any(|n| n.id == moved.id));
+        let old_hits = store
+            .search_notes(Some("legacy"), Some("personal"), Some("云端控制台"))
+            .expect("fts old project");
+        assert!(old_hits.iter().all(|n| n.id != moved.id));
+    }
+
+    #[test]
+    fn test_import_markdown_files_extracts_titles_skips_empty_and_indexes_fts() {
+        let tmp = TempDirGuard::new("import-md");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        // 空分类校验
+        assert!(store
+            .import_markdown_files(
+                "  ",
+                vec![ImportFileInput {
+                    filename: "a.md".to_string(),
+                    content: "# A\n\nbody".to_string(),
+                }],
+            )
+            .is_err());
+
+        // 空文件列表校验
+        assert!(store.import_markdown_files("云端控制台", vec![]).is_err());
+
+        // 全空内容校验
+        assert!(store
+            .import_markdown_files(
+                "云端控制台",
+                vec![ImportFileInput {
+                    filename: "empty.md".to_string(),
+                    content: "   \n\t  ".to_string(),
+                }],
+            )
+            .is_err());
+
+        let imported = store
+            .import_markdown_files(
+                "工单服务",
+                vec![
+                    ImportFileInput {
+                        filename: "ignored-empty.md".to_string(),
+                        content: "   ".to_string(),
+                    },
+                    ImportFileInput {
+                        filename: "dir/ws_reconnect.md".to_string(),
+                        content: "# WebSocket 断线排查清单  \n\n- 检查 `heartbeat_ack` 延迟\n".to_string(),
+                    },
+                    ImportFileInput {
+                        filename: "订单导出超时.markdown".to_string(),
+                        content: "## 二级标题不算一级标题\n\n直接记录导出超时的排查命令。\n".to_string(),
+                    },
+                    ImportFileInput {
+                        filename: "打印机队列备注.TXT".to_string(),
+                        content: "重启 spooler 服务即可恢复。".to_string(),
+                    },
+                ],
+            )
+            .expect("import markdown files");
+
+        assert_eq!(imported.len(), 3);
+        assert_eq!(imported[0].title, "WebSocket 断线排查清单");
+        assert_eq!(imported[0].project, "工单服务");
+        assert!(Path::new(&imported[0].file_path).exists());
+
+        assert_eq!(imported[1].title, "订单导出超时");
+        assert_eq!(imported[2].title, "打印机队列备注");
+
+        let revs = store.list_revisions(&imported[0].id).expect("revisions");
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].summary, "本地导入 Markdown");
+
+        let hits = store
+            .search_notes(Some("heartbeat_ack"), Some("personal"), Some("工单服务"))
+            .expect("fts imported note");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, imported[0].id);
+    }
+
+    #[test]
+    fn test_resolve_safe_data_path_enforces_data_dir_boundary() {
+        let tmp = TempDirGuard::new("safe-path");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        let created = store
+            .create_note("云端控制台", "边界测试", "# 边界测试\n\n内容")
+            .expect("create");
+
+        assert!(store.resolve_safe_data_path(&created.file_path).is_ok());
+        assert!(store
+            .resolve_safe_data_path(&tmp.path.to_string_lossy())
+            .is_ok());
+
+        // 越界目录（父级临时目录）必须拒绝
+        let outside = std::env::temp_dir();
+        let err = store
+            .resolve_safe_data_path(&outside.to_string_lossy())
+            .expect_err("outside path must be rejected");
+        assert!(err.contains("安全校验"));
+
+        // 相对路径穿越必须拒绝
+        let traversal = store
+            .resolve_safe_data_path("..")
+            .expect_err("parent traversal must be rejected");
+        assert!(traversal.contains("安全校验"));
+
+        // 不存在路径必须报错
+        assert!(store.resolve_safe_data_path("personal/nonexistent.md").is_err());
+    }
+
+    #[test]
+    fn test_dismiss_and_clear_approved_proposals() {
+        let tmp = TempDirGuard::new("proposal-cleanup");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        store.seed_demo_data().expect("seed demo data");
+
+        let habits_before = store.list_habits().unwrap().len();
+        let note_before = store
+            .read_note("personal-cloud-console-elk-domains")
+            .unwrap()
+            .content;
+
+        // 1. 忽略不存在的建议返回错误
+        let missing_err = store
+            .dismiss_proposal("prop-not-exist")
+            .expect_err("missing proposal must fail");
+        assert!(missing_err.contains("未找到"));
+
+        // 2. 忽略待处理建议：删除提案，不写习惯，不改笔记
+        store
+            .dismiss_proposal("prop-remove-old-domain")
+            .expect("dismiss proposal");
+        assert_eq!(store.list_habits().unwrap().len(), habits_before);
+        assert_eq!(
+            store
+                .read_note("personal-cloud-console-elk-domains")
+                .unwrap()
+                .content,
+            note_before
+        );
+        assert!(store
+            .list_proposals()
+            .unwrap()
+            .iter()
+            .all(|p| p.id != "prop-remove-old-domain"));
+
+        // 3. 采纳 1 条建议后清理已采纳记录，应删除 1 条并保留其余 pending
+        store
+            .approve_proposal("prop-client-identity")
+            .expect("approve one");
+        let cleared = store
+            .clear_approved_proposals()
+            .expect("clear approved proposals");
+        assert_eq!(cleared, 1);
+
+        let remaining = store.list_proposals().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "prop-gray-script");
+        assert_eq!(remaining[0].status, "pending");
+
+        // 再次清理返回 0
+        assert_eq!(store.clear_approved_proposals().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_update_habit_in_place_and_validates_input() {
+        let tmp = TempDirGuard::new("update-habit");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        let h1 = store.add_habit("结论先行，给出具体字段名").expect("add h1");
+        let h2 = store.add_habit("跨端问题分开说明").expect("add h2");
+
+        // 空白校验
+        assert!(store.update_habit(h1.id, "   ").is_err());
+
+        // 重复校验
+        let dup_err = store
+            .update_habit(h1.id, "跨端问题分开说明")
+            .expect_err("duplicate habit rule must fail");
+        assert!(dup_err.contains("已存在"));
+
+        // 不存在 ID 校验
+        let missing_err = store
+            .update_habit(999999, "新规则")
+            .expect_err("missing habit id must fail");
+        assert!(missing_err.contains("未找到"));
+
+        // 正常原地修改
+        let updated = store
+            .update_habit(h1.id, "  结论先行，直接附带字段名与文件路径  ")
+            .expect("update h1");
+        assert_eq!(updated.id, h1.id);
+        assert_eq!(updated.rule_text, "结论先行，直接附带字段名与文件路径");
+        assert_eq!(updated.source_reason, h1.source_reason);
+        assert_eq!(updated.created_at, h1.created_at);
+
+        let all = store.list_habits().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|h| h.id == h2.id));
+        assert!(all
+            .iter()
+            .any(|h| h.id == h1.id && h.rule_text == "结论先行，直接附带字段名与文件路径"));
+    }
+
+    #[test]
+    fn test_drop_clue_anchor_verification_dedup_and_curate_link() {
+        let tmp = TempDirGuard::new("clues-lifecycle");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        // Create a real source file inside a fake repo dir
+        let repo_dir = tmp.path.join("fake-repo");
+        fs::create_dir_all(repo_dir.join("src")).unwrap();
+        let real_file = repo_dir.join("src").join("telemetry.ts");
+        fs::write(&real_file, "export const PC_KEY = 'pc_client_id';\n").unwrap();
+
+        // 1. Fabricated absolute path must be rejected
+        let fake_abs = repo_dir.join("src").join("hallucinated.ts");
+        let err_abs = store
+            .drop_clue(DropClueInput {
+                project: "桌面客户端".to_string(),
+                project_path: None,
+                signal_kind: Some("主动上报".to_string()),
+                title: "瞎编路径测试".to_string(),
+                summary: "测试拦截不存在的绝对路径".to_string(),
+                anchors: vec![fake_abs.to_string_lossy().to_string()],
+                snippet: None,
+            })
+            .expect_err("fabricated absolute path must fail");
+        assert!(err_abs.contains("锚点路径核验未通过：本地未找到"));
+
+        // 2. Fabricated relative path with existing project_path must be rejected
+        let err_rel = store
+            .drop_clue(DropClueInput {
+                project: "桌面客户端".to_string(),
+                project_path: Some(repo_dir.to_string_lossy().to_string()),
+                signal_kind: None,
+                title: "相对瞎编路径测试".to_string(),
+                summary: "测试拦截不存在的相对路径".to_string(),
+                anchors: vec!["src/not_exists.ts".to_string()],
+                snippet: None,
+            })
+            .expect_err("fabricated relative path must fail");
+        assert!(err_rel.contains("锚点路径核验未通过：本地未找到 src/not_exists.ts"));
+
+        // 3. Valid relative path with :line suffix succeeds (including config examples like Bearer / 11-digit number)
+        let clue1 = store
+            .drop_clue(DropClueInput {
+                project: "桌面客户端".to_string(),
+                project_path: Some(repo_dir.to_string_lossy().to_string()),
+                signal_kind: Some("用户纠正".to_string()),
+                title: "PC 上报字段使用 pc_client_id".to_string(),
+                summary: "核对 telemetry.ts 确认 PC 端上报字段是 pc_client_id，示例单号 13912345678".to_string(),
+                anchors: vec!["src/telemetry.ts:1".to_string(), "gateway-client-*".to_string()],
+                snippet: Some("Authorization: Bearer demo_tok; export const PC_KEY = 'pc_client_id';".to_string()),
+            })
+            .expect("valid relative anchor should pass");
+        assert_eq!(clue1.status, "pending");
+        assert_eq!(clue1.source, "mcp");
+        assert!(clue1.summary.contains("13912345678"));
+        assert!(clue1.snippet.contains("Bearer demo_tok"));
+        assert_eq!(store.get_overview().unwrap().clue_count, 1);
+
+        // 4. Fingerprint dedup returns existing clue without duplicate row
+        let dup = store
+            .drop_clue(DropClueInput {
+                project: "桌面客户端".to_string(),
+                project_path: Some(repo_dir.to_string_lossy().to_string()),
+                signal_kind: Some("用户纠正".to_string()),
+                title: "PC 上报字段使用 pc_client_id".to_string(),
+                summary: "重复摘要".to_string(),
+                anchors: vec!["src/telemetry.ts".to_string()],
+                snippet: None,
+            })
+            .expect("dedup should return existing");
+        assert_eq!(dup.id, clue1.id);
+        assert_eq!(store.list_clues(None).unwrap().len(), 1);
+
+        // 5. Submit proposal with source_clue_ids marks clue curated and links proposal_id
+        let submitted = store
+            .submit_change(SubmitChangeInput {
+                project: "桌面客户端".to_string(),
+                kind: "新增".to_string(),
+                title: "PC 上报标识说明".to_string(),
+                scene: "根据用户纠正线索整理".to_string(),
+                note_id: None,
+                target_slug: Some("pc-identity".to_string()),
+                before_text: None,
+                after_text: "- PC 端上报字段为 `pc_client_id`（来源：`src/telemetry.ts`）".to_string(),
+                force_draft: Some(false),
+                source_clue_ids: Some(vec![clue1.id.clone()]),
+            })
+            .expect("submit linked proposal");
+
+        let updated_clue = store.get_clue(&clue1.id).unwrap();
+        assert_eq!(updated_clue.status, "curated");
+        assert_eq!(updated_clue.proposal_id.as_deref(), Some(submitted.proposal.id.as_str()));
+        assert_eq!(store.get_overview().unwrap().clue_count, 0);
+
+        // 6. Add a second clue (non-path anchor), dismiss it, then clear processed clues
+        let clue2 = store
+            .drop_clue(DropClueInput {
+                project: "云端控制台".to_string(),
+                project_path: None,
+                signal_kind: None,
+                title: "排查命令记录".to_string(),
+                summary: "日志索引排查命令锚点".to_string(),
+                anchors: vec!["gateway-client-*".to_string()],
+                snippet: None,
+            })
+            .expect("non-path anchor should pass");
+        store.dismiss_clue(&clue2.id).expect("dismiss clue2");
+        assert_eq!(store.get_clue(&clue2.id).unwrap().status, "dismissed");
+
+        let cleared = store.clear_processed_clues().expect("clear processed");
+        assert_eq!(cleared, 2);
+        assert!(store.list_clues(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_project_mappings_multi_git_merge_discovery_and_list_projects() {
+        let tmp = TempDirGuard::new("multi-git-merge");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let ws = tmp.path.join("workspace");
+        let repo_web = ws.join("acme-web");
+        let repo_api = ws.join("acme-api");
+        let repo_other = ws.join("standalone-cli");
+        let nested_ignored = ws.join("node_modules").join("fake-repo");
+        fs::create_dir_all(repo_web.join(".git")).unwrap();
+        fs::create_dir_all(repo_web.join("src")).unwrap();
+        fs::write(repo_web.join("src").join("index.ts"), "export {}").unwrap();
+        fs::create_dir_all(repo_api.join(".git")).unwrap();
+        fs::create_dir_all(repo_api.join("cmd")).unwrap();
+        fs::write(repo_api.join("cmd").join("main.go"), "package main").unwrap();
+        fs::create_dir_all(repo_other.join(".git")).unwrap();
+        fs::create_dir_all(nested_ignored.join(".git")).unwrap();
+
+        // Bind two separate Git repos into one logical project
+        let g1 = store
+            .add_project_path("Acme 平台", &repo_web.to_string_lossy())
+            .expect("bind repo_web");
+        assert_eq!(g1.project, "Acme 平台");
+        assert_eq!(g1.paths.len(), 1);
+        assert!(g1.paths[0].is_git);
+        assert!(g1.paths[0].exists);
+
+        let g2 = store
+            .add_project_path("Acme 平台", &repo_api.to_string_lossy())
+            .expect("bind repo_api");
+        assert_eq!(g2.paths.len(), 2);
+
+        // Even with 0 notes, list_projects must include mapped project
+        let projects = store.list_projects().expect("list projects");
+        assert!(projects.contains(&"Acme 平台".to_string()));
+
+        // Both repos and nested files resolve to the same merged logical project
+        let mappings = store.list_project_mapping_records().unwrap();
+        assert_eq!(
+            resolve_project_for_paths(
+                &mappings,
+                &[repo_web.join("src").join("index.ts").to_string_lossy().to_string()]
+            ),
+            "Acme 平台"
+        );
+        assert_eq!(
+            resolve_project_for_paths(
+                &mappings,
+                &[repo_api.join("cmd").join("main.go").to_string_lossy().to_string()]
+            ),
+            "Acme 平台"
+        );
+        // Unmapped repo falls back to its Git repo directory name
+        assert_eq!(
+            resolve_project_for_paths(&mappings, &[repo_other.to_string_lossy().to_string()]),
+            "standalone-cli"
+        );
+
+        // discover_git_repos skips node_modules and marks mappedProject
+        let discovered = store
+            .discover_git_repos(Some(&ws.to_string_lossy()), 3)
+            .expect("discover repos");
+        let names: Vec<&str> = discovered.iter().map(|r| r.repo_name.as_str()).collect();
+        assert_eq!(names, vec!["acme-api", "acme-web", "standalone-cli"]);
+        assert_eq!(
+            discovered
+                .iter()
+                .find(|r| r.repo_name == "acme-web")
+                .unwrap()
+                .mapped_project
+                .as_deref(),
+            Some("Acme 平台")
+        );
+        assert_eq!(
+            discovered
+                .iter()
+                .find(|r| r.repo_name == "standalone-cli")
+                .unwrap()
+                .mapped_project,
+            None
+        );
+
+        // Remove one binding and verify it falls back to git repo name
+        let web_id = g2
+            .paths
+            .iter()
+            .find(|p| p.dir_path.ends_with("acme-web"))
+            .unwrap()
+            .id;
+        store.remove_project_path(web_id).expect("remove web path");
+        let after_mappings = store.list_project_mapping_records().unwrap();
+        assert_eq!(
+            resolve_project_for_paths(&after_mappings, &[repo_web.to_string_lossy().to_string()]),
+            "acme-web"
+        );
+        assert_eq!(
+            resolve_project_for_paths(&after_mappings, &[repo_api.to_string_lossy().to_string()]),
+            "Acme 平台"
+        );
+    }
+
+    #[test]
+    fn test_non_git_mapping_and_longest_prefix_boundary_resolution() {
+        let tmp = TempDirGuard::new("non-git-lpm");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let docs_root = tmp.path.join("docs");
+        let docs_sub = docs_root.join("ops-handbook");
+        let docs_sibling = tmp.path.join("docs2");
+        fs::create_dir_all(&docs_sub).unwrap();
+        fs::create_dir_all(&docs_sibling).unwrap();
+        fs::write(docs_sub.join("deploy.md"), "# deploy").unwrap();
+        fs::write(docs_root.join("overview.md"), "# overview").unwrap();
+        fs::write(docs_sibling.join("other.md"), "# other").unwrap();
+
+        let grp_root = store
+            .add_project_path("文档总库", &docs_root.to_string_lossy())
+            .expect("bind docs_root");
+        assert!(!grp_root.paths[0].is_git);
+
+        store
+            .add_project_path("运维手册", &docs_sub.to_string_lossy())
+            .expect("bind docs_sub");
+
+        let mappings = store.list_project_mapping_records().unwrap();
+
+        // Longest-prefix match: nested path picks the more specific child mapping
+        assert_eq!(
+            resolve_project_for_paths(
+                &mappings,
+                &[docs_sub.join("deploy.md").to_string_lossy().to_string()]
+            ),
+            "运维手册"
+        );
+        // Parent path picks parent mapping
+        assert_eq!(
+            resolve_project_for_paths(
+                &mappings,
+                &[docs_root.join("overview.md").to_string_lossy().to_string()]
+            ),
+            "文档总库"
+        );
+        // Boundary check: `/docs` must NEVER match `/docs2`
+        assert_eq!(
+            resolve_project_for_paths(&mappings, &[docs_sibling.to_string_lossy().to_string()]),
+            "docs2"
+        );
+
+        // Windows case-insensitive path matching & slash normalization
+        assert!(path_matches_prefix(
+            &normalize_path_for_compare(r"e:\foo\bar\baz.txt"),
+            &normalize_path_for_compare(r"E:/Foo/Bar/")
+        ));
+        assert!(!path_matches_prefix(
+            &normalize_path_for_compare(r"E:/Foo/Bar2/baz.txt"),
+            &normalize_path_for_compare(r"E:/Foo/Bar")
+        ));
+    }
+
+    #[test]
+    fn test_git_auto_discovery_and_worktree_main_repo_resolution() {
+        let tmp = TempDirGuard::new("git-worktree");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        // Main repo with .git/worktrees/wt-feature-a
+        let main_repo = tmp.path.join("core-engine");
+        let wt_git_meta = main_repo.join(".git").join("worktrees").join("wt-feature-a");
+        fs::create_dir_all(&wt_git_meta).unwrap();
+        let nested_src = main_repo.join("crates").join("parser").join("src");
+        fs::create_dir_all(&nested_src).unwrap();
+        let nested_file = nested_src.join("lib.rs");
+        fs::write(&nested_file, "pub fn parse() {}").unwrap();
+
+        // Separate worktree directory with `.git` file pointing to main repo's worktrees dir
+        let wt_dir = tmp.path.join("wt-temp-branch-999");
+        fs::create_dir_all(wt_dir.join("src")).unwrap();
+        let wt_file = wt_dir.join("src").join("app.rs");
+        fs::write(&wt_file, "fn main() {}").unwrap();
+        fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", normalize_dir_path(&wt_git_meta.to_string_lossy())),
+        )
+        .unwrap();
+
+        // 1. Without explicit mapping: nested file finds main repo, worktree resolves back to main repo!
+        assert_eq!(
+            resolve_project_for_paths(&[], &[nested_file.to_string_lossy().to_string()]),
+            "core-engine"
+        );
+        assert_eq!(
+            resolve_project_for_paths(&[], &[wt_file.to_string_lossy().to_string()]),
+            "core-engine"
+        );
+        assert_eq!(
+            resolve_project_for_paths(&[], &[wt_dir.to_string_lossy().to_string()]),
+            "core-engine"
+        );
+
+        // 2. When main repo is explicitly mapped, worktree also inherits the mapped project name!
+        store
+            .add_project_path("核心引擎组", &main_repo.to_string_lossy())
+            .expect("bind main repo");
+        let mappings = store.list_project_mapping_records().unwrap();
+        assert_eq!(
+            resolve_project_for_paths(&mappings, &[wt_file.to_string_lossy().to_string()]),
+            "核心引擎组"
+        );
+
+        // 3. Relative gitdir inside worktree `.git` file also works
+        let wt_rel = tmp.path.join("wt-relative");
+        fs::create_dir_all(&wt_rel).unwrap();
+        fs::write(
+            wt_rel.join(".git"),
+            "gitdir: ../core-engine/.git/worktrees/wt-feature-a\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_project_for_paths(&mappings, &[wt_rel.to_string_lossy().to_string()]),
+            "核心引擎组"
+        );
+    }
+
+    #[test]
+    fn test_rename_project_syncs_mappings_notes_disk_fts_proposals_clues_and_inbox() {
+        let tmp = TempDirGuard::new("rename-project");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let repo_dir = tmp.path.join("alpha-repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+
+        // Seed mapping, note, team_inbox, proposal, clue under old project name
+        store
+            .add_project_path("旧项目甲", &repo_dir.to_string_lossy())
+            .expect("add mapping");
+        let note = store
+            .create_note(
+                "旧项目甲",
+                "连接池排查",
+                "# 连接池排查\n\n核对 `max_idle_conns` 与超时阈值。\n",
+            )
+            .expect("create note");
+        let old_disk_path = PathBuf::from(&note.file_path);
+        assert!(old_disk_path.exists());
+
+        store
+            .promote_to_team(&note.id, Some("同步给团队"))
+            .expect("promote");
+        let prop = store
+            .submit_change(SubmitChangeInput {
+                project: "旧项目甲".to_string(),
+                kind: "新增".to_string(),
+                title: "重命名联动提案".to_string(),
+                scene: "测试重命名".to_string(),
+                note_id: None,
+                target_slug: None,
+                before_text: None,
+                after_text: "- 验证 rename_project 同步更新提案项目名".to_string(),
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .expect("submit proposal");
+        let clue = store
+            .drop_clue(DropClueInput {
+                project: "旧项目甲".to_string(),
+                project_path: None,
+                signal_kind: None,
+                title: "重命名联动线索".to_string(),
+                summary: "验证线索项目名同步更新".to_string(),
+                anchors: vec!["max_idle_conns".to_string()],
+                snippet: None,
+            })
+            .expect("drop clue");
+
+        // Execute rename_project
+        store
+            .rename_project("旧项目甲", "新项目乙")
+            .expect("rename project");
+
+        // 1. Mappings updated
+        let groups = store.list_project_mappings().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].project, "新项目乙");
+        assert_eq!(groups[0].note_count, 1);
+        assert_eq!(groups[0].clue_count, 1);
+
+        // 2. Note moved on disk & FTS rebuilt
+        let moved_note = store.read_note(&note.id).expect("read moved note");
+        assert_eq!(moved_note.project, "新项目乙");
+        assert!(!old_disk_path.exists());
+        assert!(Path::new(&moved_note.file_path).exists());
+        assert!(moved_note.file_path.contains("新项目乙"));
+
+        let fts_new = store
+            .search_notes(Some("max_idle_conns"), Some("personal"), Some("新项目乙"))
+            .unwrap();
+        assert_eq!(fts_new.len(), 1);
+        let fts_old = store
+            .search_notes(Some("max_idle_conns"), Some("personal"), Some("旧项目甲"))
+            .unwrap();
+        assert!(fts_old.is_empty());
+
+        // 3. Proposal, clue, and team_inbox updated
+        let proposals = store.list_proposals().unwrap();
+        assert_eq!(
+            proposals
+                .iter()
+                .find(|p| p.id == prop.proposal.id)
+                .unwrap()
+                .project,
+            "新项目乙"
+        );
+        assert_eq!(store.get_clue(&clue.id).unwrap().project, "新项目乙");
+        assert_eq!(store.get_team_state().unwrap().inbox[0].project, "新项目乙");
+    }
+}
