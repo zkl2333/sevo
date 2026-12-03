@@ -512,16 +512,21 @@ export default function App() {
       const next = await api.updateP2pSettings(enabled, lanOnly, deviceName)
       setP2pState(next)
       if (prev && prev.enabled !== next.enabled) {
-        showToast(next.enabled ? '已开启本机设备互联节点' : '已关闭本机设备互联节点', next.enabled ? 'success' : 'info')
+        showToast(
+          next.enabled ? '已开启本机端到端加密直连' : '已关闭本机加密直连',
+          next.enabled ? 'success' : 'info'
+        )
       } else if (prev && prev.lanOnly !== next.lanOnly) {
         showToast(
-          next.lanOnly ? '已切换为仅限局域网模式（零公网外联）' : '已恢复默认跨网 + 局域网互联模式',
+          next.lanOnly
+            ? '已切换为仅限局域网模式（E2EE · 零公网外联）'
+            : '已恢复默认端到端加密直连模式',
           'info'
         )
       } else if (prev && prev.deviceName !== next.deviceName) {
         showToast(`本机设备名称已更新为「${next.deviceName}」`, 'success')
       } else {
-        showToast('已更新设备互联设置', 'success')
+        showToast('已更新加密直连设置', 'success')
       }
       await refreshAll(true)
     } catch (err) {

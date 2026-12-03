@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
@@ -26,6 +26,7 @@ pub const ALPN_TEAM: &[u8] = b"sevo/team/1";
 pub const MDNS_SERVICE_NAME: &str = "sevo";
 
 const PAIRING_TICKET_PREFIX: &str = "sevo-peer://";
+const PAIRING_TICKET_VERSION: u8 = 2;
 const PAIRING_TOKEN_TTL_SECS: u64 = 15 * 60;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -38,17 +39,11 @@ struct PendingPairingToken {
     expires_at: Instant,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 struct PairingTicketPayload {
-    v: u8,
     endpoint_id: String,
-    device_name: String,
-    role: String,
     token: String,
-    #[serde(default)]
     ip_addrs: Vec<String>,
-    #[serde(default)]
     relay_url: Option<String>,
 }
 
@@ -382,17 +377,20 @@ impl P2pManager {
         }
 
         let (endpoint, lan_only) = self.active_endpoint_and_mode().await?;
-        let device_name = self.lock_store()?.get_p2p_config()?.device_name;
         let addr = endpoint.addr();
-        let ip_addrs: Vec<String> = addr.ip_addrs().map(|s| s.to_string()).collect();
+        let raw_addrs: Vec<SocketAddr> = addr.ip_addrs().copied().collect();
+        let default_v4 = detect_default_outbound_ipv4();
+        let (selected_v4, selected_v6) = select_ticket_addrs(&raw_addrs, lan_only, default_v4);
         let relay_url = if lan_only {
             None
         } else {
             addr.relay_urls().next().map(|u| u.to_string())
         };
 
-        let token_bytes = SecretKey::generate().to_bytes();
-        let token = encode_hex(&token_bytes[..16]);
+        let token_bytes_full = SecretKey::generate().to_bytes();
+        let mut token_bytes = [0u8; 16];
+        token_bytes.copy_from_slice(&token_bytes_full[..16]);
+        let token = encode_hex(&token_bytes);
         let expires_instant = Instant::now() + Duration::from_secs(PAIRING_TOKEN_TTL_SECS);
         let expires_at_dt = Local::now() + chrono::Duration::seconds(PAIRING_TOKEN_TTL_SECS as i64);
         let expires_at = expires_at_dt.format("%Y-%m-%d %H:%M:%S").to_string();
@@ -405,7 +403,7 @@ impl P2pManager {
             let now_inst = Instant::now();
             map.retain(|_, v| v.expires_at > now_inst);
             map.insert(
-                token.clone(),
+                token,
                 PendingPairingToken {
                     role: clean_role.to_string(),
                     expires_at: expires_instant,
@@ -413,17 +411,13 @@ impl P2pManager {
             );
         }
 
-        let payload = PairingTicketPayload {
-            v: 1,
-            endpoint_id: endpoint.id().to_string(),
-            device_name,
-            role: clean_role.to_string(),
-            token,
-            ip_addrs,
-            relay_url,
-        };
-        let json = serde_json::to_vec(&payload).map_err(|e| format!("序列化配对码失败: {e}"))?;
-        let ticket = format!("{PAIRING_TICKET_PREFIX}{}", base64url_encode(&json));
+        let ticket = encode_pairing_ticket(
+            endpoint.id().as_bytes(),
+            &token_bytes,
+            &selected_v4,
+            &selected_v6,
+            relay_url.as_deref(),
+        )?;
 
         Ok(PairingTicketInfo {
             ticket,
@@ -434,9 +428,6 @@ impl P2pManager {
 
     pub async fn accept_pairing_ticket(&self, ticket_str: String) -> Result<SyncPeerResult, String> {
         let payload = decode_pairing_ticket(&ticket_str)?;
-        if payload.v != 1 {
-            return Err(format!("不支持的配对码版本: v{}", payload.v));
-        }
 
         let (endpoint, lan_only) = self.active_endpoint_and_mode().await?;
         let peer_id = EndpointId::from_str(&payload.endpoint_id)
@@ -507,15 +498,15 @@ impl P2pManager {
                 saved_hints.push(relay);
             }
         }
-        let server_name = if resp.server_device_name.trim().is_empty() {
-            payload.device_name
-        } else {
+        let server_name = if !resp.server_device_name.trim().is_empty() {
             resp.server_device_name
+        } else {
+            "已配对设备".to_string()
         };
         let assigned_role = if resp.assigned_role == "personal" || resp.assigned_role == "team" {
             resp.assigned_role
         } else {
-            payload.role
+            "personal".to_string()
         };
 
         self.lock_store()?.upsert_trusted_peer(
@@ -1126,14 +1117,320 @@ async fn handle_team_connection(conn: Connection, store: Arc<StdMutex<SevoStore>
     }
 }
 
+/// Detect the primary outbound IPv4 via OS kernel routing table (zero packets sent on the wire).
+fn detect_default_outbound_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    for probe in ["223.5.5.5:53", "1.1.1.1:53"] {
+        if sock.connect(probe).is_ok() {
+            if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
+                let ip = *local.ip();
+                if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn classify_v4_priority(ip: Ipv4Addr, default_v4: Option<Ipv4Addr>) -> Option<u8> {
+    let o = ip.octets();
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+    {
+        return None;
+    }
+    // RFC 2544 benchmark range (198.18.0.0/15), commonly used by local proxy TUN interfaces (e.g. Clash/Mihomo)
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return None;
+    }
+    // P0: matches OS primary default-route interface IPv4
+    if default_v4 == Some(ip) {
+        return Some(0);
+    }
+    // P1: RFC1918 LAN private ranges excluding Docker default bridge (172.17.0.0/16)
+    let is_docker_bridge = o[0] == 172 && o[1] == 17;
+    if o[0] == 192 && o[1] == 168 {
+        return Some(1);
+    }
+    if o[0] == 10 {
+        return Some(1);
+    }
+    if o[0] == 172 && (16..=31).contains(&o[1]) && !is_docker_bridge {
+        return Some(1);
+    }
+    // P2: CGNAT / Tailscale / ZeroTier (100.64.0.0/10) or globally routable public IPv4
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    if is_cgnat || !ip.is_private() {
+        return Some(2);
+    }
+    // P3: Docker default bridge or other private fallbacks
+    Some(3)
+}
+
+fn classify_v6_priority(ip: Ipv6Addr) -> Option<u8> {
+    let seg = ip.segments();
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return None;
+    }
+    // Link-local fe80::/10 is not usable across machines without an interface scope ID
+    if (seg[0] & 0xffc0) == 0xfe80 {
+        return None;
+    }
+    // Documentation 2001:db8::/32
+    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+        return None;
+    }
+    // P2: Global unicast 2000::/3
+    if (seg[0] & 0xe000) == 0x2000 {
+        return Some(2);
+    }
+    // P3: Unique local fc00::/7
+    if (seg[0] & 0xfe00) == 0xfc00 {
+        return Some(3);
+    }
+    None
+}
+
+/// Filter, deduplicate, and rank endpoint socket addresses for compact pairing tickets.
+/// - Default relay mode: up to 2 IPv4 + up to 1 global unicast IPv6
+/// - LAN-only mode: up to 4 IPv4 + up to 1 IPv6 (including ULA)
+/// - Loopback-only environments (e.g. unit tests): preserve loopback fallback
+fn select_ticket_addrs(
+    raw_addrs: &[SocketAddr],
+    lan_only: bool,
+    default_v4: Option<Ipv4Addr>,
+) -> (Vec<SocketAddrV4>, Vec<SocketAddrV6>) {
+    let mut seen = HashSet::new();
+    let mut v4_scored: Vec<(u8, usize, SocketAddrV4)> = Vec::new();
+    let mut v6_scored: Vec<(u8, usize, SocketAddrV6)> = Vec::new();
+    let mut loopback_v4: Option<SocketAddrV4> = None;
+    let mut loopback_v6: Option<SocketAddrV6> = None;
+
+    for (idx, sock) in raw_addrs.iter().copied().enumerate() {
+        if !seen.insert(sock) {
+            continue;
+        }
+        match sock {
+            SocketAddr::V4(v4) => {
+                if v4.ip().is_loopback() {
+                    if loopback_v4.is_none() {
+                        loopback_v4 = Some(v4);
+                    }
+                    continue;
+                }
+                if let Some(prio) = classify_v4_priority(*v4.ip(), default_v4) {
+                    v4_scored.push((prio, idx, v4));
+                }
+            }
+            SocketAddr::V6(v6) => {
+                if v6.ip().is_loopback() {
+                    if loopback_v6.is_none() {
+                        loopback_v6 = Some(v6);
+                    }
+                    continue;
+                }
+                if let Some(prio) = classify_v6_priority(*v6.ip()) {
+                    // In relay mode, skip ULA IPv6 to keep ticket short (mDNS + Relay handle LAN/NAT)
+                    if lan_only || prio <= 2 {
+                        v6_scored.push((prio, idx, v6));
+                    }
+                }
+            }
+        }
+    }
+
+    v4_scored.sort_by_key(|(prio, idx, _)| (*prio, *idx));
+    v6_scored.sort_by_key(|(prio, idx, _)| (*prio, *idx));
+
+    let max_v4 = if lan_only { 4 } else { 2 };
+    let max_v6 = 1;
+
+    let mut out_v4: Vec<SocketAddrV4> = v4_scored
+        .into_iter()
+        .take(max_v4)
+        .map(|(_, _, addr)| addr)
+        .collect();
+    let mut out_v6: Vec<SocketAddrV6> = v6_scored
+        .into_iter()
+        .take(max_v6)
+        .map(|(_, _, addr)| addr)
+        .collect();
+
+    if out_v4.is_empty() && out_v6.is_empty() {
+        if let Some(lb) = loopback_v4 {
+            out_v4.push(lb);
+        } else if let Some(lb) = loopback_v6 {
+            out_v6.push(lb);
+        }
+    }
+
+    (out_v4, out_v6)
+}
+
+fn compact_relay_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let host_only = rest.trim_end_matches('/');
+        if !host_only.contains('/') && !host_only.contains('?') && !host_only.contains('#') {
+            return host_only.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn expand_relay_url(compact: &str) -> String {
+    let trimmed = compact.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}/")
+    }
+}
+
+fn encode_pairing_ticket(
+    endpoint_id_bytes: &[u8; 32],
+    token_bytes: &[u8; 16],
+    v4_addrs: &[SocketAddrV4],
+    v6_addrs: &[SocketAddrV6],
+    relay_url: Option<&str>,
+) -> Result<String, String> {
+    let v4_slice = &v4_addrs[..v4_addrs.len().min(15)];
+    let v6_slice = &v6_addrs[..v6_addrs.len().min(7)];
+    let relay_compact = relay_url
+        .map(compact_relay_url)
+        .filter(|s| !s.is_empty());
+    let has_relay = relay_compact.is_some();
+
+    let relay_bytes = relay_compact.as_deref().map(str::as_bytes).unwrap_or(&[]);
+    if relay_bytes.len() > u8::MAX as usize {
+        return Err("中继地址过长，无法编码配对码".to_string());
+    }
+
+    let capacity = 1 + 32 + 16 + 1 + v4_slice.len() * 6 + v6_slice.len() * 18 + if has_relay { 1 + relay_bytes.len() } else { 0 };
+    let mut buf = Vec::with_capacity(capacity);
+    buf.push(PAIRING_TICKET_VERSION);
+    buf.extend_from_slice(endpoint_id_bytes);
+    buf.extend_from_slice(token_bytes);
+
+    let flags: u8 = (v4_slice.len() as u8 & 0x0f)
+        | ((v6_slice.len() as u8 & 0x07) << 4)
+        | if has_relay { 0x80 } else { 0x00 };
+    buf.push(flags);
+
+    for v4 in v4_slice {
+        buf.extend_from_slice(&v4.ip().octets());
+        buf.extend_from_slice(&v4.port().to_be_bytes());
+    }
+    for v6 in v6_slice {
+        buf.extend_from_slice(&v6.ip().octets());
+        buf.extend_from_slice(&v6.port().to_be_bytes());
+    }
+    if has_relay {
+        buf.push(relay_bytes.len() as u8);
+        buf.extend_from_slice(relay_bytes);
+    }
+
+    Ok(format!("{PAIRING_TICKET_PREFIX}{}", base64url_encode(&buf)))
+}
+
 fn decode_pairing_ticket(ticket_str: &str) -> Result<PairingTicketPayload, String> {
+    const HEADER_LEN: usize = 1 + 32 + 16 + 1;
     let trimmed = ticket_str.trim();
     let encoded = trimmed
         .strip_prefix(PAIRING_TICKET_PREFIX)
         .ok_or_else(|| "配对码格式无效，应以 sevo-peer:// 开头".to_string())?;
     let bytes = base64url_decode(encoded)?;
-    serde_json::from_slice::<PairingTicketPayload>(&bytes)
-        .map_err(|e| format!("解析配对码内容失败: {e}"))
+
+    if bytes.len() < HEADER_LEN {
+        return Err("配对码长度不足或已截断".to_string());
+    }
+    if bytes[0] != PAIRING_TICKET_VERSION {
+        return Err("配对码版本不受支持，请在双端重新生成最新配对码".to_string());
+    }
+
+    let endpoint_id_bytes: [u8; 32] = bytes[1..33]
+        .try_into()
+        .map_err(|_| "配对码节点标识损坏".to_string())?;
+    let endpoint_id = EndpointId::from_bytes(&endpoint_id_bytes)
+        .map_err(|e| format!("配对码节点公钥无效: {e}"))?
+        .to_string();
+    let token = encode_hex(&bytes[33..49]);
+
+    let flags = bytes[49];
+    let v4_count = (flags & 0x0f) as usize;
+    let v6_count = ((flags >> 4) & 0x07) as usize;
+    let has_relay = (flags & 0x80) != 0;
+
+    let mut cursor = HEADER_LEN;
+    let mut ip_addrs = Vec::with_capacity(v4_count + v6_count);
+
+    for _ in 0..v4_count {
+        if cursor + 6 > bytes.len() {
+            return Err("配对码 IPv4 地址段损坏".to_string());
+        }
+        let ip = Ipv4Addr::new(
+            bytes[cursor],
+            bytes[cursor + 1],
+            bytes[cursor + 2],
+            bytes[cursor + 3],
+        );
+        let port = u16::from_be_bytes([bytes[cursor + 4], bytes[cursor + 5]]);
+        ip_addrs.push(SocketAddr::V4(SocketAddrV4::new(ip, port)).to_string());
+        cursor += 6;
+    }
+
+    for _ in 0..v6_count {
+        if cursor + 18 > bytes.len() {
+            return Err("配对码 IPv6 地址段损坏".to_string());
+        }
+        let octets: [u8; 16] = bytes[cursor..cursor + 16]
+            .try_into()
+            .map_err(|_| "配对码 IPv6 字节损坏".to_string())?;
+        let port = u16::from_be_bytes([bytes[cursor + 16], bytes[cursor + 17]]);
+        ip_addrs.push(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(octets), port, 0, 0)).to_string());
+        cursor += 18;
+    }
+
+    let relay_url = if has_relay {
+        if cursor >= bytes.len() {
+            return Err("配对码中继段长度缺失".to_string());
+        }
+        let len = bytes[cursor] as usize;
+        cursor += 1;
+        if cursor + len > bytes.len() {
+            return Err("配对码中继段已截断".to_string());
+        }
+        let raw = std::str::from_utf8(&bytes[cursor..cursor + len])
+            .map_err(|_| "配对码中继地址不是有效 UTF-8".to_string())?;
+        cursor += len;
+        let expanded = expand_relay_url(raw);
+        if expanded.is_empty() {
+            None
+        } else {
+            Some(expanded)
+        }
+    } else {
+        None
+    };
+
+    if cursor != bytes.len() {
+        return Err("配对码存在多余尾字节，请确认粘贴完整".to_string());
+    }
+
+    Ok(PairingTicketPayload {
+        endpoint_id,
+        token,
+        ip_addrs,
+        relay_url,
+    })
 }
 
 fn truncate_status(raw: &str, max_chars: usize) -> String {
@@ -1268,6 +1565,114 @@ mod tests {
             let dec = base64url_decode(&enc).unwrap();
             assert_eq!(dec, sample);
         }
+    }
+
+    #[test]
+    fn test_select_ticket_addrs_priority_filtering_and_loopback_fallback() {
+        let default_v4 = Some(Ipv4Addr::new(192, 168, 31, 88));
+        let raw: Vec<SocketAddr> = vec![
+            "127.0.0.1:40000".parse().unwrap(),
+            "169.254.12.34:40000".parse().unwrap(),
+            "198.18.0.1:40000".parse().unwrap(),
+            "[fe80::1]:40000".parse().unwrap(),
+            "172.17.0.1:40000".parse().unwrap(),
+            "100.64.0.12:40000".parse().unwrap(),
+            "10.0.0.5:40000".parse().unwrap(),
+            "192.168.31.88:40000".parse().unwrap(),
+            "[fd00::1234]:40000".parse().unwrap(),
+            "[2408:8207:1900::1]:40000".parse().unwrap(),
+        ];
+
+        // Default relay mode: max 2 IPv4 (P0 default route first, then P1 LAN), max 1 global IPv6 (skip ULA)
+        let (v4_default, v6_default) = select_ticket_addrs(&raw, false, default_v4);
+        assert_eq!(
+            v4_default,
+            vec![
+                "192.168.31.88:40000".parse().unwrap(),
+                "10.0.0.5:40000".parse().unwrap(),
+            ]
+        );
+        assert_eq!(
+            v6_default,
+            vec!["[2408:8207:1900::1]:40000".parse().unwrap()]
+        );
+
+        // LAN-only mode: max 4 IPv4 (P0 -> P1 -> P2 Tailscale -> P3 Docker), noise dropped
+        let (v4_lan, v6_lan) = select_ticket_addrs(&raw, true, default_v4);
+        assert_eq!(
+            v4_lan,
+            vec![
+                "192.168.31.88:40000".parse().unwrap(),
+                "10.0.0.5:40000".parse().unwrap(),
+                "100.64.0.12:40000".parse().unwrap(),
+                "172.17.0.1:40000".parse().unwrap(),
+            ]
+        );
+        assert_eq!(v6_lan.len(), 1);
+
+        // Loopback-only environment must preserve loopback fallback
+        let only_lb: Vec<SocketAddr> = vec!["127.0.0.1:54321".parse().unwrap()];
+        let (v4_lb, v6_lb) = select_ticket_addrs(&only_lb, true, None);
+        assert_eq!(v4_lb, vec!["127.0.0.1:54321".parse().unwrap()]);
+        assert!(v6_lb.is_empty());
+    }
+
+    #[test]
+    fn test_pairing_ticket_compact_roundtrip() {
+        let secret = SecretKey::generate();
+        let endpoint_id = secret.public();
+        let token_bytes = [0xab_u8; 16];
+        let v4 = vec!["192.168.31.88:51820".parse().unwrap()];
+        let v6 = vec![];
+        let relay = Some("https://aps1-1.relay.n0.iroh-canary.iroh.link./");
+
+        let ticket =
+            encode_pairing_ticket(endpoint_id.as_bytes(), &token_bytes, &v4, &v6, relay)
+                .expect("encode compact ticket");
+        assert!(ticket.starts_with(PAIRING_TICKET_PREFIX));
+        assert!(
+            ticket.len() < 160,
+            "compact ticket unexpectedly long: {} ({})",
+            ticket.len(),
+            ticket
+        );
+
+        let decoded = decode_pairing_ticket(&ticket).expect("decode compact ticket");
+        assert_eq!(decoded.endpoint_id, endpoint_id.to_string());
+        assert_eq!(decoded.token, encode_hex(&token_bytes));
+        assert_eq!(decoded.ip_addrs, vec!["192.168.31.88:51820".to_string()]);
+        assert_eq!(
+            decoded.relay_url.as_deref(),
+            Some("https://aps1-1.relay.n0.iroh-canary.iroh.link./")
+        );
+
+        // LAN-only (2 IPv4, no relay) should stay under 105 chars
+        let lan_ticket = encode_pairing_ticket(
+            endpoint_id.as_bytes(),
+            &token_bytes,
+            &[
+                "192.168.31.88:51820".parse().unwrap(),
+                "10.0.0.5:51820".parse().unwrap(),
+            ],
+            &[],
+            None,
+        )
+        .expect("encode lan ticket");
+        assert!(
+            lan_ticket.len() < 105,
+            "lan ticket unexpectedly long: {}",
+            lan_ticket.len()
+        );
+        let decoded_lan = decode_pairing_ticket(&lan_ticket).expect("decode lan ticket");
+        assert_eq!(decoded_lan.relay_url, None);
+        assert_eq!(decoded_lan.ip_addrs.len(), 2);
+
+        // Legacy JSON or wrong-version payloads should be rejected cleanly
+        let legacy_json = format!(
+            "{PAIRING_TICKET_PREFIX}{}",
+            base64url_encode(br#"{"v":1,"endpointId":"abc"}"#)
+        );
+        assert!(decode_pairing_ticket(&legacy_json).is_err());
     }
 
     /// 测试 1：配对 + 个人双向同步

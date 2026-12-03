@@ -1406,7 +1406,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         throw new Error('配对角色仅支持 personal 或 team')
       }
       if (!p2pEnabled) {
-        throw new Error('请先开启设备互联服务后再生成配对码')
+        throw new Error('请先开启本机加密直连服务后再生成配对码')
       }
       const payload = {
         v: 1,

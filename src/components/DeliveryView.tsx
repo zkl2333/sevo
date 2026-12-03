@@ -7,13 +7,13 @@ import {
   FolderOpen,
   Globe,
   KeyRound,
-  Laptop,
   Layers,
   Link2,
   Loader2,
   Pencil,
   Pin,
   RefreshCw,
+  ShieldCheck,
   Trash2,
   Users,
   Wifi,
@@ -417,8 +417,8 @@ export function DeliveryView({
                 : 'text-zinc-500 hover:text-zinc-800'
             )}
           >
-            <Laptop className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>设备互联 (P2P)</span>
+            <ShieldCheck className="size-3.5 shrink-0" strokeWidth={1.75} />
+            <span>加密直连 (E2EE)</span>
             {peers.length > 0 && (
               <span
                 className={clsx(
@@ -599,17 +599,17 @@ export function DeliveryView({
         </section>
       )}
 
-      {/* 子面板 2：设备互联 (P2P) */}
+      {/* 子面板 2：加密直连 (E2EE) */}
       {activeSubTab === 'p2p' && (
         <div className="space-y-4">
           {!p2pState ? (
             <div className="flex items-center justify-center gap-2 rounded-xl border border-zinc-200/65 bg-white py-12 text-xs text-zinc-500 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
               <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
-              <span>正在读取本机设备互联状态…</span>
+              <span>正在读取本机加密直连状态…</span>
             </div>
           ) : (
             <>
-              {/* 卡片 A：本机 P2P 节点状态 */}
+              {/* 卡片 A：本机端到端加密节点状态 */}
               <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="min-w-0 flex-1 space-y-1.5">
@@ -671,26 +671,36 @@ export function DeliveryView({
                       )}
 
                       {p2pState.running ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyEndpointId()}
-                          title={`点击复制完整节点 ID：${p2pState.endpointId}`}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/[0.1] px-2 py-[3.5px] text-[11.5px] leading-none font-medium text-emerald-700 transition-colors duration-150 hover:bg-emerald-500/[0.16]"
-                        >
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyEndpointId()}
+                            title={`点击复制完整公钥指纹：${p2pState.endpointId}`}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/[0.1] px-2 py-[3.5px] text-[11.5px] leading-none font-medium text-emerald-700 transition-colors duration-150 hover:bg-emerald-500/[0.16]"
+                          >
+                            <span
+                              className="size-1.5 shrink-0 rounded-full bg-emerald-500"
+                              aria-hidden="true"
+                            />
+                            <span>
+                              加密通道就绪 ·{' '}
+                              <span className="font-mono">{p2pState.shortId}</span>
+                            </span>
+                            {copiedEndpointId ? (
+                              <Check className="size-3 shrink-0 text-emerald-600" strokeWidth={2} />
+                            ) : (
+                              <Copy className="size-3 shrink-0 opacity-65" strokeWidth={1.75} />
+                            )}
+                          </button>
+
                           <span
-                            className="size-1.5 shrink-0 rounded-full bg-emerald-500"
-                            aria-hidden="true"
-                          />
-                          <span>
-                            节点在线 ·{' '}
-                            <span className="font-mono">{p2pState.shortId}</span>
+                            title="所有同步内容均在设备间通过端到端加密（E2EE）传输，身份私钥仅保存在本机"
+                            className="inline-flex items-center justify-center gap-1 rounded-md bg-zinc-900/[0.045] px-2 py-[3.5px] text-[11px] leading-none font-medium text-zinc-600"
+                          >
+                            <ShieldCheck className="size-3 shrink-0 text-emerald-600/90" strokeWidth={1.9} />
+                            <span>E2EE · 私钥仅存本机</span>
                           </span>
-                          {copiedEndpointId ? (
-                            <Check className="size-3 shrink-0 text-emerald-600" strokeWidth={2} />
-                          ) : (
-                            <Copy className="size-3 shrink-0 opacity-65" strokeWidth={1.75} />
-                          )}
-                        </button>
+                        </>
                       ) : (
                         <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-zinc-900/[0.05] px-2 py-[3.5px] text-[11.5px] leading-none font-medium text-zinc-500">
                           <span
@@ -704,10 +714,10 @@ export function DeliveryView({
 
                     <p className="text-[12.5px] leading-5 text-pretty text-zinc-500">
                       {!p2pState.enabled
-                        ? '设备互联已关闭；开启后可与其他已信任设备点对点加密同步笔记与整理习惯。'
+                        ? '端到端加密直连已关闭；开启后可在可信设备间直接加密同步笔记与整理习惯，不经过第三方云存储。'
                         : p2pState.lanOnly
-                          ? '已启用仅限局域网模式：仅通过本地局域网直连互访，零公网外联。'
-                          : '默认互联模式：优先局域网自动发现直连，跨网络环境自动加密穿透连接。'}
+                          ? '仅限局域网模式（E2EE）：全程端到端加密并在本地局域网直连互访，零公网外联。'
+                          : '端到端加密直连（E2EE）：优先局域网自动发现直连，跨网络时经加密通道穿透，不留存云端副本。'}
                     </p>
                   </div>
 
@@ -746,7 +756,7 @@ export function DeliveryView({
 
                     <div className="pl-0.5">
                       <Switch
-                        aria-label="启用设备互联节点"
+                        aria-label="启用端到端加密直连"
                         color="dark/zinc"
                         checked={p2pState.enabled}
                         disabled={p2pSettingsBusy}
@@ -768,7 +778,7 @@ export function DeliveryView({
                 <div className="space-y-0.5">
                   <Subheading className="text-[14px]! text-zinc-900">配对新设备</Subheading>
                   <p className="text-xs leading-5 text-pretty text-zinc-500">
-                    通过一次性配对码建立双向互信，无需手动填写 IP 或开放端口。
+                    通过一次性加密配对码完成双向公钥互信，全程端到端加密，无需暴露公网端口。
                   </p>
                 </div>
 
@@ -886,7 +896,7 @@ export function DeliveryView({
                       <div className="text-[11.5px] leading-4 text-zinc-400">
                         {p2pState.enabled
                           ? '配对码 15 分钟内单次有效，使用后自动作废。'
-                          : '请先在上方开启本机设备互联节点。'}
+                          : '请先在上方开启本机加密直连节点。'}
                       </div>
                     )}
                   </div>
@@ -899,7 +909,7 @@ export function DeliveryView({
                           连接其他设备
                         </div>
                         <p className="text-xs leading-5 text-zinc-500">
-                          粘贴对方生成的配对码后将自动完成双向互信与首次同步。
+                          粘贴对方的一次性配对码，自动校验公钥并建立端到端加密通道。
                         </p>
                       </div>
 
@@ -915,7 +925,7 @@ export function DeliveryView({
                               void handleAcceptTicket()
                             }
                           }}
-                          placeholder="粘贴对方生成的 sevo-peer:// 配对码…"
+                          placeholder="粘贴对方生成的 sevo-peer:// 加密配对码…"
                           aria-label="粘贴对方生成的配对码"
                           className="h-8 min-w-0 flex-1 rounded-lg border border-zinc-200/80 bg-white px-3 font-mono text-xs text-zinc-800 shadow-[0_1px_2px_rgba(15,23,42,0.02)] placeholder:font-sans placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none disabled:cursor-not-allowed disabled:bg-zinc-100/70 disabled:opacity-60"
                         />
@@ -967,7 +977,7 @@ export function DeliveryView({
                 <div className="mt-3.5">
                   {peers.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-zinc-200/90 bg-zinc-50/60 px-5 py-8 text-center text-xs leading-5 text-zinc-500">
-                      尚未绑定其他设备，在上方生成或粘贴单次配对码即可完成双向互信。
+                      尚未绑定可信设备，在上方生成或粘贴一次性加密配对码即可建立端到端互信。
                     </div>
                   ) : (
                     <ul className="divide-y divide-zinc-200/50 rounded-xl bg-zinc-900/[0.025]">
@@ -1029,7 +1039,7 @@ export function DeliveryView({
                   </Badge>
                 </div>
                 <p className="text-xs/5 text-pretty text-zinc-500">
-                  开启后由本机汇总团队投稿并发布更新；团队成员通过「设备互联」配对即可自动拉取已发布副本。
+                  开启后由本机汇总团队投稿并发布更新；团队成员通过「加密直连」完成配对即可自动拉取只读副本。
                 </p>
                 {teamState.hostMode && (
                   <div className="pt-1 text-xs text-zinc-500">
