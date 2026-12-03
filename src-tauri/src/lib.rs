@@ -66,15 +66,6 @@ fn approve_proposal(state: State<AppState>, proposal_id: String) -> Result<Appro
 }
 
 #[tauri::command]
-fn reject_proposal(
-    state: State<AppState>,
-    proposal_id: String,
-    reason: String,
-) -> Result<Proposal, String> {
-    lock_store(&state)?.reject_proposal(&proposal_id, &reason)
-}
-
-#[tauri::command]
 fn list_habits(state: State<AppState>) -> Result<Vec<Habit>, String> {
     lock_store(&state)?.list_habits()
 }
@@ -196,8 +187,23 @@ fn get_team_state(state: State<AppState>) -> Result<TeamState, String> {
 }
 
 #[tauri::command]
-fn toggle_host_mode(state: State<AppState>, enabled: bool) -> Result<TeamState, String> {
-    lock_store(&state)?.toggle_host_mode(enabled)
+fn upsert_project_space(
+    state: State<AppState>,
+    project: String,
+    mode: String,
+    local_role: String,
+) -> Result<TeamState, String> {
+    lock_store(&state)?.upsert_project_space(&project, &mode, &local_role)
+}
+
+#[tauri::command]
+fn remove_project_space(state: State<AppState>, project: String) -> Result<TeamState, String> {
+    lock_store(&state)?.remove_project_space(&project)
+}
+
+#[tauri::command]
+fn dismiss_team_inbox_item(state: State<AppState>, inbox_id: String) -> Result<TeamState, String> {
+    lock_store(&state)?.dismiss_team_inbox_item(&inbox_id)
 }
 
 #[tauri::command]
@@ -206,8 +212,11 @@ fn check_team_sync(state: State<AppState>) -> Result<TeamState, String> {
 }
 
 #[tauri::command]
-fn publish_team_release(state: State<AppState>) -> Result<PublishResult, String> {
-    lock_store(&state)?.publish_team_release()
+fn publish_team_release(
+    state: State<AppState>,
+    project: Option<String>,
+) -> Result<PublishResult, String> {
+    lock_store(&state)?.publish_team_release(project.as_deref())
 }
 
 #[tauri::command]
@@ -531,8 +540,26 @@ async fn update_p2p_settings(
 async fn create_pairing_ticket(
     state: State<'_, AppState>,
     role: String,
+    projects: Option<Vec<String>>,
+    space_mode: Option<String>,
+    invitee_role: Option<String>,
 ) -> Result<PairingTicketInfo, String> {
-    state.p2p.create_pairing_ticket(role).await
+    state
+        .p2p
+        .create_pairing_ticket(role, projects, space_mode, invitee_role)
+        .await
+}
+
+#[tauri::command]
+async fn update_peer_shared_projects(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    projects: Vec<String>,
+) -> Result<P2pState, String> {
+    state
+        .p2p
+        .update_peer_shared_projects(endpoint_id, projects)
+        .await
 }
 
 #[tauri::command]
@@ -698,7 +725,6 @@ pub fn run() {
             list_proposals,
             run_self_check,
             approve_proposal,
-            reject_proposal,
             list_habits,
             add_habit,
             delete_habit,
@@ -716,7 +742,9 @@ pub fn run() {
             rollback_note,
             promote_to_team,
             get_team_state,
-            toggle_host_mode,
+            upsert_project_space,
+            remove_project_space,
+            dismiss_team_inbox_item,
             check_team_sync,
             publish_team_release,
             list_projects,
@@ -749,6 +777,7 @@ pub fn run() {
             get_p2p_state,
             update_p2p_settings,
             create_pairing_ticket,
+            update_peer_shared_projects,
             accept_pairing_ticket,
             sync_peer,
             sync_all_peers,

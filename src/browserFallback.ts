@@ -20,6 +20,9 @@ import type {
   PairingTicketInfo,
   ProjectBoundPath,
   ProjectRuleGroup,
+  ProjectSpaceMode,
+  ProjectSpaceRole,
+  ProjectSpaceView,
   Proposal,
   PublishResult,
   ScanSessionsResult,
@@ -254,6 +257,8 @@ const curatorEnginesMock: CuratorEngineInfo[] = [
     command: 'agy',
     args: ['acp'],
     env: {},
+    model: '',
+    availableModels: [],
     binaryPath: '/Users/dev/.local/bin/agy',
     available: true,
     enabled: true,
@@ -269,12 +274,18 @@ const curatorEnginesMock: CuratorEngineInfo[] = [
     command: 'kimi',
     args: ['acp'],
     env: {},
+    model: 'kimi-code/k3',
+    availableModels: [
+      { id: 'kimi-code/kimi-for-coding', label: 'K2.8 Preview', description: '' },
+      { id: 'kimi-code/k3', label: 'K3', description: '' },
+      { id: 'kimi-code/k3.1-pro', label: 'K3.1 Pro', description: '' },
+    ],
     binaryPath: '/Users/dev/.local/bin/kimi',
     available: true,
     enabled: true,
     preferred: false,
     builtin: true,
-    customized: false,
+    customized: true,
     note: '标准 ACP 协议（kimi acp）（预览模式）',
   },
   {
@@ -284,6 +295,8 @@ const curatorEnginesMock: CuratorEngineInfo[] = [
     command: 'gemini',
     args: ['--acp'],
     env: {},
+    model: '',
+    availableModels: [],
     binaryPath: '',
     available: false,
     enabled: true,
@@ -299,6 +312,8 @@ const curatorEnginesMock: CuratorEngineInfo[] = [
     command: 'opencode',
     args: ['acp'],
     env: {},
+    model: '',
+    availableModels: [],
     binaryPath: '',
     available: false,
     enabled: true,
@@ -314,6 +329,8 @@ const curatorEnginesMock: CuratorEngineInfo[] = [
     command: 'codex',
     args: [],
     env: {},
+    model: '',
+    availableModels: [],
     binaryPath: '/Users/dev/.local/bin/codex',
     available: true,
     enabled: true,
@@ -329,6 +346,8 @@ const curatorEnginesMock: CuratorEngineInfo[] = [
     command: 'claude',
     args: [],
     env: {},
+    model: '',
+    availableModels: [],
     binaryPath: '',
     available: false,
     enabled: true,
@@ -355,7 +374,19 @@ function nowHhmm(): string {
   return `${hh}:${mm}`
 }
 
-let hostMode = false
+const projectSpacesDb: Array<{
+  project: string
+  mode: ProjectSpaceMode
+  localRole: ProjectSpaceRole
+  updatedAt: string
+}> = [
+  {
+    project: '桌面客户端',
+    mode: 'review',
+    localRole: 'maintainer',
+    updatedAt: '2026-12-03 09:00:00',
+  },
+]
 let lastSyncedAt = nowHhmm()
 let skillSyncEnabled = true
 let skillLastSyncedAt = '2026-12-02 10:00:00'
@@ -373,6 +404,7 @@ const p2pPeersDb: TrustedPeerView[] = [
     shortId: '1a2b3c4d5e',
     deviceName: 'Home Laptop',
     role: 'personal',
+    sharedProjects: [],
     addrHints: ['192.168.1.24:51420'],
     lanOnline: true,
     lastSyncedAt: '2026-12-03 09:42:00',
@@ -382,12 +414,13 @@ const p2pPeersDb: TrustedPeerView[] = [
   {
     endpointId: '9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d',
     shortId: '9c8d7e6f5a',
-    deviceName: 'Team Hub Node',
+    deviceName: '后端同事 MacBook',
     role: 'team',
+    sharedProjects: ['桌面客户端'],
     addrHints: ['10.0.12.8:51420'],
     lanOnline: false,
     lastSyncedAt: '2026-12-03 08:30:00',
-    lastSyncStatus: '已是最新',
+    lastSyncStatus: '项目共享知识已是最新',
     createdAt: '2026-12-01 15:20:00',
   },
 ]
@@ -405,7 +438,31 @@ function buildMockP2pState(): P2pState {
         ? ['192.168.1.18:51420']
         : ['192.168.1.18:51420', 'https://aps1-1.relay.n0.iroh-canary.iroh.link./']
       : [],
-    peers: p2pPeersDb.map((p) => ({ ...p, addrHints: [...p.addrHints] })),
+    peers: p2pPeersDb.map((p) => ({
+      ...p,
+      sharedProjects: [...p.sharedProjects],
+      addrHints: [...p.addrHints],
+    })),
+  }
+}
+
+function buildMockTeamState(): TeamState {
+  const spaces: ProjectSpaceView[] = projectSpacesDb.map((sp) => ({
+    project: sp.project,
+    mode: sp.mode,
+    localRole: sp.localRole,
+    sharedNoteCount: notesDb.filter((n) => n.scope === 'team' && n.project === sp.project).length,
+    queuedInboxCount: inboxDb.filter((i) => i.status === 'queued' && i.project === sp.project).length,
+    memberPeerIds: p2pPeersDb
+      .filter((p) => p.role === 'team' && p.sharedProjects.includes(sp.project))
+      .map((p) => p.endpointId),
+    updatedAt: sp.updatedAt,
+  }))
+  return {
+    lastSyncedAt,
+    teamNoteCount: notesDb.filter((n) => n.scope === 'team').length,
+    spaces,
+    inbox: inboxDb.filter((i) => i.status === 'queued'),
   }
 }
 
@@ -704,7 +761,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         teamNoteCount: notesDb.filter((n) => n.scope === 'team').length,
         habitCount: habitsDb.length,
         lastSyncedAt,
-        hostMode,
+        sharedProjectCount: projectSpacesDb.length,
         dataDir: '.sevo（浏览器预览模式）',
         mcpBinaryPath: 'sevo-mcp.exe',
         syncedSkillCount: buildMockSkillItems().length,
@@ -749,17 +806,6 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         createdAt: '刚刚',
       })
       return { proposal: { ...p }, updatedNote: { ...n } } satisfies ApproveResult
-    }
-    case 'reject_proposal': {
-      const p = proposalsDb.find((x) => x.id === args.proposalId)!
-      const reason = String(args.reason || '')
-      habitsDb.unshift({ id: Date.now(), ruleText: `遵循要求：${reason}`, sourceReason: reason, createdAt: '刚刚' })
-      p.rejectReason = reason
-      p.revisionCount += 1
-      if (p.id === 'prop-client-identity') {
-        p.afterText = '- PC 端：`pc_client_id`（`src/main/telemetry.ts`）\n- 移动端：`mobile_device_id`（独立通道，勿混查）'
-      }
-      return { ...p }
     }
     case 'list_habits':
       return [...habitsDb]
@@ -1238,6 +1284,16 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
     }
     case 'promote_to_team': {
       const n = notesDb.find((x) => x.id === args.noteId)!
+      let space = projectSpacesDb.find((s) => s.project === n.project)
+      if (!space) {
+        space = {
+          project: n.project,
+          mode: 'review',
+          localRole: 'maintainer',
+          updatedAt: '刚刚',
+        }
+        projectSpacesDb.unshift(space)
+      }
       const item: TeamInboxItem = {
         id: `inbox-${Date.now()}`,
         noteId: n.id,
@@ -1245,7 +1301,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         slug: n.slug,
         title: n.title,
         content: n.content,
-        summary: String(args.summary || `分享《${n.title}》给团队`),
+        summary: String(args.summary || `分享《${n.title}》到项目协作`),
         author: '我（本机）',
         status: 'queued',
         createdAt: '刚刚',
@@ -1255,24 +1311,57 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         inboxDb.splice(dupIdx, 1)
       }
       inboxDb.unshift(item)
+      if (space.mode === 'peer') {
+        await runBrowserFallback('publish_team_release', { project: n.project })
+        return { ...item, status: 'published' }
+      }
       return item
     }
     case 'get_team_state':
-      return {
-        hostMode,
-        lastSyncedAt,
-        teamNoteCount: notesDb.filter((n) => n.scope === 'team').length,
-        hostAddress: 'http://192.168.31.88:7340/sevo',
-        inbox: inboxDb.filter((i) => i.status === 'queued'),
-      } satisfies TeamState
-    case 'toggle_host_mode':
-      hostMode = Boolean(args.enabled)
-      return runBrowserFallback('get_team_state')
+      return buildMockTeamState()
+    case 'upsert_project_space': {
+      const project = String(args.project ?? '').trim()
+      const mode = String(args.mode ?? 'review').trim() === 'peer' ? 'peer' : 'review'
+      const localRole =
+        mode === 'peer'
+          ? 'maintainer'
+          : String(args.localRole ?? 'maintainer').trim() === 'member'
+            ? 'member'
+            : 'maintainer'
+      if (!project) throw new Error('项目名称不能为空')
+      const existing = projectSpacesDb.find((s) => s.project === project)
+      if (existing) {
+        existing.mode = mode
+        existing.localRole = localRole
+        existing.updatedAt = '刚刚'
+      } else {
+        projectSpacesDb.unshift({ project, mode, localRole, updatedAt: '刚刚' })
+      }
+      return buildMockTeamState()
+    }
+    case 'remove_project_space': {
+      const project = String(args.project ?? '').trim()
+      const idx = projectSpacesDb.findIndex((s) => s.project === project)
+      if (idx >= 0) projectSpacesDb.splice(idx, 1)
+      for (const peer of p2pPeersDb) {
+        peer.sharedProjects = peer.sharedProjects.filter((p) => p !== project)
+      }
+      return buildMockTeamState()
+    }
+    case 'dismiss_team_inbox_item': {
+      const inboxId = String(args.inboxId ?? '').trim()
+      const idx = inboxDb.findIndex((i) => i.id === inboxId)
+      if (idx >= 0) inboxDb.splice(idx, 1)
+      return buildMockTeamState()
+    }
     case 'check_team_sync':
       lastSyncedAt = nowHhmm()
-      return runBrowserFallback('get_team_state')
+      return buildMockTeamState()
     case 'publish_team_release': {
-      const queued = inboxDb.filter((i) => i.status === 'queued')
+      const projectFilter = args.project ? String(args.project).trim() : null
+      const queued = inboxDb.filter(
+        (i) => i.status === 'queued' && (!projectFilter || i.project === projectFilter)
+      )
       for (const item of queued) {
         const teamId = `team-${item.project}-${item.slug}`
         const existing = notesDb.find((n) => n.id === teamId)
@@ -1297,14 +1386,17 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         }
       }
       for (let i = inboxDb.length - 1; i >= 0; i -= 1) {
-        if (inboxDb[i].status === 'queued') {
+        if (
+          inboxDb[i].status === 'queued' &&
+          (!projectFilter || inboxDb[i].project === projectFilter)
+        ) {
           inboxDb.splice(i, 1)
         }
       }
       lastSyncedAt = nowHhmm()
       return {
         releasedCount: queued.length,
-        teamState: (await runBrowserFallback('get_team_state')) as TeamState,
+        teamState: buildMockTeamState(),
       } satisfies PublishResult
     }
     case 'list_clues': {
@@ -1415,7 +1507,12 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       } satisfies ScanSessionsResult
     }
     case 'list_curator_engines':
-      return curatorEnginesMock.map((e) => ({ ...e, args: [...e.args], env: { ...e.env } }))
+      return curatorEnginesMock.map((e) => ({
+        ...e,
+        args: [...e.args],
+        env: { ...e.env },
+        availableModels: e.availableModels.map((m) => ({ ...m })),
+      }))
     case 'save_curator_engine': {
       const cfg = args.config as CuratorEngineConfigInput
       const existing = curatorEnginesMock.find((e) => e.id === cfg.id)
@@ -1425,6 +1522,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         existing.command = cfg.command
         existing.args = [...cfg.args]
         existing.env = { ...cfg.env }
+        existing.model = cfg.model ?? ''
         existing.enabled = cfg.enabled
         existing.available = cfg.enabled && Boolean(existing.binaryPath || cfg.command)
         existing.customized = true
@@ -1437,6 +1535,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           command: cfg.command,
           args: [...cfg.args],
           env: { ...cfg.env },
+          model: cfg.model ?? '',
+          availableModels: [],
           binaryPath: cfg.command,
           available: cfg.enabled,
           enabled: cfg.enabled,
@@ -1446,7 +1546,12 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           note: cfg.note || '自定义 ACP 引擎（预览模式）',
         })
       }
-      return curatorEnginesMock.map((e) => ({ ...e, args: [...e.args], env: { ...e.env } }))
+      return curatorEnginesMock.map((e) => ({
+        ...e,
+        args: [...e.args],
+        env: { ...e.env },
+        availableModels: e.availableModels.map((m) => ({ ...m })),
+      }))
     }
     case 'delete_curator_engine': {
       const targetId = String(args.engineId ?? '')
@@ -1454,19 +1559,30 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       if (idx >= 0) {
         if (curatorEnginesMock[idx].builtin) {
           curatorEnginesMock[idx].customized = false
+          curatorEnginesMock[idx].model = ''
           curatorEnginesMock[idx].enabled = true
         } else {
           curatorEnginesMock.splice(idx, 1)
         }
       }
-      return curatorEnginesMock.map((e) => ({ ...e, args: [...e.args], env: { ...e.env } }))
+      return curatorEnginesMock.map((e) => ({
+        ...e,
+        args: [...e.args],
+        env: { ...e.env },
+        availableModels: e.availableModels.map((m) => ({ ...m })),
+      }))
     }
     case 'set_default_curator_engine': {
       const targetId = String(args.engineId ?? '')
       for (const e of curatorEnginesMock) {
         e.preferred = e.id === targetId && e.available
       }
-      return curatorEnginesMock.map((e) => ({ ...e, args: [...e.args], env: { ...e.env } }))
+      return curatorEnginesMock.map((e) => ({
+        ...e,
+        args: [...e.args],
+        env: { ...e.env },
+        availableModels: e.availableModels.map((m) => ({ ...m })),
+      }))
     }
     case 'test_curator_engine': {
       const targetId = String(args.engineId ?? '')
@@ -1479,9 +1595,17 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           binaryPath: '',
           agentName: '',
           agentVersion: '',
+          currentModel: '',
+          availableModels: [],
           latencyMs: 12,
           message: '预览模式：未检测到可执行文件',
         } satisfies CuratorEngineTestResult
+      }
+      if (target.protocol === 'acp' && target.availableModels.length === 0) {
+        target.availableModels = [
+          { id: `${target.id}-default`, label: `${target.label} Default`, description: '' },
+          { id: `${target.id}-pro`, label: `${target.label} Pro`, description: '' },
+        ]
       }
       return {
         engineId: target.id,
@@ -1490,10 +1614,12 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         binaryPath: target.binaryPath,
         agentName: target.label,
         agentVersion: '1.0.0-preview',
+        currentModel: target.availableModels[0]?.id ?? '',
+        availableModels: target.availableModels.map((m) => ({ ...m })),
         latencyMs: 142,
         message:
           target.protocol === 'acp'
-            ? `ACP v1 握手成功（${target.label}，142ms · 预览模式）`
+            ? `ACP v1 握手成功（${target.label}，已探测 ${target.availableModels.length} 个模型，142ms · 预览模式）`
             : `CLI 探测通过（142ms · 预览模式）`,
       } satisfies CuratorEngineTestResult
     }
@@ -1557,14 +1683,30 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       if (!p2pEnabled) {
         throw new Error('请先开启本机加密直连服务后再生成配对码')
       }
+      const projects = Array.isArray(args.projects)
+        ? (args.projects as string[]).map((p) => String(p).trim()).filter(Boolean)
+        : []
+      if (role === 'team' && projects.length === 0) {
+        throw new Error('邀请项目协作成员时，请至少选择 1 个共享项目')
+      }
+      const spaceMode = role === 'team' ? (String(args.spaceMode ?? 'review') === 'peer' ? 'peer' : 'review') : ''
+      const inviteeRole =
+        role === 'team'
+          ? spaceMode === 'peer'
+            ? 'maintainer'
+            : String(args.inviteeRole ?? 'member') === 'maintainer'
+              ? 'maintainer'
+              : 'member'
+          : ''
       const payload = {
-        v: 1,
+        v: 2,
         endpointId: p2pLocalEndpointId,
         deviceName: p2pDeviceName,
         role,
+        projects,
+        spaceMode,
+        inviteeRole,
         token: Math.random().toString(16).slice(2) + Date.now().toString(16),
-        ipAddrs: ['192.168.1.18:51420'],
-        relayUrl: p2pLanOnly ? null : 'https://aps1-1.relay.n0.iroh-canary.iroh.link./',
       }
       const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(payload))))
         .replace(/\+/g, '-')
@@ -1576,8 +1718,22 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       return {
         ticket: `sevo-peer://${encoded}`,
         role,
+        projects,
+        spaceMode,
+        inviteeRole,
         expiresAt,
       } satisfies PairingTicketInfo
+    }
+    case 'update_peer_shared_projects': {
+      const eid = String(args.endpointId ?? '').trim()
+      const projects = Array.isArray(args.projects)
+        ? (args.projects as string[]).map((p) => String(p).trim()).filter(Boolean)
+        : []
+      const peer = p2pPeersDb.find((p) => p.endpointId === eid)
+      if (peer && peer.role === 'team') {
+        peer.sharedProjects = Array.from(new Set(projects))
+      }
+      return buildMockP2pState()
     }
     case 'accept_pairing_ticket': {
       const ticket = String(args.ticket ?? '').trim()
@@ -1586,14 +1742,18 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       }
       let parsedRole: 'personal' | 'team' = 'personal'
       let parsedName = 'Remote Laptop'
+      let parsedProjects: string[] = []
       try {
         const raw = ticket.slice('sevo-peer://'.length).replace(/-/g, '+').replace(/_/g, '/')
         const padded = raw + '='.repeat((4 - (raw.length % 4)) % 4)
         const json = decodeURIComponent(escape(atob(padded)))
-        const obj = JSON.parse(json) as { role?: string; deviceName?: string }
+        const obj = JSON.parse(json) as { role?: string; deviceName?: string; projects?: string[] }
         if (obj.role === 'team') parsedRole = 'team'
         if (obj.deviceName && typeof obj.deviceName === 'string' && obj.deviceName.trim()) {
           parsedName = obj.deviceName.trim()
+        }
+        if (Array.isArray(obj.projects)) {
+          parsedProjects = obj.projects.map((p) => String(p).trim()).filter(Boolean)
         }
       } catch {
         // 使用默认预览设备信息
@@ -1604,6 +1764,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         shortId: newId.slice(0, 10),
         deviceName: parsedName,
         role: parsedRole,
+        sharedProjects: parsedRole === 'team' ? parsedProjects : [],
         addrHints: ['192.168.1.66:51420'],
         lanOnline: true,
         lastSyncedAt: `2026-12-03 ${nowHhmm()}:00`,

@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::models::CuratorModelOption;
+
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
@@ -22,6 +24,8 @@ pub struct AcpProbeInfo {
     pub agent_name: String,
     pub agent_version: String,
     pub auth_methods: Vec<String>,
+    pub current_model: String,
+    pub available_models: Vec<CuratorModelOption>,
 }
 
 struct ChildKillGuard {
@@ -353,6 +357,132 @@ fn extract_session_update_text(params: Option<&Value>, out: &mut String) {
     }
 }
 
+fn push_unique_model(
+    out: &mut Vec<CuratorModelOption>,
+    id: &str,
+    label: &str,
+    description: &str,
+) {
+    let clean_id = id.trim();
+    if clean_id.is_empty() {
+        return;
+    }
+    if out.iter().any(|m| m.id == clean_id) {
+        return;
+    }
+    let clean_label = label.trim();
+    out.push(CuratorModelOption {
+        id: clean_id.to_string(),
+        label: if clean_label.is_empty() {
+            clean_id.to_string()
+        } else {
+            clean_label.to_string()
+        },
+        description: description.trim().to_string(),
+    });
+}
+
+fn collect_config_option_choices(items: &[Value], out: &mut Vec<CuratorModelOption>) {
+    for item in items {
+        if let Some(sub_options) = item.get("options").and_then(Value::as_array) {
+            collect_config_option_choices(sub_options, out);
+            continue;
+        }
+        let value = item
+            .get("value")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .unwrap_or("");
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("label").and_then(Value::as_str))
+            .unwrap_or(value);
+        let desc = item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        push_unique_model(out, value, name, desc);
+    }
+}
+
+/// Extract `(current_model, available_models, config_option_id)` from ACP `session/new` response.
+/// Supports both modern `configOptions` (category/id == "model") and `models` (`availableModels`).
+pub(crate) fn extract_models_from_session_new(
+    session_res: &Value,
+) -> (String, Vec<CuratorModelOption>, Option<String>) {
+    let mut current = String::new();
+    let mut options: Vec<CuratorModelOption> = Vec::new();
+    let mut config_id: Option<String> = None;
+
+    if let Some(cfg_list) = session_res.get("configOptions").and_then(Value::as_array) {
+        if let Some(model_cfg) = cfg_list.iter().find(|item| {
+            let cat = item
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+            cat.eq_ignore_ascii_case("model") || id.eq_ignore_ascii_case("model")
+        }) {
+            config_id = model_cfg
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(cur) = model_cfg.get("currentValue").and_then(Value::as_str) {
+                current = cur.trim().to_string();
+            }
+            if let Some(raw_opts) = model_cfg.get("options").and_then(Value::as_array) {
+                collect_config_option_choices(raw_opts, &mut options);
+            }
+        }
+    }
+
+    if options.is_empty() {
+        if let Some(models_obj) = session_res.get("models").and_then(Value::as_object) {
+            if current.is_empty() {
+                if let Some(cur) = models_obj
+                    .get("currentModelId")
+                    .or_else(|| models_obj.get("current"))
+                    .and_then(Value::as_str)
+                {
+                    current = cur.trim().to_string();
+                }
+            }
+            if let Some(avail) = models_obj
+                .get("availableModels")
+                .or_else(|| models_obj.get("available"))
+                .and_then(Value::as_array)
+            {
+                for item in avail {
+                    let id = item
+                        .get("modelId")
+                        .or_else(|| item.get("id"))
+                        .or_else(|| item.get("value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let name = item
+                        .get("name")
+                        .or_else(|| item.get("label"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(id);
+                    let desc = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    push_unique_model(&mut options, id, name, desc);
+                }
+            }
+        }
+    }
+
+    if !current.is_empty() && !options.iter().any(|m| m.id == current) {
+        push_unique_model(&mut options, &current, &current, "");
+    }
+
+    (current, options, config_id)
+}
+
 pub fn probe_acp_handshake(
     binary: &Path,
     args: &[String],
@@ -404,11 +534,31 @@ pub fn probe_acp_handshake(
         })
         .unwrap_or_default();
 
+    // Best-effort `session/new` to discover available models without failing handshake if auth is needed
+    let mut current_model = String::new();
+    let mut available_models = Vec::new();
+    let cwd_str = workdir.to_string_lossy().to_string();
+    if let Ok(session_res) = client.call(
+        "session/new",
+        json!({
+            "cwd": cwd_str,
+            "mcpServers": []
+        }),
+        deadline,
+        None,
+    ) {
+        let (cur, opts, _) = extract_models_from_session_new(&session_res);
+        current_model = cur;
+        available_models = opts;
+    }
+
     Ok(AcpProbeInfo {
         protocol_version,
         agent_name,
         agent_version,
         auth_methods,
+        current_model,
+        available_models,
     })
 }
 
@@ -418,6 +568,7 @@ pub fn run_acp_prompt(
     extra_env: &BTreeMap<String, String>,
     workdir: &Path,
     extra_path_dirs: &[std::path::PathBuf],
+    model: Option<&str>,
     prompt: &str,
     timeout: Duration,
 ) -> Result<(String, String), String> {
@@ -455,6 +606,63 @@ pub fn run_acp_prompt(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "ACP session/new 未返回有效的 sessionId".to_string())?
         .to_string();
+
+    if let Some(target_model) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        let (current_model, _, config_id) = extract_models_from_session_new(&session_res);
+        if current_model != target_model {
+            if let Some(cfg_id) = config_id {
+                client
+                    .call(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": cfg_id,
+                            "value": target_model
+                        }),
+                        deadline,
+                        None,
+                    )
+                    .map_err(|e| format!("切换 ACP 模型 `{target_model}` 失败: {e}"))?;
+            } else if session_res.get("models").is_some() {
+                client
+                    .call(
+                        "session/set_model",
+                        json!({
+                            "sessionId": session_id,
+                            "modelId": target_model
+                        }),
+                        deadline,
+                        None,
+                    )
+                    .map_err(|e| format!("切换 ACP 模型 `{target_model}` 失败: {e}"))?;
+            } else {
+                // Fallback: try modern config option first, then legacy set_model
+                let first_try = client.call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": target_model
+                    }),
+                    deadline,
+                    None,
+                );
+                if first_try.is_err() {
+                    client
+                        .call(
+                            "session/set_model",
+                            json!({
+                                "sessionId": session_id,
+                                "modelId": target_model
+                            }),
+                            deadline,
+                            None,
+                        )
+                        .map_err(|e| format!("切换 ACP 模型 `{target_model}` 失败: {e}"))?;
+                }
+            }
+        }
+    }
 
     let mut collected = String::new();
     let prompt_res = client.call(
@@ -538,6 +746,7 @@ mod tests {
         let script = r#"#!/usr/bin/env python3
 import json, sys
 
+selected_model = "fake-default"
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -560,10 +769,32 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps({
             "jsonrpc": "2.0",
             "id": mid,
-            "result": {"sessionId": "sess-001"}
+            "result": {
+                "sessionId": "sess-001",
+                "configOptions": [{
+                    "type": "select",
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "currentValue": selected_model,
+                    "options": [
+                        {"value": "fake-default", "name": "Fake Default"},
+                        {"value": "fake-pro", "name": "Fake Pro"}
+                    ]
+                }]
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_config_option":
+        selected_model = msg["params"]["value"]
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"ok": True}
         }) + "\n")
         sys.stdout.flush()
     elif method == "session/prompt":
+        assert selected_model == "fake-pro", f"expected fake-pro, got {selected_model}"
         # Test permission rejection guardrail
         sys.stdout.write(json.dumps({
             "jsonrpc": "2.0",
@@ -612,6 +843,9 @@ for line in sys.stdin:
         .expect("probe fake acp");
         assert_eq!(probe.agent_name, "fake-acp-agent");
         assert_eq!(probe.agent_version, "1.2.3");
+        assert_eq!(probe.current_model, "fake-default");
+        assert_eq!(probe.available_models.len(), 2);
+        assert_eq!(probe.available_models[1].id, "fake-pro");
 
         let (text, _stderr) = run_acp_prompt(
             &script_path,
@@ -619,6 +853,7 @@ for line in sys.stdin:
             &env,
             &dir,
             &[],
+            Some("fake-pro"),
             "hello curator",
             Duration::from_secs(5),
         )

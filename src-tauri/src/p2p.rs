@@ -36,6 +36,9 @@ const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone)]
 struct PendingPairingToken {
     role: String,
+    projects: Vec<String>,
+    space_mode: String,
+    invitee_role: String,
     expires_at: Instant,
 }
 
@@ -66,6 +69,12 @@ struct PairResponse {
     server_device_name: String,
     assigned_role: String,
     #[serde(default)]
+    assigned_projects: Vec<String>,
+    #[serde(default)]
+    space_mode: String,
+    #[serde(default)]
+    invitee_role: String,
+    #[serde(default)]
     server_ip_addrs: Vec<String>,
     #[serde(default)]
     server_relay_url: Option<String>,
@@ -91,7 +100,12 @@ struct PersonalSyncResponse {
 #[serde(rename_all = "camelCase")]
 struct TeamSyncRequest {
     device_name: String,
-    host_mode: bool,
+    #[serde(default)]
+    shared_projects: Vec<String>,
+    #[serde(default)]
+    maintainer_projects: Vec<String>,
+    #[serde(default)]
+    peer_mode_projects: Vec<String>,
     team_notes: Vec<TeamSyncNote>,
     queued_inbox: Vec<TeamInboxItem>,
 }
@@ -100,7 +114,12 @@ struct TeamSyncRequest {
 #[serde(rename_all = "camelCase")]
 struct TeamSyncResponse {
     device_name: String,
-    host_mode: bool,
+    #[serde(default)]
+    shared_projects: Vec<String>,
+    #[serde(default)]
+    maintainer_projects: Vec<String>,
+    #[serde(default)]
+    peer_mode_projects: Vec<String>,
     team_notes: Vec<TeamSyncNote>,
     accepted_inbox_ids: Vec<String>,
     remote_queued_inbox: Vec<TeamInboxItem>,
@@ -319,6 +338,7 @@ impl P2pManager {
                     short_id: short,
                     device_name: p.device_name,
                     role: p.role,
+                    shared_projects: p.shared_projects,
                     addr_hints: p.addr_hints,
                     lan_online,
                     last_synced_at: p.last_synced_at,
@@ -370,11 +390,52 @@ impl P2pManager {
         self.get_p2p_state().await
     }
 
-    pub async fn create_pairing_ticket(&self, role: String) -> Result<PairingTicketInfo, String> {
+    pub async fn create_pairing_ticket(
+        &self,
+        role: String,
+        projects: Option<Vec<String>>,
+        space_mode: Option<String>,
+        invitee_role: Option<String>,
+    ) -> Result<PairingTicketInfo, String> {
         let clean_role = role.trim();
         if clean_role != "personal" && clean_role != "team" {
-            return Err("配对角色仅支持 personal（我的个人设备）或 team（团队成员）".to_string());
+            return Err("配对角色仅支持 personal（我的个人设备）或 team（项目协作成员）".to_string());
         }
+
+        let (clean_projects, clean_mode, clean_invitee_role) = if clean_role == "team" {
+            let mut list: Vec<String> = Vec::new();
+            for p in projects.unwrap_or_default() {
+                let t = p.trim();
+                if !t.is_empty() && !list.iter().any(|x| x == t) {
+                    list.push(t.to_string());
+                }
+            }
+            if list.is_empty() {
+                return Err("邀请项目协作成员时，请至少选择 1 个共享项目".to_string());
+            }
+            let mode = match space_mode.as_deref().map(str::trim).unwrap_or("review") {
+                "peer" => "peer".to_string(),
+                _ => "review".to_string(),
+            };
+            let inv_role = if mode == "peer" {
+                "maintainer".to_string()
+            } else {
+                match invitee_role.as_deref().map(str::trim).unwrap_or("member") {
+                    "maintainer" => "maintainer".to_string(),
+                    _ => "member".to_string(),
+                }
+            };
+            // Ensure local project spaces exist on inviter's side
+            {
+                let store = self.lock_store()?;
+                for proj in &list {
+                    let _ = store.ensure_project_space_if_missing(proj, &mode, "maintainer");
+                }
+            }
+            (list, mode, inv_role)
+        } else {
+            (Vec::new(), String::new(), String::new())
+        };
 
         let (endpoint, lan_only) = self.active_endpoint_and_mode().await?;
         let addr = endpoint.addr();
@@ -406,6 +467,9 @@ impl P2pManager {
                 token,
                 PendingPairingToken {
                     role: clean_role.to_string(),
+                    projects: clean_projects.clone(),
+                    space_mode: clean_mode.clone(),
+                    invitee_role: clean_invitee_role.clone(),
                     expires_at: expires_instant,
                 },
             );
@@ -422,6 +486,9 @@ impl P2pManager {
         Ok(PairingTicketInfo {
             ticket,
             role: clean_role.to_string(),
+            projects: clean_projects,
+            space_mode: clean_mode,
+            invitee_role: clean_invitee_role,
             expires_at,
         })
     }
@@ -508,14 +575,38 @@ impl P2pManager {
         } else {
             "personal".to_string()
         };
+        let assigned_projects = if assigned_role == "team" {
+            resp.assigned_projects.clone()
+        } else {
+            Vec::new()
+        };
 
-        self.lock_store()?.upsert_trusted_peer(
-            &peer_id.to_string(),
-            &server_name,
-            &assigned_role,
-            &saved_hints,
-            "已配对",
-        )?;
+        {
+            let store = self.lock_store()?;
+            store.upsert_trusted_peer(
+                &peer_id.to_string(),
+                &server_name,
+                &assigned_role,
+                &assigned_projects,
+                &saved_hints,
+                "已配对",
+            )?;
+            if assigned_role == "team" {
+                let mode = if resp.space_mode == "peer" {
+                    "peer"
+                } else {
+                    "review"
+                };
+                let local_role = if mode == "peer" || resp.invitee_role == "maintainer" {
+                    "maintainer"
+                } else {
+                    "member"
+                };
+                for proj in &assigned_projects {
+                    let _ = store.upsert_project_space(proj, mode, local_role);
+                }
+            }
+        }
 
         // Immediately trigger an initial sync after mutual trust is established
         self.sync_peer(peer_id.to_string()).await
@@ -575,6 +666,21 @@ impl P2pManager {
 
     pub async fn remove_trusted_peer(&self, endpoint_id: String) -> Result<P2pState, String> {
         self.lock_store()?.remove_trusted_peer(&endpoint_id)?;
+        self.get_p2p_state().await
+    }
+
+    pub async fn update_peer_shared_projects(
+        &self,
+        endpoint_id: String,
+        projects: Vec<String>,
+    ) -> Result<P2pState, String> {
+        {
+            let store = self.lock_store()?;
+            store.update_peer_shared_projects(&endpoint_id, &projects)?;
+            for proj in &projects {
+                let _ = store.ensure_project_space_if_missing(proj, "review", "maintainer");
+            }
+        }
         self.get_p2p_state().await
     }
 
@@ -694,73 +800,138 @@ impl P2pManager {
         peer_id: EndpointId,
         peer: &TrustedPeer,
     ) -> Result<SyncPeerResult, String> {
+        if peer.shared_projects.is_empty() {
+            return Err("尚未为该协作设备授权共享项目，请先勾选至少一个项目".to_string());
+        }
         let target_addr = self.build_endpoint_addr(peer_id, &peer.addr_hints, lan_only);
 
-        let (local_device_name, local_host_mode, local_team_notes, local_queued_inbox) = {
+        let (
+            local_device_name,
+            local_shared_projects,
+            local_maintainer_projects,
+            local_peer_mode_projects,
+            local_team_notes,
+            local_queued_inbox,
+        ) = {
             let store = self.lock_store()?;
             let device_name = store.get_p2p_config()?.device_name;
-            let host_mode = store.is_host_mode()?;
-            let team_notes = store.export_team_notes()?;
-            let queued_inbox = if host_mode {
-                Vec::new()
-            } else {
-                store.list_queued_team_inbox()?
-            };
-            (device_name, host_mode, team_notes, queued_inbox)
+            let allowed = peer.shared_projects.clone();
+            let (all_maintainers, all_peer_modes) = store.list_maintainer_and_peer_projects()?;
+            let maintainer_projects: Vec<String> = all_maintainers
+                .into_iter()
+                .filter(|p| allowed.iter().any(|a| a == p))
+                .collect();
+            let peer_mode_projects: Vec<String> = all_peer_modes
+                .into_iter()
+                .filter(|p| allowed.iter().any(|a| a == p))
+                .collect();
+            let team_notes = store.export_team_notes_for_projects(Some(&allowed))?;
+            // Only send queued inbox items for projects where local device is NOT a maintainer
+            let submit_projects: Vec<String> = allowed
+                .iter()
+                .filter(|p| !maintainer_projects.iter().any(|m| m == *p))
+                .cloned()
+                .collect();
+            let queued_inbox = store.list_queued_team_inbox_for_projects(&submit_projects)?;
+            (
+                device_name,
+                allowed,
+                maintainer_projects,
+                peer_mode_projects,
+                team_notes,
+                queued_inbox,
+            )
         };
 
         let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(target_addr, ALPN_TEAM))
             .await
-            .map_err(|_| "连接团队节点超时".to_string())?
-            .map_err(|e| format!("连接团队节点失败: {e}"))?;
+            .map_err(|_| "连接协作节点超时".to_string())?
+            .map_err(|e| format!("连接协作节点失败: {e}"))?;
 
         let req_bytes = serde_json::to_vec(&TeamSyncRequest {
             device_name: local_device_name,
-            host_mode: local_host_mode,
+            shared_projects: local_shared_projects.clone(),
+            maintainer_projects: local_maintainer_projects.clone(),
+            peer_mode_projects: local_peer_mode_projects.clone(),
             team_notes: local_team_notes,
             queued_inbox: local_queued_inbox,
         })
-        .map_err(|e| format!("编码团队同步请求失败: {e}"))?;
+        .map_err(|e| format!("编码项目协作同步请求失败: {e}"))?;
 
         let (mut send, mut recv) = conn
             .open_bi()
             .await
-            .map_err(|e| format!("建立团队同步流失败: {e}"))?;
+            .map_err(|e| format!("建立项目协作同步流失败: {e}"))?;
         timeout(STREAM_IO_TIMEOUT, send.write_all(&req_bytes))
             .await
-            .map_err(|_| "发送团队同步请求超时".to_string())?
-            .map_err(|e| format!("发送团队同步请求失败: {e}"))?;
+            .map_err(|_| "发送项目协作同步请求超时".to_string())?
+            .map_err(|e| format!("发送项目协作同步请求失败: {e}"))?;
         send.finish()
-            .map_err(|e| format!("结束团队同步发送流失败: {e}"))?;
+            .map_err(|e| format!("结束项目协作同步发送流失败: {e}"))?;
 
         let resp_bytes = timeout(STREAM_IO_TIMEOUT, recv.read_to_end(MAX_FRAME_BYTES))
             .await
-            .map_err(|_| "接收团队同步响应超时".to_string())?
-            .map_err(|e| format!("接收团队同步响应失败: {e}"))?;
+            .map_err(|_| "接收项目协作同步响应超时".to_string())?
+            .map_err(|e| format!("接收项目协作同步响应失败: {e}"))?;
         conn.close(0u32.into(), b"team_sync_done");
 
         let resp: TeamSyncResponse = serde_json::from_slice(&resp_bytes)
-            .map_err(|e| format!("解析团队同步响应失败: {e}"))?;
+            .map_err(|e| format!("解析项目协作同步响应失败: {e}"))?;
 
-        let (pulled_notes, delivered_inbox_items) = {
+        let effective_projects: Vec<String> = local_shared_projects
+            .iter()
+            .filter(|p| resp.shared_projects.iter().any(|rp| rp == *p))
+            .cloned()
+            .collect();
+        let mut peer_mode_union = local_peer_mode_projects.clone();
+        for p in &resp.peer_mode_projects {
+            if effective_projects.iter().any(|ep| ep == p) && !peer_mode_union.iter().any(|x| x == p)
+            {
+                peer_mode_union.push(p.clone());
+            }
+        }
+
+        let (pulled_notes, conflict_proposals, delivered_inbox_items) = {
             let store = self.lock_store()?;
-            let apply_report = store.apply_team_notes(&resp.team_notes, &peer.device_name)?;
-            let delivered = if resp.host_mode && !resp.accepted_inbox_ids.is_empty() {
+            let apply_report = store.apply_team_notes_for_projects(
+                &resp.team_notes,
+                Some(&effective_projects),
+                &peer_mode_union,
+                &peer.device_name,
+            )?;
+            let delivered = if !resp.accepted_inbox_ids.is_empty() {
                 store.mark_team_inbox_items_delivered(&resp.accepted_inbox_ids)?;
                 resp.accepted_inbox_ids.len()
             } else {
                 0
             };
-            if local_host_mode && !resp.remote_queued_inbox.is_empty() {
-                let _ = store.receive_team_inbox_items(&resp.remote_queued_inbox, &resp.device_name)?;
+            let local_accept_projects: Vec<String> = local_maintainer_projects
+                .iter()
+                .filter(|p| effective_projects.iter().any(|ep| ep == *p))
+                .cloned()
+                .collect();
+            if !local_accept_projects.is_empty() && !resp.remote_queued_inbox.is_empty() {
+                let _ = store.receive_team_inbox_items_for_projects(
+                    &resp.remote_queued_inbox,
+                    &local_accept_projects,
+                    &resp.device_name,
+                )?;
             }
-            (apply_report.added_notes + apply_report.updated_notes, delivered)
+            (
+                apply_report.added_notes + apply_report.updated_notes,
+                apply_report.conflict_proposals,
+                delivered,
+            )
         };
 
-        let status_text = if pulled_notes > 0 || delivered_inbox_items > 0 {
-            format!("团队同步完成（更新 {pulled_notes} 篇 / 投递 {delivered_inbox_items} 篇）")
+        let status_text = if conflict_proposals > 0 {
+            format!("项目同步完成（{conflict_proposals} 篇并发冲突待确认）")
+        } else if pulled_notes > 0 || delivered_inbox_items > 0 {
+            format!("项目同步完成（更新 {pulled_notes} 篇 / 投递 {delivered_inbox_items} 篇）")
+        } else if effective_projects.is_empty() {
+            "双方暂无重叠的授权共享项目".to_string()
         } else {
-            "团队知识已是最新".to_string()
+            "项目共享知识已是最新".to_string()
         };
 
         self.lock_store()?.update_peer_sync_status(
@@ -778,7 +949,7 @@ impl P2pManager {
             message: status_text,
             pulled_notes,
             pushed_notes: 0,
-            conflict_proposals: 0,
+            conflict_proposals,
             synced_habits: 0,
             delivered_inbox_items,
             synced_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -916,6 +1087,7 @@ async fn handle_pair_connection(
                     &remote_id.to_string(),
                     &req.device_name,
                     &entry.role,
+                    &entry.projects,
                     &client_hints,
                     "已配对",
                 )
@@ -926,6 +1098,9 @@ async fn handle_pair_connection(
                     error: None,
                     server_device_name,
                     assigned_role: entry.role,
+                    assigned_projects: entry.projects,
+                    space_mode: entry.space_mode,
+                    invitee_role: entry.invitee_role,
                     server_ip_addrs,
                     server_relay_url,
                 },
@@ -934,6 +1109,9 @@ async fn handle_pair_connection(
                     error: Some(format!("保存互信记录失败: {err}")),
                     server_device_name,
                     assigned_role: String::new(),
+                    assigned_projects: Vec::new(),
+                    space_mode: String::new(),
+                    invitee_role: String::new(),
                     server_ip_addrs: Vec::new(),
                     server_relay_url: None,
                 },
@@ -944,6 +1122,9 @@ async fn handle_pair_connection(
             error: Some("配对码无效、已使用或已超过 15 分钟有效期，请重新生成".to_string()),
             server_device_name,
             assigned_role: String::new(),
+            assigned_projects: Vec::new(),
+            space_mode: String::new(),
+            invitee_role: String::new(),
             server_ip_addrs: Vec::new(),
             server_relay_url: None,
         },
@@ -1055,8 +1236,9 @@ async fn handle_team_connection(conn: Connection, store: Arc<StdMutex<SevoStore>
         return;
     };
 
-    // Strict boundary: ONLY touch `scope == 'team'` notes and `team_inbox`.
-    // Never reads personal notes, clues, or personal habits.
+    // Strict boundary: ONLY touch `scope == 'team'` notes and `team_inbox`
+    // within the intersection of locally authorized projects and peer's shared projects.
+    // Never reads personal notes, clues, or personal habits, and never leaks unauthorized projects.
     let response = {
         let Ok(guard) = store.lock() else {
             conn.close(500u32.into(), b"store lock error");
@@ -1066,44 +1248,103 @@ async fn handle_team_connection(conn: Connection, store: Arc<StdMutex<SevoStore>
             .get_p2p_config()
             .map(|c| c.device_name)
             .unwrap_or_else(|_| "Sevo Desktop".to_string());
-        let server_host_mode = guard.is_host_mode().unwrap_or(false);
-        let Ok(server_team_notes) = guard.export_team_notes() else {
+        let (all_maintainers, all_peer_modes) = guard
+            .list_maintainer_and_peer_projects()
+            .unwrap_or_default();
+
+        let effective_projects: Vec<String> = if peer.role == "personal" {
+            req.shared_projects.clone()
+        } else {
+            peer.shared_projects
+                .iter()
+                .filter(|p| req.shared_projects.iter().any(|rp| rp == *p))
+                .cloned()
+                .collect()
+        };
+
+        let server_maintainer_projects: Vec<String> = all_maintainers
+            .into_iter()
+            .filter(|p| effective_projects.iter().any(|ep| ep == p))
+            .collect();
+        let mut peer_mode_union: Vec<String> = all_peer_modes
+            .into_iter()
+            .filter(|p| effective_projects.iter().any(|ep| ep == p))
+            .collect();
+        for p in &req.peer_mode_projects {
+            if effective_projects.iter().any(|ep| ep == p) && !peer_mode_union.iter().any(|x| x == p)
+            {
+                peer_mode_union.push(p.clone());
+            }
+        }
+
+        let Ok(server_team_notes) =
+            guard.export_team_notes_for_projects(Some(&effective_projects))
+        else {
             conn.close(500u32.into(), b"export team notes failed");
             return;
         };
+
         let apply_report = guard
-            .apply_team_notes(&req.team_notes, &peer.device_name)
+            .apply_team_notes_for_projects(
+                &req.team_notes,
+                Some(&effective_projects),
+                &peer_mode_union,
+                &peer.device_name,
+            )
             .unwrap_or_default();
 
-        let accepted_inbox_ids = if server_host_mode && !req.queued_inbox.is_empty() {
+        let accepted_inbox_ids = if !server_maintainer_projects.is_empty() && !req.queued_inbox.is_empty()
+        {
             guard
-                .receive_team_inbox_items(&req.queued_inbox, &req.device_name)
+                .receive_team_inbox_items_for_projects(
+                    &req.queued_inbox,
+                    &server_maintainer_projects,
+                    &req.device_name,
+                )
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
 
-        let remote_queued_inbox = if !server_host_mode && req.host_mode {
-            guard.list_queued_team_inbox().unwrap_or_default()
+        // Projects where peer is maintainer and server is NOT maintainer -> send server's queued inbox items
+        let submit_to_peer_projects: Vec<String> = effective_projects
+            .iter()
+            .filter(|p| {
+                req.maintainer_projects.iter().any(|rm| rm == *p)
+                    && !server_maintainer_projects.iter().any(|sm| sm == *p)
+            })
+            .cloned()
+            .collect();
+        let remote_queued_inbox = if !submit_to_peer_projects.is_empty() {
+            guard
+                .list_queued_team_inbox_for_projects(&submit_to_peer_projects)
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
 
         let received_notes = apply_report.added_notes + apply_report.updated_notes;
-        let status_text = if !accepted_inbox_ids.is_empty() || received_notes > 0 {
+        let status_text = if apply_report.conflict_proposals > 0 {
             format!(
-                "团队同步完成（收稿 {} 篇 / 更新 {} 篇）",
+                "项目同步完成（{} 篇并发冲突待确认）",
+                apply_report.conflict_proposals
+            )
+        } else if !accepted_inbox_ids.is_empty() || received_notes > 0 {
+            format!(
+                "项目同步完成（收稿 {} 篇 / 更新 {} 篇）",
                 accepted_inbox_ids.len(),
                 received_notes
             )
         } else {
-            "团队知识已是最新".to_string()
+            "项目共享知识已是最新".to_string()
         };
         let _ = guard.update_peer_sync_status(&remote_id_str, &status_text, true, None);
 
         TeamSyncResponse {
             device_name: server_device_name,
-            host_mode: server_host_mode,
+            shared_projects: effective_projects,
+            maintainer_projects: server_maintainer_projects,
+            peer_mode_projects: peer_mode_union,
             team_notes: server_team_notes,
             accepted_inbox_ids,
             remote_queued_inbox,
@@ -1724,7 +1965,10 @@ mod tests {
         assert!(state_a.running && state_b.running);
 
         // Node A creates one-time personal pairing ticket -> Node B accepts
-        let ticket_info = mgr_a.create_pairing_ticket("personal".to_string()).await.unwrap();
+        let ticket_info = mgr_a
+            .create_pairing_ticket("personal".to_string(), None, None, None)
+            .await
+            .unwrap();
         assert!(ticket_info.ticket.starts_with("sevo-peer://"));
         assert_eq!(ticket_info.role, "personal");
 
@@ -1847,7 +2091,10 @@ mod tests {
         let state_a = mgr_a.get_p2p_state().await.unwrap();
 
         // Pair and sync baseline v1
-        let ticket = mgr_a.create_pairing_ticket("personal".to_string()).await.unwrap();
+        let ticket = mgr_a
+            .create_pairing_ticket("personal".to_string(), None, None, None)
+            .await
+            .unwrap();
         let init_sync = mgr_b.accept_pairing_ticket(ticket.ticket).await.unwrap();
         assert!(init_sync.ok);
 
@@ -1910,25 +2157,29 @@ mod tests {
         mgr_a.stop_runtime().await;
     }
 
-    /// 测试 3：团队角色权限硬隔离
-    /// Node C 以 team 角色与开启 host_mode 的 Node A 配对 ->
-    /// 验证 Node C 拨号 sevo/personal/1 被拒绝（读不到 A 的任何个人笔记），
-    /// 而走 sevo/team/1 能成功向 A 投递分享稿并拉取 A 发布的团队只读笔记。
+    /// 测试 3：多项目多团队隔离 + 个人权限硬隔离
+    /// Node A 同时维护两个共享项目（SharedAPI 与 OtherTeamSecret）和 1 篇个人私密笔记，
+    /// 仅邀请 Node C 加入「SharedAPI」协作（review 模式，协作者角色）->
+    /// 验证 Node C 既拿不到 A 的个人笔记，也拿不到未授权的 OtherTeamSecret 项目笔记，
+    /// 同时能正常拉取 SharedAPI 共享笔记并向 A 投递 SharedAPI 分享稿。
     #[tokio::test]
     async fn test_team_role_hard_isolation_and_team_sync() {
         let dir_a = TempDirGuard::new("team-host-a");
         let dir_c = TempDirGuard::new("team-member-c");
-        let (store_a, mgr_a) = make_test_node(&dir_a.0, "TeamHost-A");
+        let (store_a, mgr_a) = make_test_node(&dir_a.0, "Maintainer-A");
         let (store_c, mgr_c) = make_test_node(&dir_c.0, "Member-C");
 
-        // Node A: enable host_mode, create 1 private personal note AND publish 1 team note
+        // Node A: configure two distinct project spaces, 1 private personal note, and published notes in both projects
         {
             let sa = store_a.lock().unwrap();
-            sa.toggle_host_mode(true).unwrap();
+            sa.upsert_project_space("SharedAPI", "review", "maintainer")
+                .unwrap();
+            sa.upsert_project_space("OtherTeamSecret", "review", "maintainer")
+                .unwrap();
             sa.create_note(
                 "PrivateSecret",
                 "个人私密排障草稿",
-                "# 个人私密排障草稿\n\n- 仅限本人查看，绝不能泄露给团队节点\n",
+                "# 个人私密排障草稿\n\n- 仅限本人查看，绝不能泄露给协作节点\n",
             )
             .unwrap();
             let pub_src = sa
@@ -1938,12 +2189,22 @@ mod tests {
                     "# 接口鉴权规范\n\n- 所有请求统一携带 X-Request-Id\n",
                 )
                 .unwrap();
-            sa.promote_to_team(&pub_src.id, Some("发布团队鉴权规范")).unwrap();
-            let pub_res = sa.publish_team_release().unwrap();
-            assert_eq!(pub_res.released_count, 1);
+            sa.promote_to_team(&pub_src.id, Some("发布 SharedAPI 鉴权规范"))
+                .unwrap();
+            let other_src = sa
+                .create_note(
+                    "OtherTeamSecret",
+                    "财务结算内部口径",
+                    "# 财务结算内部口径\n\n- 仅限另一个团队项目可见\n",
+                )
+                .unwrap();
+            sa.promote_to_team(&other_src.id, Some("发布另一团队内部规范"))
+                .unwrap();
+            let pub_res = sa.publish_team_release(None).unwrap();
+            assert_eq!(pub_res.released_count, 2);
         }
 
-        // Node C: create a personal note and queue it for team submission
+        // Node C: create a personal note under SharedAPI and queue it for submission
         {
             let sc = store_c.lock().unwrap();
             let member_note = sc
@@ -1961,28 +2222,46 @@ mod tests {
         mgr_c.start_loopback_for_test().await.unwrap();
         let state_a = mgr_a.get_p2p_state().await.unwrap();
 
-        // Node A issues a `team` pairing ticket -> Node C accepts and immediately syncs over sevo/team/1
-        let team_ticket = mgr_a.create_pairing_ticket("team".to_string()).await.unwrap();
+        // Node A issues a project-scoped `team` ticket ONLY for `SharedAPI`
+        let team_ticket = mgr_a
+            .create_pairing_ticket(
+                "team".to_string(),
+                Some(vec!["SharedAPI".to_string()]),
+                Some("review".to_string()),
+                Some("member".to_string()),
+            )
+            .await
+            .unwrap();
         assert_eq!(team_ticket.role, "team");
+        assert_eq!(team_ticket.projects, vec!["SharedAPI".to_string()]);
 
         let sync_res = mgr_c.accept_pairing_ticket(team_ticket.ticket).await.unwrap();
-        assert!(sync_res.ok, "team sync should succeed: {}", sync_res.message);
+        assert!(sync_res.ok, "project sync should succeed: {}", sync_res.message);
         assert_eq!(sync_res.role, "team");
-        assert_eq!(sync_res.pulled_notes, 1, "Node C should pull A's published team note");
+        assert_eq!(
+            sync_res.pulled_notes, 1,
+            "Node C should pull ONLY SharedAPI note (not OtherTeamSecret)"
+        );
         assert_eq!(
             sync_res.delivered_inbox_items, 1,
-            "Node C should deliver its queued inbox item to host A"
+            "Node C should deliver its queued SharedAPI inbox item to maintainer A"
         );
 
-        // Verify Node C received ONLY A's team note (in ~/.sevo/team/), and ZERO personal notes from A
+        // Verify Node C received ONLY SharedAPI team note, ZERO OtherTeamSecret notes, and ZERO personal notes
         {
             let sc = store_c.lock().unwrap();
             let team_notes_c = sc.search_notes(None, Some("team"), None).unwrap();
             assert_eq!(team_notes_c.len(), 1);
+            assert_eq!(team_notes_c[0].project, "SharedAPI");
             assert_eq!(team_notes_c[0].title, "接口鉴权规范");
             let disk_team = fs::read_to_string(&team_notes_c[0].file_path).unwrap();
             assert!(disk_team.contains("X-Request-Id"));
             assert!(team_notes_c[0].file_path.contains("team"));
+
+            assert!(
+                !team_notes_c.iter().any(|n| n.project == "OtherTeamSecret"),
+                "Unauthorized project OtherTeamSecret must never leak to Node C"
+            );
 
             let personal_notes_c = sc.search_notes(None, Some("personal"), None).unwrap();
             assert!(
@@ -1991,14 +2270,28 @@ mod tests {
             );
 
             // Delivered draft is no longer queued locally on Node C
-            assert!(sc.list_queued_team_inbox().unwrap().is_empty());
+            assert!(sc
+                .list_queued_team_inbox_for_projects(&["SharedAPI".to_string()])
+                .unwrap()
+                .is_empty());
+
+            // Node C's project space should be initialized as member for SharedAPI
+            let state_c = sc.get_team_state().unwrap();
+            let sp = state_c
+                .spaces
+                .iter()
+                .find(|s| s.project == "SharedAPI")
+                .expect("SharedAPI space created on Node C");
+            assert_eq!(sp.mode, "review");
+            assert_eq!(sp.local_role, "member");
         }
 
-        // Verify Node A's host team_inbox received Node C's contribution
+        // Verify Node A's inbox received Node C's SharedAPI contribution
         {
             let sa = store_a.lock().unwrap();
             let team_state_a = sa.get_team_state().unwrap();
             assert_eq!(team_state_a.inbox.len(), 1);
+            assert_eq!(team_state_a.inbox[0].project, "SharedAPI");
             assert_eq!(team_state_a.inbox[0].title, "限流重试建议");
             assert_eq!(team_state_a.inbox[0].author, "Member-C");
         }
@@ -2007,7 +2300,7 @@ mod tests {
         let personal_attempt = mgr_c.attempt_raw_personal_sync(&state_a.endpoint_id).await;
         assert!(
             personal_attempt.is_err(),
-            "team peer MUST be rejected on sevo/personal/1, got: {:?}",
+            "collaborator peer MUST be rejected on sevo/personal/1, got: {:?}",
             personal_attempt
         );
 

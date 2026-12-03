@@ -21,6 +21,8 @@ import type {
   PairingTicketInfo,
   PeerRole,
   ProjectRuleGroup,
+  ProjectSpaceMode,
+  ProjectSpaceRole,
   Proposal,
   PublishResult,
   ScanSessionsResult,
@@ -49,8 +51,6 @@ export const api = {
     callCommand<SelfCheckResult>('run_self_check', { proposalId, simulateIssue }),
   approveProposal: (proposalId: string) =>
     callCommand<ApproveResult>('approve_proposal', { proposalId }),
-  rejectProposal: (proposalId: string, reason: string) =>
-    callCommand<Proposal>('reject_proposal', { proposalId, reason }),
   dismissProposal: (proposalId: string) =>
     callCommand<void>('dismiss_proposal', { proposalId }),
   clearApprovedProposals: () => callCommand<number>('clear_approved_proposals'),
@@ -120,10 +120,15 @@ export const api = {
       summary: summary ?? null,
     }),
   getTeamState: () => callCommand<TeamState>('get_team_state'),
-  toggleHostMode: (enabled: boolean) =>
-    callCommand<TeamState>('toggle_host_mode', { enabled }),
+  upsertProjectSpace: (project: string, mode: ProjectSpaceMode, localRole: ProjectSpaceRole) =>
+    callCommand<TeamState>('upsert_project_space', { project, mode, localRole }),
+  removeProjectSpace: (project: string) =>
+    callCommand<TeamState>('remove_project_space', { project }),
+  dismissTeamInboxItem: (inboxId: string) =>
+    callCommand<TeamState>('dismiss_team_inbox_item', { inboxId }),
   checkTeamSync: () => callCommand<TeamState>('check_team_sync'),
-  publishTeamRelease: () => callCommand<PublishResult>('publish_team_release'),
+  publishTeamRelease: (project?: string) =>
+    callCommand<PublishResult>('publish_team_release', { project: project ?? null }),
 
   listClues: (status?: string) =>
     callCommand<Clue[]>('list_clues', { status: status ?? null }),
@@ -154,8 +159,22 @@ export const api = {
   getP2pState: () => callCommand<P2pState>('get_p2p_state'),
   updateP2pSettings: (enabled: boolean, lanOnly: boolean, deviceName: string) =>
     callCommand<P2pState>('update_p2p_settings', { enabled, lanOnly, deviceName }),
-  createPairingTicket: (role: PeerRole) =>
-    callCommand<PairingTicketInfo>('create_pairing_ticket', { role }),
+  createPairingTicket: (
+    role: PeerRole,
+    options?: {
+      projects?: string[]
+      spaceMode?: ProjectSpaceMode
+      inviteeRole?: ProjectSpaceRole
+    }
+  ) =>
+    callCommand<PairingTicketInfo>('create_pairing_ticket', {
+      role,
+      projects: options?.projects ?? null,
+      spaceMode: options?.spaceMode ?? null,
+      inviteeRole: options?.inviteeRole ?? null,
+    }),
+  updatePeerSharedProjects: (endpointId: string, projects: string[]) =>
+    callCommand<P2pState>('update_peer_shared_projects', { endpointId, projects }),
   acceptPairingTicket: (ticket: string) =>
     callCommand<SyncPeerResult>('accept_pairing_ticket', { ticket }),
   syncPeer: (endpointId: string) =>

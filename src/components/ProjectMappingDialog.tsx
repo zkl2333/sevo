@@ -1,13 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import {
   AlertCircle,
   Check,
   Folder,
-  FolderGit2,
   FolderOpen,
+  FolderPlus,
   GitBranch,
-  GitMerge,
   Loader2,
   Pencil,
   Plus,
@@ -28,8 +27,6 @@ import {
   DialogTitle,
 } from './catalyst/dialog'
 import { Input } from './catalyst/input'
-
-type DialogTab = 'mappings' | 'discover'
 
 interface ProjectMappingPanelProps {
   active?: boolean
@@ -52,6 +49,10 @@ function getErrorMessage(err: unknown, fallback: string): string {
   return text || fallback
 }
 
+function basenameFromPath(dirPath: string): string {
+  return dirPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? ''
+}
+
 export function ProjectMappingPanel({
   active = true,
   embedded = false,
@@ -59,31 +60,33 @@ export function ProjectMappingPanel({
   onNotify,
   onBusyChange,
 }: ProjectMappingPanelProps) {
-  const [activeTab, setActiveTab] = useState<DialogTab>('mappings')
-
-  // Tab A: 项目与绑定目录
   const [groups, setGroups] = useState<ProjectRuleGroup[]>([])
   const [loadingGroups, setLoadingGroups] = useState(false)
+
+  // 新建项目 / 手动绑定目录展开态
+  const [showNewForm, setShowNewForm] = useState(false)
   const [newProject, setNewProject] = useState('')
   const [newDirPath, setNewDirPath] = useState('')
   const [addingPath, setAddingPath] = useState(false)
-  const [removingPathId, setRemovingPathId] = useState<number | null>(null)
 
-  // 原地重命名状态
+  // 单个项目卡片原地添加目录（用于浏览器预览或手动输入）
+  const [inlineAddProject, setInlineAddProject] = useState<string | null>(null)
+  const [inlineDirPath, setInlineDirPath] = useState('')
+  const [addingForProject, setAddingForProject] = useState<string | null>(null)
+
+  // 解绑 & 重命名
+  const [removingPathId, setRemovingPathId] = useState<number | null>(null)
   const [renamingProject, setRenamingProject] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renamingBusy, setRenamingBusy] = useState(false)
 
-  // Tab B: 扫描合并 Git 仓库
+  // 轻量 Git 仓库扫描发现面板
+  const [showDiscover, setShowDiscover] = useState(false)
   const [scanRootDir, setScanRootDir] = useState('')
   const [discoveredRepos, setDiscoveredRepos] = useState<DiscoveredRepo[]>([])
   const [scanningRepos, setScanningRepos] = useState(false)
   const [hasScannedRepos, setHasScannedRepos] = useState(false)
-  const [selectedRepoPaths, setSelectedRepoPaths] = useState<string[]>([])
-  const [mergeTargetProject, setMergeTargetProject] = useState('')
-  const [mergingRepos, setMergingRepos] = useState(false)
-
-  const dirInputRef = useRef<HTMLInputElement | null>(null)
+  const [bindingRepoPath, setBindingRepoPath] = useState<string | null>(null)
 
   const notify = useCallback(
     (message: string, tone: 'success' | 'info' | 'error' = 'success') => {
@@ -106,14 +109,12 @@ export function ProjectMappingPanel({
       const noteCountMap = new Map<string, number>()
       for (const note of allNotes) {
         const key = note.project.trim()
-        if (!key) continue
-        noteCountMap.set(key, (noteCountMap.get(key) ?? 0) + 1)
+        if (key) noteCountMap.set(key, (noteCountMap.get(key) ?? 0) + 1)
       }
       const clueCountMap = new Map<string, number>()
       for (const clue of allClues) {
         const key = clue.project.trim()
-        if (!key) continue
-        clueCountMap.set(key, (clueCountMap.get(key) ?? 0) + 1)
+        if (key) clueCountMap.set(key, (clueCountMap.get(key) ?? 0) + 1)
       }
 
       const autoGroups: ProjectRuleGroup[] = allProjects
@@ -136,7 +137,7 @@ export function ProjectMappingPanel({
 
       setGroups(merged)
     } catch (err) {
-      notify(getErrorMessage(err, '加载项目映射失败'), 'error')
+      notify(getErrorMessage(err, '加载项目列表失败'), 'error')
     } finally {
       setLoadingGroups(false)
     }
@@ -150,10 +151,8 @@ export function ProjectMappingPanel({
         const repos = await api.discoverGitRepos(targetRoot || undefined)
         setDiscoveredRepos(repos)
         setHasScannedRepos(true)
-        const validSet = new Set(repos.map((r) => r.dirPath))
-        setSelectedRepoPaths((prev) => prev.filter((p) => validSet.has(p)))
       } catch (err) {
-        notify(getErrorMessage(err, '扫描 Git 仓库失败'), 'error')
+        notify(getErrorMessage(err, '扫描本地 Git 仓库失败'), 'error')
       } finally {
         setScanningRepos(false)
       }
@@ -168,58 +167,35 @@ export function ProjectMappingPanel({
     void loadGroups()
   }, [active, loadGroups])
 
-  useEffect(() => {
-    if (!active) return
-    if (activeTab === 'discover' && !hasScannedRepos && !scanningRepos) {
+  const existingProjectNames = useMemo(() => groups.map((g) => g.project), [groups])
+
+  const refreshAfterMutation = useCallback(async () => {
+    await loadGroups()
+    if (hasScannedRepos) {
       void handleScanRepos()
     }
-  }, [active, activeTab, hasScannedRepos, scanningRepos, handleScanRepos])
+    await onChanged()
+  }, [loadGroups, hasScannedRepos, handleScanRepos, onChanged])
 
-  const existingProjectNames = useMemo(
-    () => groups.map((g) => g.project),
-    [groups]
-  )
-
-  const unmappedRepos = useMemo(
-    () => discoveredRepos.filter((r) => !r.mappedProject),
-    [discoveredRepos]
-  )
-
-  const selectedSet = useMemo(() => new Set(selectedRepoPaths), [selectedRepoPaths])
-
-  const handlePickAddDirectory = async () => {
+  // 顶部「+ 绑定新目录」：在桌面端可直接先选文件夹自动带出项目名
+  const handlePickForNewForm = async () => {
     try {
       const picked = await api.pickDirectory()
       if (picked) {
         setNewDirPath(picked)
         if (!newProject.trim()) {
-          const folderName = picked.replace(/[\\/]+$/, '').split(/[\\/]/).pop()
-          if (folderName) setNewProject(folderName)
+          const guessed = basenameFromPath(picked)
+          if (guessed) setNewProject(guessed)
         }
       } else if (!isTauriRuntime()) {
-        notify('浏览器预览模式请直接输入本地路径，桌面端可呼出系统目录选择器', 'info')
-        dirInputRef.current?.focus()
+        notify('浏览器预览模式请直接输入本地路径，桌面端会自动弹出系统文件夹选择器', 'info')
       }
     } catch (err) {
-      notify(getErrorMessage(err, '打开系统目录选择器失败'), 'error')
+      notify(getErrorMessage(err, '打开文件夹选择器失败'), 'error')
     }
   }
 
-  const handlePickScanRoot = async () => {
-    try {
-      const picked = await api.pickDirectory()
-      if (picked) {
-        setScanRootDir(picked)
-        void handleScanRepos(picked)
-      } else if (!isTauriRuntime()) {
-        notify('浏览器预览模式请直接输入工作区根目录路径', 'info')
-      }
-    } catch (err) {
-      notify(getErrorMessage(err, '打开系统目录选择器失败'), 'error')
-    }
-  }
-
-  const handleAddPath = async (e: React.FormEvent) => {
+  const handleSubmitNewBinding = async (e: React.FormEvent) => {
     e.preventDefault()
     const cleanProject = newProject.trim()
     const cleanDir = newDirPath.trim()
@@ -228,17 +204,54 @@ export function ProjectMappingPanel({
     setAddingPath(true)
     try {
       await api.addProjectPath(cleanProject, cleanDir)
+      setNewProject('')
       setNewDirPath('')
-      await loadGroups()
-      if (hasScannedRepos) {
-        void handleScanRepos()
-      }
-      await onChanged()
-      notify(`已将目录绑定至「${cleanProject}」`, 'success')
+      setShowNewForm(false)
+      await refreshAfterMutation()
+      notify(`已将目录绑定到项目「${cleanProject}」`, 'success')
     } catch (err) {
       notify(getErrorMessage(err, '绑定目录失败'), 'error')
     } finally {
       setAddingPath(false)
+    }
+  }
+
+  // 卡片内「+ 添加目录」：桌面端选完文件夹立刻绑定，一步到位
+  const handleAddDirToExistingProject = async (projectName: string) => {
+    if (addingForProject) return
+    if (!isTauriRuntime()) {
+      setInlineAddProject((curr) => (curr === projectName ? null : projectName))
+      setInlineDirPath('')
+      return
+    }
+    setAddingForProject(projectName)
+    try {
+      const picked = await api.pickDirectory()
+      if (!picked) return
+      await api.addProjectPath(projectName, picked)
+      await refreshAfterMutation()
+      notify(`已为项目「${projectName}」添加目录`, 'success')
+    } catch (err) {
+      notify(getErrorMessage(err, '添加目录失败'), 'error')
+    } finally {
+      setAddingForProject(null)
+    }
+  }
+
+  const handleSubmitInlineDir = async (projectName: string) => {
+    const cleanDir = inlineDirPath.trim()
+    if (!cleanDir || addingForProject) return
+    setAddingForProject(projectName)
+    try {
+      await api.addProjectPath(projectName, cleanDir)
+      setInlineAddProject(null)
+      setInlineDirPath('')
+      await refreshAfterMutation()
+      notify(`已为项目「${projectName}」添加目录`, 'success')
+    } catch (err) {
+      notify(getErrorMessage(err, '添加目录失败'), 'error')
+    } finally {
+      setAddingForProject(null)
     }
   }
 
@@ -247,12 +260,8 @@ export function ProjectMappingPanel({
     setRemovingPathId(pathId)
     try {
       await api.removeProjectPath(pathId)
-      await loadGroups()
-      if (hasScannedRepos) {
-        void handleScanRepos()
-      }
-      await onChanged()
-      notify(`已解除「${projectName}」的一条目录绑定`, 'info')
+      await refreshAfterMutation()
+      notify(`已解除项目「${projectName}」的一条目录绑定`, 'info')
     } catch (err) {
       notify(getErrorMessage(err, '解绑目录失败'), 'error')
     } finally {
@@ -283,18 +292,8 @@ export function ProjectMappingPanel({
       await api.renameProject(oldName, nextName)
       setRenamingProject(null)
       setRenameDraft('')
-      if (newProject.trim() === oldName) {
-        setNewProject(nextName)
-      }
-      if (mergeTargetProject.trim() === oldName) {
-        setMergeTargetProject(nextName)
-      }
-      await loadGroups()
-      if (hasScannedRepos) {
-        void handleScanRepos()
-      }
-      await onChanged()
-      notify(`已将「${oldName}」重命名为「${nextName}」，笔记与线索已同步更新`, 'success')
+      await refreshAfterMutation()
+      notify(`已将项目「${oldName}」重命名为「${nextName}」`, 'success')
     } catch (err) {
       notify(getErrorMessage(err, '重命名项目失败'), 'error')
     } finally {
@@ -302,56 +301,50 @@ export function ProjectMappingPanel({
     }
   }
 
-  const toggleRepoSelect = (dirPath: string) => {
-    setSelectedRepoPaths((prev) =>
-      prev.includes(dirPath) ? prev.filter((item) => item !== dirPath) : [...prev, dirPath]
-    )
-  }
-
-  const handleSelectAllUnmapped = () => {
-    setSelectedRepoPaths(unmappedRepos.map((r) => r.dirPath))
-  }
-
-  const handleClearSelection = () => {
-    setSelectedRepoPaths([])
-  }
-
-  const handleMergeRepos = async () => {
-    const target = mergeTargetProject.trim()
-    if (!target || selectedRepoPaths.length === 0 || mergingRepos) return
-
-    setMergingRepos(true)
-    let boundCount = 0
-    try {
-      for (const dirPath of selectedRepoPaths) {
-        await api.addProjectPath(target, dirPath)
-        boundCount += 1
-      }
-      setSelectedRepoPaths([])
-      setMergeTargetProject('')
-      await loadGroups()
-      await handleScanRepos()
-      await onChanged()
-      setActiveTab('mappings')
-      notify(`已将 ${boundCount} 个 Git 仓库归并至「${target}」`, 'success')
-    } catch (err) {
-      if (boundCount > 0) {
-        await loadGroups()
-        await onChanged()
-      }
-      notify(
-        getErrorMessage(
-          err,
-          boundCount > 0 ? `已归并 ${boundCount} 个仓库，其余失败` : '批量归并仓库失败'
-        ),
-        'error'
-      )
-    } finally {
-      setMergingRepos(false)
+  const handleToggleDiscover = () => {
+    const next = !showDiscover
+    setShowDiscover(next)
+    if (next && !hasScannedRepos && !scanningRepos) {
+      void handleScanRepos()
     }
   }
 
-  const isBusy = addingPath || removingPathId !== null || renamingBusy || mergingRepos
+  const handlePickScanRoot = async () => {
+    try {
+      const picked = await api.pickDirectory()
+      if (picked) {
+        setScanRootDir(picked)
+        void handleScanRepos(picked)
+      } else if (!isTauriRuntime()) {
+        notify('浏览器预览模式请直接输入目录路径后点击扫描', 'info')
+      }
+    } catch (err) {
+      notify(getErrorMessage(err, '打开目录选择器失败'), 'error')
+    }
+  }
+
+  // 扫描结果单行一键归属到某项目
+  const handleAssignRepoToProject = async (repo: DiscoveredRepo, targetProject: string) => {
+    const cleanTarget = targetProject.trim()
+    if (!cleanTarget || bindingRepoPath) return
+    setBindingRepoPath(repo.dirPath)
+    try {
+      await api.addProjectPath(cleanTarget, repo.dirPath)
+      await refreshAfterMutation()
+      notify(`已将仓库「${repo.repoName}」归入项目「${cleanTarget}」`, 'success')
+    } catch (err) {
+      notify(getErrorMessage(err, '绑定仓库失败'), 'error')
+    } finally {
+      setBindingRepoPath(null)
+    }
+  }
+
+  const isBusy =
+    addingPath ||
+    addingForProject !== null ||
+    removingPathId !== null ||
+    renamingBusy ||
+    bindingRepoPath !== null
 
   useEffect(() => {
     onBusyChange?.(isBusy)
@@ -359,551 +352,477 @@ export function ProjectMappingPanel({
 
   return (
     <div className="space-y-4">
-      {embedded && (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-[13px] leading-5 text-pretty text-zinc-500">
-            未绑定时默认按 Git 仓库名自动归类；可将多个关联仓库归并为同一项目，或指定任意非 Git 目录。
-          </p>
-        </div>
-      )}
+      {/* 顶部清晰说明与两个直觉动作 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="min-w-0 flex-1 text-[13px] leading-5 text-pretty text-zinc-500">
+          未手动绑定时，Sevo 默认按 Git 仓库名自动归类；仅当多个仓库属于同一项目，或使用普通文件夹时才需要手动绑定。
+        </p>
 
-      {/* 顶部双选项卡 Segmented Control */}
-      <div
-        role="tablist"
-        aria-label="项目映射视图切换"
-        className={clsx(
-          'rounded-lg bg-zinc-900/[0.045] p-0.5',
-          embedded ? 'inline-grid grid-cols-2' : 'grid grid-cols-2'
-        )}
-      >
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
-            role="tab"
-            aria-selected={activeTab === 'mappings'}
-            onClick={() => setActiveTab('mappings')}
+            onClick={handleToggleDiscover}
             className={clsx(
-              'inline-flex h-8 items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
-              activeTab === 'mappings'
-                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                : 'text-zinc-500 hover:text-zinc-800'
+              'inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs leading-none font-medium transition-colors duration-150',
+              showDiscover
+                ? 'border-zinc-300 bg-zinc-100 text-zinc-900'
+                : 'border-zinc-200/85 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50'
             )}
           >
-            <FolderGit2 className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>项目与绑定目录</span>
-            {groups.length > 0 && (
-              <span
-                className={clsx(
-                  'rounded px-1 py-0.5 text-[10.5px] leading-none tabular-nums',
-                  activeTab === 'mappings'
-                    ? 'bg-zinc-900/[0.055] text-zinc-600'
-                    : 'bg-zinc-900/[0.045] text-zinc-400'
-                )}
-              >
-                {groups.length}
-              </span>
-            )}
+            <Search className="size-3.5 shrink-0 text-zinc-500" strokeWidth={1.75} />
+            <span>扫描本地 Git 仓库</span>
           </button>
 
           <button
             type="button"
-            role="tab"
-            aria-selected={activeTab === 'discover'}
-            onClick={() => setActiveTab('discover')}
-            className={clsx(
-              'inline-flex h-8 items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
-              activeTab === 'discover'
-                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                : 'text-zinc-500 hover:text-zinc-800'
-            )}
+            onClick={() => setShowNewForm((prev) => !prev)}
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-colors hover:bg-zinc-700"
           >
-            <GitBranch className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>扫描合并 Git 仓库</span>
+            <Plus className="size-3.5 shrink-0" strokeWidth={2} />
+            <span>绑定新目录</span>
           </button>
         </div>
+      </div>
 
-        {activeTab === 'mappings' ? (
-          <div className="space-y-3.5">
-            {/* 顶部快捷添加条（柔和浅底，无嵌套重框） */}
-            <form
-              onSubmit={(e) => void handleAddPath(e)}
-              className="space-y-2.5 rounded-xl bg-zinc-900/[0.03] p-3"
+      {/* 展开区 A：一步绑定新目录 / 新建项目 */}
+      {showNewForm && (
+        <form
+          onSubmit={(e) => void handleSubmitNewBinding(e)}
+          className="rounded-xl border border-zinc-200/80 bg-zinc-50/75 p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-zinc-800">
+              选择一个本地文件夹，指定它归属的项目名
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowNewForm(false)}
+              className="inline-flex size-6 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700"
+              aria-label="收起绑定表单"
             >
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                <div className="sm:w-32 sm:shrink-0">
-                  <Input
-                    aria-label="项目名称"
-                    value={newProject}
-                    disabled={addingPath}
-                    onChange={(e) => setNewProject(e.target.value)}
-                    placeholder="项目名称"
-                  />
-                </div>
-
-                <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  <Input
-                    ref={dirInputRef}
-                    aria-label="本地目录路径"
-                    value={newDirPath}
-                    disabled={addingPath}
-                    onChange={(e) => setNewDirPath(e.target.value)}
-                    placeholder="本地目录路径（Git 或普通目录）"
-                    className="min-w-0 flex-1 font-mono"
-                  />
-                  <button
-                    type="button"
-                    disabled={addingPath}
-                    onClick={() => void handlePickAddDirectory()}
-                    className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-2.5 text-xs leading-none font-medium text-zinc-600 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/85 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-45"
-                  >
-                    <FolderOpen className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
-                    <span>选择文件夹</span>
-                  </button>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={addingPath || !newProject.trim() || !newDirPath.trim()}
-                  className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  {addingPath ? (
-                    <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
-                  ) : (
-                    <Plus className="size-3.5 shrink-0" strokeWidth={1.9} />
-                  )}
-                  <span>{addingPath ? '绑定中…' : '绑定目录'}</span>
-                </button>
-              </div>
-
-              {existingProjectNames.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] leading-none text-zinc-400">已有项目：</span>
-                  {existingProjectNames.map((name) => {
-                    const selected = newProject.trim() === name
-                    return (
-                      <button
-                        key={name}
-                        type="button"
-                        onClick={() => {
-                          setNewProject(name)
-                          dirInputRef.current?.focus()
-                        }}
-                        className={clsx(
-                          'inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium transition-colors duration-150',
-                          selected
-                            ? 'bg-zinc-800 text-white'
-                            : 'bg-white/85 text-zinc-600 ring-1 ring-zinc-200/75 hover:bg-white hover:text-zinc-900'
-                        )}
-                      >
-                        {name}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-            </form>
-
-            {/* 项目分组列表 */}
-            {loadingGroups && groups.length === 0 ? (
-              <div className="flex items-center justify-center gap-2 rounded-xl border border-zinc-200/60 bg-zinc-50/50 py-10 text-xs text-zinc-500">
-                <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
-                <span>正在加载项目映射…</span>
-              </div>
-            ) : groups.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-zinc-200/90 bg-zinc-50/50 px-5 py-9 text-center">
-                <div className="text-[13px] font-medium text-zinc-700">暂无项目映射或笔记</div>
-                <p className="mt-1 text-xs text-zinc-500">
-                  在上方输入项目名称并绑定本地目录，或切换到「扫描合并 Git 仓库」快速批量归类。
-                </p>
-              </div>
-            ) : (
-              <div
-                className={clsx(
-                  'space-y-2',
-                  !embedded && 'max-h-[25rem] overflow-y-auto pr-0.5'
-                )}
-              >
-                {groups.map((group) => {
-                  const isRenaming = renamingProject === group.project
-                  const isAutoDiscovered = group.paths.length === 0
-
-                  return (
-                    <section
-                      key={group.project}
-                      className="rounded-xl border border-zinc-200/65 bg-white px-3.5 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.02)]"
-                    >
-                      {/* 项目标题与统计 */}
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        {isRenaming ? (
-                          <div className="flex flex-1 flex-wrap items-center gap-2">
-                            <Input
-                              autoFocus
-                              aria-label="输入新的项目名称"
-                              value={renameDraft}
-                              disabled={renamingBusy}
-                              onChange={(e) => setRenameDraft(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.nativeEvent.isComposing) return
-                                if (e.key === 'Enter') {
-                                  e.preventDefault()
-                                  void handleSaveRename(group.project)
-                                } else if (e.key === 'Escape') {
-                                  e.preventDefault()
-                                  cancelRename()
-                                }
-                              }}
-                              className="min-w-40 flex-1"
-                            />
-                            <div className="flex shrink-0 items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={!renameDraft.trim() || renamingBusy}
-                                onClick={() => void handleSaveRename(group.project)}
-                                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:opacity-45"
-                              >
-                                {renamingBusy ? (
-                                  <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
-                                ) : (
-                                  <Check className="size-3.5 shrink-0" strokeWidth={2} />
-                                )}
-                                <span>{renamingBusy ? '保存中…' : '保存'}</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={renamingBusy}
-                                onClick={cancelRename}
-                                className="inline-flex h-8 items-center justify-center gap-1 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800"
-                              >
-                                取消
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                              <span className="text-[13.5px] leading-snug font-semibold text-zinc-900">
-                                {group.project}
-                              </span>
-                              <Badge color="zinc" className="tabular-nums">
-                                {group.noteCount} 篇笔记
-                              </Badge>
-                              <Badge color="zinc" className="tabular-nums text-zinc-500!">
-                                {group.clueCount} 条线索
-                              </Badge>
-                              {isAutoDiscovered && (
-                                <Badge color="sky">自动发现</Badge>
-                              )}
-                            </div>
-
-                            <button
-                              type="button"
-                              onClick={() => startRename(group.project)}
-                              className="-mr-1.5 inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-900"
-                            >
-                              <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
-                              <span>重命名</span>
-                            </button>
-                          </>
-                        )}
-                      </div>
-
-                      {/* 绑定目录列表 */}
-                      {group.paths.length > 0 ? (
-                        <ul className="mt-2 divide-y divide-zinc-200/50 rounded-lg bg-zinc-900/[0.025]">
-                          {group.paths.map((item) => {
-                            const removing = removingPathId === item.id
-                            return (
-                              <li
-                                key={item.id}
-                                className="flex items-center justify-between gap-2.5 px-3 py-1.5"
-                              >
-                                <div className="flex min-w-0 flex-1 items-center gap-2">
-                                  {item.isGit ? (
-                                    <GitBranch
-                                      className="size-3.5 shrink-0 text-emerald-600/80"
-                                      strokeWidth={1.75}
-                                    />
-                                  ) : (
-                                    <Folder
-                                      className="size-3.5 shrink-0 text-zinc-400"
-                                      strokeWidth={1.75}
-                                    />
-                                  )}
-                                  <span
-                                    title={item.dirPath}
-                                    className="min-w-0 truncate font-mono text-[12px] leading-none text-zinc-700"
-                                  >
-                                    {item.dirPath}
-                                  </span>
-                                  <span
-                                    className={clsx(
-                                      'inline-flex shrink-0 items-center justify-center gap-1 rounded-md px-1.5 py-[3px] text-[11px] leading-none font-medium',
-                                      item.isGit
-                                        ? 'bg-emerald-500/12 text-emerald-700'
-                                        : 'bg-zinc-900/[0.055] text-zinc-600'
-                                    )}
-                                  >
-                                    {item.isGit ? 'Git 仓库' : '普通目录'}
-                                  </span>
-                                  {!item.exists && (
-                                    <span className="inline-flex shrink-0 items-center justify-center gap-1 rounded-md bg-amber-400/20 px-1.5 py-[3px] text-[11px] leading-none font-medium text-amber-700">
-                                      <AlertCircle className="size-3 shrink-0" strokeWidth={1.85} />
-                                      <span>路径不存在</span>
-                                    </span>
-                                  )}
-                                </div>
-
-                                <button
-                                  type="button"
-                                  disabled={removingPathId !== null}
-                                  onClick={() => void handleRemovePath(group.project, item.id)}
-                                  title="解绑此目录"
-                                  aria-label={`解绑 ${item.dirPath}`}
-                                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-[background-color,color] duration-150 hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
-                                >
-                                  {removing ? (
-                                    <Loader2 className="size-3.5 animate-spin" strokeWidth={1.8} />
-                                  ) : (
-                                    <Unlink className="size-3.5" strokeWidth={1.75} />
-                                  )}
-                                </button>
-                              </li>
-                            )
-                          })}
-                        </ul>
-                      ) : (
-                        <p className="mt-1.5 text-[11.5px] leading-4 text-zinc-400">
-                          未绑定固定目录，当前按 Git 仓库名或已有记录自动归类。
-                        </p>
-                      )}
-                    </section>
-                  )
-                })}
-              </div>
-            )}
+              <X className="size-3.5" strokeWidth={1.8} />
+            </button>
           </div>
-        ) : (
-          <div className="space-y-3.5">
-            {/* 顶部扫描根目录栏 */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                void handleScanRepos()
-              }}
-              className="flex flex-col gap-2 rounded-xl bg-zinc-900/[0.03] p-3.5 sm:flex-row sm:items-center"
-            >
+
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={addingPath}
+                onClick={() => void handlePickForNewForm()}
+                className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white px-2.5 text-xs leading-none font-medium text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.02)] hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-45"
+              >
+                <FolderOpen className="size-3.5 shrink-0 text-zinc-500" strokeWidth={1.75} />
+                <span>选择文件夹</span>
+              </button>
               <Input
-                aria-label="工作区根目录路径"
-                value={scanRootDir}
-                disabled={scanningRepos || mergingRepos}
-                onChange={(e) => setScanRootDir(e.target.value)}
-                placeholder="工作区根目录路径（留空则扫描默认工作区）"
+                aria-label="本地目录路径"
+                value={newDirPath}
+                disabled={addingPath}
+                onChange={(e) => {
+                  const val = e.target.value
+                  setNewDirPath(val)
+                  if (!newProject.trim()) {
+                    const guessed = basenameFromPath(val)
+                    if (guessed) setNewProject(guessed)
+                  }
+                }}
+                placeholder="例如：/Users/you/workspace/my-app"
                 className="min-w-0 flex-1 font-mono"
               />
-              <div className="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={scanningRepos || mergingRepos}
-                  onClick={() => void handlePickScanRoot()}
-                  className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-2.5 text-xs leading-none font-medium text-zinc-600 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/85 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-45"
-                >
-                  <FolderOpen className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
-                  <span>选择根目录</span>
-                </button>
-                <button
-                  type="submit"
-                  disabled={scanningRepos || mergingRepos}
-                  className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:opacity-45"
-                >
-                  {scanningRepos ? (
-                    <RefreshCw className="size-3.5 shrink-0 animate-spin" strokeWidth={1.8} />
-                  ) : (
-                    <Search className="size-3.5 shrink-0" strokeWidth={1.8} />
-                  )}
-                  <span>{scanningRepos ? '扫描中…' : '扫描仓库'}</span>
-                </button>
-              </div>
-            </form>
-
-            {/* 扫描结果计数与快捷选择栏 */}
-            <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-xs">
-              <span className="tabular-nums text-zinc-500">
-                {scanningRepos
-                  ? '正在扫描目录下的 Git 仓库…'
-                  : `共发现 ${discoveredRepos.length} 个 Git 仓库${
-                      selectedRepoPaths.length > 0 ? `，已勾选 ${selectedRepoPaths.length} 个` : ''
-                    }`}
-              </span>
-
-              {discoveredRepos.length > 0 && (
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={unmappedRepos.length === 0 || mergingRepos}
-                    onClick={handleSelectAllUnmapped}
-                    className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-900 disabled:opacity-40"
-                  >
-                    全选未映射 ({unmappedRepos.length})
-                  </button>
-                  <button
-                    type="button"
-                    disabled={selectedRepoPaths.length === 0 || mergingRepos}
-                    onClick={handleClearSelection}
-                    className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-900 disabled:opacity-40"
-                  >
-                    <X className="size-3 shrink-0" strokeWidth={1.75} />
-                    <span>清空选择</span>
-                  </button>
-                </div>
-              )}
             </div>
 
-            {/* 扫描仓库列表 */}
-            {scanningRepos && discoveredRepos.length === 0 ? (
-              <div className="flex items-center justify-center gap-2 rounded-xl border border-zinc-200/60 bg-zinc-50/50 py-10 text-xs text-zinc-500">
-                <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
-                <span>正在扫描本地 Git 仓库…</span>
-              </div>
-            ) : discoveredRepos.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-zinc-200/90 bg-zinc-50/50 px-5 py-9 text-center">
-                <div className="text-[13px] font-medium text-zinc-700">未扫描到 Git 仓库</div>
-                <p className="mt-1 text-xs text-zinc-500">
-                  请选择包含代码仓库的上级工作区目录后重新扫描。
-                </p>
-              </div>
-            ) : (
-              <div
-                className={clsx(
-                  'divide-y divide-zinc-200/55 rounded-xl border border-zinc-200/65 bg-white',
-                  !embedded && 'max-h-[18.5rem] overflow-y-auto'
-                )}
+            <div className="sm:w-44 sm:shrink-0">
+              <Input
+                aria-label="归属项目名称"
+                list="sevo-existing-project-names"
+                value={newProject}
+                disabled={addingPath}
+                onChange={(e) => setNewProject(e.target.value)}
+                placeholder="归属项目名"
+              />
+              <datalist id="sevo-existing-project-names">
+                {existingProjectNames.map((name) => (
+                  <option key={name} value={name} />
+                ))}
+              </datalist>
+            </div>
+
+            <button
+              type="submit"
+              disabled={addingPath || !newProject.trim() || !newDirPath.trim()}
+              className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {addingPath ? (
+                <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
+              ) : (
+                <Check className="size-3.5 shrink-0" strokeWidth={2} />
+              )}
+              <span>{addingPath ? '绑定中…' : '确认绑定'}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* 展开区 B：扫描本机 Git 仓库（逐行一键归类，告别先勾再找底部栏） */}
+      {showDiscover && (
+        <section className="rounded-xl border border-zinc-200/80 bg-zinc-50/75 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium text-zinc-800">
+              扫描本地 Git 仓库，直接按行归属到项目
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowDiscover(false)}
+              className="inline-flex size-6 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700"
+              aria-label="收起扫描面板"
+            >
+              <X className="size-3.5" strokeWidth={1.8} />
+            </button>
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              void handleScanRepos()
+            }}
+            className="flex flex-col gap-2 sm:flex-row sm:items-center"
+          >
+            <Input
+              aria-label="扫描根目录"
+              value={scanRootDir}
+              disabled={scanningRepos}
+              onChange={(e) => setScanRootDir(e.target.value)}
+              placeholder="留空则扫描默认工作区，或指定上级文件夹路径"
+              className="min-w-0 flex-1 font-mono"
+            />
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={scanningRepos}
+                onClick={() => void handlePickScanRoot()}
+                className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white px-2.5 text-xs leading-none font-medium text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-45"
               >
-                {discoveredRepos.map((repo) => {
-                  const checked = selectedSet.has(repo.dirPath)
-                  return (
-                    <label
-                      key={repo.dirPath}
-                      className={clsx(
-                        'relative flex cursor-pointer items-center gap-3 px-3.5 py-2 transition-colors duration-150',
-                        checked ? 'bg-zinc-900/[0.03]' : 'hover:bg-zinc-900/[0.018]'
-                      )}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={mergingRepos}
-                        onChange={() => toggleRepoSelect(repo.dirPath)}
-                        className="sr-only left-3.5 top-1/2"
-                      />
-                      <span
-                        aria-hidden="true"
-                        className={clsx(
-                          'inline-flex size-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors duration-150',
-                          checked
-                            ? 'border-zinc-800 bg-zinc-800 text-white'
-                            : 'border-zinc-300 bg-white text-transparent'
-                        )}
-                      >
-                        <Check className="size-3" strokeWidth={2.5} />
-                      </span>
+                <FolderOpen className="size-3.5 shrink-0 text-zinc-500" strokeWidth={1.75} />
+                <span>选目录</span>
+              </button>
+              <button
+                type="submit"
+                disabled={scanningRepos}
+                className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
+              >
+                <RefreshCw
+                  className={clsx('size-3.5 shrink-0', scanningRepos && 'animate-spin')}
+                  strokeWidth={1.8}
+                />
+                <span>{scanningRepos ? '扫描中…' : '扫描'}</span>
+              </button>
+            </div>
+          </form>
 
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <GitBranch
-                            className="size-3.5 shrink-0 text-zinc-400"
-                            strokeWidth={1.75}
-                          />
-                          <span className="text-[13px] leading-snug font-medium text-zinc-900">
-                            {repo.repoName}
-                          </span>
-                          {repo.mappedProject ? (
-                            <Badge color="zinc">已归属：{repo.mappedProject}</Badge>
-                          ) : (
-                            <Badge color="sky">未映射</Badge>
-                          )}
-                        </div>
-                        <div
-                          title={repo.dirPath}
-                          className="mt-0.5 truncate font-mono text-[11.5px] leading-4 text-zinc-500"
-                        >
-                          {repo.dirPath}
-                        </div>
-                      </div>
-                    </label>
-                  )
-                })}
-              </div>
-            )}
-
-            {/* 底部归并栏：勾选 ≥ 1 个仓库时显示 */}
-            {selectedRepoPaths.length > 0 && (
-              <div className="space-y-2.5 rounded-xl bg-zinc-900/[0.035] p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-medium tabular-nums text-zinc-700">
-                    已选 {selectedRepoPaths.length} 个仓库，合并归属到同一项目
-                  </span>
-                </div>
-
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                  <Input
-                    aria-label="目标项目名称"
-                    value={mergeTargetProject}
-                    disabled={mergingRepos}
-                    onChange={(e) => setMergeTargetProject(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing) return
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        void handleMergeRepos()
-                      }
-                    }}
-                    placeholder="输入新项目名，或点选下方已有项目"
-                    className="min-w-0 flex-1"
-                  />
-                  <button
-                    type="button"
-                    disabled={!mergeTargetProject.trim() || mergingRepos}
-                    onClick={() => void handleMergeRepos()}
-                    className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 text-xs leading-none font-medium tabular-nums text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+          {scanningRepos && discoveredRepos.length === 0 ? (
+            <div className="flex items-center justify-center gap-2 rounded-lg bg-white py-7 text-xs text-zinc-500">
+              <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
+              <span>正在扫描目录下的 Git 仓库…</span>
+            </div>
+          ) : discoveredRepos.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-zinc-200 bg-white px-4 py-6 text-center text-xs text-zinc-500">
+              未发现 Git 仓库，可点击上方「选目录」指定你的代码工作区后重新扫描。
+            </div>
+          ) : (
+            <ul className="max-h-72 divide-y divide-zinc-200/55 overflow-y-auto rounded-lg border border-zinc-200/75 bg-white">
+              {discoveredRepos.map((repo) => {
+                const busyThis = bindingRepoPath === repo.dirPath
+                return (
+                  <li
+                    key={repo.dirPath}
+                    className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
                   >
-                    {mergingRepos ? (
-                      <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
-                    ) : (
-                      <GitMerge className="size-3.5 shrink-0" strokeWidth={1.8} />
-                    )}
-                    <span>
-                      {mergingRepos ? '归并中…' : `归并到该项目 (${selectedRepoPaths.length})`}
-                    </span>
-                  </button>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <GitBranch
+                          className="size-3.5 shrink-0 text-emerald-600/80"
+                          strokeWidth={1.75}
+                        />
+                        <span className="text-[13px] font-medium text-zinc-900">
+                          {repo.repoName}
+                        </span>
+                        {repo.mappedProject ? (
+                          <Badge color="zinc">已归属：{repo.mappedProject}</Badge>
+                        ) : (
+                          <Badge color="sky">未绑定</Badge>
+                        )}
+                      </div>
+                      <div
+                        title={repo.dirPath}
+                        className="mt-0.5 truncate font-mono text-[11.5px] leading-4 text-zinc-400"
+                      >
+                        {repo.dirPath}
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {!repo.mappedProject && (
+                        <button
+                          type="button"
+                          disabled={busyThis || bindingRepoPath !== null}
+                          onClick={() => void handleAssignRepoToProject(repo, repo.repoName)}
+                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-zinc-200/85 bg-zinc-50/75 px-2 text-[11.5px] font-medium text-zinc-700 hover:border-zinc-300 hover:bg-white hover:text-zinc-900 disabled:opacity-45"
+                        >
+                          {busyThis ? (
+                            <Loader2 className="size-3 animate-spin" strokeWidth={1.8} />
+                          ) : (
+                            <Plus className="size-3" strokeWidth={2} />
+                          )}
+                          <span>设为独立项目</span>
+                        </button>
+                      )}
+
+                      {existingProjectNames.length > 0 && (
+                        <select
+                          aria-label={`将 ${repo.repoName} 归入已有项目`}
+                          disabled={busyThis || bindingRepoPath !== null}
+                          value=""
+                          onChange={(e) => {
+                            const target = e.target.value
+                            if (target) {
+                              void handleAssignRepoToProject(repo, target)
+                            }
+                          }}
+                          className="h-7 max-w-[150px] rounded-md border border-zinc-200/85 bg-white px-2 text-[11.5px] text-zinc-700 focus:border-zinc-400 focus:outline-none disabled:opacity-45"
+                        >
+                          <option value="">
+                            {repo.mappedProject ? '合并到其他项目…' : '归入已有项目…'}
+                          </option>
+                          {existingProjectNames
+                            .filter((name) => name !== repo.mappedProject)
+                            .map((name) => (
+                              <option key={name} value={name}>
+                                {name}
+                              </option>
+                            ))}
+                        </select>
+                      )}
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {/* 主列表：每个项目一张清晰自洽的卡片 */}
+      {loadingGroups && groups.length === 0 ? (
+        <div className="flex items-center justify-center gap-2 rounded-xl border border-zinc-200/60 bg-zinc-50/50 py-10 text-xs text-zinc-500">
+          <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
+          <span>正在加载项目…</span>
+        </div>
+      ) : groups.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-zinc-200/90 bg-zinc-50/50 px-5 py-10 text-center">
+          <div className="text-[13px] font-medium text-zinc-700">还没有项目记录</div>
+          <p className="mt-1 text-xs text-zinc-500">
+            你可以直接点击右上角「绑定新目录」或「扫描本地 Git 仓库」；也可以不绑定，采集线索时会自动按 Git 仓库名建立项目。
+          </p>
+        </div>
+      ) : (
+        <div className={clsx('space-y-2.5', !embedded && 'max-h-[26rem] overflow-y-auto pr-0.5')}>
+          {groups.map((group) => {
+            const isRenaming = renamingProject === group.project
+            const isAddingThis = addingForProject === group.project
+            const isInlineOpen = inlineAddProject === group.project
+
+            return (
+              <section
+                key={group.project}
+                className="rounded-xl border border-zinc-200/65 bg-white px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.025)]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {isRenaming ? (
+                    <div className="flex flex-1 flex-wrap items-center gap-2">
+                      <Input
+                        autoFocus
+                        aria-label="输入新的项目名称"
+                        value={renameDraft}
+                        disabled={renamingBusy}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing) return
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void handleSaveRename(group.project)
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault()
+                            cancelRename()
+                          }
+                        }}
+                        className="min-w-40 flex-1"
+                      />
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={!renameDraft.trim() || renamingBusy}
+                          onClick={() => void handleSaveRename(group.project)}
+                          className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
+                        >
+                          {renamingBusy ? (
+                            <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
+                          ) : (
+                            <Check className="size-3.5 shrink-0" strokeWidth={2} />
+                          )}
+                          <span>{renamingBusy ? '保存中…' : '保存'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={renamingBusy}
+                          onClick={cancelRename}
+                          className="inline-flex h-8 items-center justify-center rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 hover:bg-zinc-900/[0.045] hover:text-zinc-800"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="text-[14px] leading-snug font-semibold text-zinc-900">
+                          {group.project}
+                        </span>
+                        <span className="text-xs tabular-nums text-zinc-400">
+                          {group.noteCount} 篇笔记 · {group.clueCount} 条线索
+                        </span>
+                        {group.paths.length === 0 && (
+                          <span className="rounded-md bg-zinc-900/[0.045] px-1.5 py-0.5 text-[11px] leading-none text-zinc-500">
+                            按名称自动归类
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={isAddingThis}
+                          onClick={() => void handleAddDirToExistingProject(group.project)}
+                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 transition-colors hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:opacity-45"
+                        >
+                          {isAddingThis ? (
+                            <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
+                          ) : (
+                            <FolderPlus className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
+                          )}
+                          <span>添加目录</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => startRename(group.project)}
+                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 transition-colors hover:bg-zinc-900/[0.05] hover:text-zinc-900"
+                        >
+                          <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
+                          <span>重命名</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
 
-                {existingProjectNames.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] leading-none text-zinc-400">快速选择：</span>
-                    {existingProjectNames.map((name) => {
-                      const selected = mergeTargetProject.trim() === name
-                      return (
-                        <button
-                          key={name}
-                          type="button"
-                          disabled={mergingRepos}
-                          onClick={() => setMergeTargetProject(name)}
-                          className={clsx(
-                            'inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium transition-colors duration-150',
-                            selected
-                              ? 'bg-zinc-800 text-white'
-                              : 'bg-white/90 text-zinc-600 ring-1 ring-zinc-200/75 hover:bg-white hover:text-zinc-900'
-                          )}
-                        >
-                          {name}
-                        </button>
-                      )
-                    })}
+                {/* 浏览器预览模式下的行内添加目录输入条 */}
+                {isInlineOpen && (
+                  <div className="mt-2.5 flex items-center gap-1.5 rounded-lg bg-zinc-50 p-2">
+                    <Input
+                      autoFocus
+                      aria-label={`为 ${group.project} 输入本地目录路径`}
+                      value={inlineDirPath}
+                      onChange={(e) => setInlineDirPath(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void handleSubmitInlineDir(group.project)
+                        } else if (e.key === 'Escape') {
+                          setInlineAddProject(null)
+                        }
+                      }}
+                      placeholder="输入本地文件夹路径，例如 /Users/you/workspace/repo-b"
+                      className="min-w-0 flex-1 font-mono"
+                    />
+                    <button
+                      type="button"
+                      disabled={!inlineDirPath.trim() || isAddingThis}
+                      onClick={() => void handleSubmitInlineDir(group.project)}
+                      className="inline-flex h-8 items-center rounded-lg bg-zinc-800 px-3 text-xs font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
+                    >
+                      绑定
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInlineAddProject(null)}
+                      className="inline-flex h-8 items-center rounded-lg px-2 text-xs text-zinc-500 hover:bg-zinc-200/60"
+                    >
+                      取消
+                    </button>
                   </div>
                 )}
-              </div>
-            )}
-          </div>
-        )}
+
+                {/* 已绑定的本地文件夹列表 */}
+                {group.paths.length > 0 && (
+                  <ul className="mt-2.5 divide-y divide-zinc-200/50 rounded-lg bg-zinc-900/[0.025]">
+                    {group.paths.map((item) => {
+                      const removing = removingPathId === item.id
+                      return (
+                        <li
+                          key={item.id}
+                          className="flex items-center justify-between gap-2.5 px-3 py-2"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            {item.isGit ? (
+                              <GitBranch
+                                className="size-3.5 shrink-0 text-emerald-600/80"
+                                strokeWidth={1.75}
+                              />
+                            ) : (
+                              <Folder
+                                className="size-3.5 shrink-0 text-zinc-400"
+                                strokeWidth={1.75}
+                              />
+                            )}
+                            <span
+                              title={item.dirPath}
+                              className="min-w-0 truncate font-mono text-[12px] leading-none text-zinc-700"
+                            >
+                              {item.dirPath}
+                            </span>
+                            {!item.exists && (
+                              <span className="inline-flex shrink-0 items-center justify-center gap-1 rounded-md bg-amber-400/20 px-1.5 py-[3px] text-[11px] leading-none font-medium text-amber-700">
+                                <AlertCircle className="size-3 shrink-0" strokeWidth={1.85} />
+                                <span>路径不存在</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={removingPathId !== null}
+                            onClick={() => void handleRemovePath(group.project, item.id)}
+                            title="解绑此目录"
+                            aria-label={`解绑 ${item.dirPath}`}
+                            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
+                          >
+                            {removing ? (
+                              <Loader2 className="size-3.5 animate-spin" strokeWidth={1.8} />
+                            ) : (
+                              <Unlink className="size-3.5" strokeWidth={1.75} />
+                            )}
+                          </button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+              </section>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }
@@ -924,9 +843,9 @@ export function ProjectMappingDialog({
       }}
       size="2xl"
     >
-      <DialogTitle>项目划分与目录映射</DialogTitle>
+      <DialogTitle>项目与本地目录</DialogTitle>
       <DialogDescription>
-        未绑定时默认按 Git 仓库名自动归类；你也可以将多个关联 Git 仓库合并为同一项目，或指定任意非 Git 目录。
+        指定哪些本地文件夹属于同一个项目；未手动绑定时默认按 Git 仓库名自动归类。
       </DialogDescription>
 
       <DialogBody className="mt-4!">

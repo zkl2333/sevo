@@ -5,7 +5,7 @@ export interface Overview {
   teamNoteCount: number
   habitCount: number
   lastSyncedAt: string
-  hostMode: boolean
+  sharedProjectCount: number
   dataDir: string
   mcpBinaryPath: string
   syncedSkillCount: number
@@ -100,11 +100,23 @@ export interface TeamInboxItem {
   createdAt: string
 }
 
+export type ProjectSpaceMode = 'review' | 'peer' | string
+export type ProjectSpaceRole = 'maintainer' | 'member' | string
+
+export interface ProjectSpaceView {
+  project: string
+  mode: ProjectSpaceMode
+  localRole: ProjectSpaceRole
+  sharedNoteCount: number
+  queuedInboxCount: number
+  memberPeerIds: string[]
+  updatedAt: string
+}
+
 export interface TeamState {
-  hostMode: boolean
   lastSyncedAt: string
   teamNoteCount: number
-  hostAddress: string
+  spaces: ProjectSpaceView[]
   inbox: TeamInboxItem[]
 }
 
@@ -181,6 +193,12 @@ export interface ScanSessionsResult {
 
 export type CuratorEngineProtocol = 'acp' | 'cli_codex' | 'cli_claude' | 'cli_agy'
 
+export interface CuratorModelOption {
+  id: string
+  label: string
+  description: string
+}
+
 export interface CuratorEngineConfigInput {
   id: string
   label: string
@@ -188,6 +206,7 @@ export interface CuratorEngineConfigInput {
   command: string
   args: string[]
   env: Record<string, string>
+  model: string
   enabled: boolean
   note: string
 }
@@ -199,6 +218,8 @@ export interface CuratorEngineInfo {
   command: string
   args: string[]
   env: Record<string, string>
+  model: string
+  availableModels: CuratorModelOption[]
   binaryPath: string
   available: boolean
   enabled: boolean
@@ -215,6 +236,8 @@ export interface CuratorEngineTestResult {
   binaryPath: string
   agentName: string
   agentVersion: string
+  currentModel: string
+  availableModels: CuratorModelOption[]
   latencyMs: number
   message: string
 }
@@ -317,6 +340,7 @@ export interface TrustedPeerView {
   shortId: string
   deviceName: string
   role: PeerRole
+  sharedProjects: string[]
   addrHints: string[]
   lanOnline: boolean
   lastSyncedAt: string
@@ -338,6 +362,9 @@ export interface P2pState {
 export interface PairingTicketInfo {
   ticket: string
   role: PeerRole
+  projects: string[]
+  spaceMode: ProjectSpaceMode
+  inviteeRole: ProjectSpaceRole
   expiresAt: string
 }
 

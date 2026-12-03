@@ -43,6 +43,7 @@ interface EditorDraft {
   command: string
   argsText: string
   envText: string
+  model: string
   enabled: boolean
   note: string
 }
@@ -147,6 +148,7 @@ export function CuratorEnginePanel({
       command: engine.command,
       argsText: formatArgsText(engine.args),
       envText: formatEnvText(engine.env),
+      model: engine.model || '',
       enabled: engine.enabled,
       note: engine.note,
     })
@@ -161,8 +163,28 @@ export function CuratorEnginePanel({
       command: '',
       argsText: '--acp',
       envText: '',
+      model: '',
       enabled: true,
       note: '自定义 ACP 提炼引擎',
+    })
+  }
+
+  const handleQuickModelChange = async (engine: CuratorEngineInfo, nextModel: string) => {
+    if (nextModel === '__custom__') {
+      openEdit(engine)
+      return
+    }
+    if (nextModel === (engine.model || '')) return
+    await onSaveEngine({
+      id: engine.id,
+      label: engine.label,
+      protocol: engine.protocol,
+      command: engine.command,
+      args: engine.args,
+      env: engine.env,
+      model: nextModel,
+      enabled: engine.enabled,
+      note: engine.note,
     })
   }
 
@@ -180,6 +202,7 @@ export function CuratorEnginePanel({
       command,
       args: parseArgsText(draft.argsText),
       env: parseEnvText(draft.envText),
+      model: draft.model.trim(),
       enabled: draft.enabled,
       note: draft.note.trim(),
     })
@@ -263,6 +286,34 @@ export function CuratorEnginePanel({
             placeholder="例如：acp 或 --acp 或 --profile acp"
             className="h-8 w-full rounded-lg border border-zinc-200/85 bg-white px-2.5 font-mono text-xs text-zinc-900 focus:border-zinc-400 focus:outline-none"
           />
+        </label>
+
+        <label className="space-y-1 sm:col-span-2">
+          <span className="block text-[11.5px] font-medium text-zinc-600">
+            指定模型（可选，留空则跟随引擎默认模型）
+          </span>
+          <input
+            type="text"
+            list={`model-options-${current.id}`}
+            value={current.model}
+            onChange={(e) => setDraft({ ...current, model: e.target.value })}
+            placeholder="例如：kimi-code/k3、gpt-5、claude-sonnet-4-5 或先点击「测试握手」自动探测"
+            className="h-8 w-full rounded-lg border border-zinc-200/85 bg-white px-2.5 font-mono text-xs text-zinc-900 focus:border-zinc-400 focus:outline-none"
+          />
+          {(() => {
+            const matched = engines.find((e) => e.id === current.id)
+            const opts = matched?.availableModels ?? []
+            if (opts.length === 0) return null
+            return (
+              <datalist id={`model-options-${current.id}`}>
+                {opts.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </datalist>
+            )
+          })()}
         </label>
       </div>
 
@@ -364,6 +415,15 @@ export function CuratorEnginePanel({
                 </span>
               )}
 
+              {engine.model && (
+                <span
+                  title={`当前指定模型：${engine.model}`}
+                  className="inline-flex max-w-[200px] items-center truncate rounded-md bg-violet-500/[0.09] px-1.5 py-[3px] font-mono text-[10.5px] leading-none font-medium text-violet-700"
+                >
+                  {engine.model}
+                </span>
+              )}
+
               {engine.customized && (
                 <span className="inline-flex items-center justify-center rounded-md bg-sky-500/[0.1] px-1.5 py-[3px] text-[10.5px] leading-none font-medium text-sky-700">
                   {engine.builtin ? '已自定义' : '自定义'}
@@ -379,6 +439,55 @@ export function CuratorEnginePanel({
                 </span>
               )}
             </div>
+
+            {engine.binaryPath && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <span className="text-[11.5px] font-medium text-zinc-500">模型</span>
+                {engine.availableModels.length > 0 ? (
+                  <div className="relative inline-flex items-center">
+                    <select
+                      aria-label={`选择 ${engine.label} 模型`}
+                      disabled={saving}
+                      value={
+                        engine.model &&
+                        !engine.availableModels.some((m) => m.id === engine.model)
+                          ? '__custom__'
+                          : engine.model || ''
+                      }
+                      onChange={(e) => void handleQuickModelChange(engine, e.target.value)}
+                      className="h-7 max-w-[260px] appearance-none rounded-md border border-zinc-200/85 bg-zinc-50/75 pr-6 pl-2 font-mono text-[11.5px] text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-white focus:border-zinc-400 focus:bg-white focus:outline-none disabled:opacity-45"
+                    >
+                      <option value="">跟随引擎默认</option>
+                      {engine.availableModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+                        </option>
+                      ))}
+                      {engine.model &&
+                        !engine.availableModels.some((m) => m.id === engine.model) && (
+                          <option value="__custom__">{engine.model}（自定义）</option>
+                        )}
+                      <option value="__custom__">自定义模型 ID…</option>
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-1.5 size-3 -translate-y-1/2 text-zinc-400"
+                      strokeWidth={1.8}
+                    />
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => openEdit(engine)}
+                    className="inline-flex h-6 items-center gap-1 rounded-md border border-dashed border-zinc-200/90 bg-zinc-50/70 px-2 text-[11.5px] text-zinc-500 transition-colors hover:border-zinc-300 hover:bg-white hover:text-zinc-800"
+                  >
+                    <span className="font-mono">
+                      {engine.model ? engine.model : '跟随默认（点「测试握手」探测或点击手填）'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {testRes ? (
               <div

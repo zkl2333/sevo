@@ -49,6 +49,8 @@ import type {
   P2pState,
   PairingTicketInfo,
   PeerRole,
+  ProjectSpaceMode,
+  ProjectSpaceRole,
   Proposal,
   ScanSessionsResult,
   SelfCheckResult,
@@ -79,6 +81,7 @@ export default function App() {
   const [testingEngineId, setTestingEngineId] = useState<string | null>(null)
   const [habits, setHabits] = useState<Habit[]>([])
   const [teamState, setTeamState] = useState<TeamState | null>(null)
+  const [projects, setProjects] = useState<string[]>([])
   const [ingestState, setIngestState] = useState<IngestState | null>(null)
   const [skillSyncState, setSkillSyncState] = useState<SkillSyncState | null>(null)
   const [p2pState, setP2pState] = useState<P2pState | null>(null)
@@ -184,18 +187,23 @@ export default function App() {
         if (!silent) {
           setLoadError(null)
         }
-        const [ov, props, habs, team, clueList, skillState, nextIngest, nextP2p] = await Promise.all([
-          api.getOverview(),
-          api.listProposals(),
-          api.listHabits(),
-          api.getTeamState(),
-          api.listClues(),
-          api.getSkillSyncState().catch(() => null),
-          api.getIngestState().catch(() => null),
-          api.getP2pState().catch(() => null),
-        ])
+        const [ov, props, habs, team, clueList, skillState, nextIngest, nextP2p, nextProjects] =
+          await Promise.all([
+            api.getOverview(),
+            api.listProposals(),
+            api.listHabits(),
+            api.getTeamState(),
+            api.listClues(),
+            api.getSkillSyncState().catch(() => null),
+            api.getIngestState().catch(() => null),
+            api.getP2pState().catch(() => null),
+            api.listProjects().catch(() => []),
+          ])
         setLoadError(null)
         applySnapshot(ov, props, habs, team, clueList)
+        setProjects((prev) =>
+          JSON.stringify(prev) === JSON.stringify(nextProjects) ? prev : nextProjects
+        )
         if (skillState) {
           setSkillSyncState((prev) =>
             JSON.stringify(prev) === JSON.stringify(skillState) ? prev : skillState
@@ -383,25 +391,6 @@ export default function App() {
     }
   }
 
-  const handleReject = async (proposalId: string, reason: string) => {
-    setBusyId(proposalId)
-    try {
-      await api.rejectProposal(proposalId, reason)
-      showToast('已记住整理习惯并生成更精简的版本', 'success')
-      setCheckResults((prev) => {
-        const copy = { ...prev }
-        delete copy[proposalId]
-        return copy
-      })
-      await refreshAll()
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
-      throw err
-    } finally {
-      setBusyId(null)
-    }
-  }
-
   const handleDismissProposal = async (proposalId: string) => {
     setBusyId(proposalId)
     try {
@@ -545,9 +534,17 @@ export default function App() {
   }
 
   const handlePromoteToTeam = async (noteId: string, title: string) => {
-    await api.promoteToTeam(noteId, `分享《${title}》给团队`)
-    showToast(`《${title}》已分享给团队，等待主节点合并发布`, 'success')
-    await refreshAll()
+    try {
+      const item = await api.promoteToTeam(noteId, `分享《${title}》到项目协作`)
+      if (item.status === 'published') {
+        showToast(`《${title}》已直接发布到项目「${item.project}」共享库`, 'success')
+      } else {
+        showToast(`《${title}》已投递到项目「${item.project}」待审队列`, 'success')
+      }
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
   }
 
   const handleAddHabit = async (ruleText: string) => {
@@ -582,16 +579,49 @@ export default function App() {
     }
   }
 
-  const handleToggleHost = async (enabled: boolean) => {
+  const handleUpsertProjectSpace = async (
+    project: string,
+    mode: ProjectSpaceMode,
+    localRole: ProjectSpaceRole
+  ) => {
     setTeamBusy(true)
     try {
-      const next = await api.toggleHostMode(enabled)
+      const next = await api.upsertProjectSpace(project, mode, localRole)
       setTeamState(next)
       setOverview(await api.getOverview())
       showToast(
-        enabled ? '已开启「作为团队主节点」' : '已关闭「作为团队主节点」',
-        enabled ? 'success' : 'info'
+        `已更新项目「${project}」协作配置（${mode === 'peer' ? '平等互信' : localRole === 'maintainer' ? '审稿 · 维护者' : '审稿 · 协作者'}）`,
+        'success'
       )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setTeamBusy(false)
+    }
+  }
+
+  const handleRemoveProjectSpace = async (project: string) => {
+    setTeamBusy(true)
+    try {
+      const next = await api.removeProjectSpace(project)
+      setTeamState(next)
+      await refreshAll(true)
+      showToast(`已退出项目「${project}」的共享协作（本地已拉取的共享笔记仍保留）`, 'info')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setTeamBusy(false)
+    }
+  }
+
+  const handleDismissTeamInboxItem = async (inboxId: string) => {
+    setTeamBusy(true)
+    try {
+      const next = await api.dismissTeamInboxItem(inboxId)
+      setTeamState(next)
+      showToast('已忽略该条待审投稿', 'info')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
       setTeamBusy(false)
     }
@@ -659,21 +689,41 @@ export default function App() {
     }
   }
 
-  const handleCreatePairingTicket = async (role: PeerRole): Promise<PairingTicketInfo | null> => {
+  const handleCreatePairingTicket = async (
+    role: PeerRole,
+    options?: {
+      projects?: string[]
+      spaceMode?: ProjectSpaceMode
+      inviteeRole?: ProjectSpaceRole
+    }
+  ): Promise<PairingTicketInfo | null> => {
     if (pairingBusy) return null
     setPairingBusy(true)
     try {
-      const info = await api.createPairingTicket(role)
-      showToast(
-        role === 'personal' ? '已生成「我的设备」一次性配对码' : '已生成「团队节点」一次性配对码',
-        'success'
-      )
+      const info = await api.createPairingTicket(role, options)
+      if (role === 'personal') {
+        showToast('已生成「我的设备」一次性配对码', 'success')
+      } else {
+        showToast(`已生成「${info.projects.join('、')}」项目协作配对码`, 'success')
+        await refreshAll(true)
+      }
       return info
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
       return null
     } finally {
       setPairingBusy(false)
+    }
+  }
+
+  const handleUpdatePeerProjects = async (endpointId: string, sharedProjects: string[]) => {
+    try {
+      const next = await api.updatePeerSharedProjects(endpointId, sharedProjects)
+      setP2pState(next)
+      await refreshAll(true)
+      showToast('已更新该协作设备的共享项目范围', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
     }
   }
 
@@ -827,17 +877,21 @@ export default function App() {
     }
   }
 
-  const handlePublishRelease = async () => {
+  const handlePublishRelease = async (project?: string) => {
     setTeamBusy(true)
     try {
-      const res = await api.publishTeamRelease()
+      const res = await api.publishTeamRelease(project)
       setTeamState(res.teamState)
       setOverview(await api.getOverview())
-      setPushedNoteIds({})
+      await refreshAll(true)
       showToast(
-        `已合并并发布团队更新（${res.releasedCount} 项） · ${res.teamState.lastSyncedAt}`,
+        project
+          ? `已发布项目「${project}」更新（${res.releasedCount} 项） · ${res.teamState.lastSyncedAt}`
+          : `已合并并发布共享更新（${res.releasedCount} 项） · ${res.teamState.lastSyncedAt}`,
         'success'
       )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
       setTeamBusy(false)
     }
@@ -971,6 +1025,12 @@ export default function App() {
     try {
       const res = await api.testCuratorEngine(engineId)
       showToast(res.message, res.ok ? 'success' : 'error')
+      if (res.ok && res.availableModels.length > 0) {
+        const refreshed = await api.listCuratorEngines().catch(() => null)
+        if (refreshed) {
+          setCuratorEngines(refreshed)
+        }
+      }
       return res
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -1171,7 +1231,6 @@ export default function App() {
             clearingProcessedClues={clearingProcessedClues}
             onRunSelfCheck={handleRunSelfCheck}
             onApprove={(id) => void handleApprove(id)}
-            onReject={handleReject}
             onDismiss={handleDismissProposal}
             onClearApproved={handleClearApproved}
             onScanSessions={() => handleScanSessions()}
@@ -1232,6 +1291,7 @@ export default function App() {
             skillSyncBusy={skillSyncBusy}
             teamState={teamState}
             teamBusy={teamBusy}
+            projects={projects}
             p2pState={p2pState}
             p2pSettingsBusy={p2pSettingsBusy}
             pairingBusy={pairingBusy}
@@ -1241,11 +1301,16 @@ export default function App() {
             removingPeerId={removingPeerId}
             onToggleSkillSync={(enabled) => void handleToggleSkillSync(enabled)}
             onSyncAllSkills={() => void handleSyncAllSkills()}
-            onToggleHost={(enabled) => void handleToggleHost(enabled)}
+            onUpsertProjectSpace={(project, mode, role) =>
+              void handleUpsertProjectSpace(project, mode, role)
+            }
+            onRemoveProjectSpace={(project) => void handleRemoveProjectSpace(project)}
+            onDismissInboxItem={(inboxId) => void handleDismissTeamInboxItem(inboxId)}
             onCheckTeamSync={() => void handleCheckTeamSync()}
-            onPublishRelease={() => void handlePublishRelease()}
+            onPublishRelease={(project) => void handlePublishRelease(project)}
             onUpdateP2pSettings={handleUpdateP2pSettings}
             onCreatePairingTicket={handleCreatePairingTicket}
+            onUpdatePeerProjects={handleUpdatePeerProjects}
             onAcceptPairingTicket={handleAcceptPairingTicket}
             onSyncPeer={handleSyncPeer}
             onSyncAllPeers={handleSyncAllPeers}

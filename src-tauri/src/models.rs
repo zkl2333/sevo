@@ -11,7 +11,7 @@ pub struct Overview {
     pub team_note_count: usize,
     pub habit_count: usize,
     pub last_synced_at: String,
-    pub host_mode: bool,
+    pub shared_project_count: usize,
     pub data_dir: String,
     pub mcp_binary_path: String,
     pub synced_skill_count: usize,
@@ -124,11 +124,24 @@ pub struct TeamInboxItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProjectSpaceView {
+    pub project: String,
+    /// `"review"` (审稿发布) | `"peer"` (小团队平等互信)
+    pub mode: String,
+    /// `"maintainer"` (项目维护者) | `"member"` (协作者)
+    pub local_role: String,
+    pub shared_note_count: usize,
+    pub queued_inbox_count: usize,
+    pub member_peer_ids: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TeamState {
-    pub host_mode: bool,
     pub last_synced_at: String,
     pub team_note_count: usize,
-    pub host_address: String,
+    pub spaces: Vec<ProjectSpaceView>,
     pub inbox: Vec<TeamInboxItem>,
 }
 
@@ -288,6 +301,15 @@ pub struct ScanSessionsResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CuratorModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CuratorEngineConfigInput {
     pub id: String,
     pub label: String,
@@ -298,6 +320,8 @@ pub struct CuratorEngineConfigInput {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub model: String,
     pub enabled: bool,
     #[serde(default)]
     pub note: String,
@@ -312,6 +336,8 @@ pub struct CuratorEngineInfo {
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub model: String,
+    pub available_models: Vec<CuratorModelOption>,
     pub binary_path: String,
     pub available: bool,
     pub enabled: bool,
@@ -330,6 +356,8 @@ pub struct CuratorEngineTestResult {
     pub binary_path: String,
     pub agent_name: String,
     pub agent_version: String,
+    pub current_model: String,
+    pub available_models: Vec<CuratorModelOption>,
     pub latency_ms: u64,
     pub message: String,
 }
@@ -461,6 +489,8 @@ pub struct TrustedPeer {
     pub endpoint_id: String,
     pub device_name: String,
     pub role: String,
+    #[serde(default)]
+    pub shared_projects: Vec<String>,
     pub addr_hints: Vec<String>,
     pub last_synced_at: String,
     pub last_sync_status: String,
@@ -474,6 +504,7 @@ pub struct TrustedPeerView {
     pub short_id: String,
     pub device_name: String,
     pub role: String,
+    pub shared_projects: Vec<String>,
     pub addr_hints: Vec<String>,
     pub lan_online: bool,
     pub last_synced_at: String,
@@ -499,6 +530,9 @@ pub struct P2pState {
 pub struct PairingTicketInfo {
     pub ticket: String,
     pub role: String,
+    pub projects: Vec<String>,
+    pub space_mode: String,
+    pub invitee_role: String,
     pub expires_at: String,
 }
 
@@ -576,10 +610,13 @@ pub struct TeamSyncNote {
     pub trigger_hint: String,
     pub version: u32,
     pub updated_at: String,
+    #[serde(default)]
+    pub revision_hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TeamSyncApplyReport {
     pub added_notes: usize,
     pub updated_notes: usize,
+    pub conflict_proposals: usize,
 }

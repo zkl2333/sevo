@@ -25,7 +25,6 @@ import {
   DialogTitle,
 } from './catalyst/dialog'
 import { Divider } from './catalyst/divider'
-import { Field, Label } from './catalyst/fieldset'
 import { Heading, Subheading } from './catalyst/heading'
 import { Input } from './catalyst/input'
 import type {
@@ -58,7 +57,6 @@ interface PendingViewProps {
   clearingProcessedClues: boolean
   onRunSelfCheck: (proposalId: string) => void
   onApprove: (proposalId: string) => void
-  onReject: (proposalId: string, reason: string) => Promise<void>
   onDismiss: (proposalId: string) => Promise<void>
   onClearApproved: () => Promise<void>
   onScanSessions: () => Promise<ScanSessionsResult | null>
@@ -72,8 +70,6 @@ interface PendingViewProps {
   onOpenProjectMapping?: () => void
   onOpenCuratorEngines?: () => void
 }
-
-const QUICK_REASONS = ['太啰嗦', '缺源码出处', 'PC 与移动混在一起']
 
 function kindBadgeColor(kind: string): 'amber' | 'green' | 'zinc' | 'sky' {
   if (kind === '修正') return 'amber'
@@ -143,7 +139,6 @@ export function PendingView({
   clearingProcessedClues,
   onRunSelfCheck,
   onApprove,
-  onReject,
   onDismiss,
   onClearApproved,
   onScanSessions,
@@ -161,9 +156,6 @@ export function PendingView({
   const [clueSubFilter, setClueSubFilter] = useState<ClueSubFilter>('pending')
   const [selectedEngine, setSelectedEngine] = useState<string>('')
   const [expandedSnippets, setExpandedSnippets] = useState<Record<string, boolean>>({})
-  const [rejectTarget, setRejectTarget] = useState<Proposal | null>(null)
-  const [rejectReason, setRejectReason] = useState('')
-  const [rejectSubmitting, setRejectSubmitting] = useState(false)
   const [dismissTarget, setDismissTarget] = useState<Proposal | null>(null)
   const [dismissSubmitting, setDismissSubmitting] = useState(false)
 
@@ -224,20 +216,6 @@ export function PendingView({
     const res = await onCurateClues(clueIds, effectiveEngine || undefined)
     if (res && res.createdProposalCount > 0) {
       setFilter('pending')
-    }
-  }
-
-  const handleConfirmReject = async () => {
-    if (!rejectTarget || !rejectReason.trim()) return
-    setRejectSubmitting(true)
-    try {
-      await onReject(rejectTarget.id, rejectReason.trim())
-      setRejectTarget(null)
-      setRejectReason('')
-    } catch {
-      // 错误已通过外层 Toast 提示，保留弹窗内容供用户调整
-    } finally {
-      setRejectSubmitting(false)
     }
   }
 
@@ -490,7 +468,7 @@ export function PendingView({
                       disabled={isAnyCurating}
                       title={
                         activeEngineInfo
-                          ? `${activeEngineInfo.label} (${activeEngineInfo.protocol.toUpperCase()}) · ${activeEngineInfo.note}`
+                          ? `${activeEngineInfo.label} (${activeEngineInfo.protocol.toUpperCase()})${activeEngineInfo.model ? ` · 模型: ${activeEngineInfo.model}` : ' · 默认模型'} · ${activeEngineInfo.note}`
                           : '选择总编提炼引擎'
                       }
                       onChange={(e) => setSelectedEngine(e.target.value)}
@@ -498,7 +476,9 @@ export function PendingView({
                     >
                       {availableEngines.map((engine) => (
                         <option key={engine.id} value={engine.id}>
-                          {formatEngineLabel(engine.label)}
+                          {engine.model
+                            ? `${formatEngineLabel(engine.label)} · ${engine.model.split('/').pop()}`
+                            : formatEngineLabel(engine.label)}
                         </option>
                       ))}
                     </select>
@@ -880,11 +860,6 @@ export function PendingView({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge color={kindBadgeColor(proposal.kind)}>{proposal.kind}</Badge>
                         <Badge color="zinc">{proposal.project}</Badge>
-                        {proposal.revisionCount > 0 && (
-                          <Badge color="indigo" className="tabular-nums">
-                            已按习惯重写 {proposal.revisionCount} 次
-                          </Badge>
-                        )}
                         {isApproved && <Badge color="green">已采纳落盘</Badge>}
                       </div>
                       <Subheading className="text-[15px]/6 text-zinc-900">
@@ -1005,10 +980,8 @@ export function PendingView({
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/55 pt-3.5">
                     <div className="text-xs text-zinc-500">
                       {blockedByCheck
-                        ? '自检未通过，请打回修改或调整内容后重新运行自检。'
-                        : proposal.rejectReason
-                          ? `上次打回原因：${proposal.rejectReason}`
-                          : '采纳后立即改写本地 Markdown 文件并保存版本快照。'}
+                        ? '自检未通过，请忽略或核对问题后再决定是否采纳。'
+                        : '采纳后立即改写本地 Markdown 文件并保存版本快照。'}
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -1019,7 +992,7 @@ export function PendingView({
                           onClick={() => onPromoteToTeam(proposal.targetNoteId, proposal.title)}
                         >
                           <Share2 data-slot="icon" strokeWidth={1.75} />
-                          <span>{pushed ? '已分享给团队' : '分享给团队'}</span>
+                          <span>{pushed ? '已分享到项目协作' : '分享到项目协作'}</span>
                         </Button>
                       ) : (
                         <>
@@ -1029,16 +1002,6 @@ export function PendingView({
                             onClick={() => setDismissTarget(proposal)}
                           >
                             忽略
-                          </Button>
-                          <Button
-                            outline
-                            disabled={isBusy}
-                            onClick={() => {
-                              setRejectTarget(proposal)
-                              setRejectReason('')
-                            }}
-                          >
-                            打回
                           </Button>
                           <Button
                             color="dark/zinc"
@@ -1070,7 +1033,7 @@ export function PendingView({
             </Badge>
           </div>
           <p className="text-[13px] leading-5 text-pretty text-zinc-500">
-            打回建议时会自动记住你的偏好，后续改动直接按习惯输出。
+            提炼线索和生成建议时，AI 总编会自动遵循你在这里维护的写作与沉淀偏好。
           </p>
         </div>
 
@@ -1090,7 +1053,7 @@ export function PendingView({
 
         {habits.length === 0 ? (
           <div className="mt-3.5 rounded-lg border border-dashed border-zinc-200/80 bg-zinc-50/60 px-4 py-5 text-center text-xs text-zinc-500">
-            暂无整理习惯，可上方手动添加，或在打回 AI 建议时自动沉淀偏好。
+            暂无整理习惯，可在上方直接添加你的写作风格或沉淀偏好。
           </div>
         ) : (
           <ul className="mt-3.5 divide-y divide-zinc-200/55 rounded-lg bg-zinc-900/[0.028]">
@@ -1209,57 +1172,6 @@ export function PendingView({
             onClick={() => void handleConfirmDismiss()}
           >
             {dismissSubmitting ? '忽略中…' : '确认忽略'}
-          </Button>
-        </DialogActions>
-      </Dialog>
-
-      {/* 打回弹窗 */}
-      <Dialog
-        open={Boolean(rejectTarget)}
-        onClose={() => {
-          if (!rejectSubmitting) setRejectTarget(null)
-        }}
-        size="md"
-      >
-        <DialogTitle>打回并按习惯重写</DialogTitle>
-        <DialogDescription>
-          选择或输入打回原因后，会记住这条整理习惯，并立刻重写一版更符合要求的内容。
-        </DialogDescription>
-        <DialogBody className="space-y-4">
-          <div className="flex flex-wrap gap-2">
-            {QUICK_REASONS.map((reason) => (
-              <Button
-                key={reason}
-                {...(rejectReason === reason ? { color: 'dark/zinc' as const } : { outline: true as const })}
-                onClick={() => setRejectReason(reason)}
-              >
-                {reason}
-              </Button>
-            ))}
-          </div>
-          <Field>
-            <Label>具体原因</Label>
-            <Input
-              value={rejectReason}
-              onChange={(e) => setRejectReason(e.target.value)}
-              placeholder="输入其他要求，例如：加上日志文件目录"
-            />
-          </Field>
-        </DialogBody>
-        <DialogActions>
-          <Button
-            plain
-            disabled={rejectSubmitting}
-            onClick={() => setRejectTarget(null)}
-          >
-            取消
-          </Button>
-          <Button
-            color="dark/zinc"
-            disabled={!rejectReason.trim() || rejectSubmitting}
-            onClick={() => void handleConfirmReject()}
-          >
-            {rejectSubmitting ? '重写中…' : '确认打回'}
           </Button>
         </DialogActions>
       </Dialog>

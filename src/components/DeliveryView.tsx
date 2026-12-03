@@ -12,6 +12,7 @@ import {
   Loader2,
   Pencil,
   Pin,
+  Plus,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -24,6 +25,9 @@ import type {
   P2pState,
   PairingTicketInfo,
   PeerRole,
+  ProjectSpaceMode,
+  ProjectSpaceRole,
+  ProjectSpaceView,
   SkillSyncState,
   SyncPeerResult,
   TeamState,
@@ -32,7 +36,6 @@ import type {
 import { Badge } from './catalyst/badge'
 import { Heading, Subheading } from './catalyst/heading'
 import { Switch } from './catalyst/switch'
-import { Code } from './catalyst/text'
 
 export type DeliverySubTab = 'skills' | 'p2p' | 'team'
 
@@ -43,6 +46,7 @@ interface DeliveryViewProps {
   skillSyncBusy: boolean
   teamState: TeamState | null
   teamBusy: boolean
+  projects: string[]
   p2pState: P2pState | null
   p2pSettingsBusy: boolean
   pairingBusy: boolean
@@ -52,11 +56,25 @@ interface DeliveryViewProps {
   removingPeerId: string | null
   onToggleSkillSync: (enabled: boolean) => void
   onSyncAllSkills: () => void
-  onToggleHost: (enabled: boolean) => void
+  onUpsertProjectSpace: (
+    project: string,
+    mode: ProjectSpaceMode,
+    localRole: ProjectSpaceRole
+  ) => void
+  onRemoveProjectSpace: (project: string) => void
+  onDismissInboxItem: (inboxId: string) => void
   onCheckTeamSync: () => void
-  onPublishRelease: () => void
+  onPublishRelease: (project?: string) => void
   onUpdateP2pSettings: (enabled: boolean, lanOnly: boolean, deviceName: string) => Promise<void>
-  onCreatePairingTicket: (role: PeerRole) => Promise<PairingTicketInfo | null>
+  onCreatePairingTicket: (
+    role: PeerRole,
+    options?: {
+      projects?: string[]
+      spaceMode?: ProjectSpaceMode
+      inviteeRole?: ProjectSpaceRole
+    }
+  ) => Promise<PairingTicketInfo | null>
+  onUpdatePeerProjects: (endpointId: string, projects: string[]) => Promise<void>
   onAcceptPairingTicket: (ticket: string) => Promise<SyncPeerResult | null>
   onSyncPeer: (endpointId: string) => Promise<void>
   onSyncAllPeers: () => Promise<void>
@@ -100,6 +118,7 @@ export function DeliveryView({
   skillSyncBusy,
   teamState,
   teamBusy,
+  projects,
   p2pState,
   p2pSettingsBusy,
   pairingBusy,
@@ -109,11 +128,14 @@ export function DeliveryView({
   removingPeerId,
   onToggleSkillSync,
   onSyncAllSkills,
-  onToggleHost,
+  onUpsertProjectSpace,
+  onRemoveProjectSpace,
+  onDismissInboxItem,
   onCheckTeamSync,
   onPublishRelease,
   onUpdateP2pSettings,
   onCreatePairingTicket,
+  onUpdatePeerProjects,
   onAcceptPairingTicket,
   onSyncPeer,
   onSyncAllPeers,
@@ -126,8 +148,19 @@ export function DeliveryView({
   const [editingName, setEditingName] = useState(false)
   const [nameDraft, setNameDraft] = useState('')
   const [inviteRole, setInviteRole] = useState<PeerRole>('personal')
+  const [inviteProjects, setInviteProjects] = useState<string[]>([])
+  const [inviteCustomProject, setInviteCustomProject] = useState('')
+  const [inviteSpaceMode, setInviteSpaceMode] = useState<ProjectSpaceMode>('review')
+  const [inviteeRole, setInviteeRole] = useState<ProjectSpaceRole>('member')
   const [pairingTicket, setPairingTicket] = useState<PairingTicketInfo | null>(null)
   const [incomingTicket, setIncomingTicket] = useState('')
+  const [editingPeerId, setEditingPeerId] = useState<string | null>(null)
+  const [editingPeerProjects, setEditingPeerProjects] = useState<string[]>([])
+  const [newSpaceProject, setNewSpaceProject] = useState('')
+  const [newSpaceMode, setNewSpaceMode] = useState<ProjectSpaceMode>('review')
+  const [newSpaceRole, setNewSpaceRole] = useState<ProjectSpaceRole>('maintainer')
+  const [spaceTicketMap, setSpaceTicketMap] = useState<Record<string, PairingTicketInfo>>({})
+  const [copiedSpaceProject, setCopiedSpaceProject] = useState<string | null>(null)
 
   const skillsCopyTimerRef = useRef<number | null>(null)
   const endpointCopyTimerRef = useRef<number | null>(null)
@@ -152,11 +185,75 @@ export function DeliveryView({
   const skillsEnabled = skillSyncState?.enabled ?? true
   const syncedSkillCount = skillSyncState?.syncedCount ?? 0
   const skillItems = skillSyncState?.items ?? []
+  const spaces = teamState?.spaces ?? []
   const queuedItems = teamState?.inbox.filter((item) => item.status === 'queued') ?? []
   const peers = p2pState?.peers ?? []
   const p2pEnabled = p2pState?.enabled ?? false
   const canSyncAllPeers = p2pEnabled && peers.length > 0
   const anyPeerSyncing = syncingAllPeers || syncingPeerId !== null
+
+  const allProjectChoices = Array.from(
+    new Set([
+      ...spaces.map((s) => s.project),
+      ...projects,
+      ...peers.flatMap((p) => p.sharedProjects),
+    ])
+  ).filter((p) => p.trim().length > 0)
+
+  const toggleInviteProject = (proj: string) => {
+    setInviteProjects((prev) =>
+      prev.includes(proj) ? prev.filter((item) => item !== proj) : [...prev, proj]
+    )
+  }
+
+  const addCustomInviteProject = () => {
+    const clean = inviteCustomProject.trim()
+    if (!clean) return
+    setInviteProjects((prev) => (prev.includes(clean) ? prev : [...prev, clean]))
+    setInviteCustomProject('')
+  }
+
+  const handleCreateSpace = () => {
+    const target = newSpaceProject.trim()
+    if (!target) {
+      onNotify('请先选择或输入要开启协作的项目名', 'info')
+      return
+    }
+    onUpsertProjectSpace(target, newSpaceMode, newSpaceMode === 'peer' ? 'maintainer' : newSpaceRole)
+    setNewSpaceProject('')
+  }
+
+  const handleGenerateSpaceInvite = async (
+    space: ProjectSpaceView,
+    roleForInvitee: ProjectSpaceRole
+  ) => {
+    if (!p2pEnabled) {
+      onNotify('请先在「加密直连 (E2EE)」开启本机互联开关', 'info')
+      return
+    }
+    const info = await onCreatePairingTicket('team', {
+      projects: [space.project],
+      spaceMode: space.mode,
+      inviteeRole: space.mode === 'peer' ? 'maintainer' : roleForInvitee,
+    })
+    if (info) {
+      setSpaceTicketMap((prev) => ({ ...prev, [space.project]: info }))
+      setCopiedSpaceProject(null)
+    }
+  }
+
+  const handleCopySpaceTicket = async (project: string, ticket: string) => {
+    const ok = await copyPlainText(ticket)
+    if (ok) {
+      setCopiedSpaceProject(project)
+      onNotify(`已复制项目「${project}」协作邀请码`, 'success')
+      window.setTimeout(() => {
+        setCopiedSpaceProject((curr) => (curr === project ? null : curr))
+      }, 2000)
+    } else {
+      onNotify('复制邀请码失败，请手动选中复制', 'error')
+    }
+  }
 
   const handleOpenSkillsDir = async () => {
     const targetDir = skillSyncState?.skillsDir?.trim()
@@ -227,7 +324,31 @@ export function DeliveryView({
   }
 
   const handleGenerateTicket = async () => {
-    const info = await onCreatePairingTicket(inviteRole)
+    if (inviteRole === 'team') {
+      const selected = Array.from(
+        new Set([
+          ...inviteProjects,
+          ...(inviteCustomProject.trim() ? [inviteCustomProject.trim()] : []),
+        ])
+      )
+      if (selected.length === 0) {
+        onNotify('邀请项目协作成员时，请至少勾选或输入 1 个共享项目', 'info')
+        return
+      }
+      const info = await onCreatePairingTicket('team', {
+        projects: selected,
+        spaceMode: inviteSpaceMode,
+        inviteeRole: inviteSpaceMode === 'peer' ? 'maintainer' : inviteeRole,
+      })
+      if (info) {
+        setPairingTicket(info)
+        setCopiedTicket(false)
+        setInviteCustomProject('')
+      }
+      return
+    }
+
+    const info = await onCreatePairingTicket('personal')
     if (info) {
       setPairingTicket(info)
       setCopiedTicket(false)
@@ -268,78 +389,177 @@ export function DeliveryView({
     const isSyncingThis = syncingPeerId === peer.endpointId || syncingAllPeers
     const isRemovingThis = removingPeerId === peer.endpointId
     const isPersonal = peer.role === 'personal'
+    const isEditingProjects = editingPeerId === peer.endpointId
+
+    const toggleEditingProject = (proj: string) => {
+      setEditingPeerProjects((prev) =>
+        prev.includes(proj) ? prev.filter((item) => item !== proj) : [...prev, proj]
+      )
+    }
+
+    const savePeerProjects = async () => {
+      await onUpdatePeerProjects(peer.endpointId, editingPeerProjects)
+      setEditingPeerId(null)
+    }
 
     return (
       <li
         key={peer.endpointId}
-        className="flex flex-wrap items-center justify-between gap-4 px-4 py-3 transition-colors duration-150 hover:bg-zinc-900/[0.015]"
+        className="px-4 py-3 transition-colors duration-150 hover:bg-zinc-900/[0.015]"
       >
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="truncate text-[13.5px] leading-snug font-medium text-zinc-900">
-              {peer.deviceName}
-            </span>
-
-            {isPersonal ? (
-              <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-sky-500/[0.11] px-2 py-[3.5px] text-[11px] leading-none font-medium text-sky-700">
-                <span>我的设备</span>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="truncate text-[13.5px] leading-snug font-medium text-zinc-900">
+                {peer.deviceName}
               </span>
-            ) : (
-              <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-zinc-900/[0.055] px-2 py-[3.5px] text-[11px] leading-none font-medium text-zinc-600">
-                <span>团队节点</span>
-              </span>
-            )}
 
-            {peer.lanOnline && (
-              <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/[0.1] px-2 py-[3.5px] text-[11px] leading-none font-medium text-emerald-700">
-                <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
-                <span>局域网在线</span>
-              </span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] leading-4 text-zinc-400">
-            <span className="font-mono text-zinc-500" title={peer.endpointId}>
-              ID {peer.shortId}
-            </span>
-            <span className="tabular-nums">上次同步：{peer.lastSyncedAt || '尚未同步'}</span>
-            {peer.lastSyncStatus && (
-              <span className="truncate text-zinc-500">{peer.lastSyncStatus}</span>
-            )}
-          </div>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            disabled={!p2pEnabled || anyPeerSyncing || isRemovingThis}
-            onClick={() => void onSyncPeer(peer.endpointId)}
-            className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium text-zinc-600 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <RefreshCw
-              className={clsx(
-                'size-3.5 shrink-0',
-                isSyncingThis ? 'animate-spin text-zinc-700' : 'text-zinc-400'
+              {isPersonal ? (
+                <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-sky-500/[0.11] px-2 py-[3.5px] text-[11px] leading-none font-medium text-sky-700">
+                  <span>我的设备</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-zinc-900/[0.055] px-2 py-[3.5px] text-[11px] leading-none font-medium text-zinc-600">
+                  <span>项目协作成员</span>
+                </span>
               )}
-              strokeWidth={1.75}
-            />
-            <span>{isSyncingThis ? '同步中…' : '立即同步'}</span>
-          </button>
 
-          <button
-            type="button"
-            disabled={isRemovingThis || isSyncingThis}
-            onClick={() => void onRemovePeer(peer.endpointId)}
-            className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-400 transition-[background-color,color] duration-150 hover:bg-red-500/[0.08] hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            {isRemovingThis ? (
-              <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
-            ) : (
-              <Trash2 className="size-3.5 shrink-0" strokeWidth={1.75} />
+              {peer.lanOnline && (
+                <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/[0.1] px-2 py-[3.5px] text-[11px] leading-none font-medium text-emerald-700">
+                  <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
+                  <span>局域网在线</span>
+                </span>
+              )}
+            </div>
+
+            {!isPersonal && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-[11px] text-zinc-400">授权项目：</span>
+                {peer.sharedProjects.length > 0 ? (
+                  peer.sharedProjects.map((proj) => (
+                    <span
+                      key={proj}
+                      className="inline-flex items-center rounded-md bg-zinc-900/[0.05] px-1.5 py-0.5 text-[11px] leading-none font-medium text-zinc-700"
+                    >
+                      {proj}
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-[11px] text-amber-600">尚未勾选授权项目</span>
+                )}
+              </div>
             )}
-            <span>移除</span>
-          </button>
+
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] leading-4 text-zinc-400">
+              <span className="font-mono text-zinc-500" title={peer.endpointId}>
+                ID {peer.shortId}
+              </span>
+              <span className="tabular-nums">上次同步：{peer.lastSyncedAt || '尚未同步'}</span>
+              {peer.lastSyncStatus && (
+                <span className="truncate text-zinc-500">{peer.lastSyncStatus}</span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            {!isPersonal && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isEditingProjects) {
+                    setEditingPeerId(null)
+                  } else {
+                    setEditingPeerId(peer.endpointId)
+                    setEditingPeerProjects([...peer.sharedProjects])
+                  }
+                }}
+                className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900"
+              >
+                <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
+                <span>授权项目</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={!p2pEnabled || anyPeerSyncing || isRemovingThis}
+              onClick={() => void onSyncPeer(peer.endpointId)}
+              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium text-zinc-600 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <RefreshCw
+                className={clsx(
+                  'size-3.5 shrink-0',
+                  isSyncingThis ? 'animate-spin text-zinc-700' : 'text-zinc-400'
+                )}
+                strokeWidth={1.75}
+              />
+              <span>{isSyncingThis ? '同步中…' : '立即同步'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isRemovingThis || isSyncingThis}
+              onClick={() => void onRemovePeer(peer.endpointId)}
+              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-400 transition-[background-color,color] duration-150 hover:bg-red-500/[0.08] hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {isRemovingThis ? (
+                <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
+              ) : (
+                <Trash2 className="size-3.5 shrink-0" strokeWidth={1.75} />
+              )}
+              <span>移除</span>
+            </button>
+          </div>
         </div>
+
+        {isEditingProjects && !isPersonal && (
+          <div className="mt-3 rounded-lg border border-zinc-200/80 bg-white p-3 space-y-2.5">
+            <div className="text-xs font-medium text-zinc-700">
+              勾选允许与「{peer.deviceName}」同步的共享项目（其他项目与个人笔记物理隔离）
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {allProjectChoices.length === 0 ? (
+                <span className="text-xs text-zinc-400">暂无可选项目</span>
+              ) : (
+                allProjectChoices.map((proj) => {
+                  const active = editingPeerProjects.includes(proj)
+                  return (
+                    <button
+                      key={proj}
+                      type="button"
+                      onClick={() => toggleEditingProject(proj)}
+                      className={clsx(
+                        'inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors',
+                        active
+                          ? 'border-zinc-800 bg-zinc-800 text-white'
+                          : 'border-zinc-200 bg-zinc-50 text-zinc-600 hover:border-zinc-300 hover:text-zinc-900'
+                      )}
+                    >
+                      {active && <Check className="size-3" strokeWidth={2.2} />}
+                      <span>{proj}</span>
+                    </button>
+                  )
+                })
+              )}
+            </div>
+            <div className="flex justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setEditingPeerId(null)}
+                className="inline-flex h-7 items-center rounded-md px-2.5 text-xs text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => void savePeerProjects()}
+                className="inline-flex h-7 items-center rounded-md bg-zinc-800 px-2.5 text-xs font-medium text-white hover:bg-zinc-700"
+              >
+                保存授权范围
+              </button>
+            </div>
+          </div>
+        )}
       </li>
     )
   }
@@ -446,12 +666,23 @@ export function DeliveryView({
             )}
           >
             <Users className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>团队共享发布</span>
-            {queuedItems.length > 0 && (
+            <span>项目协作</span>
+            {queuedItems.length > 0 ? (
               <span className="inline-flex items-center justify-center rounded bg-amber-400/25 px-1 py-0.5 text-[10.5px] leading-none font-medium tabular-nums text-amber-800">
                 {queuedItems.length}
               </span>
-            )}
+            ) : spaces.length > 0 ? (
+              <span
+                className={clsx(
+                  'inline-flex items-center justify-center rounded px-1 py-0.5 text-[10.5px] leading-none tabular-nums',
+                  activeSubTab === 'team'
+                    ? 'bg-zinc-900/[0.055] text-zinc-600'
+                    : 'bg-zinc-900/[0.045] text-zinc-400'
+                )}
+              >
+                {spaces.length}
+              </span>
+            ) : null}
           </button>
         </div>
 
@@ -792,8 +1023,8 @@ export function DeliveryView({
                         </div>
                         <p className="text-xs leading-5 text-zinc-500">
                           {inviteRole === 'personal'
-                            ? '授权为「我的设备」：双向同步个人笔记与整理习惯。'
-                            : '授权为「团队节点」：仅共享团队只读副本与投稿收件箱。'}
+                            ? '授权为「我的设备」：双向同步全部个人笔记与整理习惯。'
+                            : '授权为「项目协作成员」：仅同步下方勾选项目的共享知识，其他项目与个人笔记物理隔离。'}
                         </p>
                       </div>
 
@@ -829,7 +1060,7 @@ export function DeliveryView({
                                 : 'text-zinc-500 hover:text-zinc-800'
                             )}
                           >
-                            <span>团队节点</span>
+                            <span>项目协作成员</span>
                           </button>
                         </div>
 
@@ -856,6 +1087,93 @@ export function DeliveryView({
                           </span>
                         </button>
                       </div>
+
+                      {inviteRole === 'team' && (
+                        <div className="space-y-2.5 rounded-lg border border-zinc-200/75 bg-white/80 p-3">
+                          <div className="space-y-1.5">
+                            <span className="block text-[11.5px] font-medium text-zinc-600">
+                              选择要共享给对方的项目（支持多选）
+                            </span>
+                            <div className="flex flex-wrap gap-1.5">
+                              {allProjectChoices.map((proj) => {
+                                const selected = inviteProjects.includes(proj)
+                                return (
+                                  <button
+                                    key={proj}
+                                    type="button"
+                                    onClick={() => toggleInviteProject(proj)}
+                                    className={clsx(
+                                      'inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors',
+                                      selected
+                                        ? 'border-zinc-800 bg-zinc-800 text-white'
+                                        : 'border-zinc-200 bg-zinc-50 text-zinc-600 hover:border-zinc-300 hover:text-zinc-900'
+                                    )}
+                                  >
+                                    {selected && <Check className="size-3" strokeWidth={2.2} />}
+                                    <span>{proj}</span>
+                                  </button>
+                                )
+                              })}
+                            </div>
+                            <div className="flex items-center gap-1.5 pt-0.5">
+                              <input
+                                type="text"
+                                value={inviteCustomProject}
+                                onChange={(e) => setInviteCustomProject(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault()
+                                    addCustomInviteProject()
+                                  }
+                                }}
+                                placeholder="或输入新项目名后回车添加…"
+                                className="h-7 min-w-0 flex-1 rounded-md border border-zinc-200/85 bg-white px-2 text-xs text-zinc-800 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
+                              />
+                              {inviteCustomProject.trim() && (
+                                <button
+                                  type="button"
+                                  onClick={addCustomInviteProject}
+                                  className="inline-flex h-7 items-center rounded-md bg-zinc-100 px-2 text-xs font-medium text-zinc-700 hover:bg-zinc-200"
+                                >
+                                  添加
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-3 pt-0.5 text-xs">
+                            <label className="inline-flex items-center gap-1.5 text-zinc-600">
+                              <span>模式</span>
+                              <select
+                                value={inviteSpaceMode}
+                                onChange={(e) =>
+                                  setInviteSpaceMode(e.target.value as ProjectSpaceMode)
+                                }
+                                className="h-6 rounded-md border border-zinc-200 bg-white px-1.5 text-[11.5px] text-zinc-800 focus:border-zinc-400 focus:outline-none"
+                              >
+                                <option value="review">审稿发布（维护者合入）</option>
+                                <option value="peer">平等互信（小团队免主节点）</option>
+                              </select>
+                            </label>
+
+                            {inviteSpaceMode === 'review' && (
+                              <label className="inline-flex items-center gap-1.5 text-zinc-600">
+                                <span>对方角色</span>
+                                <select
+                                  value={inviteeRole}
+                                  onChange={(e) =>
+                                    setInviteeRole(e.target.value as ProjectSpaceRole)
+                                  }
+                                  className="h-6 rounded-md border border-zinc-200 bg-white px-1.5 text-[11.5px] text-zinc-800 focus:border-zinc-400 focus:outline-none"
+                                >
+                                  <option value="member">协作者（拉取 + 投稿）</option>
+                                  <option value="maintainer">共同维护者（可审稿发布）</option>
+                                </select>
+                              </label>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {pairingTicket ? (
@@ -869,8 +1187,10 @@ export function DeliveryView({
 
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-[11px] leading-none tabular-nums text-zinc-400">
-                            {pairingTicket.role === 'personal' ? '我的设备' : '团队节点'} ·
-                            有效期至 {pairingTicket.expiresAt}
+                            {pairingTicket.role === 'personal'
+                              ? '我的设备'
+                              : `项目协作：${pairingTicket.projects.join('、')}`}{' '}
+                            · 有效期至 {pairingTicket.expiresAt}
                           </span>
 
                           <button
@@ -991,140 +1311,370 @@ export function DeliveryView({
         </div>
       )}
 
-      {/* 子面板 3：团队共享发布 */}
+      {/* 子面板 3：按项目隔离的多团队协作 */}
       {activeSubTab === 'team' && teamState && (
-        <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="min-w-0 flex-1 space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <Subheading className="text-[14.5px]! text-zinc-900">团队共享发布</Subheading>
-                <Badge color="sky" className="tabular-nums">
-                  已同步 · {teamState.lastSyncedAt}
-                </Badge>
-                <Badge color="zinc" className="tabular-nums">
-                  本机只读副本 {teamState.teamNoteCount} 篇
-                </Badge>
-              </div>
-              <p className="text-[13px] leading-5 text-pretty text-zinc-500">
-                个人笔记仅留本机或个人配对设备；此处仅同步已发布的团队共享笔记与投稿收件箱。
-              </p>
-            </div>
-
-            <button
-              type="button"
-              disabled={teamBusy || anyPeerSyncing}
-              onClick={onCheckTeamSync}
-              className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-700 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <RefreshCw
-                className={clsx(
-                  'size-3.5 shrink-0 text-zinc-500',
-                  (teamBusy || anyPeerSyncing) && 'animate-spin'
-                )}
-                strokeWidth={1.75}
-              />
-              <span>{teamBusy ? '检查中…' : '检查同步'}</span>
-            </button>
-          </div>
-
-          <div className="mt-4 rounded-xl bg-zinc-900/[0.028] px-4 py-3.5">
-            <div className="flex items-start justify-between gap-4">
-              <div className="min-w-0 space-y-1">
+        <div className="space-y-4">
+          <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[13.5px] leading-snug font-medium text-zinc-900">
-                    作为团队主节点
-                  </span>
-                  <Badge color={teamState.hostMode ? 'green' : 'zinc'}>
-                    {teamState.hostMode ? '已开启' : '未开启'}
+                  <Subheading className="text-[14.5px]! text-zinc-900">
+                    按项目协作（多团队隔离）
+                  </Subheading>
+                  <Badge color="sky" className="tabular-nums">
+                    已同步 · {teamState.lastSyncedAt}
+                  </Badge>
+                  <Badge color="zinc" className="tabular-nums">
+                    协作项目 {spaces.length} 个 · 共享笔记 {teamState.teamNoteCount} 篇
                   </Badge>
                 </div>
-                <p className="text-xs/5 text-pretty text-zinc-500">
-                  开启后由本机汇总团队投稿并发布更新；团队成员通过「加密直连」完成配对即可自动拉取只读副本。
+                <p className="text-[13px] leading-5 text-pretty text-zinc-500">
+                  每个项目独立维护自己的协作圈与成员授权，不同团队之间物理隔离；个人私有笔记永不越界。
                 </p>
-                {teamState.hostMode && (
-                  <div className="pt-1 text-xs text-zinc-500">
-                    本机共享地址：
-                    <Code className="font-mono text-[11.5px]">{teamState.hostAddress}</Code>
-                  </div>
-                )}
               </div>
 
-              <Switch
-                aria-label="作为团队主节点"
-                checked={teamState.hostMode}
-                onChange={onToggleHost}
-                color="emerald"
-                disabled={teamBusy}
+              <button
+                type="button"
+                disabled={teamBusy || anyPeerSyncing}
+                onClick={onCheckTeamSync}
+                className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-700 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <RefreshCw
+                  className={clsx(
+                    'size-3.5 shrink-0 text-zinc-500',
+                    (teamBusy || anyPeerSyncing) && 'animate-spin'
+                  )}
+                  strokeWidth={1.75}
+                />
+                <span>{teamBusy ? '同步中…' : '立即同步全部'}</span>
+              </button>
+            </div>
+
+            {/* 开启新项目协作 */}
+            <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl bg-zinc-900/[0.028] p-3">
+              <input
+                type="text"
+                list="sevo-project-space-choices"
+                value={newSpaceProject}
+                onChange={(e) => setNewSpaceProject(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    handleCreateSpace()
+                  }
+                }}
+                placeholder="选择或输入项目名以开启协作…"
+                className="h-8 min-w-[180px] flex-1 rounded-lg border border-zinc-200/85 bg-white px-2.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
               />
-            </div>
-          </div>
+              <datalist id="sevo-project-space-choices">
+                {allProjectChoices
+                  .filter((p) => !spaces.some((s) => s.project === p))
+                  .map((p) => (
+                    <option key={p} value={p} />
+                  ))}
+              </datalist>
 
-          <div className="mt-5 space-y-3 border-t border-zinc-200/55 pt-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Subheading className="text-[13.5px]! text-zinc-800">团队投稿收件箱</Subheading>
-                {teamState.hostMode && (
-                  <Badge
-                    color={queuedItems.length > 0 ? 'amber' : 'zinc'}
-                    className="tabular-nums"
-                  >
-                    {queuedItems.length} 条待合并
-                  </Badge>
-                )}
-              </div>
+              <select
+                aria-label="项目协作模式"
+                value={newSpaceMode}
+                onChange={(e) => setNewSpaceMode(e.target.value as ProjectSpaceMode)}
+                className="h-8 rounded-lg border border-zinc-200/85 bg-white px-2 text-xs text-zinc-700 focus:border-zinc-400 focus:outline-none"
+              >
+                <option value="review">审稿发布（维护者合入）</option>
+                <option value="peer">平等互信（免主节点）</option>
+              </select>
 
-              {teamState.hostMode && (
-                <button
-                  type="button"
-                  disabled={teamBusy || queuedItems.length === 0}
-                  onClick={onPublishRelease}
-                  className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+              {newSpaceMode === 'review' && (
+                <select
+                  aria-label="本机项目角色"
+                  value={newSpaceRole}
+                  onChange={(e) => setNewSpaceRole(e.target.value as ProjectSpaceRole)}
+                  className="h-8 rounded-lg border border-zinc-200/85 bg-white px-2 text-xs text-zinc-700 focus:border-zinc-400 focus:outline-none"
                 >
-                  <BadgeCheck className="size-3.5 shrink-0" strokeWidth={1.8} />
-                  <span>合并并发布更新</span>
-                </button>
+                  <option value="maintainer">本机：维护者</option>
+                  <option value="member">本机：协作者</option>
+                </select>
               )}
-            </div>
 
-            {!teamState.hostMode ? (
-              <div className="rounded-xl bg-zinc-900/[0.025] px-4 py-3.5 text-[12.5px] leading-5 text-pretty text-zinc-500">
-                当前为成员节点，平时会自动下拉已发布的团队共享更新。如需贡献经验，可在「知识库 → 个人」或「待处理」采纳建议后，点击「分享给团队」投递。
-              </div>
-            ) : queuedItems.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-zinc-200/90 bg-zinc-50/60 px-5 py-7 text-center text-xs text-zinc-500">
-                收件箱暂无待处理投稿。在「待处理」采纳建议后或「知识库」中点击「分享给团队」即可投递到这里。
-              </div>
-            ) : (
-              <ul className="divide-y divide-zinc-200/50 rounded-xl bg-zinc-900/[0.025]">
-                {queuedItems.map((item) => {
-                  const preview = buildContentPreview(item.content)
-                  return (
-                    <li key={item.id} className="space-y-1.5 px-4 py-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge color="amber">待合并</Badge>
-                          <Badge color="zinc">{item.project}</Badge>
-                          <span className="text-[13.5px] font-medium text-zinc-900">
-                            {item.title}
+              <button
+                type="button"
+                disabled={teamBusy || !newSpaceProject.trim()}
+                onClick={handleCreateSpace}
+                className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Plus className="size-3.5 shrink-0" strokeWidth={2} />
+                <span>开启项目协作</span>
+              </button>
+            </div>
+          </section>
+
+          {spaces.length === 0 ? (
+            <section className="rounded-xl border border-dashed border-zinc-200/90 bg-white px-6 py-10 text-center text-xs leading-6 text-zinc-500">
+              尚未开启任何项目的共享协作。在上方选择项目并开启，即可针对单个项目邀请不同团队成员，互不干扰。
+            </section>
+          ) : (
+            <div className="space-y-3.5">
+              {spaces.map((space) => {
+                const spaceInbox = queuedItems.filter((item) => item.project === space.project)
+                const spaceMembers = peers.filter(
+                  (p) => p.role === 'team' && p.sharedProjects.includes(space.project)
+                )
+                const canPublish = space.mode === 'peer' || space.localRole === 'maintainer'
+                const ticketInfo = spaceTicketMap[space.project]
+
+                return (
+                  <section
+                    key={space.project}
+                    className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-3.5"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Subheading className="text-[14.5px]! text-zinc-900">
+                            {space.project}
+                          </Subheading>
+                          <Badge color={space.mode === 'peer' ? 'emerald' : 'sky'}>
+                            {space.mode === 'peer' ? '平等互信' : '审稿发布'}
+                          </Badge>
+                          {space.mode === 'review' && (
+                            <Badge color={space.localRole === 'maintainer' ? 'amber' : 'zinc'}>
+                              {space.localRole === 'maintainer' ? '本机：维护者' : '本机：协作者'}
+                            </Badge>
+                          )}
+                          <span className="text-xs tabular-nums text-zinc-400">
+                            {space.sharedNoteCount} 篇共享 · {spaceMembers.length} 位协作成员
                           </span>
                         </div>
-                        <span className="text-xs leading-none tabular-nums text-zinc-400">
-                          {item.author} · {item.createdAt}
-                        </span>
+                        <p className="text-xs leading-5 text-zinc-500">
+                          {space.mode === 'peer'
+                            ? '平等互信模式：成员间双向加密同步本项目共享知识，并发修改自动生成待审合并提案，无需指定主节点。'
+                            : space.localRole === 'maintainer'
+                              ? '审稿发布模式：由维护者审核并合入成员投稿，避免知识库被随意污染；支持多位维护者。'
+                              : '审稿发布模式：当前为协作者，自动拉取该项目共享更新，分享笔记后同步递交给维护者合入。'}
+                        </p>
                       </div>
-                      <p className="text-xs leading-5 text-pretty text-zinc-600">{item.summary}</p>
-                      {preview && (
-                        <div className="rounded-lg bg-white/80 px-3 py-2 font-mono text-[11.5px] leading-5 text-zinc-600 line-clamp-2">
-                          {preview}
-                        </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <select
+                          aria-label={`${space.project} 协作模式`}
+                          disabled={teamBusy}
+                          value={space.mode}
+                          onChange={(e) => {
+                            const nextMode = e.target.value as ProjectSpaceMode
+                            onUpsertProjectSpace(
+                              space.project,
+                              nextMode,
+                              nextMode === 'peer' ? 'maintainer' : space.localRole
+                            )
+                          }}
+                          className="h-7 rounded-md border border-zinc-200/85 bg-zinc-50/70 px-2 text-xs text-zinc-700 focus:border-zinc-400 focus:bg-white focus:outline-none"
+                        >
+                          <option value="review">审稿发布</option>
+                          <option value="peer">平等互信</option>
+                        </select>
+
+                        {space.mode === 'review' && (
+                          <select
+                            aria-label={`${space.project} 本机角色`}
+                            disabled={teamBusy}
+                            value={space.localRole}
+                            onChange={(e) =>
+                              onUpsertProjectSpace(
+                                space.project,
+                                space.mode,
+                                e.target.value as ProjectSpaceRole
+                              )
+                            }
+                            className="h-7 rounded-md border border-zinc-200/85 bg-zinc-50/70 px-2 text-xs text-zinc-700 focus:border-zinc-400 focus:bg-white focus:outline-none"
+                          >
+                            <option value="maintainer">维护者</option>
+                            <option value="member">协作者</option>
+                          </select>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={pairingBusy || !p2pEnabled}
+                          onClick={() =>
+                            void handleGenerateSpaceInvite(
+                              space,
+                              space.mode === 'peer' ? 'maintainer' : 'member'
+                            )
+                          }
+                          title={
+                            p2pEnabled
+                              ? `生成仅限「${space.project}」的加密协作邀请码`
+                              : '请先在「加密直连 (E2EE)」开启互联开关'
+                          }
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <KeyRound className="size-3.5 text-zinc-500" strokeWidth={1.75} />
+                          <span>邀请成员</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={teamBusy}
+                          onClick={() => onRemoveProjectSpace(space.project)}
+                          title="退出该项目协作配置（保留本地已同步笔记）"
+                          className="inline-flex h-7 items-center justify-center rounded-md px-1.5 text-zinc-400 hover:bg-red-500/[0.08] hover:text-red-600 disabled:opacity-40"
+                        >
+                          <Trash2 className="size-3.5" strokeWidth={1.75} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 已关联的本项目协作成员 */}
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="text-zinc-400">协作成员：</span>
+                      {spaceMembers.length === 0 ? (
+                        <span className="text-zinc-400">
+                          暂未绑定成员，点击右侧「邀请成员」生成仅限本项目的加密邀请码
+                        </span>
+                      ) : (
+                        spaceMembers.map((member) => (
+                          <span
+                            key={member.endpointId}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900/[0.045] px-2 py-0.5 text-[11.5px] font-medium text-zinc-700"
+                          >
+                            {member.lanOnline && (
+                              <span className="size-1.5 rounded-full bg-emerald-500" />
+                            )}
+                            <span>{member.deviceName}</span>
+                          </span>
+                        ))
                       )}
-                    </li>
-                  )
-                })}
-              </ul>
-            )}
-          </div>
-        </section>
+                    </div>
+
+                    {/* 原地生成的本项目专属邀请码 */}
+                    {ticketInfo && (
+                      <div className="rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11.5px] font-medium text-zinc-700">
+                            「{space.project}」专属一次性加密邀请码（对方仅可同步本项目，有效期至{' '}
+                            {ticketInfo.expiresAt}）
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleCopySpaceTicket(space.project, ticketInfo.ticket)
+                              }
+                              className="inline-flex h-6 items-center gap-1 rounded-md bg-zinc-800 px-2 text-[11.5px] font-medium text-white hover:bg-zinc-700"
+                            >
+                              {copiedSpaceProject === space.project ? (
+                                <>
+                                  <Check className="size-3" strokeWidth={2} />
+                                  <span>已复制</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="size-3" strokeWidth={1.8} />
+                                  <span>复制邀请码</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSpaceTicketMap((prev) => {
+                                  const next = { ...prev }
+                                  delete next[space.project]
+                                  return next
+                                })
+                              }
+                              className="inline-flex h-6 items-center rounded-md px-1 text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700"
+                              aria-label="关闭邀请码"
+                            >
+                              <X className="size-3.5" strokeWidth={1.8} />
+                            </button>
+                          </div>
+                        </div>
+                        <div
+                          title={ticketInfo.ticket}
+                          className="truncate rounded-md bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-700 select-all"
+                        >
+                          {ticketInfo.ticket}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 本项目待审投稿队列 */}
+                    {spaceInbox.length > 0 && (
+                      <div className="space-y-2.5 border-t border-zinc-200/55 pt-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-medium text-zinc-800">
+                              本项目待审投稿
+                            </span>
+                            <Badge color="amber" className="tabular-nums">
+                              {spaceInbox.length} 条
+                            </Badge>
+                          </div>
+
+                          {canPublish ? (
+                            <button
+                              type="button"
+                              disabled={teamBusy}
+                              onClick={() => onPublishRelease(space.project)}
+                              className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-2.5 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              <BadgeCheck className="size-3.5 shrink-0" strokeWidth={1.8} />
+                              <span>合并并发布本项目</span>
+                            </button>
+                          ) : (
+                            <span className="text-[11.5px] text-zinc-400">
+                              同步后将自动递交给项目维护者审阅
+                            </span>
+                          )}
+                        </div>
+
+                        <ul className="divide-y divide-zinc-200/50 rounded-xl bg-zinc-900/[0.025]">
+                          {spaceInbox.map((item) => {
+                            const preview = buildContentPreview(item.content)
+                            return (
+                              <li key={item.id} className="space-y-1.5 px-3.5 py-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <Badge color="amber">待合并</Badge>
+                                    <span className="text-[13px] font-medium text-zinc-900">
+                                      {item.title}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-[11.5px] leading-none tabular-nums text-zinc-400">
+                                      {item.author} · {item.createdAt}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={teamBusy}
+                                      onClick={() => onDismissInboxItem(item.id)}
+                                      className="inline-flex h-6 items-center rounded-md px-1.5 text-[11.5px] text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700"
+                                    >
+                                      忽略
+                                    </button>
+                                  </div>
+                                </div>
+                                <p className="text-xs leading-5 text-pretty text-zinc-600">
+                                  {item.summary}
+                                </p>
+                                {preview && (
+                                  <div className="rounded-lg bg-white/80 px-3 py-1.5 font-mono text-[11px] leading-5 text-zinc-600 line-clamp-2">
+                                    {preview}
+                                  </div>
+                                )}
+                              </li>
+                            )
+                          })}
+                        </ul>
+                      </div>
+                    )}
+                  </section>
+                )
+              })}
+            </div>
+          )}
+        </div>
       )}
     </div>
   )

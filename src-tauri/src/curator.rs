@@ -532,6 +532,7 @@ fn probe_binary_version(path: &Path, extra_env: &BTreeMap<String, String>) -> Op
 
 pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>, String> {
     let (overrides, saved_default_id) = store.get_curator_engine_overrides()?;
+    let models_cache = store.get_curator_engine_models_cache()?;
     let override_map: HashMap<String, CuratorEngineConfigInput> = overrides
         .iter()
         .cloned()
@@ -557,6 +558,8 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
             .map(|c| c.args.clone())
             .unwrap_or_else(|| preset.args.iter().map(|s| s.to_string()).collect());
         let env = custom.map(|c| c.env.clone()).unwrap_or_default();
+        let model = custom.map(|c| c.model.clone()).unwrap_or_default();
+        let available_models = models_cache.get(preset.id).cloned().unwrap_or_default();
         let enabled = custom.map(|c| c.enabled).unwrap_or(true);
         let base_note = custom
             .filter(|c| !c.note.trim().is_empty())
@@ -580,6 +583,8 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
             command,
             args,
             env,
+            model,
+            available_models,
             binary_path,
             available,
             enabled,
@@ -609,6 +614,7 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
                 format!("本机未检测到 `{}` · {base_note}", custom.command),
             ),
         };
+        let available_models = models_cache.get(&custom.id).cloned().unwrap_or_default();
         engines.push(CuratorEngineInfo {
             id: custom.id,
             label: custom.label,
@@ -616,6 +622,8 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
             command: custom.command,
             args: custom.args,
             env: custom.env,
+            model: custom.model,
+            available_models,
             binary_path,
             available,
             enabled: custom.enabled,
@@ -666,6 +674,8 @@ pub fn test_curator_engine(
             binary_path: String::new(),
             agent_name: String::new(),
             agent_version: String::new(),
+            current_model: String::new(),
+            available_models: Vec::new(),
             latency_ms: start.elapsed().as_millis() as u64,
             message: format!("未在本机 PATH 或常见路径中找到可执行文件 `{}`", target.command),
         });
@@ -690,6 +700,9 @@ pub fn test_curator_engine(
             Duration::from_secs(ACP_HANDSHAKE_TIMEOUT_SECS),
         ) {
             Ok(info) => {
+                if !info.available_models.is_empty() {
+                    let _ = store.save_curator_engine_models_cache(&target.id, &info.available_models);
+                }
                 let latency_ms = start.elapsed().as_millis() as u64;
                 let name = if info.agent_name.is_empty() {
                     target.label.clone()
@@ -701,6 +714,11 @@ pub fn test_curator_engine(
                 } else {
                     format!(" v{}", info.agent_version)
                 };
+                let models_hint = if !info.available_models.is_empty() {
+                    format!("，已探测 {} 个模型", info.available_models.len())
+                } else {
+                    String::new()
+                };
                 Ok(CuratorEngineTestResult {
                     engine_id: target.id,
                     ok: true,
@@ -708,9 +726,11 @@ pub fn test_curator_engine(
                     binary_path: target.binary_path,
                     agent_name: name.clone(),
                     agent_version: info.agent_version,
+                    current_model: info.current_model,
+                    available_models: info.available_models,
                     latency_ms,
                     message: format!(
-                        "ACP v{} 握手成功（{name}{ver_text}，{latency_ms}ms）",
+                        "ACP v{} 握手成功（{name}{ver_text}{models_hint}，{latency_ms}ms）",
                         info.protocol_version
                     ),
                 })
@@ -722,6 +742,8 @@ pub fn test_curator_engine(
                 binary_path: target.binary_path,
                 agent_name: String::new(),
                 agent_version: String::new(),
+                current_model: String::new(),
+                available_models: Vec::new(),
                 latency_ms: start.elapsed().as_millis() as u64,
                 message: err,
             }),
@@ -737,6 +759,8 @@ pub fn test_curator_engine(
                     binary_path: target.binary_path,
                     agent_name: target.label,
                     agent_version: ver.clone(),
+                    current_model: String::new(),
+                    available_models: Vec::new(),
                     latency_ms,
                     message: format!("CLI 探测通过（{ver}，{latency_ms}ms）"),
                 })
@@ -748,6 +772,8 @@ pub fn test_curator_engine(
                 binary_path: target.binary_path.clone(),
                 agent_name: String::new(),
                 agent_version: String::new(),
+                current_model: String::new(),
+                available_models: Vec::new(),
                 latency_ms: start.elapsed().as_millis() as u64,
                 message: format!("执行 `{} --version` 未通过或超时", target.binary_path),
             }),
@@ -974,12 +1000,17 @@ fn invoke_curator_cli(
                 "{prompt}\n\n## 严格输出格式（JSON Schema）\n请直接输出严格满足以下 JSON Schema 的单个纯 JSON 对象，不要调用任何工具，也不要输出额外解释或 Markdown 围栏：\n```json\n{schema_compact}\n```\n"
             );
             let extra_dirs = unix_common_bin_dirs();
+            let selected_model = {
+                let m = engine.model.trim();
+                if m.is_empty() { None } else { Some(m) }
+            };
             acp::run_acp_prompt(
                 bin_path,
                 &engine.args,
                 &engine.env,
                 workdir,
                 &extra_dirs,
+                selected_model,
                 &acp_prompt,
                 timeout,
             )
@@ -998,6 +1029,10 @@ fn invoke_curator_cli(
                 .arg("--sandbox")
                 .arg("--print-timeout")
                 .arg("150s");
+            let has_model_arg = engine.args.iter().any(|a| a == "--model" || a == "-m");
+            if !engine.model.trim().is_empty() && !has_model_arg {
+                cmd.arg("--model").arg(engine.model.trim());
+            }
             for arg in &engine.args {
                 cmd.arg(arg);
             }
@@ -1044,6 +1079,10 @@ fn invoke_curator_cli(
                 .arg(schema_path)
                 .arg("-o")
                 .arg(&out_path);
+            let has_model_arg = engine.args.iter().any(|a| a == "--model" || a == "-m");
+            if !engine.model.trim().is_empty() && !has_model_arg {
+                cmd.arg("-m").arg(engine.model.trim());
+            }
             for arg in &engine.args {
                 cmd.arg(arg);
             }
@@ -1084,6 +1123,10 @@ fn invoke_curator_cli(
                 .arg("--permission-mode")
                 .arg("dontAsk")
                 .arg("--disable-slash-commands");
+            let has_model_arg = engine.args.iter().any(|a| a == "--model");
+            if !engine.model.trim().is_empty() && !has_model_arg {
+                cmd.arg("--model").arg(engine.model.trim());
+            }
             for arg in &engine.args {
                 cmd.arg(arg);
             }
@@ -1354,11 +1397,17 @@ pub fn curate_clues_with_cli(
         }
     }
 
+    let engine_used = if chosen_engine.model.trim().is_empty() {
+        chosen_engine.id
+    } else {
+        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
+    };
+
     Ok(CurateResult {
         processed_count: processed_ids.len(),
         created_proposal_count: created_proposal_ids.len(),
         dismissed_count,
-        engine_used: chosen_engine.id,
+        engine_used,
         created_proposal_ids,
         warnings,
     })
@@ -1420,7 +1469,7 @@ mod tests {
         let preferred_count = engines.iter().filter(|e| e.preferred).count();
         assert!(preferred_count <= 1);
 
-        // Save custom ACP engine and verify persistence + reset/delete
+        // Save custom ACP engine with model and verify persistence + reset/delete
         store
             .save_curator_engine_override(&CuratorEngineConfigInput {
                 id: "my-custom-acp".to_string(),
@@ -1429,10 +1478,21 @@ mod tests {
                 command: "my-acp-bin".to_string(),
                 args: vec!["--acp".to_string(), "--strict".to_string()],
                 env: BTreeMap::from([("ACP_MODE".to_string(), "readonly".to_string())]),
+                model: "my-model-pro".to_string(),
                 enabled: true,
                 note: "测试自定义 ACP".to_string(),
             })
             .expect("save custom engine");
+        store
+            .save_curator_engine_models_cache(
+                "my-custom-acp",
+                &[crate::models::CuratorModelOption {
+                    id: "my-model-pro".to_string(),
+                    label: "My Model Pro".to_string(),
+                    description: String::new(),
+                }],
+            )
+            .expect("cache models");
         let after_add = list_curator_engines(&store).expect("list after add");
         let added = after_add
             .iter()
@@ -1441,6 +1501,8 @@ mod tests {
         assert!(!added.builtin);
         assert_eq!(added.args, vec!["--acp", "--strict"]);
         assert_eq!(added.env.get("ACP_MODE").map(String::as_str), Some("readonly"));
+        assert_eq!(added.model, "my-model-pro");
+        assert_eq!(added.available_models.len(), 1);
 
         store
             .delete_curator_engine_override("my-custom-acp")

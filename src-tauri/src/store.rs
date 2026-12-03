@@ -11,12 +11,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::collector::{self, CollectorRoots};
 use crate::models::{
     ApproveResult, BootstrapIndexItem, BootstrapPack, BootstrapPinnedItem, Clue,
-    CuratorEngineConfigInput, DiscoveredRepo, DropClueInput, Habit, ImportFileInput, IngestState,
-    NoteDetail, NoteRevision, NoteSummary, Overview, P2pStoredConfig, PersonalSyncApplyReport,
-    PersonalSyncHabit, PersonalSyncNote, PersonalSyncSnapshot, PrepareChangeNote,
-    PrepareChangeResult, ProjectBoundPath, ProjectMappingRecord, ProjectRuleGroup, Proposal,
-    PublishResult, RejectedProposalHint, ResubmitRejectedResult, SelfCheckItem, SelfCheckResult,
-    SkillSyncState, SourceCursor, SubmitChangeInput, SubmitChangeResult, TeamInboxItem, TeamState,
+    CuratorEngineConfigInput, CuratorModelOption, DiscoveredRepo, DropClueInput, Habit,
+    ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary, Overview,
+    P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncHabit, PersonalSyncNote,
+    PersonalSyncSnapshot, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath,
+    ProjectMappingRecord, ProjectRuleGroup, ProjectSpaceView, Proposal, PublishResult,
+    RejectedProposalHint, ResubmitRejectedResult, SelfCheckItem, SelfCheckResult, SkillSyncState,
+    SourceCursor, SubmitChangeInput, SubmitChangeResult, TeamInboxItem, TeamState,
     TeamSyncApplyReport, TeamSyncNote, TrustedPeer,
 };
 #[cfg(test)]
@@ -1142,10 +1143,18 @@ impl SevoStore {
                     endpoint_id TEXT PRIMARY KEY,
                     device_name TEXT NOT NULL,
                     role TEXT NOT NULL,
+                    shared_projects_json TEXT NOT NULL DEFAULT '[]',
                     addr_hints_json TEXT NOT NULL DEFAULT '[]',
                     last_synced_at TEXT NOT NULL DEFAULT '从未',
                     last_sync_status TEXT NOT NULL DEFAULT '已配对',
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS project_spaces (
+                    project TEXT PRIMARY KEY,
+                    mode TEXT NOT NULL DEFAULT 'review',
+                    local_role TEXT NOT NULL DEFAULT 'maintainer',
+                    updated_at TEXT NOT NULL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_clues_status ON clues(status);
@@ -1155,7 +1164,8 @@ impl SevoStore {
             )
             .map_err(|e| format!("初始化表结构失败: {e}"))?;
         self.ensure_note_columns()?;
-        self.ensure_proposal_columns()
+        self.ensure_proposal_columns()?;
+        self.ensure_trusted_peer_columns()
     }
 
     fn ensure_note_columns(&self) -> Result<(), String> {
@@ -1222,6 +1232,28 @@ impl SevoStore {
                     [],
                 )
                 .map_err(|e| format!("迁移 proposals.trigger_hint 失败: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn ensure_trusted_peer_columns(&self) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(trusted_peers)")
+            .map_err(|e| format!("检查 trusted_peers 表结构失败: {e}"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("读取 trusted_peers 字段失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析 trusted_peers 字段失败: {e}"))?;
+
+        if !cols.iter().any(|c| c == "shared_projects_json") {
+            self.conn
+                .execute(
+                    "ALTER TABLE trusted_peers ADD COLUMN shared_projects_json TEXT NOT NULL DEFAULT '[]'",
+                    [],
+                )
+                .map_err(|e| format!("迁移 trusted_peers.shared_projects_json 失败: {e}"))?;
         }
         Ok(())
     }
@@ -1448,7 +1480,10 @@ impl SevoStore {
             .query_row("SELECT COUNT(*) FROM habits", [], |row| row.get(0))
             .map_err(|e| format!("统计整理习惯失败: {e}"))?;
         let last_synced_at = self.current_last_synced_at()?;
-        let host_mode = self.get_setting("host_mode", "false")? == "true";
+        let shared_project_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM project_spaces", [], |row| row.get(0))
+            .map_err(|e| format!("统计协作项目数失败: {e}"))?;
         let synced_skill_count = inspect_synced_skills(&self.resolve_skills_dir()).len();
 
         Ok(Overview {
@@ -1458,7 +1493,7 @@ impl SevoStore {
             team_note_count: team_note_count as usize,
             habit_count: habit_count as usize,
             last_synced_at,
-            host_mode,
+            shared_project_count: shared_project_count as usize,
             data_dir: self.data_dir.to_string_lossy().to_string(),
             mcp_binary_path: resolve_mcp_binary_path(),
             synced_skill_count,
@@ -1900,45 +1935,6 @@ impl SevoStore {
             proposal: updated_proposal,
             updated_note,
         })
-    }
-
-    pub fn reject_proposal(&self, proposal_id: &str, reason: &str) -> Result<Proposal, String> {
-        let trimmed_reason = reason.trim();
-        if trimmed_reason.is_empty() {
-            return Err("请填写或选择打回原因".to_string());
-        }
-
-        let (proposal, compact_template, _) = self.get_proposal_raw(proposal_id)?;
-        let rule_text = normalize_habit_rule(trimmed_reason);
-        let now = now_str();
-
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO habits (rule_text, source_reason, created_at)
-                 VALUES (?1, ?2, ?3)",
-                params![rule_text, trimmed_reason, now],
-            )
-            .map_err(|e| format!("保存整理习惯失败: {e}"))?;
-
-        let rewritten = rewrite_proposal_after_text(
-            &proposal.id,
-            &proposal.after_text,
-            &compact_template,
-            trimmed_reason,
-        );
-
-        let next_rev = proposal.revision_count + 1;
-        self.conn
-            .execute(
-                "UPDATE proposals
-                 SET after_text = ?1, reject_reason = ?2, needs_rewrite = 1, revision_count = ?3, status = 'pending'
-                 WHERE id = ?4",
-                params![rewritten, trimmed_reason, next_rev, proposal.id],
-            )
-            .map_err(|e| format!("重写建议失败: {e}"))?;
-
-        let (updated, _, _) = self.get_proposal_raw(proposal_id)?;
-        Ok(updated)
     }
 
     pub fn list_habits(&self) -> Result<Vec<Habit>, String> {
@@ -2720,6 +2716,210 @@ impl SevoStore {
         self.read_note(note_id)
     }
 
+    fn normalize_space_mode(mode: &str) -> Result<&'static str, String> {
+        match mode.trim() {
+            "review" => Ok("review"),
+            "peer" => Ok("peer"),
+            other => Err(format!("不支持的项目协作模式: {other}（仅支持 review / peer）")),
+        }
+    }
+
+    fn normalize_space_role(role: &str) -> Result<&'static str, String> {
+        match role.trim() {
+            "maintainer" => Ok("maintainer"),
+            "member" => Ok("member"),
+            other => Err(format!("不支持的项目成员角色: {other}（仅支持 maintainer / member）")),
+        }
+    }
+
+    pub fn upsert_project_space(
+        &self,
+        project: &str,
+        mode: &str,
+        local_role: &str,
+    ) -> Result<TeamState, String> {
+        let clean_project = project.trim();
+        if clean_project.is_empty() {
+            return Err("项目名称不能为空".to_string());
+        }
+        let clean_mode = Self::normalize_space_mode(mode)?;
+        let clean_role = if clean_mode == "peer" {
+            "maintainer"
+        } else {
+            Self::normalize_space_role(local_role)?
+        };
+        let now = now_str();
+        self.conn
+            .execute(
+                "INSERT INTO project_spaces (project, mode, local_role, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(project) DO UPDATE SET
+                    mode = excluded.mode,
+                    local_role = excluded.local_role,
+                    updated_at = excluded.updated_at",
+                params![clean_project, clean_mode, clean_role, now],
+            )
+            .map_err(|e| format!("保存项目协作配置失败: {e}"))?;
+        self.get_team_state()
+    }
+
+    pub fn ensure_project_space_if_missing(
+        &self,
+        project: &str,
+        mode: &str,
+        local_role: &str,
+    ) -> Result<(), String> {
+        let clean_project = project.trim();
+        if clean_project.is_empty() {
+            return Ok(());
+        }
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM project_spaces WHERE project = ?1",
+                params![clean_project],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("检查项目协作配置失败: {e}"))?
+            .is_some();
+        if !exists {
+            let _ = self.upsert_project_space(clean_project, mode, local_role)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_project_space(&self, project: &str) -> Result<TeamState, String> {
+        let clean_project = project.trim();
+        if clean_project.is_empty() {
+            return Err("项目名称不能为空".to_string());
+        }
+        self.conn
+            .execute(
+                "DELETE FROM project_spaces WHERE project = ?1",
+                params![clean_project],
+            )
+            .map_err(|e| format!("移除项目协作配置失败: {e}"))?;
+
+        // Strip this project from any collaborator peer grants
+        let peers = self.list_trusted_peers()?;
+        for peer in peers {
+            if peer.role == "team" && peer.shared_projects.iter().any(|p| p == clean_project) {
+                let next: Vec<String> = peer
+                    .shared_projects
+                    .into_iter()
+                    .filter(|p| p != clean_project)
+                    .collect();
+                let _ = self.update_peer_shared_projects(&peer.endpoint_id, &next);
+            }
+        }
+        self.get_team_state()
+    }
+
+    pub fn get_project_space_record(&self, project: &str) -> Result<Option<(String, String)>, String> {
+        self.conn
+            .query_row(
+                "SELECT mode, local_role FROM project_spaces WHERE project = ?1",
+                params![project.trim()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("查询项目协作配置失败: {e}"))
+    }
+
+    pub fn list_maintainer_and_peer_projects(&self) -> Result<(Vec<String>, Vec<String>), String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT project, mode, local_role FROM project_spaces ORDER BY project ASC")
+            .map_err(|e| format!("查询项目协作角色失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("映射项目协作角色失败: {e}"))?;
+
+        let mut maintainer_projects = Vec::new();
+        let mut peer_mode_projects = Vec::new();
+        for item in rows {
+            let (project, mode, local_role) =
+                item.map_err(|e| format!("读取项目协作角色失败: {e}"))?;
+            if mode == "peer" {
+                peer_mode_projects.push(project.clone());
+                maintainer_projects.push(project);
+            } else if local_role == "maintainer" {
+                maintainer_projects.push(project);
+            }
+        }
+        Ok((maintainer_projects, peer_mode_projects))
+    }
+
+    pub fn list_project_spaces(&self) -> Result<Vec<ProjectSpaceView>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT project, mode, local_role, updated_at
+                 FROM project_spaces
+                 ORDER BY updated_at DESC, project ASC",
+            )
+            .map_err(|e| format!("查询项目协作空间列表失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| format!("映射项目协作空间失败: {e}"))?;
+
+        let mut base_rows = Vec::new();
+        for item in rows {
+            base_rows.push(item.map_err(|e| format!("读取项目协作空间失败: {e}"))?);
+        }
+
+        let peers = self.list_trusted_peers()?;
+        let mut spaces = Vec::with_capacity(base_rows.len());
+        for (project, mode, local_role, updated_at) in base_rows {
+            let shared_note_count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM notes WHERE scope = 'team' AND project = ?1",
+                    params![project],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("统计项目共享笔记失败: {e}"))?;
+            let queued_inbox_count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM team_inbox WHERE status = 'queued' AND project = ?1",
+                    params![project],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("统计项目待审投稿失败: {e}"))?;
+            let member_peer_ids: Vec<String> = peers
+                .iter()
+                .filter(|p| p.role == "team" && p.shared_projects.iter().any(|sp| sp == &project))
+                .map(|p| p.endpoint_id.clone())
+                .collect();
+
+            spaces.push(ProjectSpaceView {
+                project,
+                mode,
+                local_role,
+                shared_note_count: shared_note_count as usize,
+                queued_inbox_count: queued_inbox_count as usize,
+                member_peer_ids,
+                updated_at,
+            });
+        }
+        Ok(spaces)
+    }
+
     pub fn promote_to_team(
         &self,
         note_id: &str,
@@ -2730,9 +2930,19 @@ impl SevoStore {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("分享《{}》给团队", note.title));
+            .unwrap_or_else(|| format!("分享《{}》到项目协作", note.title));
 
-        let id = format!("inbox-{}", Local::now().timestamp_millis());
+        self.ensure_project_space_if_missing(&note.project, "review", "maintainer")?;
+        let is_peer_mode = self
+            .get_project_space_record(&note.project)?
+            .map(|(mode, _)| mode == "peer")
+            .unwrap_or(false);
+
+        let id = format!(
+            "inbox-{}-{}",
+            Local::now().timestamp_millis(),
+            PROPOSAL_SEQ.fetch_add(1, Ordering::SeqCst)
+        );
         let now = now_str();
 
         // Replace existing queued item for same note to avoid duplicate noise
@@ -2758,9 +2968,10 @@ impl SevoStore {
                     now
                 ],
             )
-            .map_err(|e| format!("加入团队待发布队列失败: {e}"))?;
+            .map_err(|e| format!("加入项目协作待发布队列失败: {e}"))?;
 
-        self.conn
+        let mut item = self
+            .conn
             .query_row(
                 "SELECT id, note_id, project, slug, title, content, summary, author, status, created_at
                  FROM team_inbox WHERE id = ?1",
@@ -2780,11 +2991,28 @@ impl SevoStore {
                     })
                 },
             )
-            .map_err(|e| format!("读取待发布项失败: {e}"))
+            .map_err(|e| format!("读取待发布项失败: {e}"))?;
+
+        if is_peer_mode {
+            let _ = self.publish_team_release(Some(&note.project))?;
+            item.status = "published".to_string();
+        }
+
+        Ok(item)
+    }
+
+    pub fn dismiss_team_inbox_item(&self, inbox_id: &str) -> Result<TeamState, String> {
+        let clean = inbox_id.trim();
+        if clean.is_empty() {
+            return Err("投稿 ID 不能为空".to_string());
+        }
+        self.conn
+            .execute("DELETE FROM team_inbox WHERE id = ?1", params![clean])
+            .map_err(|e| format!("移除待审投稿失败: {e}"))?;
+        self.get_team_state()
     }
 
     pub fn get_team_state(&self) -> Result<TeamState, String> {
-        let host_mode = self.get_setting("host_mode", "false")? == "true";
         let last_synced_at = self.current_last_synced_at()?;
         let team_note_count: i64 = self
             .conn
@@ -2793,9 +3021,9 @@ impl SevoStore {
                 [],
                 |row| row.get(0),
             )
-            .map_err(|e| format!("统计团队笔记失败: {e}"))?;
-        let host_address =
-            self.get_setting("host_address", "http://192.168.31.88:7340/sevo")?;
+            .map_err(|e| format!("统计共享笔记失败: {e}"))?;
+
+        let spaces = self.list_project_spaces()?;
 
         let mut stmt = self
             .conn
@@ -2804,9 +3032,9 @@ impl SevoStore {
                  FROM team_inbox
                  WHERE status = 'queued'
                  ORDER BY rowid DESC
-                 LIMIT 20",
+                 LIMIT 50",
             )
-            .map_err(|e| format!("查询团队投稿收件箱失败: {e}"))?;
+            .map_err(|e| format!("查询项目协作投稿收件箱失败: {e}"))?;
 
         let rows = stmt
             .query_map([], |row| {
@@ -2823,7 +3051,7 @@ impl SevoStore {
                     created_at: row.get(9)?,
                 })
             })
-            .map_err(|e| format!("映射团队收件箱失败: {e}"))?;
+            .map_err(|e| format!("映射投稿收件箱失败: {e}"))?;
 
         let mut inbox = Vec::new();
         for row in rows {
@@ -2831,17 +3059,11 @@ impl SevoStore {
         }
 
         Ok(TeamState {
-            host_mode,
             last_synced_at,
             team_note_count: team_note_count as usize,
-            host_address,
+            spaces,
             inbox,
         })
-    }
-
-    pub fn toggle_host_mode(&self, enabled: bool) -> Result<TeamState, String> {
-        self.set_setting("host_mode", if enabled { "true" } else { "false" })?;
-        self.get_team_state()
     }
 
     pub fn check_team_sync(&self) -> Result<TeamState, String> {
@@ -2850,36 +3072,74 @@ impl SevoStore {
         self.get_team_state()
     }
 
-    pub fn publish_team_release(&self) -> Result<PublishResult, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, note_id, project, slug, title, content, summary
-                 FROM team_inbox WHERE status = 'queued' ORDER BY rowid ASC",
-            )
-            .map_err(|e| format!("查询待发布提案失败: {e}"))?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                ))
-            })
-            .map_err(|e| format!("读取待发布提案失败: {e}"))?;
+    pub fn publish_team_release(&self, project_filter: Option<&str>) -> Result<PublishResult, String> {
+        let clean_filter = project_filter.map(str::trim).filter(|s| !s.is_empty());
 
         let mut queued = Vec::new();
-        for row in rows {
-            queued.push(row.map_err(|e| format!("解析待发布提案失败: {e}"))?);
+        if let Some(proj) = clean_filter {
+            if let Some((mode, local_role)) = self.get_project_space_record(proj)? {
+                if mode == "review" && local_role != "maintainer" {
+                    return Err(format!("当前你在项目「{proj}」为协作者角色，投稿将在同步时自动递交给项目维护者"));
+                }
+            }
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, note_id, project, slug, title, content, summary
+                     FROM team_inbox WHERE status = 'queued' AND project = ?1 ORDER BY rowid ASC",
+                )
+                .map_err(|e| format!("查询待发布提案失败: {e}"))?;
+            let rows = stmt
+                .query_map(params![proj], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| format!("读取待发布提案失败: {e}"))?;
+            for row in rows {
+                queued.push(row.map_err(|e| format!("解析待发布提案失败: {e}"))?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, note_id, project, slug, title, content, summary
+                     FROM team_inbox WHERE status = 'queued' ORDER BY rowid ASC",
+                )
+                .map_err(|e| format!("查询待发布提案失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|e| format!("读取待发布提案失败: {e}"))?;
+            for row in rows {
+                let item = row.map_err(|e| format!("解析待发布提案失败: {e}"))?;
+                let can_publish = self
+                    .get_project_space_record(&item.2)?
+                    .map(|(mode, role)| mode == "peer" || role == "maintainer")
+                    .unwrap_or(true);
+                if can_publish {
+                    queued.push(item);
+                }
+            }
         }
 
         if queued.is_empty() {
-            return Err("当前没有待合并发布的团队提案".to_string());
+            return Err("当前没有可合并发布的待审投稿".to_string());
         }
 
         let current_ver: u32 = self
@@ -2891,6 +3151,7 @@ impl SevoStore {
         let released_count = queued.len();
 
         for (inbox_id, src_note_id, project, slug, title, content, summary) in queued {
+            self.ensure_project_space_if_missing(&project, "review", "maintainer")?;
             let team_note_id = format!("team-{}-{slug}", project_folder(&project));
             let disk_path = self.note_disk_path("team", &project, &slug);
             self.write_note_file(&disk_path, &content)?;
@@ -2905,6 +3166,17 @@ impl SevoStore {
                 .optional()
                 .unwrap_or(None)
                 .unwrap_or_default();
+
+            let existing_ver: Option<u32> = self
+                .conn
+                .query_row(
+                    "SELECT version FROM notes WHERE id = ?1",
+                    params![team_note_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            let note_ver = existing_ver.map(|v| v + 1).unwrap_or(1).max(next_ver);
 
             self.conn
                 .execute(
@@ -2924,12 +3196,12 @@ impl SevoStore {
                         title,
                         content,
                         path_str,
-                        next_ver,
+                        note_ver,
                         now,
                         src_trigger_hint
                     ],
                 )
-                .map_err(|e| format!("写入团队镜像笔记失败: {e}"))?;
+                .map_err(|e| format!("写入项目共享笔记失败: {e}"))?;
 
             self.upsert_fts(&team_note_id, "team", &project, &title, &content)?;
 
@@ -2937,9 +3209,9 @@ impl SevoStore {
                 .execute(
                     "INSERT INTO revisions (note_id, version, content, summary, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![team_note_id, next_ver, content, summary, now],
+                    params![team_note_id, note_ver, content, summary, now],
                 )
-                .map_err(|e| format!("记录团队发布快照失败: {e}"))?;
+                .map_err(|e| format!("记录共享发布快照失败: {e}"))?;
 
             self.conn
                 .execute("DELETE FROM team_inbox WHERE id = ?1", params![inbox_id])
@@ -4324,6 +4596,34 @@ impl SevoStore {
             )
             .map_err(|e| format!("更新团队发布队列项目名失败: {e}"))?;
 
+        // 4. Keep project_spaces and trusted_peers.shared_projects_json in sync
+        if let Some((mode, role)) = self.get_project_space_record(old_clean)? {
+            let _ = self.conn.execute(
+                "DELETE FROM project_spaces WHERE project = ?1",
+                params![old_clean],
+            );
+            let _ = self.ensure_project_space_if_missing(new_clean, &mode, &role);
+        }
+        let peers = self.list_trusted_peers()?;
+        for peer in peers {
+            if peer.shared_projects.iter().any(|p| p == old_clean) {
+                let renamed: Vec<String> = dedup_non_empty_strings(
+                    &peer
+                        .shared_projects
+                        .iter()
+                        .map(|p| {
+                            if p == old_clean {
+                                new_clean.to_string()
+                            } else {
+                                p.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let _ = self.update_peer_shared_projects(&peer.endpoint_id, &renamed);
+            }
+        }
+
         self.maybe_auto_sync_skills();
         Ok(())
     }
@@ -4851,10 +5151,6 @@ impl SevoStore {
         }
     }
 
-    pub fn is_host_mode(&self) -> Result<bool, String> {
-        Ok(self.get_setting("host_mode", "false")? == "true")
-    }
-
     pub fn get_p2p_config(&self) -> Result<P2pStoredConfig, String> {
         let mut secret_key_hex = self.get_setting("p2p_secret_key_hex", "")?;
         if decode_hex_32(&secret_key_hex).is_err() {
@@ -4903,7 +5199,7 @@ impl SevoStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT endpoint_id, device_name, role, addr_hints_json, last_synced_at, last_sync_status, created_at
+                "SELECT endpoint_id, device_name, role, shared_projects_json, addr_hints_json, last_synced_at, last_sync_status, created_at
                  FROM trusted_peers
                  ORDER BY CASE role WHEN 'personal' THEN 0 ELSE 1 END, created_at DESC",
             )
@@ -4911,16 +5207,20 @@ impl SevoStore {
 
         let rows = stmt
             .query_map([], |row| {
-                let hints_json: String = row.get(3)?;
+                let projects_json: String = row.get(3)?;
+                let shared_projects =
+                    serde_json::from_str::<Vec<String>>(&projects_json).unwrap_or_default();
+                let hints_json: String = row.get(4)?;
                 let addr_hints = serde_json::from_str::<Vec<String>>(&hints_json).unwrap_or_default();
                 Ok(TrustedPeer {
                     endpoint_id: row.get(0)?,
                     device_name: row.get(1)?,
                     role: row.get(2)?,
+                    shared_projects,
                     addr_hints,
-                    last_synced_at: row.get(4)?,
-                    last_sync_status: row.get(5)?,
-                    created_at: row.get(6)?,
+                    last_synced_at: row.get(5)?,
+                    last_sync_status: row.get(6)?,
+                    created_at: row.get(7)?,
                 })
             })
             .map_err(|e| format!("映射互信设备失败: {e}"))?;
@@ -4935,21 +5235,25 @@ impl SevoStore {
     pub fn get_trusted_peer(&self, endpoint_id: &str) -> Result<Option<TrustedPeer>, String> {
         self.conn
             .query_row(
-                "SELECT endpoint_id, device_name, role, addr_hints_json, last_synced_at, last_sync_status, created_at
+                "SELECT endpoint_id, device_name, role, shared_projects_json, addr_hints_json, last_synced_at, last_sync_status, created_at
                  FROM trusted_peers WHERE endpoint_id = ?1",
                 params![endpoint_id.trim()],
                 |row| {
-                    let hints_json: String = row.get(3)?;
+                    let projects_json: String = row.get(3)?;
+                    let shared_projects =
+                        serde_json::from_str::<Vec<String>>(&projects_json).unwrap_or_default();
+                    let hints_json: String = row.get(4)?;
                     let addr_hints =
                         serde_json::from_str::<Vec<String>>(&hints_json).unwrap_or_default();
                     Ok(TrustedPeer {
                         endpoint_id: row.get(0)?,
                         device_name: row.get(1)?,
                         role: row.get(2)?,
+                        shared_projects,
                         addr_hints,
-                        last_synced_at: row.get(4)?,
-                        last_sync_status: row.get(5)?,
-                        created_at: row.get(6)?,
+                        last_synced_at: row.get(5)?,
+                        last_sync_status: row.get(6)?,
+                        created_at: row.get(7)?,
                     })
                 },
             )
@@ -4962,6 +5266,7 @@ impl SevoStore {
         endpoint_id: &str,
         device_name: &str,
         role: &str,
+        shared_projects: &[String],
         addr_hints: &[String],
         last_sync_status: &str,
     ) -> Result<TrustedPeer, String> {
@@ -4978,6 +5283,22 @@ impl SevoStore {
         } else {
             device_name.trim().to_string()
         };
+
+        // When re-pairing an existing collaborator for an additional project, union their authorized projects
+        let existing_projects = self
+            .get_trusted_peer(clean_id)?
+            .map(|p| p.shared_projects)
+            .unwrap_or_default();
+        let merged_projects = if clean_role == "personal" {
+            Vec::new()
+        } else {
+            let mut combined = existing_projects;
+            combined.extend(shared_projects.iter().cloned());
+            dedup_non_empty_strings(&combined)
+        };
+        let projects_json = serde_json::to_string(&merged_projects)
+            .map_err(|e| format!("序列化共享项目列表失败: {e}"))?;
+
         let dedup_hints = dedup_non_empty_strings(addr_hints);
         let hints_json = serde_json::to_string(&dedup_hints)
             .map_err(|e| format!("序列化节点地址提示失败: {e}"))?;
@@ -4990,22 +5311,57 @@ impl SevoStore {
 
         self.conn
             .execute(
-                "INSERT INTO trusted_peers (endpoint_id, device_name, role, addr_hints_json, last_synced_at, last_sync_status, created_at)
-                 VALUES (?1, ?2, ?3, ?4, '从未', ?5, ?6)
+                "INSERT INTO trusted_peers (endpoint_id, device_name, role, shared_projects_json, addr_hints_json, last_synced_at, last_sync_status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, '从未', ?6, ?7)
                  ON CONFLICT(endpoint_id) DO UPDATE SET
                     device_name = excluded.device_name,
                     role = excluded.role,
+                    shared_projects_json = excluded.shared_projects_json,
                     addr_hints_json = CASE
                         WHEN excluded.addr_hints_json != '[]' THEN excluded.addr_hints_json
                         ELSE trusted_peers.addr_hints_json
                     END,
                     last_sync_status = excluded.last_sync_status",
-                params![clean_id, clean_name, clean_role, hints_json, status, now],
+                params![
+                    clean_id,
+                    clean_name,
+                    clean_role,
+                    projects_json,
+                    hints_json,
+                    status,
+                    now
+                ],
             )
             .map_err(|e| format!("保存互信设备失败: {e}"))?;
 
         self.get_trusted_peer(clean_id)?
             .ok_or_else(|| "读取刚保存的互信设备失败".to_string())
+    }
+
+    pub fn update_peer_shared_projects(
+        &self,
+        endpoint_id: &str,
+        shared_projects: &[String],
+    ) -> Result<TrustedPeer, String> {
+        let clean_id = endpoint_id.trim();
+        let peer = self
+            .get_trusted_peer(clean_id)?
+            .ok_or_else(|| format!("未找到已配对设备: {clean_id}"))?;
+        let clean_projects = if peer.role == "personal" {
+            Vec::new()
+        } else {
+            dedup_non_empty_strings(shared_projects)
+        };
+        let projects_json = serde_json::to_string(&clean_projects)
+            .map_err(|e| format!("序列化共享项目列表失败: {e}"))?;
+        self.conn
+            .execute(
+                "UPDATE trusted_peers SET shared_projects_json = ?1 WHERE endpoint_id = ?2",
+                params![projects_json, clean_id],
+            )
+            .map_err(|e| format!("更新设备共享项目范围失败: {e}"))?;
+        self.get_trusted_peer(clean_id)?
+            .ok_or_else(|| "读取更新后的互信设备失败".to_string())
     }
 
     pub fn update_peer_sync_status(
@@ -5547,18 +5903,29 @@ impl SevoStore {
         Ok(false)
     }
 
-    /// Strict team boundary: ONLY reads `scope == 'team'` published notes.
-    /// Never accesses personal notes, clues, or personal habits.
-    pub fn export_team_notes(&self) -> Result<Vec<TeamSyncNote>, String> {
+    /// Strict project-scoped team boundary: ONLY reads `scope == 'team'` published notes
+    /// within `allowed_projects` (or all shared notes when `None`, used for personal self-sync).
+    pub fn export_team_notes_for_projects(
+        &self,
+        allowed_projects: Option<&[String]>,
+    ) -> Result<Vec<TeamSyncNote>, String> {
+        let allowed_set: Option<HashSet<&str>> =
+            allowed_projects.map(|list| list.iter().map(String::as_str).collect());
+        if let Some(ref set) = allowed_set {
+            if set.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT project, slug, title, content, file_path, trigger_hint, version, updated_at
+                "SELECT id, project, slug, title, content, file_path, trigger_hint, version, updated_at
                  FROM notes
                  WHERE scope = 'team'
                  ORDER BY project ASC, slug ASC",
             )
-            .map_err(|e| format!("导出团队只读笔记失败: {e}"))?;
+            .map_err(|e| format!("导出项目共享笔记失败: {e}"))?;
 
         let rows = stmt
             .query_map([], |row| {
@@ -5569,18 +5936,25 @@ impl SevoStore {
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, u32>(6)?,
-                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, u32>(7)?,
+                    row.get::<_, String>(8)?,
                 ))
             })
-            .map_err(|e| format!("映射团队只读笔记失败: {e}"))?;
+            .map_err(|e| format!("映射项目共享笔记失败: {e}"))?;
 
         let mut list = Vec::new();
         for row in rows {
-            let (project, slug, title, db_content, file_path, trigger_hint, version, updated_at) =
-                row.map_err(|e| format!("读取团队只读笔记失败: {e}"))?;
+            let (id, project, slug, title, db_content, file_path, trigger_hint, version, updated_at) =
+                row.map_err(|e| format!("读取项目共享笔记失败: {e}"))?;
+            if let Some(ref set) = allowed_set {
+                if !set.contains(project.as_str()) {
+                    continue;
+                }
+            }
             let content = fs::read_to_string(&file_path).unwrap_or(db_content);
             let c_hash = content_hash(&content);
+            let revision_hashes = self.load_revision_hashes_for_note(&id, &c_hash)?;
             list.push(TeamSyncNote {
                 project,
                 slug,
@@ -5590,31 +5964,45 @@ impl SevoStore {
                 trigger_hint,
                 version,
                 updated_at,
+                revision_hashes,
             });
         }
         Ok(list)
     }
 
-    /// Strict team boundary: writes received team notes ONLY to `scope = 'team'` (`~/.sevo/team/...`).
-    pub fn apply_team_notes(
+    /// Strict project-scoped team boundary: writes received notes ONLY to `scope = 'team'`
+    /// and ONLY when `remote.project` is in `allowed_projects` (if `Some`).
+    /// For projects in `peer_mode_projects`, concurrent divergent edits generate a pending
+    /// merge proposal instead of overwriting local shared content.
+    pub fn apply_team_notes_for_projects(
         &self,
         notes: &[TeamSyncNote],
+        allowed_projects: Option<&[String]>,
+        peer_mode_projects: &[String],
         peer_name: &str,
     ) -> Result<TeamSyncApplyReport, String> {
         let mut report = TeamSyncApplyReport::default();
         let mut changed = false;
         let now = now_str();
         let peer_label = if peer_name.trim().is_empty() {
-            "团队节点"
+            "协作节点"
         } else {
             peer_name.trim()
         };
+        let allowed_set: Option<HashSet<&str>> =
+            allowed_projects.map(|list| list.iter().map(String::as_str).collect());
+        let peer_mode_set: HashSet<&str> = peer_mode_projects.iter().map(String::as_str).collect();
 
         for remote in notes {
             let project = remote.project.trim();
             let slug = remote.slug.trim();
             if project.is_empty() || slug.is_empty() {
                 continue;
+            }
+            if let Some(ref set) = allowed_set {
+                if !set.contains(project) {
+                    continue;
+                }
             }
             let title = if remote.title.trim().is_empty() {
                 slug
@@ -5644,7 +6032,7 @@ impl SevoStore {
                     },
                 )
                 .optional()
-                .map_err(|e| format!("查询本机团队笔记失败: {e}"))?;
+                .map_err(|e| format!("查询本机共享笔记失败: {e}"))?;
 
             match existing {
                 None => {
@@ -5675,7 +6063,7 @@ impl SevoStore {
                                 clean_hint
                             ],
                         )
-                        .map_err(|e| format!("落盘团队只读笔记失败: {e}"))?;
+                        .map_err(|e| format!("落盘项目共享笔记失败: {e}"))?;
 
                     self.upsert_fts(&team_note_id, "team", project, title, &remote.content)?;
                     self.conn
@@ -5686,11 +6074,11 @@ impl SevoStore {
                                 team_note_id,
                                 ver,
                                 remote.content,
-                                format!("同步团队发布自「{peer_label}」"),
+                                format!("同步项目共享自「{peer_label}」"),
                                 now
                             ],
                         )
-                        .map_err(|e| format!("记录团队只读笔记快照失败: {e}"))?;
+                        .map_err(|e| format!("记录共享笔记快照失败: {e}"))?;
 
                     report.added_notes += 1;
                     changed = true;
@@ -5704,10 +6092,70 @@ impl SevoStore {
                     {
                         continue;
                     }
-                    let should_update = remote.version > local_ver
-                        || (remote.version == local_ver && remote.updated_at >= local_updated_at);
-                    if !should_update {
-                        continue;
+
+                    // In peer (mutual-trust) project spaces, detect concurrent divergence via revision hashes
+                    let is_peer_project = peer_mode_set.contains(project)
+                        || self
+                            .get_project_space_record(project)
+                            .ok()
+                            .flatten()
+                            .map(|(m, _)| m == "peer")
+                            .unwrap_or(false);
+                    if is_peer_project && local_hash != remote_hash {
+                        let local_rev_hashes = self.load_revision_hashes_for_note(&id, &local_hash)?;
+                        let remote_contains_local =
+                            remote.revision_hashes.iter().any(|h| h == &local_hash);
+                        let local_contains_remote =
+                            local_rev_hashes.iter().any(|h| h == &remote_hash);
+
+                        if local_contains_remote && !remote_contains_local {
+                            continue;
+                        }
+                        if !remote_contains_local && !local_contains_remote {
+                            let already_exists =
+                                self.has_pending_sync_proposal(&id, &remote_hash)?;
+                            if !already_exists {
+                                let proposal_id = format!(
+                                    "prop-sync-{}-{}",
+                                    Local::now().timestamp_millis(),
+                                    PROPOSAL_SEQ.fetch_add(1, Ordering::SeqCst)
+                                );
+                                let proposal_title = format!("项目共享冲突合并：{local_title}");
+                                let source_context = format!(
+                                    "来自项目「{project}」协作伙伴「{peer_label}」的并发修改：两端均更新了《{local_title}》，未直接覆盖，请在待处理中核对决定。"
+                                );
+                                self.conn
+                                    .execute(
+                                        "INSERT INTO proposals (
+                                            id, kind, title, project, target_note_id, target_slug,
+                                            source_context, before_text, after_text, compact_after_text,
+                                            trigger_hint, status, needs_rewrite, revision_count, created_at
+                                         ) VALUES (?1, '修正', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', 0, 0, ?11)",
+                                        params![
+                                            proposal_id,
+                                            proposal_title,
+                                            project,
+                                            id,
+                                            slug,
+                                            source_context,
+                                            local_content,
+                                            remote.content,
+                                            remote.content,
+                                            clean_hint,
+                                            now
+                                        ],
+                                    )
+                                    .map_err(|e| format!("创建项目共享冲突提案失败: {e}"))?;
+                                report.conflict_proposals += 1;
+                            }
+                            continue;
+                        }
+                    } else {
+                        let should_update = remote.version > local_ver
+                            || (remote.version == local_ver && remote.updated_at >= local_updated_at);
+                        if !should_update {
+                            continue;
+                        }
                     }
 
                     let next_ver = remote.version.max(local_ver);
@@ -5730,7 +6178,7 @@ impl SevoStore {
                              WHERE id = ?6",
                             params![title, remote.content, merged_hint, next_ver, updated_at, id],
                         )
-                        .map_err(|e| format!("更新团队只读笔记失败: {e}"))?;
+                        .map_err(|e| format!("更新项目共享笔记失败: {e}"))?;
                     self.upsert_fts(&id, "team", project, title, &remote.content)?;
                     self.conn
                         .execute(
@@ -5740,11 +6188,11 @@ impl SevoStore {
                                 id,
                                 next_ver,
                                 remote.content,
-                                format!("同步团队更新自「{peer_label}」"),
+                                format!("同步项目更新自「{peer_label}」"),
                                 now
                             ],
                         )
-                        .map_err(|e| format!("记录团队更新快照失败: {e}"))?;
+                        .map_err(|e| format!("记录共享更新快照失败: {e}"))?;
 
                     report.updated_notes += 1;
                     changed = true;
@@ -5759,7 +6207,14 @@ impl SevoStore {
         Ok(report)
     }
 
-    pub fn list_queued_team_inbox(&self) -> Result<Vec<TeamInboxItem>, String> {
+    pub fn list_queued_team_inbox_for_projects(
+        &self,
+        allowed_projects: &[String],
+    ) -> Result<Vec<TeamInboxItem>, String> {
+        let allowed_set: HashSet<&str> = allowed_projects.iter().map(String::as_str).collect();
+        if allowed_set.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut stmt = self
             .conn
             .prepare(
@@ -5768,7 +6223,7 @@ impl SevoStore {
                  WHERE status = 'queued'
                  ORDER BY rowid ASC",
             )
-            .map_err(|e| format!("查询待投递团队分享稿失败: {e}"))?;
+            .map_err(|e| format!("查询待投递项目分享稿失败: {e}"))?;
         let rows = stmt
             .query_map([], |row| {
                 Ok(TeamInboxItem {
@@ -5784,26 +6239,34 @@ impl SevoStore {
                     created_at: row.get(9)?,
                 })
             })
-            .map_err(|e| format!("映射待投递团队分享稿失败: {e}"))?;
+            .map_err(|e| format!("映射待投递项目分享稿失败: {e}"))?;
 
         let mut list = Vec::new();
         for item in rows {
-            list.push(item.map_err(|e| format!("读取待投递团队分享稿失败: {e}"))?);
+            let entry = item.map_err(|e| format!("读取待投递项目分享稿失败: {e}"))?;
+            if allowed_set.contains(entry.project.as_str()) {
+                list.push(entry);
+            }
         }
         Ok(list)
     }
 
-    /// Receive remote team inbox contributions into host's `team_inbox` with idempotent deduplication.
-    /// Returns the list of item IDs accepted (including already-present duplicates so sender can mark delivered).
-    pub fn receive_team_inbox_items(
+    /// Receive remote project contributions into maintainer's `team_inbox` with strict project whitelist
+    /// and idempotent deduplication.
+    pub fn receive_team_inbox_items_for_projects(
         &self,
         items: &[TeamInboxItem],
+        allowed_projects: &[String],
         sender_device_name: &str,
     ) -> Result<Vec<String>, String> {
+        let allowed_set: HashSet<&str> = allowed_projects.iter().map(String::as_str).collect();
+        if allowed_set.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut accepted_ids = Vec::new();
         let now = now_str();
         let sender_label = if sender_device_name.trim().is_empty() {
-            "团队成员"
+            "项目协作者"
         } else {
             sender_device_name.trim()
         };
@@ -5816,6 +6279,9 @@ impl SevoStore {
             if item_id.is_empty() || project.is_empty() || slug.is_empty() || title.is_empty() {
                 continue;
             }
+            if !allowed_set.contains(project) {
+                continue;
+            }
 
             let exists_by_id: bool = self
                 .conn
@@ -5825,7 +6291,7 @@ impl SevoStore {
                     |_| Ok(()),
                 )
                 .optional()
-                .map_err(|e| format!("查重团队投稿 ID 失败: {e}"))?
+                .map_err(|e| format!("查重项目投稿 ID 失败: {e}"))?
                 .is_some();
 
             if exists_by_id {
@@ -5842,7 +6308,7 @@ impl SevoStore {
                     |_| Ok(()),
                 )
                 .optional()
-                .map_err(|e| format!("查重团队投稿内容失败: {e}"))?
+                .map_err(|e| format!("查重项目投稿内容失败: {e}"))?
                 .is_some();
 
             if exists_same_queued {
@@ -5856,7 +6322,7 @@ impl SevoStore {
                 item.author.trim().to_string()
             };
             let summary = if item.summary.trim().is_empty() {
-                format!("来自「{sender_label}」的团队分享：《{title}》")
+                format!("来自「{sender_label}」的项目分享：《{title}》")
             } else {
                 item.summary.trim().to_string()
             };
@@ -5882,7 +6348,7 @@ impl SevoStore {
                         created_at
                     ],
                 )
-                .map_err(|e| format!("写入远端团队投稿失败: {e}"))?;
+                .map_err(|e| format!("写入远端项目投稿失败: {e}"))?;
 
             accepted_ids.push(item_id.to_string());
         }
@@ -5959,6 +6425,7 @@ impl SevoStore {
                     }
                 })
                 .collect(),
+            model: input.model.trim().to_string(),
             enabled: input.enabled,
             note: input.note.trim().to_string(),
         };
@@ -5992,6 +6459,29 @@ impl SevoStore {
 
     pub fn set_default_curator_engine(&self, engine_id: &str) -> Result<(), String> {
         self.set_setting("curator_default_engine", engine_id.trim())
+    }
+
+    pub fn get_curator_engine_models_cache(
+        &self,
+    ) -> Result<HashMap<String, Vec<CuratorModelOption>>, String> {
+        let raw = self.get_setting("curator_engine_models_cache_json", "{}")?;
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn save_curator_engine_models_cache(
+        &self,
+        engine_id: &str,
+        models: &[CuratorModelOption],
+    ) -> Result<(), String> {
+        let key = engine_id.trim();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut cache = self.get_curator_engine_models_cache()?;
+        cache.insert(key.to_string(), models.to_vec());
+        let encoded =
+            serde_json::to_string(&cache).map_err(|e| format!("序列化引擎模型缓存失败: {e}"))?;
+        self.set_setting("curator_engine_models_cache_json", &encoded)
     }
 }
 
@@ -6208,74 +6698,6 @@ fn strip_windows_verbatim_prefix(path: &Path) -> String {
     }
 }
 
-fn normalize_habit_rule(reason: &str) -> String {
-    if reason.contains("太啰嗦") || reason.contains("精简") || reason.contains("太长") {
-        "改动描述保持精简，不超过 3 行，去掉铺垫词".to_string()
-    } else if reason.contains("源码") || reason.contains("出处") {
-        "涉及字段或脚本改动时，必须标明源码或脚本文件路径".to_string()
-    } else if reason.contains("分端") || reason.contains("混") {
-        "PC 与移动端差异必须分条列明，避免混写".to_string()
-    } else {
-        format!("遵循要求：{}", reason.trim())
-    }
-}
-
-fn rewrite_proposal_after_text(
-    proposal_id: &str,
-    current_after: &str,
-    compact_template: &str,
-    reason: &str,
-) -> String {
-    if proposal_id == "prop-remove-old-domain" && current_after.trim().is_empty() {
-        return String::new();
-    }
-
-    let mut next = if (reason.contains("太啰嗦") || reason.contains("精简") || reason.contains("太长"))
-        && !compact_template.trim().is_empty()
-    {
-        compact_template.to_string()
-    } else {
-        // Condense verbose filler words even for custom reasons
-        current_after
-            .replace("对应前端采集模块中的 PC 上报逻辑，详见", "来源：")
-            .replace("移动端使用独立上报通道，排查时请勿与 PC 字段混查", "独立通道，勿混查")
-            .replace("发版后执行一键核查脚本检查最近 30 分钟的错误率、崩溃率与 401 告警情况：", "执行核查命令：")
-            .replace("当脚本返回错误率低于 0.5% 且无批量 401 掉线记录时，即可通知群内继续放量。", "错误率 `< 0.5%` 且无批量 `401` 即放量。")
-    };
-
-    if (reason.contains("源码") || reason.contains("出处"))
-        && !["src/", "scripts/", ".ts", ".rs", ".py"]
-            .iter()
-            .any(|m| next.contains(m))
-    {
-        let source_ref = if proposal_id == "prop-gray-script" {
-            "（来源：`scripts/check_gray_release.py`）"
-        } else {
-            "（来源：`src/main/telemetry.ts`）"
-        };
-        next = if next.trim().is_empty() {
-            source_ref.to_string()
-        } else {
-            format!("{next}\n{source_ref}")
-        };
-    } else if !reason.contains("太啰嗦")
-        && !reason.contains("精简")
-        && !reason.contains("源码")
-        && !reason.contains("出处")
-        && !next.contains(reason)
-    {
-        // Shorten and attach concise note matching custom feedback
-        let base = if !compact_template.trim().is_empty() && next.len() > compact_template.len() {
-            compact_template.to_string()
-        } else {
-            next
-        };
-        next = format!("{base}\n- 补充约束：{reason}");
-    }
-
-    next
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6435,30 +6857,6 @@ mod tests {
     }
 
     #[test]
-    fn test_reject_proposal_records_habit_and_rewrites_draft() {
-        let tmp = TempDirGuard::new("reject");
-        let store = SevoStore::open(tmp.path.clone()).expect("open store");
-        store.seed_demo_data().expect("seed demo data");
-
-        let before = store.list_proposals().unwrap();
-        let orig = before
-            .iter()
-            .find(|p| p.id == "prop-client-identity")
-            .unwrap()
-            .clone();
-
-        let updated = store
-            .reject_proposal("prop-client-identity", "太啰嗦")
-            .expect("reject");
-        assert_eq!(updated.status, "pending");
-        assert_eq!(updated.revision_count, 1);
-        assert!(updated.after_text.chars().count() < orig.after_text.chars().count());
-
-        let habits = store.list_habits().expect("habits");
-        assert!(habits.iter().any(|h| h.source_reason == "太啰嗦"));
-    }
-
-    #[test]
     fn test_create_save_and_rollback_note() {
         let tmp = TempDirGuard::new("rollback");
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
@@ -6491,14 +6889,20 @@ mod tests {
     }
 
     #[test]
-    fn test_team_host_and_publish_release() {
+    fn test_project_spaces_review_peer_modes_and_scoped_publish() {
         let tmp = TempDirGuard::new("team");
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
         store.seed_demo_data().expect("seed demo data");
 
-        let toggled = store.toggle_host_mode(true).expect("toggle host");
-        assert!(toggled.host_mode);
-        assert_eq!(toggled.team_note_count, 2);
+        // Configure two independent project spaces: one in review mode, one in peer mode
+        let state = store
+            .upsert_project_space("桌面客户端", "review", "maintainer")
+            .expect("create review space");
+        assert_eq!(state.spaces.len(), 1);
+        assert_eq!(state.spaces[0].project, "桌面客户端");
+        assert_eq!(state.spaces[0].mode, "review");
+        assert_eq!(state.spaces[0].local_role, "maintainer");
+        assert_eq!(state.team_note_count, 2);
 
         store
             .set_setting("last_synced_at", "08:00")
@@ -6506,6 +6910,7 @@ mod tests {
         let synced = store.check_team_sync().expect("check sync");
         assert_eq!(synced.last_synced_at, now_hhmm());
 
+        // Review mode: promote queues into inbox, scoped publish releases only that project
         let item = store
             .promote_to_team(
                 "personal-desktop-client-reconnect-guide",
@@ -6517,12 +6922,13 @@ mod tests {
         store
             .set_setting("last_synced_at", "08:05")
             .expect("seed stale sync time before publish");
-        let published = store.publish_team_release().expect("publish");
+        let published = store
+            .publish_team_release(Some("桌面客户端"))
+            .expect("publish scoped project");
         assert_eq!(published.released_count, 1);
         assert_eq!(published.team_state.team_note_count, 3);
         assert!(published.team_state.inbox.is_empty());
         assert_eq!(published.team_state.last_synced_at, now_hhmm());
-        assert_eq!(store.get_setting("team_version", "0").unwrap(), "15");
         assert!(tmp
             .path
             .join("team/桌面客户端/reconnect-guide.md")
@@ -6532,6 +6938,26 @@ mod tests {
             .search_notes(Some("ws_heartbeat_timeout"), Some("team"), None)
             .expect("search published team note");
         assert_eq!(team_notes.len(), 1);
+
+        // Peer (mutual-trust) mode: promote publishes immediately without waiting in review inbox
+        store
+            .upsert_project_space("副业小队", "peer", "maintainer")
+            .expect("create peer space");
+        let peer_src = store
+            .create_note("副业小队", "部署清单", "# 部署清单\n\n- 蓝绿切换前先检查健康探针\n")
+            .expect("create peer note");
+        let promoted = store
+            .promote_to_team(&peer_src.id, Some("平等互信直接发布"))
+            .expect("peer promote");
+        assert_eq!(promoted.status, "published");
+        assert!(store.get_team_state().unwrap().inbox.is_empty());
+        assert_eq!(
+            store
+                .search_notes(Some("健康探针"), Some("team"), Some("副业小队"))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -6657,11 +7083,17 @@ mod tests {
             .expect("query busy_timeout");
         assert_eq!(timeout, 5000);
 
-        // Desktop rejects a proposal
-        let rejected = store_desktop
-            .reject_proposal("prop-client-identity", "缺源码出处")
-            .expect("reject proposal");
-        assert_eq!(rejected.revision_count, 1);
+        // Seed a habit and mark proposal as needs_rewrite to verify MCP prepare_change & resubmit_rejected flow
+        store_desktop
+            .add_habit("涉及字段或脚本改动时，必须标明源码或脚本文件路径")
+            .expect("add habit");
+        store_desktop
+            .conn
+            .execute(
+                "UPDATE proposals SET reject_reason = '缺源码出处', needs_rewrite = 1, revision_count = 1 WHERE id = 'prop-client-identity'",
+                [],
+            )
+            .expect("mark needs_rewrite");
 
         // MCP prepare_change sees both habits, existing notes, and the rejected proposal
         let prep = store_mcp
