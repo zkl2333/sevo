@@ -64,7 +64,12 @@ const INGEST_SOURCE_CATALOG: &[IngestSourceDef] = &[
         category: "session",
         label: "Cursor 对话记录",
         description: "只读检索 Cursor 本地会话数据库中的近期对话线索",
+        #[cfg(target_os = "macos")]
+        location_hint: "~/Library/Application Support/Cursor/User/globalStorage/state.vscdb",
+        #[cfg(target_os = "windows")]
         location_hint: "%APPDATA%\\Cursor\\User\\globalStorage\\state.vscdb",
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        location_hint: "~/.config/Cursor/User/globalStorage/state.vscdb",
     },
     IngestSourceDef {
         id: "codex_memory",
@@ -78,7 +83,7 @@ const INGEST_SOURCE_CATALOG: &[IngestSourceDef] = &[
         category: "memory",
         label: "TSpace 助手记忆",
         description: "采集 TSpace 助手配置中的长期记忆与主题页，自动跳过运行时快照",
-        location_hint: "~/.canvas-dev-local/data-local/bots/bots.json",
+        location_hint: "~/.canvas-dev/data/bots/bots.json · ~/.canvas-dev-local/data-local/bots/bots.json",
     },
     IngestSourceDef {
         id: "claude_memory",
@@ -150,20 +155,55 @@ impl CollectorRoots {
             .or_else(|_| std::env::var("HOME"))
             .ok()
             .map(PathBuf::from);
-        let appdata = std::env::var("APPDATA")
+
+        let tspace_root = home.as_ref().map(|h| {
+            let candidates = [
+                h.join(".canvas-dev-local").join("data-local"),
+                h.join(".canvas-dev").join("data"),
+            ];
+            candidates
+                .iter()
+                .find(|p| p.join("agent_threads").is_dir() || p.join("bots").join("bots.json").is_file())
+                .or_else(|| candidates.iter().find(|p| p.is_dir()))
+                .cloned()
+                .unwrap_or_else(|| {
+                    if cfg!(windows) {
+                        candidates[0].clone()
+                    } else {
+                        candidates[1].clone()
+                    }
+                })
+        });
+
+        #[cfg(target_os = "macos")]
+        let cursor_root = home.as_ref().map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("User")
+        });
+
+        #[cfg(target_os = "windows")]
+        let cursor_root = std::env::var("APPDATA")
             .ok()
             .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join("AppData").join("Roaming")));
+            .or_else(|| home.as_ref().map(|h| h.join("AppData").join("Roaming")))
+            .map(|a| a.join("Cursor").join("User"));
+
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        let cursor_root = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config")))
+            .map(|c| c.join("Cursor").join("User"));
 
         Self {
-            tspace_root: home
-                .as_ref()
-                .map(|h| h.join(".canvas-dev-local").join("data-local")),
+            tspace_root,
             antigravity_root: home
                 .as_ref()
                 .map(|h| h.join(".gemini").join("antigravity-cli")),
             codex_root: home.as_ref().map(|h| h.join(".codex")),
-            cursor_root: appdata.map(|a| a.join("Cursor").join("User")),
+            cursor_root,
             claude_root: home.as_ref().map(|h| h.join(".claude")),
             gemini_root: home.as_ref().map(|h| h.join(".gemini")),
             opencode_root: home

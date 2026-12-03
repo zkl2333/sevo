@@ -98,7 +98,19 @@ fn configure_no_window(cmd: &mut Command) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = cmd;
+        // macOS/Linux GUI apps often inherit a minimal PATH (/usr/bin:/bin); augment with common user tool dirs
+        // so node-based shims (like `codex`) and user CLIs resolve reliably.
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        for extra in unix_common_bin_dirs() {
+            if extra.is_dir() && !dirs.iter().any(|d| d == &extra) {
+                dirs.push(extra);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("PATH", joined);
+        }
     }
 }
 
@@ -174,6 +186,36 @@ fn run_command_with_timeout(
     Ok((exit_code, stdout, stderr))
 }
 
+#[cfg(not(target_os = "windows"))]
+fn unix_common_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        dirs.push(h.join(".local").join("bin"));
+        dirs.push(h.join(".local").join("node").join("bin"));
+        dirs.push(h.join(".npm-global").join("bin"));
+        dirs.push(h.join(".bun").join("bin"));
+        dirs.push(h.join(".nvm").join("current").join("bin"));
+        dirs.push(h.join(".canvas-dev").join("bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs
+}
+
+#[cfg(not(target_os = "windows"))]
+fn find_in_unix_common_dirs(candidates: &[&str]) -> Option<PathBuf> {
+    for dir in unix_common_bin_dirs() {
+        for name in candidates {
+            let full = dir.join(name);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
 fn find_in_path(candidates: &[&str]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -205,11 +247,20 @@ fn find_agy_binary() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    find_in_path(if cfg!(windows) {
+    let found = find_in_path(if cfg!(windows) {
         &["agy.exe", "agy"]
     } else {
         &["agy"]
-    })
+    });
+    if found.is_some() {
+        return found;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        return find_in_unix_common_dirs(&["agy"]);
+    }
+    #[cfg(target_os = "windows")]
+    None
 }
 
 fn find_codex_binary() -> Option<PathBuf> {
@@ -240,11 +291,20 @@ fn find_codex_binary() -> Option<PathBuf> {
             }
         }
     }
-    find_in_path(if cfg!(windows) {
+    let found = find_in_path(if cfg!(windows) {
         &["codex.exe", "codex.cmd", "codex"]
     } else {
         &["codex"]
-    })
+    });
+    if found.is_some() {
+        return found;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        return find_in_unix_common_dirs(&["codex"]);
+    }
+    #[cfg(target_os = "windows")]
+    None
 }
 
 fn find_claude_binary() -> Option<PathBuf> {
@@ -255,11 +315,20 @@ fn find_claude_binary() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    find_in_path(if cfg!(windows) {
+    let found = find_in_path(if cfg!(windows) {
         &["claude.exe", "claude"]
     } else {
         &["claude"]
-    })
+    });
+    if found.is_some() {
+        return found;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        return find_in_unix_common_dirs(&["claude"]);
+    }
+    #[cfg(target_os = "windows")]
+    None
 }
 
 fn probe_binary_version(path: &Path) -> Option<String> {
@@ -301,7 +370,7 @@ pub fn list_curator_engines() -> Vec<CuratorEngineInfo> {
             "agy",
             "Antigravity CLI (agy)",
             find_agy_binary(),
-            "原生 exe，支持只读沙盒与 JSON Schema",
+            "原生二进制，支持只读沙盒与 JSON Schema",
         ),
         (
             "codex",

@@ -8,7 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "tauri:build": "cargo build --release --bin sevo-mcp --manifest-path src-tauri/Cargo.toml && tauri build --config src-tauri/tauri.bundle.conf.json"
+    "tauri:build": "node scripts/tauri-build.mjs"
   },
   "dependencies": {
     "@headlessui/react": "^2.2.10",

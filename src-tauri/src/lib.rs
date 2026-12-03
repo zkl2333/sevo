@@ -19,7 +19,9 @@ use crate::models::{
     ScanSessionsResult, SelfCheckResult, SkillSyncState, SyncPeerResult, TeamInboxItem, TeamState,
 };
 use crate::p2p::P2pManager;
-use crate::store::{normalize_dir_path, resolve_data_dir, SevoStore};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use crate::store::normalize_dir_path;
+use crate::store::{resolve_data_dir, SevoStore};
 
 struct AppState {
     data_dir: PathBuf,
@@ -389,7 +391,37 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 Ok(Some(normalize_dir_path(&selected)))
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::Command;
+
+            let output = Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    r#"POSIX path of (choose folder with prompt "选择要绑定的项目目录")"#,
+                ])
+                .output()
+                .map_err(|e| format!("无法启动系统目录选择框: {e}"))?;
+
+            if !output.status.success() {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if err.contains("User canceled") || err.contains("-128") {
+                    return Ok(None);
+                }
+                return Err(if err.is_empty() {
+                    "打开系统目录选择框失败".to_string()
+                } else {
+                    format!("打开系统目录选择框失败: {err}")
+                });
+            }
+            let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if selected.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(normalize_dir_path(&selected)))
+            }
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             Ok(None)
         }

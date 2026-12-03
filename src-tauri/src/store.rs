@@ -355,6 +355,7 @@ pub fn find_git_root(path: &Path) -> Option<PathBuf> {
 }
 
 /// Match `path` against explicit `project_mappings` using longest path-boundary prefix match.
+/// Falls back to canonicalized paths when direct lexical matching misses (e.g. macOS `/var` -> `/private/var` symlinks).
 pub fn match_longest_mapping(mappings: &[ProjectMappingRecord], path: &str) -> Option<String> {
     let cand_cmp = normalize_path_for_compare(path);
     if cand_cmp.is_empty() {
@@ -368,6 +369,33 @@ pub fn match_longest_mapping(mappings: &[ProjectMappingRecord], path: &str) -> O
         }
         if path_matches_prefix(&cand_cmp, &prefix_cmp) {
             let len = prefix_cmp.len();
+            if best.map(|(best_len, _)| len > best_len).unwrap_or(true) {
+                best = Some((len, m.project.as_str()));
+            }
+        }
+    }
+    if best.is_some() {
+        return best.map(|(_, proj)| proj.to_string());
+    }
+
+    // Fallback: resolve symlinks (e.g. macOS `/var/folders` vs `/private/var/folders`) when direct lexical match fails.
+    let cand_canon_cmp = fs::canonicalize(path)
+        .ok()
+        .map(|p| normalize_path_for_compare(&p.to_string_lossy()))
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| cand_cmp.clone());
+
+    for m in mappings {
+        let prefix_canon_cmp = fs::canonicalize(&m.dir_path)
+            .ok()
+            .map(|p| normalize_path_for_compare(&p.to_string_lossy()))
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| normalize_path_for_compare(&m.dir_path));
+        if prefix_canon_cmp.is_empty() {
+            continue;
+        }
+        if path_matches_prefix(&cand_canon_cmp, &prefix_canon_cmp) {
+            let len = prefix_canon_cmp.len();
             if best.map(|(best_len, _)| len > best_len).unwrap_or(true) {
                 best = Some((len, m.project.as_str()));
             }
@@ -5884,6 +5912,31 @@ fn default_device_name() -> String {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 return trimmed.to_string();
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+        {
+            if out.status.success() {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = Command::new("hostname").arg("-s").output() {
+            if out.status.success() {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !name.is_empty() {
+                    return name;
+                }
             }
         }
     }
