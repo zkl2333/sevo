@@ -415,3 +415,132 @@ pub struct IngestState {
     pub last_scanned_at: String,
     pub sources: Vec<IngestSourceStatus>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedPeer {
+    pub endpoint_id: String,
+    pub device_name: String,
+    pub role: String,
+    pub addr_hints: Vec<String>,
+    pub last_synced_at: String,
+    pub last_sync_status: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedPeerView {
+    pub endpoint_id: String,
+    pub short_id: String,
+    pub device_name: String,
+    pub role: String,
+    pub addr_hints: Vec<String>,
+    pub lan_online: bool,
+    pub last_synced_at: String,
+    pub last_sync_status: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct P2pState {
+    pub enabled: bool,
+    pub lan_only: bool,
+    pub endpoint_id: String,
+    pub short_id: String,
+    pub device_name: String,
+    pub running: bool,
+    pub listen_addrs: Vec<String>,
+    pub peers: Vec<TrustedPeerView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingTicketInfo {
+    pub ticket: String,
+    pub role: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPeerResult {
+    pub endpoint_id: String,
+    pub device_name: String,
+    pub role: String,
+    pub ok: bool,
+    pub message: String,
+    pub pulled_notes: usize,
+    pub pushed_notes: usize,
+    pub conflict_proposals: usize,
+    pub synced_habits: usize,
+    pub delivered_inbox_items: usize,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct P2pStoredConfig {
+    pub secret_key_hex: String,
+    pub device_name: String,
+    pub enabled: bool,
+    pub lan_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalSyncNote {
+    pub project: String,
+    pub slug: String,
+    pub title: String,
+    pub content: String,
+    pub content_hash: String,
+    pub trigger_hint: String,
+    pub pinned: bool,
+    pub version: u32,
+    pub updated_at: String,
+    pub revision_hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalSyncHabit {
+    pub rule_text: String,
+    pub source_reason: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalSyncSnapshot {
+    pub device_name: String,
+    pub notes: Vec<PersonalSyncNote>,
+    pub habits: Vec<PersonalSyncHabit>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PersonalSyncApplyReport {
+    pub added_notes: usize,
+    pub updated_notes: usize,
+    pub conflict_proposals: usize,
+    pub added_habits: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSyncNote {
+    pub project: String,
+    pub slug: String,
+    pub title: String,
+    pub content: String,
+    pub content_hash: String,
+    pub trigger_hint: String,
+    pub version: u32,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TeamSyncApplyReport {
+    pub added_notes: usize,
+    pub updated_notes: usize,
+}

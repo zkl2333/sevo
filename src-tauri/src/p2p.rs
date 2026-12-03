@@ -1,0 +1,1612 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use futures_util::StreamExt;
+use iroh::endpoint::{presets, Connection, PortmapperConfig};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use crate::models::{
+    P2pState, PairingTicketInfo, PersonalSyncSnapshot, SyncPeerResult, TeamInboxItem,
+    TeamSyncNote, TrustedPeer, TrustedPeerView,
+};
+use crate::store::{decode_hex_32, encode_hex, SevoStore};
+
+pub const ALPN_PAIR: &[u8] = b"sevo/pair/1";
+pub const ALPN_PERSONAL: &[u8] = b"sevo/personal/1";
+pub const ALPN_TEAM: &[u8] = b"sevo/team/1";
+pub const MDNS_SERVICE_NAME: &str = "sevo";
+
+const PAIRING_TICKET_PREFIX: &str = "sevo-peer://";
+const PAIRING_TOKEN_TTL_SECS: u64 = 15 * 60;
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(20);
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone)]
+struct PendingPairingToken {
+    role: String,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairingTicketPayload {
+    v: u8,
+    endpoint_id: String,
+    device_name: String,
+    role: String,
+    token: String,
+    #[serde(default)]
+    ip_addrs: Vec<String>,
+    #[serde(default)]
+    relay_url: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairRequest {
+    token: String,
+    device_name: String,
+    #[serde(default)]
+    ip_addrs: Vec<String>,
+    #[serde(default)]
+    relay_url: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairResponse {
+    accepted: bool,
+    error: Option<String>,
+    server_device_name: String,
+    assigned_role: String,
+    #[serde(default)]
+    server_ip_addrs: Vec<String>,
+    #[serde(default)]
+    server_relay_url: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonalSyncRequest {
+    snapshot: PersonalSyncSnapshot,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonalSyncResponse {
+    snapshot: PersonalSyncSnapshot,
+    peer_added_notes: usize,
+    peer_updated_notes: usize,
+    peer_conflict_proposals: usize,
+    peer_added_habits: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TeamSyncRequest {
+    device_name: String,
+    host_mode: bool,
+    team_notes: Vec<TeamSyncNote>,
+    queued_inbox: Vec<TeamInboxItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TeamSyncResponse {
+    device_name: String,
+    host_mode: bool,
+    team_notes: Vec<TeamSyncNote>,
+    accepted_inbox_ids: Vec<String>,
+    remote_queued_inbox: Vec<TeamInboxItem>,
+}
+
+struct ActiveRuntime {
+    endpoint: Endpoint,
+    lan_only: bool,
+    accept_task: JoinHandle<()>,
+    mdns_task: Option<JoinHandle<()>>,
+}
+
+pub struct P2pManager {
+    store: Arc<StdMutex<SevoStore>>,
+    runtime: AsyncMutex<Option<ActiveRuntime>>,
+    pending_tokens: Arc<StdMutex<HashMap<String, PendingPairingToken>>>,
+    lan_peers: Arc<StdRwLock<HashMap<EndpointId, Vec<SocketAddr>>>>,
+}
+
+impl P2pManager {
+    pub fn new(store: Arc<StdMutex<SevoStore>>) -> Self {
+        Self {
+            store,
+            runtime: AsyncMutex::new(None),
+            pending_tokens: Arc::new(StdMutex::new(HashMap::new())),
+            lan_peers: Arc::new(StdRwLock::new(HashMap::new())),
+        }
+    }
+
+    fn lock_store(&self) -> Result<std::sync::MutexGuard<'_, SevoStore>, String> {
+        self.store
+            .lock()
+            .map_err(|_| "内部存储锁异常，请重试".to_string())
+    }
+
+    fn load_secret_key(&self) -> Result<(SecretKey, String, bool, bool), String> {
+        let cfg = self.lock_store()?.get_p2p_config()?;
+        let bytes = decode_hex_32(&cfg.secret_key_hex)?;
+        let secret = SecretKey::from_bytes(&bytes);
+        Ok((secret, cfg.device_name, cfg.enabled, cfg.lan_only))
+    }
+
+    pub async fn start_if_enabled(&self) -> Result<(), String> {
+        let (secret, _, enabled, lan_only) = self.load_secret_key()?;
+        if !enabled {
+            self.stop_runtime().await;
+            return Ok(());
+        }
+        self.bind_runtime(secret, lan_only, false).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_loopback_for_test(&self) -> Result<(), String> {
+        let (secret, _, _, _) = self.load_secret_key()?;
+        self.bind_runtime(secret, true, true).await
+    }
+
+    pub async fn stop_runtime(&self) {
+        let active = {
+            let mut guard = self.runtime.lock().await;
+            guard.take()
+        };
+        if let Some(rt) = active {
+            rt.accept_task.abort();
+            if let Some(mdns_task) = rt.mdns_task {
+                mdns_task.abort();
+            }
+            rt.endpoint.close().await;
+        }
+        if let Ok(mut lan) = self.lan_peers.write() {
+            lan.clear();
+        }
+    }
+
+    async fn bind_runtime(
+        &self,
+        secret_key: SecretKey,
+        lan_only: bool,
+        loopback_test: bool,
+    ) -> Result<(), String> {
+        self.stop_runtime().await;
+
+        let alpns = vec![
+            ALPN_PAIR.to_vec(),
+            ALPN_PERSONAL.to_vec(),
+            ALPN_TEAM.to_vec(),
+        ];
+
+        let endpoint = if loopback_test {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key)
+                .alpns(alpns)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0".parse::<SocketAddr>().expect("valid loopback addr"))
+                .map_err(|e| format!("配置回环监听地址失败: {e}"))?
+                .bind()
+                .await
+                .map_err(|e| format!("启动回环节点失败: {e}"))?
+        } else if lan_only {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key)
+                .alpns(alpns)
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .map_err(|e| format!("启动局域网互联节点失败: {e}"))?
+        } else {
+            Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                .alpns(alpns)
+                .portmapper_config(PortmapperConfig::Disabled)
+                .bind()
+                .await
+                .map_err(|e| format!("启动互联节点失败: {e}"))?
+        };
+
+        let mut mdns_task = None;
+        if !loopback_test {
+            if let Ok(mdns) = MdnsAddressLookup::builder()
+                .service_name(MDNS_SERVICE_NAME)
+                .advertise(true)
+                .build(endpoint.id())
+            {
+                if let Ok(lookup) = endpoint.address_lookup() {
+                    lookup.add(mdns.clone());
+                }
+                let lan_peers = self.lan_peers.clone();
+                let mut events = mdns.subscribe().await;
+                mdns_task = Some(tokio::spawn(async move {
+                    while let Some(event) = events.next().await {
+                        match event {
+                            DiscoveryEvent::Discovered { endpoint_info, .. } => {
+                                let addrs: Vec<SocketAddr> =
+                                    endpoint_info.data.ip_addrs().copied().collect();
+                                if let Ok(mut map) = lan_peers.write() {
+                                    map.insert(endpoint_info.endpoint_id, addrs);
+                                }
+                            }
+                            DiscoveryEvent::Expired { endpoint_id } => {
+                                if let Ok(mut map) = lan_peers.write() {
+                                    map.remove(&endpoint_id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }));
+            }
+        }
+
+        let accept_task = spawn_accept_loop(
+            endpoint.clone(),
+            self.store.clone(),
+            self.pending_tokens.clone(),
+        );
+
+        let mut guard = self.runtime.lock().await;
+        *guard = Some(ActiveRuntime {
+            endpoint,
+            lan_only,
+            accept_task,
+            mdns_task,
+        });
+        Ok(())
+    }
+
+    async fn active_endpoint_and_mode(&self) -> Result<(Endpoint, bool), String> {
+        let guard = self.runtime.lock().await;
+        match guard.as_ref() {
+            Some(rt) => Ok((rt.endpoint.clone(), rt.lan_only)),
+            None => Err("设备互联服务未运行，请先开启互联开关".to_string()),
+        }
+    }
+
+    pub async fn get_p2p_state(&self) -> Result<P2pState, String> {
+        let (secret, device_name, enabled, lan_only) = self.load_secret_key()?;
+        let my_id = secret.public();
+        let endpoint_id = my_id.to_string();
+        let short_id = my_id.fmt_short().to_string();
+
+        let (running, listen_addrs) = {
+            let guard = self.runtime.lock().await;
+            if let Some(rt) = guard.as_ref() {
+                let addr = rt.endpoint.addr();
+                let mut list: Vec<String> =
+                    addr.ip_addrs().map(|sock| sock.to_string()).collect();
+                for relay in addr.relay_urls() {
+                    list.push(relay.to_string());
+                }
+                (true, list)
+            } else {
+                (false, Vec::new())
+            }
+        };
+
+        let peers_raw = self.lock_store()?.list_trusted_peers()?;
+        let lan_online_ids: Vec<EndpointId> = self
+            .lan_peers
+            .read()
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default();
+
+        let peers = peers_raw
+            .into_iter()
+            .map(|p| {
+                let parsed = EndpointId::from_str(&p.endpoint_id).ok();
+                let short = parsed
+                    .map(|id| id.fmt_short().to_string())
+                    .unwrap_or_else(|| p.endpoint_id.chars().take(10).collect());
+                let lan_online = parsed
+                    .map(|id| lan_online_ids.contains(&id))
+                    .unwrap_or(false);
+                TrustedPeerView {
+                    endpoint_id: p.endpoint_id,
+                    short_id: short,
+                    device_name: p.device_name,
+                    role: p.role,
+                    addr_hints: p.addr_hints,
+                    lan_online,
+                    last_synced_at: p.last_synced_at,
+                    last_sync_status: p.last_sync_status,
+                    created_at: p.created_at,
+                }
+            })
+            .collect();
+
+        Ok(P2pState {
+            enabled,
+            lan_only,
+            endpoint_id,
+            short_id,
+            device_name,
+            running,
+            listen_addrs,
+            peers,
+        })
+    }
+
+    pub async fn update_p2p_settings(
+        &self,
+        enabled: bool,
+        lan_only: bool,
+        device_name: String,
+    ) -> Result<P2pState, String> {
+        let cfg = self
+            .lock_store()?
+            .update_p2p_config(enabled, lan_only, &device_name)?;
+        let bytes = decode_hex_32(&cfg.secret_key_hex)?;
+        let secret = SecretKey::from_bytes(&bytes);
+
+        if !cfg.enabled {
+            self.stop_runtime().await;
+        } else {
+            let needs_rebind = {
+                let guard = self.runtime.lock().await;
+                match guard.as_ref() {
+                    None => true,
+                    Some(rt) => rt.lan_only != cfg.lan_only,
+                }
+            };
+            if needs_rebind {
+                self.bind_runtime(secret, cfg.lan_only, false).await?;
+            }
+        }
+
+        self.get_p2p_state().await
+    }
+
+    pub async fn create_pairing_ticket(&self, role: String) -> Result<PairingTicketInfo, String> {
+        let clean_role = role.trim();
+        if clean_role != "personal" && clean_role != "team" {
+            return Err("配对角色仅支持 personal（我的个人设备）或 team（团队成员）".to_string());
+        }
+
+        let (endpoint, lan_only) = self.active_endpoint_and_mode().await?;
+        let device_name = self.lock_store()?.get_p2p_config()?.device_name;
+        let addr = endpoint.addr();
+        let ip_addrs: Vec<String> = addr.ip_addrs().map(|s| s.to_string()).collect();
+        let relay_url = if lan_only {
+            None
+        } else {
+            addr.relay_urls().next().map(|u| u.to_string())
+        };
+
+        let token_bytes = SecretKey::generate().to_bytes();
+        let token = encode_hex(&token_bytes[..16]);
+        let expires_instant = Instant::now() + Duration::from_secs(PAIRING_TOKEN_TTL_SECS);
+        let expires_at_dt = Local::now() + chrono::Duration::seconds(PAIRING_TOKEN_TTL_SECS as i64);
+        let expires_at = expires_at_dt.format("%Y-%m-%d %H:%M:%S").to_string();
+
+        {
+            let mut map = self
+                .pending_tokens
+                .lock()
+                .map_err(|_| "配对令牌锁异常".to_string())?;
+            let now_inst = Instant::now();
+            map.retain(|_, v| v.expires_at > now_inst);
+            map.insert(
+                token.clone(),
+                PendingPairingToken {
+                    role: clean_role.to_string(),
+                    expires_at: expires_instant,
+                },
+            );
+        }
+
+        let payload = PairingTicketPayload {
+            v: 1,
+            endpoint_id: endpoint.id().to_string(),
+            device_name,
+            role: clean_role.to_string(),
+            token,
+            ip_addrs,
+            relay_url,
+        };
+        let json = serde_json::to_vec(&payload).map_err(|e| format!("序列化配对码失败: {e}"))?;
+        let ticket = format!("{PAIRING_TICKET_PREFIX}{}", base64url_encode(&json));
+
+        Ok(PairingTicketInfo {
+            ticket,
+            role: clean_role.to_string(),
+            expires_at,
+        })
+    }
+
+    pub async fn accept_pairing_ticket(&self, ticket_str: String) -> Result<SyncPeerResult, String> {
+        let payload = decode_pairing_ticket(&ticket_str)?;
+        if payload.v != 1 {
+            return Err(format!("不支持的配对码版本: v{}", payload.v));
+        }
+
+        let (endpoint, lan_only) = self.active_endpoint_and_mode().await?;
+        let peer_id = EndpointId::from_str(&payload.endpoint_id)
+            .map_err(|e| format!("配对码中的节点标识无效: {e}"))?;
+        if peer_id == endpoint.id() {
+            return Err("不能与当前本机配对，请在另一台设备上粘贴该配对码".to_string());
+        }
+
+        let mut target_hints = payload.ip_addrs.clone();
+        if let Some(ref relay) = payload.relay_url {
+            if !relay.trim().is_empty() {
+                target_hints.push(relay.trim().to_string());
+            }
+        }
+        let target_addr = self.build_endpoint_addr(peer_id, &target_hints, lan_only);
+
+        let local_cfg = self.lock_store()?.get_p2p_config()?;
+        let my_addr = endpoint.addr();
+        let my_ip_addrs: Vec<String> = my_addr.ip_addrs().map(|s| s.to_string()).collect();
+        let my_relay_url = if lan_only {
+            None
+        } else {
+            my_addr.relay_urls().next().map(|u| u.to_string())
+        };
+
+        let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(target_addr, ALPN_PAIR))
+            .await
+            .map_err(|_| "连接配对设备超时，请确认对方已开启 Sevo 且网络可达".to_string())?
+            .map_err(|e| format!("连接配对设备失败: {e}"))?;
+
+        let req = PairRequest {
+            token: payload.token,
+            device_name: local_cfg.device_name,
+            ip_addrs: my_ip_addrs,
+            relay_url: my_relay_url,
+        };
+        let req_bytes = serde_json::to_vec(&req).map_err(|e| format!("编码配对请求失败: {e}"))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("建立配对数据流失败: {e}"))?;
+        timeout(STREAM_IO_TIMEOUT, send.write_all(&req_bytes))
+            .await
+            .map_err(|_| "发送配对请求超时".to_string())?
+            .map_err(|e| format!("发送配对请求失败: {e}"))?;
+        send.finish()
+            .map_err(|e| format!("结束配对请求流失败: {e}"))?;
+
+        let resp_bytes = timeout(STREAM_IO_TIMEOUT, recv.read_to_end(MAX_FRAME_BYTES))
+            .await
+            .map_err(|_| "等待对端配对响应超时".to_string())?
+            .map_err(|e| format!("读取对端配对响应失败: {e}"))?;
+        conn.close(0u32.into(), b"pair_done");
+
+        let resp: PairResponse = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| format!("解析对端配对响应失败: {e}"))?;
+        if !resp.accepted {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "对端拒绝了本次配对请求".to_string()));
+        }
+
+        let mut saved_hints = payload.ip_addrs;
+        saved_hints.extend(resp.server_ip_addrs);
+        if let Some(relay) = resp.server_relay_url.or(payload.relay_url) {
+            if !relay.trim().is_empty() {
+                saved_hints.push(relay);
+            }
+        }
+        let server_name = if resp.server_device_name.trim().is_empty() {
+            payload.device_name
+        } else {
+            resp.server_device_name
+        };
+        let assigned_role = if resp.assigned_role == "personal" || resp.assigned_role == "team" {
+            resp.assigned_role
+        } else {
+            payload.role
+        };
+
+        self.lock_store()?.upsert_trusted_peer(
+            &peer_id.to_string(),
+            &server_name,
+            &assigned_role,
+            &saved_hints,
+            "已配对",
+        )?;
+
+        // Immediately trigger an initial sync after mutual trust is established
+        self.sync_peer(peer_id.to_string()).await
+    }
+
+    pub async fn sync_peer(&self, endpoint_id: String) -> Result<SyncPeerResult, String> {
+        let peer = self
+            .lock_store()?
+            .get_trusted_peer(&endpoint_id)?
+            .ok_or_else(|| format!("未找到已配对设备: {endpoint_id}"))?;
+
+        let (endpoint, lan_only) = self.active_endpoint_and_mode().await?;
+        let peer_id = EndpointId::from_str(&peer.endpoint_id)
+            .map_err(|e| format!("已保存的节点标识无效: {e}"))?;
+
+        let result = if peer.role == "personal" {
+            self.run_personal_sync(&endpoint, lan_only, peer_id, &peer)
+                .await
+        } else {
+            self.run_team_sync(&endpoint, lan_only, peer_id, &peer)
+                .await
+        };
+
+        match result {
+            Ok(res) => Ok(res),
+            Err(err_msg) => {
+                let fail_status = format!("同步失败：{}", truncate_status(&err_msg, 48));
+                let _ = self.lock_store().and_then(|s| {
+                    s.update_peer_sync_status(&peer.endpoint_id, &fail_status, false, None)
+                });
+                Ok(SyncPeerResult {
+                    endpoint_id: peer.endpoint_id,
+                    device_name: peer.device_name,
+                    role: peer.role,
+                    ok: false,
+                    message: err_msg,
+                    pulled_notes: 0,
+                    pushed_notes: 0,
+                    conflict_proposals: 0,
+                    synced_habits: 0,
+                    delivered_inbox_items: 0,
+                    synced_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                })
+            }
+        }
+    }
+
+    pub async fn sync_all_peers(&self) -> Result<Vec<SyncPeerResult>, String> {
+        let peers = self.lock_store()?.list_trusted_peers()?;
+        let mut results = Vec::with_capacity(peers.len());
+        for peer in peers {
+            let res = self.sync_peer(peer.endpoint_id).await?;
+            results.push(res);
+        }
+        Ok(results)
+    }
+
+    pub async fn remove_trusted_peer(&self, endpoint_id: String) -> Result<P2pState, String> {
+        self.lock_store()?.remove_trusted_peer(&endpoint_id)?;
+        self.get_p2p_state().await
+    }
+
+    fn build_endpoint_addr(
+        &self,
+        peer_id: EndpointId,
+        addr_hints: &[String],
+        lan_only: bool,
+    ) -> EndpointAddr {
+        let mut addr = EndpointAddr::new(peer_id);
+        if let Ok(lan_map) = self.lan_peers.read() {
+            if let Some(socks) = lan_map.get(&peer_id) {
+                for sock in socks {
+                    addr = addr.with_ip_addr(*sock);
+                }
+            }
+        }
+        for hint in addr_hints {
+            let trimmed = hint.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+                addr = addr.with_ip_addr(sock);
+            } else if !lan_only {
+                if let Ok(relay) = trimmed.parse::<RelayUrl>() {
+                    addr = addr.with_relay_url(relay);
+                }
+            }
+        }
+        addr
+    }
+
+    async fn run_personal_sync(
+        &self,
+        endpoint: &Endpoint,
+        lan_only: bool,
+        peer_id: EndpointId,
+        peer: &TrustedPeer,
+    ) -> Result<SyncPeerResult, String> {
+        let target_addr = self.build_endpoint_addr(peer_id, &peer.addr_hints, lan_only);
+        let local_snapshot = self.lock_store()?.export_personal_sync_snapshot()?;
+
+        let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(target_addr, ALPN_PERSONAL))
+            .await
+            .map_err(|_| "连接个人设备超时".to_string())?
+            .map_err(|e| format!("连接个人设备失败: {e}"))?;
+
+        let req_bytes = serde_json::to_vec(&PersonalSyncRequest {
+            snapshot: local_snapshot,
+        })
+        .map_err(|e| format!("编码个人同步包失败: {e}"))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("建立个人同步流失败: {e}"))?;
+        timeout(STREAM_IO_TIMEOUT, send.write_all(&req_bytes))
+            .await
+            .map_err(|_| "发送个人同步包超时".to_string())?
+            .map_err(|e| format!("发送个人同步包失败: {e}"))?;
+        send.finish()
+            .map_err(|e| format!("结束个人同步发送流失败: {e}"))?;
+
+        let resp_bytes = timeout(STREAM_IO_TIMEOUT, recv.read_to_end(MAX_FRAME_BYTES))
+            .await
+            .map_err(|_| "接收个人同步响应超时".to_string())?
+            .map_err(|e| format!("接收个人同步响应失败: {e}"))?;
+        conn.close(0u32.into(), b"personal_sync_done");
+
+        let resp: PersonalSyncResponse = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| format!("解析个人同步响应失败: {e}"))?;
+
+        let local_apply = self
+            .lock_store()?
+            .apply_personal_sync_snapshot(&peer.device_name, &resp.snapshot)?;
+
+        let pulled_notes = local_apply.added_notes + local_apply.updated_notes;
+        let pushed_notes = resp.peer_added_notes + resp.peer_updated_notes;
+        let synced_habits = local_apply.added_habits + resp.peer_added_habits;
+        let conflict_proposals = local_apply.conflict_proposals;
+
+        let status_text = if conflict_proposals > 0 {
+            format!("已同步（{conflict_proposals} 篇并发冲突待确认）")
+        } else if pulled_notes > 0 || pushed_notes > 0 || synced_habits > 0 {
+            format!("同步完成（拉取 {pulled_notes} / 推送 {pushed_notes}）")
+        } else {
+            "已是最新".to_string()
+        };
+
+        self.lock_store()?.update_peer_sync_status(
+            &peer.endpoint_id,
+            &status_text,
+            true,
+            None,
+        )?;
+
+        Ok(SyncPeerResult {
+            endpoint_id: peer.endpoint_id.clone(),
+            device_name: peer.device_name.clone(),
+            role: peer.role.clone(),
+            ok: true,
+            message: status_text,
+            pulled_notes,
+            pushed_notes,
+            conflict_proposals,
+            synced_habits,
+            delivered_inbox_items: 0,
+            synced_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        })
+    }
+
+    async fn run_team_sync(
+        &self,
+        endpoint: &Endpoint,
+        lan_only: bool,
+        peer_id: EndpointId,
+        peer: &TrustedPeer,
+    ) -> Result<SyncPeerResult, String> {
+        let target_addr = self.build_endpoint_addr(peer_id, &peer.addr_hints, lan_only);
+
+        let (local_device_name, local_host_mode, local_team_notes, local_queued_inbox) = {
+            let store = self.lock_store()?;
+            let device_name = store.get_p2p_config()?.device_name;
+            let host_mode = store.is_host_mode()?;
+            let team_notes = store.export_team_notes()?;
+            let queued_inbox = if host_mode {
+                Vec::new()
+            } else {
+                store.list_queued_team_inbox()?
+            };
+            (device_name, host_mode, team_notes, queued_inbox)
+        };
+
+        let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(target_addr, ALPN_TEAM))
+            .await
+            .map_err(|_| "连接团队节点超时".to_string())?
+            .map_err(|e| format!("连接团队节点失败: {e}"))?;
+
+        let req_bytes = serde_json::to_vec(&TeamSyncRequest {
+            device_name: local_device_name,
+            host_mode: local_host_mode,
+            team_notes: local_team_notes,
+            queued_inbox: local_queued_inbox,
+        })
+        .map_err(|e| format!("编码团队同步请求失败: {e}"))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("建立团队同步流失败: {e}"))?;
+        timeout(STREAM_IO_TIMEOUT, send.write_all(&req_bytes))
+            .await
+            .map_err(|_| "发送团队同步请求超时".to_string())?
+            .map_err(|e| format!("发送团队同步请求失败: {e}"))?;
+        send.finish()
+            .map_err(|e| format!("结束团队同步发送流失败: {e}"))?;
+
+        let resp_bytes = timeout(STREAM_IO_TIMEOUT, recv.read_to_end(MAX_FRAME_BYTES))
+            .await
+            .map_err(|_| "接收团队同步响应超时".to_string())?
+            .map_err(|e| format!("接收团队同步响应失败: {e}"))?;
+        conn.close(0u32.into(), b"team_sync_done");
+
+        let resp: TeamSyncResponse = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| format!("解析团队同步响应失败: {e}"))?;
+
+        let (pulled_notes, delivered_inbox_items) = {
+            let store = self.lock_store()?;
+            let apply_report = store.apply_team_notes(&resp.team_notes, &peer.device_name)?;
+            let delivered = if resp.host_mode && !resp.accepted_inbox_ids.is_empty() {
+                store.mark_team_inbox_items_delivered(&resp.accepted_inbox_ids)?;
+                resp.accepted_inbox_ids.len()
+            } else {
+                0
+            };
+            if local_host_mode && !resp.remote_queued_inbox.is_empty() {
+                let _ = store.receive_team_inbox_items(&resp.remote_queued_inbox, &resp.device_name)?;
+            }
+            (apply_report.added_notes + apply_report.updated_notes, delivered)
+        };
+
+        let status_text = if pulled_notes > 0 || delivered_inbox_items > 0 {
+            format!("团队同步完成（更新 {pulled_notes} 篇 / 投递 {delivered_inbox_items} 篇）")
+        } else {
+            "团队知识已是最新".to_string()
+        };
+
+        self.lock_store()?.update_peer_sync_status(
+            &peer.endpoint_id,
+            &status_text,
+            true,
+            None,
+        )?;
+
+        Ok(SyncPeerResult {
+            endpoint_id: peer.endpoint_id.clone(),
+            device_name: peer.device_name.clone(),
+            role: peer.role.clone(),
+            ok: true,
+            message: status_text,
+            pulled_notes,
+            pushed_notes: 0,
+            conflict_proposals: 0,
+            synced_habits: 0,
+            delivered_inbox_items,
+            synced_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        })
+    }
+
+    /// Test helper: explicitly dial `ALPN_PERSONAL` to verify permission rejection for `team` peers.
+    #[cfg(test)]
+    pub(crate) async fn attempt_raw_personal_sync(&self, endpoint_id: &str) -> Result<PersonalSyncSnapshot, String> {
+        let peer = self
+            .lock_store()?
+            .get_trusted_peer(endpoint_id)?
+            .ok_or_else(|| format!("未找到设备: {endpoint_id}"))?;
+        let (endpoint, lan_only) = self.active_endpoint_and_mode().await?;
+        let peer_id = EndpointId::from_str(&peer.endpoint_id)
+            .map_err(|e| format!("无效节点标识: {e}"))?;
+        let target_addr = self.build_endpoint_addr(peer_id, &peer.addr_hints, lan_only);
+        let local_snapshot = self.lock_store()?.export_personal_sync_snapshot()?;
+
+        let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(target_addr, ALPN_PERSONAL))
+            .await
+            .map_err(|_| "连接超时".to_string())?
+            .map_err(|e| format!("连接被拒绝: {e}"))?;
+        let req_bytes = serde_json::to_vec(&PersonalSyncRequest {
+            snapshot: local_snapshot,
+        })
+        .map_err(|e| format!("编码失败: {e}"))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("打开个人流被拒绝: {e}"))?;
+        send.write_all(&req_bytes)
+            .await
+            .map_err(|e| format!("发送个人同步包被拒绝: {e}"))?;
+        send.finish()
+            .map_err(|e| format!("结束流失败: {e}"))?;
+        let resp_bytes = timeout(STREAM_IO_TIMEOUT, recv.read_to_end(MAX_FRAME_BYTES))
+            .await
+            .map_err(|_| "读取响应超时".to_string())?
+            .map_err(|e| format!("个人同步访问被拒绝: {e}"))?;
+        conn.close(0u32.into(), b"done");
+
+        let resp: PersonalSyncResponse =
+            serde_json::from_slice(&resp_bytes).map_err(|e| format!("解析失败: {e}"))?;
+        Ok(resp.snapshot)
+    }
+}
+
+fn spawn_accept_loop(
+    endpoint: Endpoint,
+    store: Arc<StdMutex<SevoStore>>,
+    pending_tokens: Arc<StdMutex<HashMap<String, PendingPairingToken>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let endpoint_cloned = endpoint.clone();
+            let store_cloned = store.clone();
+            let tokens_cloned = pending_tokens.clone();
+            tokio::spawn(async move {
+                let conn = match incoming.await {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                match conn.alpn() {
+                    ALPN_PAIR => {
+                        handle_pair_connection(conn, endpoint_cloned, store_cloned, tokens_cloned)
+                            .await;
+                    }
+                    ALPN_PERSONAL => {
+                        handle_personal_connection(conn, store_cloned).await;
+                    }
+                    ALPN_TEAM => {
+                        handle_team_connection(conn, store_cloned).await;
+                    }
+                    _ => {
+                        conn.close(404u32.into(), b"unsupported alpn");
+                    }
+                }
+            });
+        }
+    })
+}
+
+async fn handle_pair_connection(
+    conn: Connection,
+    endpoint: Endpoint,
+    store: Arc<StdMutex<SevoStore>>,
+    pending_tokens: Arc<StdMutex<HashMap<String, PendingPairingToken>>>,
+) {
+    let remote_id = conn.remote_id();
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        return;
+    };
+    let Ok(Ok(req_bytes)) = timeout(STREAM_IO_TIMEOUT, recv.read_to_end(MAX_FRAME_BYTES)).await
+    else {
+        return;
+    };
+    let Ok(req) = serde_json::from_slice::<PairRequest>(&req_bytes) else {
+        conn.close(400u32.into(), b"invalid pair request");
+        return;
+    };
+
+    let (server_device_name, lan_only) = store
+        .lock()
+        .ok()
+        .and_then(|s| s.get_p2p_config().ok())
+        .map(|c| (c.device_name, c.lan_only))
+        .unwrap_or_else(|| ("Sevo Desktop".to_string(), false));
+
+    let consumed_token = pending_tokens.lock().ok().and_then(|mut map| {
+        let now = Instant::now();
+        map.retain(|_, v| v.expires_at > now);
+        map.remove(req.token.trim())
+    });
+
+    let my_addr = endpoint.addr();
+    let server_ip_addrs: Vec<String> = my_addr.ip_addrs().map(|s| s.to_string()).collect();
+    let server_relay_url = if lan_only {
+        None
+    } else {
+        my_addr.relay_urls().next().map(|u| u.to_string())
+    };
+
+    let resp = match consumed_token {
+        Some(entry) if entry.expires_at > Instant::now() => {
+            let mut client_hints = req.ip_addrs;
+            if let Some(relay) = req.relay_url {
+                if !relay.trim().is_empty() {
+                    client_hints.push(relay);
+                }
+            }
+            let save_res = store.lock().map_err(|_| "锁异常".to_string()).and_then(|s| {
+                s.upsert_trusted_peer(
+                    &remote_id.to_string(),
+                    &req.device_name,
+                    &entry.role,
+                    &client_hints,
+                    "已配对",
+                )
+            });
+            match save_res {
+                Ok(_) => PairResponse {
+                    accepted: true,
+                    error: None,
+                    server_device_name,
+                    assigned_role: entry.role,
+                    server_ip_addrs,
+                    server_relay_url,
+                },
+                Err(err) => PairResponse {
+                    accepted: false,
+                    error: Some(format!("保存互信记录失败: {err}")),
+                    server_device_name,
+                    assigned_role: String::new(),
+                    server_ip_addrs: Vec::new(),
+                    server_relay_url: None,
+                },
+            }
+        }
+        _ => PairResponse {
+            accepted: false,
+            error: Some("配对码无效、已使用或已超过 15 分钟有效期，请重新生成".to_string()),
+            server_device_name,
+            assigned_role: String::new(),
+            server_ip_addrs: Vec::new(),
+            server_relay_url: None,
+        },
+    };
+
+    if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
+        let _ = timeout(STREAM_IO_TIMEOUT, send.write_all(&resp_bytes)).await;
+        let _ = send.finish();
+        let _ = timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+    }
+}
+
+async fn handle_personal_connection(conn: Connection, store: Arc<StdMutex<SevoStore>>) {
+    let remote_id_str = conn.remote_id().to_string();
+
+    // Hard permission isolation: ONLY trusted peers with role == "personal" are allowed
+    let peer = store
+        .lock()
+        .ok()
+        .and_then(|s| s.get_trusted_peer(&remote_id_str).ok())
+        .flatten();
+    let Some(peer) = peer else {
+        conn.close(403u32.into(), b"forbidden");
+        return;
+    };
+    if peer.role != "personal" {
+        conn.close(403u32.into(), b"forbidden");
+        return;
+    }
+
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        return;
+    };
+    let Ok(Ok(req_bytes)) = timeout(STREAM_IO_TIMEOUT, recv.read_to_end(MAX_FRAME_BYTES)).await
+    else {
+        return;
+    };
+    let Ok(req) = serde_json::from_slice::<PersonalSyncRequest>(&req_bytes) else {
+        conn.close(400u32.into(), b"invalid personal sync payload");
+        return;
+    };
+
+    let response = {
+        let Ok(guard) = store.lock() else {
+            conn.close(500u32.into(), b"store lock error");
+            return;
+        };
+        let Ok(local_snapshot) = guard.export_personal_sync_snapshot() else {
+            conn.close(500u32.into(), b"export failed");
+            return;
+        };
+        let Ok(apply_report) = guard.apply_personal_sync_snapshot(&peer.device_name, &req.snapshot)
+        else {
+            conn.close(500u32.into(), b"apply failed");
+            return;
+        };
+
+        let status_text = if apply_report.conflict_proposals > 0 {
+            format!("已同步（{} 篇并发冲突待确认）", apply_report.conflict_proposals)
+        } else if apply_report.added_notes + apply_report.updated_notes + apply_report.added_habits > 0 {
+            format!(
+                "已同步（收到 {} 篇笔记）",
+                apply_report.added_notes + apply_report.updated_notes
+            )
+        } else {
+            "已是最新".to_string()
+        };
+        let _ = guard.update_peer_sync_status(&remote_id_str, &status_text, true, None);
+
+        PersonalSyncResponse {
+            snapshot: local_snapshot,
+            peer_added_notes: apply_report.added_notes,
+            peer_updated_notes: apply_report.updated_notes,
+            peer_conflict_proposals: apply_report.conflict_proposals,
+            peer_added_habits: apply_report.added_habits,
+        }
+    };
+
+    if let Ok(resp_bytes) = serde_json::to_vec(&response) {
+        let _ = timeout(STREAM_IO_TIMEOUT, send.write_all(&resp_bytes)).await;
+        let _ = send.finish();
+        let _ = timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+    }
+}
+
+async fn handle_team_connection(conn: Connection, store: Arc<StdMutex<SevoStore>>) {
+    let remote_id_str = conn.remote_id().to_string();
+
+    // Both `personal` and `team` trusted peers are allowed on the team channel.
+    let peer = store
+        .lock()
+        .ok()
+        .and_then(|s| s.get_trusted_peer(&remote_id_str).ok())
+        .flatten();
+    let Some(peer) = peer else {
+        conn.close(403u32.into(), b"forbidden");
+        return;
+    };
+
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        return;
+    };
+    let Ok(Ok(req_bytes)) = timeout(STREAM_IO_TIMEOUT, recv.read_to_end(MAX_FRAME_BYTES)).await
+    else {
+        return;
+    };
+    let Ok(req) = serde_json::from_slice::<TeamSyncRequest>(&req_bytes) else {
+        conn.close(400u32.into(), b"invalid team sync payload");
+        return;
+    };
+
+    // Strict boundary: ONLY touch `scope == 'team'` notes and `team_inbox`.
+    // Never reads personal notes, clues, or personal habits.
+    let response = {
+        let Ok(guard) = store.lock() else {
+            conn.close(500u32.into(), b"store lock error");
+            return;
+        };
+        let server_device_name = guard
+            .get_p2p_config()
+            .map(|c| c.device_name)
+            .unwrap_or_else(|_| "Sevo Desktop".to_string());
+        let server_host_mode = guard.is_host_mode().unwrap_or(false);
+        let Ok(server_team_notes) = guard.export_team_notes() else {
+            conn.close(500u32.into(), b"export team notes failed");
+            return;
+        };
+        let apply_report = guard
+            .apply_team_notes(&req.team_notes, &peer.device_name)
+            .unwrap_or_default();
+
+        let accepted_inbox_ids = if server_host_mode && !req.queued_inbox.is_empty() {
+            guard
+                .receive_team_inbox_items(&req.queued_inbox, &req.device_name)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let remote_queued_inbox = if !server_host_mode && req.host_mode {
+            guard.list_queued_team_inbox().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let received_notes = apply_report.added_notes + apply_report.updated_notes;
+        let status_text = if !accepted_inbox_ids.is_empty() || received_notes > 0 {
+            format!(
+                "团队同步完成（收稿 {} 篇 / 更新 {} 篇）",
+                accepted_inbox_ids.len(),
+                received_notes
+            )
+        } else {
+            "团队知识已是最新".to_string()
+        };
+        let _ = guard.update_peer_sync_status(&remote_id_str, &status_text, true, None);
+
+        TeamSyncResponse {
+            device_name: server_device_name,
+            host_mode: server_host_mode,
+            team_notes: server_team_notes,
+            accepted_inbox_ids,
+            remote_queued_inbox,
+        }
+    };
+
+    if let Ok(resp_bytes) = serde_json::to_vec(&response) {
+        let _ = timeout(STREAM_IO_TIMEOUT, send.write_all(&resp_bytes)).await;
+        let _ = send.finish();
+        let _ = timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+    }
+}
+
+fn decode_pairing_ticket(ticket_str: &str) -> Result<PairingTicketPayload, String> {
+    let trimmed = ticket_str.trim();
+    let encoded = trimmed
+        .strip_prefix(PAIRING_TICKET_PREFIX)
+        .ok_or_else(|| "配对码格式无效，应以 sevo-peer:// 开头".to_string())?;
+    let bytes = base64url_decode(encoded)?;
+    serde_json::from_slice::<PairingTicketPayload>(&bytes)
+        .map_err(|e| format!("解析配对码内容失败: {e}"))
+}
+
+fn truncate_status(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Pure-Rust URL-safe Base64 encoding (RFC 4648 §5, no padding).
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() {
+            input[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < input.len() {
+            input[i + 2] as u32
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+/// Pure-Rust URL-safe Base64 decoding (tolerates optional `=` padding).
+fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
+    let clean = input.trim().trim_end_matches('=');
+    let mut vals = Vec::with_capacity(clean.len());
+    for b in clean.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b' ' | b'\r' | b'\n' | b'\t' => continue,
+            _ => return Err("配对码包含无效的 Base64 字符".to_string()),
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 == 1 {
+        return Err("配对码长度不合法".to_string());
+    }
+
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i < vals.len() {
+        let v0 = vals[i] as u32;
+        let v1 = vals[i + 1] as u32;
+        out.push(((v0 << 2) | (v1 >> 4)) as u8);
+        if i + 2 < vals.len() {
+            let v2 = vals[i + 2] as u32;
+            out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+            if i + 3 < vals.len() {
+                let v3 = vals[i + 3] as u32;
+                out.push((((v2 & 0x03) << 6) | v3) as u8);
+            }
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static P2P_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            let id = P2P_TEST_SEQ.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir().join(format!(
+                "sevo-p2p-test-{name}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_test_node(dir: &std::path::Path, device_name: &str) -> (Arc<StdMutex<SevoStore>>, P2pManager) {
+        let store = SevoStore::open_with_skills_dir(dir.to_path_buf(), dir.join("generated_skills"))
+            .expect("open isolated store");
+        store
+            .update_p2p_config(true, true, device_name)
+            .expect("set device name");
+        let shared = Arc::new(StdMutex::new(store));
+        let mgr = P2pManager::new(shared.clone());
+        (shared, mgr)
+    }
+
+    #[test]
+    fn test_base64url_roundtrip() {
+        for sample in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"sevo-peer-payload-{\"v\":1,\"ok\":true}",
+        ] {
+            let enc = base64url_encode(sample);
+            let dec = base64url_decode(&enc).unwrap();
+            assert_eq!(dec, sample);
+        }
+    }
+
+    /// 测试 1：配对 + 个人双向同步
+    /// Node A 生成 personal 配对码 -> Node B 配对 -> 验证双方 trusted_peers 互信入库，
+    /// 且 Node A 的个人笔记、置顶/适用场景、整理习惯完整同步落盘到 Node B，
+    /// 同时绝不同步 project_mappings，并自动更新 Node B 的 Skills 索引。
+    #[tokio::test]
+    async fn test_pairing_and_personal_bidirectional_sync() {
+        let dir_a = TempDirGuard::new("personal-a");
+        let dir_b = TempDirGuard::new("personal-b");
+        let (store_a, mgr_a) = make_test_node(&dir_a.0, "Workstation-A");
+        let (store_b, mgr_b) = make_test_node(&dir_b.0, "Laptop-B");
+
+        // Prepare Node A data: personal note with pin & trigger_hint, personal habit, and local repo mapping
+        let note_a = {
+            let s = store_a.lock().unwrap();
+            let created = s
+                .create_note(
+                    "SevoCore",
+                    "日志排障清单",
+                    "# 日志排障清单\n\n- 优先核对客户端心跳超时字段\n",
+                )
+                .unwrap();
+            s.toggle_note_pin(&created.id, true).unwrap();
+            s.update_note_trigger(&created.id, "排查连接超时或重连失败时阅读")
+                .unwrap();
+            s.add_habit("结论直接给出字段名和命令").unwrap();
+            s.add_project_path("SevoCore", "E:/machine-a-only/sevo-repo")
+                .unwrap();
+            s.read_note(&created.id).unwrap()
+        };
+
+        // Also prepare a unique personal note on Node B to verify bidirectional sync back to Node A
+        {
+            let s = store_b.lock().unwrap();
+            s.create_note(
+                "SevoCore",
+                "本地快捷键备忘",
+                "# 本地快捷键备忘\n\n- Ctrl+K 打开快速检索\n",
+            )
+            .unwrap();
+        }
+
+        mgr_a.start_loopback_for_test().await.unwrap();
+        mgr_b.start_loopback_for_test().await.unwrap();
+
+        let state_a = mgr_a.get_p2p_state().await.unwrap();
+        let state_b = mgr_b.get_p2p_state().await.unwrap();
+        assert!(state_a.running && state_b.running);
+
+        // Node A creates one-time personal pairing ticket -> Node B accepts
+        let ticket_info = mgr_a.create_pairing_ticket("personal".to_string()).await.unwrap();
+        assert!(ticket_info.ticket.starts_with("sevo-peer://"));
+        assert_eq!(ticket_info.role, "personal");
+
+        let sync_res = mgr_b
+            .accept_pairing_ticket(ticket_info.ticket.clone())
+            .await
+            .unwrap();
+        assert!(sync_res.ok, "initial sync failed: {}", sync_res.message);
+        assert_eq!(sync_res.pulled_notes, 1);
+        assert_eq!(sync_res.pushed_notes, 1);
+
+        // One-time token cannot be reused
+        let replay_err = mgr_b.accept_pairing_ticket(ticket_info.ticket).await;
+        assert!(replay_err.is_err(), "replayed pairing token must be rejected");
+
+        // Verify both trusted_peers tables recorded mutual trust
+        {
+            let sa = store_a.lock().unwrap();
+            let peer_b = sa.get_trusted_peer(&state_b.endpoint_id).unwrap().unwrap();
+            assert_eq!(peer_b.role, "personal");
+            assert_eq!(peer_b.device_name, "Laptop-B");
+        }
+        {
+            let sb = store_b.lock().unwrap();
+            let peer_a = sb.get_trusted_peer(&state_a.endpoint_id).unwrap().unwrap();
+            assert_eq!(peer_a.role, "personal");
+            assert_eq!(peer_a.device_name, "Workstation-A");
+
+            // Verify Node A's note synced to Node B's SQLite AND disk with pinned + trigger_hint
+            let notes_b = sb.search_notes(None, Some("personal"), Some("SevoCore")).unwrap();
+            assert_eq!(notes_b.len(), 2);
+            let synced_note = notes_b
+                .iter()
+                .find(|n| n.slug == note_a.slug)
+                .expect("Node A note should exist on Node B");
+            assert!(synced_note.pinned, "pinned flag must sync");
+            assert_eq!(synced_note.trigger_hint, "排查连接超时或重连失败时阅读");
+            let disk_content = fs::read_to_string(&synced_note.file_path).unwrap();
+            assert!(disk_content.contains("优先核对客户端心跳超时字段"));
+            assert!(
+                synced_note.file_path.contains(&dir_b.0.to_string_lossy().to_string()),
+                "synced note must land in Node B's own data_dir"
+            );
+
+            // Verify habit synced
+            let habits_b = sb.list_habits().unwrap();
+            assert!(
+                habits_b.iter().any(|h| h.rule_text == "结论直接给出字段名和命令"),
+                "personal habit must sync to Node B"
+            );
+
+            // Verify project_mappings were NOT synced
+            let mappings_b = sb.list_project_mapping_records().unwrap();
+            assert!(
+                mappings_b.is_empty(),
+                "local machine project_mappings must never sync"
+            );
+
+            // Verify skills auto-synced on Node B
+            let skill_state_b = sb.get_skill_sync_state().unwrap();
+            assert_eq!(skill_state_b.synced_count, 1);
+        }
+
+        // Verify Node B's note also synced back to Node A
+        {
+            let sa = store_a.lock().unwrap();
+            let notes_a = sa.search_notes(None, Some("personal"), Some("SevoCore")).unwrap();
+            assert_eq!(notes_a.len(), 2);
+            assert!(notes_a.iter().any(|n| n.title == "本地快捷键备忘"));
+        }
+
+        // Verify linear fast-forward: Node A edits note_a -> sync -> Node B fast-forwards cleanly
+        {
+            let sa = store_a.lock().unwrap();
+            sa.save_note(
+                &note_a.id,
+                &note_a.title,
+                "# 日志排障清单\n\n- 优先核对客户端心跳超时字段\n- 补充：检查本地代理配置\n",
+                Some("补充代理排查"),
+            )
+            .unwrap();
+        }
+        let ff_res = mgr_b.sync_peer(state_a.endpoint_id.clone()).await.unwrap();
+        assert!(ff_res.ok);
+        assert_eq!(ff_res.pulled_notes, 1);
+        assert_eq!(ff_res.conflict_proposals, 0);
+        {
+            let sb = store_b.lock().unwrap();
+            let updated_b = sb.read_note(&note_a.id).unwrap();
+            assert!(updated_b.content.contains("检查本地代理配置"));
+            assert!(sb.list_proposals().unwrap().is_empty());
+        }
+
+        mgr_b.stop_runtime().await;
+        mgr_a.stop_runtime().await;
+    }
+
+    /// 测试 2：并发修改分叉保护
+    /// Node A 与 Node B 各自独立修改同一篇个人笔记后触发同步 ->
+    /// 验证双方均未丢失本地修改，且自动生成待确认合并提案（重复同步不重复建提案）。
+    #[tokio::test]
+    async fn test_concurrent_edit_divergence_creates_merge_proposal() {
+        let dir_a = TempDirGuard::new("conflict-a");
+        let dir_b = TempDirGuard::new("conflict-b");
+        let (store_a, mgr_a) = make_test_node(&dir_a.0, "Desktop-A");
+        let (store_b, mgr_b) = make_test_node(&dir_b.0, "Laptop-B");
+
+        let note = {
+            let sa = store_a.lock().unwrap();
+            sa.create_note(
+                "BackendAPI",
+                "缓存失效策略",
+                "# 缓存失效策略\n\n- 初始基线内容 v1\n",
+            )
+            .unwrap()
+        };
+
+        mgr_a.start_loopback_for_test().await.unwrap();
+        mgr_b.start_loopback_for_test().await.unwrap();
+        let state_a = mgr_a.get_p2p_state().await.unwrap();
+
+        // Pair and sync baseline v1
+        let ticket = mgr_a.create_pairing_ticket("personal".to_string()).await.unwrap();
+        let init_sync = mgr_b.accept_pairing_ticket(ticket.ticket).await.unwrap();
+        assert!(init_sync.ok);
+
+        // Both nodes independently edit the same note from v1
+        let content_a_v2 = "# 缓存失效策略\n\n- Node A 修改：写库后延迟双删 300ms\n";
+        let content_b_v2 = "# 缓存失效策略\n\n- Node B 修改：改用版本号前缀失效\n";
+        {
+            let sa = store_a.lock().unwrap();
+            sa.save_note(&note.id, &note.title, content_a_v2, Some("A 独立修改"))
+                .unwrap();
+        }
+        {
+            let sb = store_b.lock().unwrap();
+            sb.save_note(&note.id, &note.title, content_b_v2, Some("B 独立修改"))
+                .unwrap();
+        }
+
+        // Sync triggers divergence protection on both sides
+        let conflict_res = mgr_b.sync_peer(state_a.endpoint_id.clone()).await.unwrap();
+        assert!(conflict_res.ok);
+        assert_eq!(conflict_res.conflict_proposals, 1);
+
+        // Verify Node B kept its own local file & created a pending merge proposal with Node A's text
+        {
+            let sb = store_b.lock().unwrap();
+            let b_note = sb.read_note(&note.id).unwrap();
+            assert_eq!(b_note.content, content_b_v2, "Node B local edit must NOT be overwritten");
+            let b_disk = fs::read_to_string(&b_note.file_path).unwrap();
+            assert_eq!(b_disk, content_b_v2);
+
+            let proposals_b = sb.list_proposals().unwrap();
+            assert_eq!(proposals_b.len(), 1);
+            assert_eq!(proposals_b[0].status, "pending");
+            assert_eq!(proposals_b[0].target_note_id, note.id);
+            assert_eq!(proposals_b[0].after_text, content_a_v2);
+            assert!(proposals_b[0].source_context.contains("Desktop-A"));
+        }
+
+        // Verify Node A also kept its own local file & created a pending merge proposal with Node B's text
+        {
+            let sa = store_a.lock().unwrap();
+            let a_note = sa.read_note(&note.id).unwrap();
+            assert_eq!(a_note.content, content_a_v2, "Node A local edit must NOT be overwritten");
+
+            let proposals_a = sa.list_proposals().unwrap();
+            assert_eq!(proposals_a.len(), 1);
+            assert_eq!(proposals_a[0].status, "pending");
+            assert_eq!(proposals_a[0].after_text, content_b_v2);
+            assert!(proposals_a[0].source_context.contains("Laptop-B"));
+        }
+
+        // Re-syncing must NOT create duplicate pending proposals
+        let repeat_res = mgr_b.sync_peer(state_a.endpoint_id).await.unwrap();
+        assert!(repeat_res.ok);
+        assert_eq!(repeat_res.conflict_proposals, 0);
+        assert_eq!(store_b.lock().unwrap().list_proposals().unwrap().len(), 1);
+        assert_eq!(store_a.lock().unwrap().list_proposals().unwrap().len(), 1);
+
+        mgr_b.stop_runtime().await;
+        mgr_a.stop_runtime().await;
+    }
+
+    /// 测试 3：团队角色权限硬隔离
+    /// Node C 以 team 角色与开启 host_mode 的 Node A 配对 ->
+    /// 验证 Node C 拨号 sevo/personal/1 被拒绝（读不到 A 的任何个人笔记），
+    /// 而走 sevo/team/1 能成功向 A 投递分享稿并拉取 A 发布的团队只读笔记。
+    #[tokio::test]
+    async fn test_team_role_hard_isolation_and_team_sync() {
+        let dir_a = TempDirGuard::new("team-host-a");
+        let dir_c = TempDirGuard::new("team-member-c");
+        let (store_a, mgr_a) = make_test_node(&dir_a.0, "TeamHost-A");
+        let (store_c, mgr_c) = make_test_node(&dir_c.0, "Member-C");
+
+        // Node A: enable host_mode, create 1 private personal note AND publish 1 team note
+        {
+            let sa = store_a.lock().unwrap();
+            sa.toggle_host_mode(true).unwrap();
+            sa.create_note(
+                "PrivateSecret",
+                "个人私密排障草稿",
+                "# 个人私密排障草稿\n\n- 仅限本人查看，绝不能泄露给团队节点\n",
+            )
+            .unwrap();
+            let pub_src = sa
+                .create_note(
+                    "SharedAPI",
+                    "接口鉴权规范",
+                    "# 接口鉴权规范\n\n- 所有请求统一携带 X-Request-Id\n",
+                )
+                .unwrap();
+            sa.promote_to_team(&pub_src.id, Some("发布团队鉴权规范")).unwrap();
+            let pub_res = sa.publish_team_release().unwrap();
+            assert_eq!(pub_res.released_count, 1);
+        }
+
+        // Node C: create a personal note and queue it for team submission
+        {
+            let sc = store_c.lock().unwrap();
+            let member_note = sc
+                .create_note(
+                    "SharedAPI",
+                    "限流重试建议",
+                    "# 限流重试建议\n\n- 遇到 HTTP 429 使用指数退避重试\n",
+                )
+                .unwrap();
+            sc.promote_to_team(&member_note.id, Some("成员投稿限流经验"))
+                .unwrap();
+        }
+
+        mgr_a.start_loopback_for_test().await.unwrap();
+        mgr_c.start_loopback_for_test().await.unwrap();
+        let state_a = mgr_a.get_p2p_state().await.unwrap();
+
+        // Node A issues a `team` pairing ticket -> Node C accepts and immediately syncs over sevo/team/1
+        let team_ticket = mgr_a.create_pairing_ticket("team".to_string()).await.unwrap();
+        assert_eq!(team_ticket.role, "team");
+
+        let sync_res = mgr_c.accept_pairing_ticket(team_ticket.ticket).await.unwrap();
+        assert!(sync_res.ok, "team sync should succeed: {}", sync_res.message);
+        assert_eq!(sync_res.role, "team");
+        assert_eq!(sync_res.pulled_notes, 1, "Node C should pull A's published team note");
+        assert_eq!(
+            sync_res.delivered_inbox_items, 1,
+            "Node C should deliver its queued inbox item to host A"
+        );
+
+        // Verify Node C received ONLY A's team note (in ~/.sevo/team/), and ZERO personal notes from A
+        {
+            let sc = store_c.lock().unwrap();
+            let team_notes_c = sc.search_notes(None, Some("team"), None).unwrap();
+            assert_eq!(team_notes_c.len(), 1);
+            assert_eq!(team_notes_c[0].title, "接口鉴权规范");
+            let disk_team = fs::read_to_string(&team_notes_c[0].file_path).unwrap();
+            assert!(disk_team.contains("X-Request-Id"));
+            assert!(team_notes_c[0].file_path.contains("team"));
+
+            let personal_notes_c = sc.search_notes(None, Some("personal"), None).unwrap();
+            assert!(
+                !personal_notes_c.iter().any(|n| n.title == "个人私密排障草稿"),
+                "Node A's private personal note must never leak to Node C"
+            );
+
+            // Delivered draft is no longer queued locally on Node C
+            assert!(sc.list_queued_team_inbox().unwrap().is_empty());
+        }
+
+        // Verify Node A's host team_inbox received Node C's contribution
+        {
+            let sa = store_a.lock().unwrap();
+            let team_state_a = sa.get_team_state().unwrap();
+            assert_eq!(team_state_a.inbox.len(), 1);
+            assert_eq!(team_state_a.inbox[0].title, "限流重试建议");
+            assert_eq!(team_state_a.inbox[0].author, "Member-C");
+        }
+
+        // Hard isolation test: Node C tries to dial Node A on `sevo/personal/1` -> MUST BE REJECTED!
+        let personal_attempt = mgr_c.attempt_raw_personal_sync(&state_a.endpoint_id).await;
+        assert!(
+            personal_attempt.is_err(),
+            "team peer MUST be rejected on sevo/personal/1, got: {:?}",
+            personal_attempt
+        );
+
+        mgr_c.stop_runtime().await;
+        mgr_a.stop_runtime().await;
+    }
+}

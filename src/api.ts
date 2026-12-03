@@ -15,12 +15,16 @@ import type {
   NoteRevision,
   NoteSummary,
   Overview,
+  P2pState,
+  PairingTicketInfo,
+  PeerRole,
   ProjectRuleGroup,
   Proposal,
   PublishResult,
   ScanSessionsResult,
   SelfCheckResult,
   SkillSyncState,
+  SyncPeerResult,
   TeamInboxItem,
   TeamState,
 } from './types'
@@ -136,4 +140,17 @@ export const api = {
       clueIds: clueIds ?? null,
       engine: engine ?? null,
     }),
+
+  getP2pState: () => callCommand<P2pState>('get_p2p_state'),
+  updateP2pSettings: (enabled: boolean, lanOnly: boolean, deviceName: string) =>
+    callCommand<P2pState>('update_p2p_settings', { enabled, lanOnly, deviceName }),
+  createPairingTicket: (role: PeerRole) =>
+    callCommand<PairingTicketInfo>('create_pairing_ticket', { role }),
+  acceptPairingTicket: (ticket: string) =>
+    callCommand<SyncPeerResult>('accept_pairing_ticket', { ticket }),
+  syncPeer: (endpointId: string) =>
+    callCommand<SyncPeerResult>('sync_peer', { endpointId }),
+  syncAllPeers: () => callCommand<SyncPeerResult[]>('sync_all_peers'),
+  removeTrustedPeer: (endpointId: string) =>
+    callCommand<P2pState>('remove_trusted_peer', { endpointId }),
 }

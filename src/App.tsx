@@ -14,7 +14,7 @@ import {
 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api } from './api'
-import { DeliveryView } from './components/DeliveryView'
+import { DeliveryView, type DeliverySubTab } from './components/DeliveryView'
 import { IngestView, type IngestSubTab } from './components/IngestView'
 import { KnowledgeView } from './components/KnowledgeView'
 import { PendingView } from './components/PendingView'
@@ -37,10 +37,14 @@ import type {
   Habit,
   IngestState,
   Overview,
+  P2pState,
+  PairingTicketInfo,
+  PeerRole,
   Proposal,
   ScanSessionsResult,
   SelfCheckResult,
   SkillSyncState,
+  SyncPeerResult,
   TeamState,
 } from './types'
 
@@ -56,6 +60,7 @@ interface ToastState {
 export default function App() {
   const [tab, setTab] = useState<NavTab>('pending')
   const [ingestSubTab, setIngestSubTab] = useState<IngestSubTab>('sources')
+  const [deliverySubTab, setDeliverySubTab] = useState<DeliverySubTab>('skills')
   const [overview, setOverview] = useState<Overview | null>(null)
   const [proposals, setProposals] = useState<Proposal[]>([])
   const [clues, setClues] = useState<Clue[]>([])
@@ -64,6 +69,7 @@ export default function App() {
   const [teamState, setTeamState] = useState<TeamState | null>(null)
   const [ingestState, setIngestState] = useState<IngestState | null>(null)
   const [skillSyncState, setSkillSyncState] = useState<SkillSyncState | null>(null)
+  const [p2pState, setP2pState] = useState<P2pState | null>(null)
   const [checkResults, setCheckResults] = useState<Record<string, SelfCheckResult>>({})
   const [pushedNoteIds, setPushedNoteIds] = useState<Record<string, boolean>>({})
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -75,6 +81,12 @@ export default function App() {
   const [clearingProcessedClues, setClearingProcessedClues] = useState(false)
   const [teamBusy, setTeamBusy] = useState(false)
   const [skillSyncBusy, setSkillSyncBusy] = useState(false)
+  const [p2pSettingsBusy, setP2pSettingsBusy] = useState(false)
+  const [pairingBusy, setPairingBusy] = useState(false)
+  const [acceptingTicket, setAcceptingTicket] = useState(false)
+  const [syncingPeerId, setSyncingPeerId] = useState<string | null>(null)
+  const [syncingAllPeers, setSyncingAllPeers] = useState(false)
+  const [removingPeerId, setRemovingPeerId] = useState<string | null>(null)
   const [toast, setToast] = useState<ToastState | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [projectVersion, setProjectVersion] = useState(0)
@@ -150,7 +162,7 @@ export default function App() {
         if (!silent) {
           setLoadError(null)
         }
-        const [ov, props, habs, team, clueList, skillState, nextIngest] = await Promise.all([
+        const [ov, props, habs, team, clueList, skillState, nextIngest, nextP2p] = await Promise.all([
           api.getOverview(),
           api.listProposals(),
           api.listHabits(),
@@ -158,6 +170,7 @@ export default function App() {
           api.listClues(),
           api.getSkillSyncState().catch(() => null),
           api.getIngestState().catch(() => null),
+          api.getP2pState().catch(() => null),
         ])
         setLoadError(null)
         applySnapshot(ov, props, habs, team, clueList)
@@ -169,6 +182,11 @@ export default function App() {
         if (nextIngest) {
           setIngestState((prev) =>
             JSON.stringify(prev) === JSON.stringify(nextIngest) ? prev : nextIngest
+          )
+        }
+        if (nextP2p) {
+          setP2pState((prev) =>
+            JSON.stringify(prev) === JSON.stringify(nextP2p) ? prev : nextP2p
           )
         }
       } catch (err) {
@@ -456,13 +474,226 @@ export default function App() {
     }
   }
 
+  const formatPeerSyncMessage = (res: SyncPeerResult, paired = false): { message: string; tone: ToastTone } => {
+    if (!res.ok) {
+      return {
+        message: `${paired ? '配对后同步' : '与'}「${res.deviceName}」${paired ? '未完成' : '同步失败'}：${res.message || '请稍后重试'}`,
+        tone: 'error',
+      }
+    }
+    const prefix = paired ? `已配对并同步「${res.deviceName}」` : `已与「${res.deviceName}」同步`
+    const hasDelta =
+      res.pulledNotes > 0 ||
+      res.pushedNotes > 0 ||
+      res.syncedHabits > 0 ||
+      res.deliveredInboxItems > 0
+    const detail = hasDelta
+      ? `拉取 ${res.pulledNotes} 篇、推送 ${res.pushedNotes} 篇`
+      : res.message || '已是最新'
+    const conflictSuffix =
+      res.conflictProposals > 0
+        ? `；发现 ${res.conflictProposals} 处并发修改，已生成待审合并提案`
+        : ''
+    return {
+      message: `${prefix}：${detail}${conflictSuffix}`,
+      tone: res.conflictProposals > 0 ? 'info' : 'success',
+    }
+  }
+
+  const handleUpdateP2pSettings = async (
+    enabled: boolean,
+    lanOnly: boolean,
+    deviceName: string
+  ) => {
+    if (p2pSettingsBusy) return
+    const prev = p2pState
+    setP2pSettingsBusy(true)
+    try {
+      const next = await api.updateP2pSettings(enabled, lanOnly, deviceName)
+      setP2pState(next)
+      if (prev && prev.enabled !== next.enabled) {
+        showToast(next.enabled ? '已开启本机设备互联节点' : '已关闭本机设备互联节点', next.enabled ? 'success' : 'info')
+      } else if (prev && prev.lanOnly !== next.lanOnly) {
+        showToast(
+          next.lanOnly ? '已切换为仅限局域网模式（零公网外联）' : '已恢复默认跨网 + 局域网互联模式',
+          'info'
+        )
+      } else if (prev && prev.deviceName !== next.deviceName) {
+        showToast(`本机设备名称已更新为「${next.deviceName}」`, 'success')
+      } else {
+        showToast('已更新设备互联设置', 'success')
+      }
+      await refreshAll(true)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setP2pSettingsBusy(false)
+    }
+  }
+
+  const handleCreatePairingTicket = async (role: PeerRole): Promise<PairingTicketInfo | null> => {
+    if (pairingBusy) return null
+    setPairingBusy(true)
+    try {
+      const info = await api.createPairingTicket(role)
+      showToast(
+        role === 'personal' ? '已生成「我的设备」一次性配对码' : '已生成「团队节点」一次性配对码',
+        'success'
+      )
+      return info
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return null
+    } finally {
+      setPairingBusy(false)
+    }
+  }
+
+  const handleAcceptPairingTicket = async (ticket: string): Promise<SyncPeerResult | null> => {
+    if (acceptingTicket) return null
+    setAcceptingTicket(true)
+    try {
+      const res = await api.acceptPairingTicket(ticket)
+      const feedback = formatPeerSyncMessage(res, true)
+      showToast(feedback.message, feedback.tone)
+      await refreshAll()
+      return res
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return null
+    } finally {
+      setAcceptingTicket(false)
+    }
+  }
+
+  const handleSyncPeer = async (endpointId: string) => {
+    if (syncingPeerId !== null || syncingAllPeers) return
+    setSyncingPeerId(endpointId)
+    try {
+      const res = await api.syncPeer(endpointId)
+      const feedback = formatPeerSyncMessage(res, false)
+      showToast(feedback.message, feedback.tone)
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSyncingPeerId(null)
+    }
+  }
+
+  const handleSyncAllPeers = async () => {
+    if (syncingAllPeers || syncingPeerId !== null) return
+    setSyncingAllPeers(true)
+    try {
+      const results = await api.syncAllPeers()
+      if (results.length === 0) {
+        showToast('当前暂无已配对设备可同步', 'info')
+      } else {
+        const okCount = results.filter((r) => r.ok).length
+        const failCount = results.length - okCount
+        const pulled = results.reduce((sum, r) => sum + r.pulledNotes, 0)
+        const pushed = results.reduce((sum, r) => sum + r.pushedNotes, 0)
+        const conflicts = results.reduce((sum, r) => sum + r.conflictProposals, 0)
+        const deltaText =
+          pulled > 0 || pushed > 0 ? `：拉取 ${pulled} 篇、推送 ${pushed} 篇` : '，内容已是最新'
+        const failSuffix = failCount > 0 ? `（${failCount} 台连接失败）` : ''
+        const conflictSuffix =
+          conflicts > 0 ? `；发现 ${conflicts} 处并发修改，已生成待审合并提案` : ''
+        showToast(
+          `已完成 ${okCount}/${results.length} 台设备同步${deltaText}${failSuffix}${conflictSuffix}`,
+          failCount > 0 && okCount === 0 ? 'error' : conflicts > 0 || failCount > 0 ? 'info' : 'success'
+        )
+      }
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSyncingAllPeers(false)
+    }
+  }
+
+  const handleRemovePeer = async (endpointId: string) => {
+    if (removingPeerId !== null) return
+    const targetName =
+      p2pState?.peers.find((peer) => peer.endpointId === endpointId)?.deviceName ?? '该设备'
+    setRemovingPeerId(endpointId)
+    try {
+      const next = await api.removeTrustedPeer(endpointId)
+      setP2pState(next)
+      showToast(`已移除信任设备「${targetName}」`, 'info')
+      await refreshAll(true)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setRemovingPeerId(null)
+    }
+  }
+
   const handleCheckTeamSync = async () => {
     setTeamBusy(true)
     try {
+      const allPeers = p2pState?.enabled ? p2pState.peers : []
+      const teamPeers = allPeers.filter((peer) => peer.role === 'team')
+      const targetPeers = teamPeers.length > 0 ? teamPeers : allPeers
+
+      let syncResults: SyncPeerResult[] = []
+      if (targetPeers.length > 0) {
+        if (teamPeers.length > 0) {
+          syncResults = await Promise.all(
+            teamPeers.map((peer) =>
+              api.syncPeer(peer.endpointId).catch(
+                (err): SyncPeerResult => ({
+                  endpointId: peer.endpointId,
+                  deviceName: peer.deviceName,
+                  role: peer.role,
+                  ok: false,
+                  message: err instanceof Error ? err.message : String(err),
+                  pulledNotes: 0,
+                  pushedNotes: 0,
+                  conflictProposals: 0,
+                  syncedHabits: 0,
+                  deliveredInboxItems: 0,
+                  syncedAt: '',
+                })
+              )
+            )
+          )
+        } else {
+          syncResults = await api.syncAllPeers().catch(() => [])
+        }
+      }
+
       const next = await api.checkTeamSync()
       setTeamState(next)
-      setOverview(await api.getOverview())
-      showToast(`团队同步已更新 · 已同步 · ${next.lastSyncedAt}`, 'success')
+      await refreshAll()
+
+      if (syncResults.length > 0) {
+        const okCount = syncResults.filter((r) => r.ok).length
+        const pulled = syncResults.reduce((sum, r) => sum + r.pulledNotes, 0)
+        const conflicts = syncResults.reduce((sum, r) => sum + r.conflictProposals, 0)
+        const conflictSuffix =
+          conflicts > 0 ? `；发现 ${conflicts} 处并发修改，已生成待审合并提案` : ''
+        if (okCount === 0) {
+          showToast(
+            `团队节点暂不可达，已刷新本地副本 · ${next.lastSyncedAt}`,
+            'info'
+          )
+        } else if (pulled > 0) {
+          showToast(
+            `已从 ${okCount} 台节点拉取 ${pulled} 篇团队笔记 · ${next.lastSyncedAt}${conflictSuffix}`,
+            conflicts > 0 ? 'info' : 'success'
+          )
+        } else {
+          showToast(
+            `已检查 ${okCount} 台节点同步，团队副本已是最新 · ${next.lastSyncedAt}${conflictSuffix}`,
+            conflicts > 0 ? 'info' : 'success'
+          )
+        }
+      } else {
+        showToast(`团队同步已更新 · 已同步 · ${next.lastSyncedAt}`, 'success')
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
       setTeamBusy(false)
     }
@@ -544,6 +775,8 @@ export default function App() {
   const queuedTeamCount = teamState?.inbox.filter((i) => i.status === 'queued').length ?? 0
   const syncedSkillCount = skillSyncState?.syncedCount ?? overview?.syncedSkillCount ?? 0
   const skillSyncEnabled = skillSyncState?.enabled ?? true
+  const trustedPeerCount = p2pState?.peers.length ?? 0
+  const deliveryBadgeCount = (skillSyncEnabled ? syncedSkillCount : 0) + trustedPeerCount
   const mcpBinaryPath = overview?.mcpBinaryPath || 'sevo-mcp.exe'
   const dataDir = overview?.dataDir || '默认本地数据目录'
 
@@ -632,9 +865,12 @@ export default function App() {
                       >
                         {queuedTeamCount}
                       </Badge>
-                    ) : skillSyncEnabled && syncedSkillCount > 0 ? (
-                      <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400">
-                        {syncedSkillCount}
+                    ) : deliveryBadgeCount > 0 ? (
+                      <span
+                        title={`全局 Skills ${skillSyncEnabled ? syncedSkillCount : 0} 项 · 已配对设备 ${trustedPeerCount} 台`}
+                        className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400"
+                      >
+                        {deliveryBadgeCount}
                       </span>
                     ) : null}
                   </SidebarItem>
@@ -740,15 +976,30 @@ export default function App() {
 
         {tab === 'delivery' && (
           <DeliveryView
+            activeSubTab={deliverySubTab}
+            onSubTabChange={setDeliverySubTab}
             skillSyncState={skillSyncState}
             skillSyncBusy={skillSyncBusy}
             teamState={teamState}
             teamBusy={teamBusy}
+            p2pState={p2pState}
+            p2pSettingsBusy={p2pSettingsBusy}
+            pairingBusy={pairingBusy}
+            acceptingTicket={acceptingTicket}
+            syncingPeerId={syncingPeerId}
+            syncingAllPeers={syncingAllPeers}
+            removingPeerId={removingPeerId}
             onToggleSkillSync={(enabled) => void handleToggleSkillSync(enabled)}
             onSyncAllSkills={() => void handleSyncAllSkills()}
             onToggleHost={(enabled) => void handleToggleHost(enabled)}
             onCheckTeamSync={() => void handleCheckTeamSync()}
             onPublishRelease={() => void handlePublishRelease()}
+            onUpdateP2pSettings={handleUpdateP2pSettings}
+            onCreatePairingTicket={handleCreatePairingTicket}
+            onAcceptPairingTicket={handleAcceptPairingTicket}
+            onSyncPeer={handleSyncPeer}
+            onSyncAllPeers={handleSyncAllPeers}
+            onRemovePeer={handleRemovePeer}
             onNotify={showToast}
           />
         )}

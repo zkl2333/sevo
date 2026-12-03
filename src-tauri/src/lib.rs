@@ -1,27 +1,30 @@
 pub mod collector;
 pub mod curator;
 pub mod models;
+pub mod p2p;
 #[cfg(test)]
 mod seed;
 pub mod skill_sync;
 pub mod store;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tauri::State;
 
 use crate::models::{
     ApproveResult, BootstrapPack, Clue, CurateResult, CuratorEngineInfo, DiscoveredRepo,
     DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
-    Overview, ProjectRuleGroup, Proposal, PublishResult, ScanSessionsResult, SelfCheckResult,
-    SkillSyncState, TeamInboxItem, TeamState,
+    Overview, P2pState, PairingTicketInfo, ProjectRuleGroup, Proposal, PublishResult,
+    ScanSessionsResult, SelfCheckResult, SkillSyncState, SyncPeerResult, TeamInboxItem, TeamState,
 };
+use crate::p2p::P2pManager;
 use crate::store::{normalize_dir_path, resolve_data_dir, SevoStore};
 
 struct AppState {
     data_dir: PathBuf,
-    store: Mutex<SevoStore>,
+    store: Arc<Mutex<SevoStore>>,
+    p2p: Arc<P2pManager>,
 }
 
 fn lock_store<'a>(state: &'a State<'a, AppState>) -> Result<std::sync::MutexGuard<'a, SevoStore>, String> {
@@ -409,15 +412,81 @@ async fn curate_clues(
     .map_err(|e| format!("后台总编提炼任务异常: {e}"))?
 }
 
+#[tauri::command]
+async fn get_p2p_state(state: State<'_, AppState>) -> Result<P2pState, String> {
+    state.p2p.get_p2p_state().await
+}
+
+#[tauri::command]
+async fn update_p2p_settings(
+    state: State<'_, AppState>,
+    enabled: bool,
+    lan_only: bool,
+    device_name: String,
+) -> Result<P2pState, String> {
+    state
+        .p2p
+        .update_p2p_settings(enabled, lan_only, device_name)
+        .await
+}
+
+#[tauri::command]
+async fn create_pairing_ticket(
+    state: State<'_, AppState>,
+    role: String,
+) -> Result<PairingTicketInfo, String> {
+    state.p2p.create_pairing_ticket(role).await
+}
+
+#[tauri::command]
+async fn accept_pairing_ticket(
+    state: State<'_, AppState>,
+    ticket: String,
+) -> Result<SyncPeerResult, String> {
+    state.p2p.accept_pairing_ticket(ticket).await
+}
+
+#[tauri::command]
+async fn sync_peer(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> Result<SyncPeerResult, String> {
+    state.p2p.sync_peer(endpoint_id).await
+}
+
+#[tauri::command]
+async fn sync_all_peers(state: State<'_, AppState>) -> Result<Vec<SyncPeerResult>, String> {
+    state.p2p.sync_all_peers().await
+}
+
+#[tauri::command]
+async fn remove_trusted_peer(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> Result<P2pState, String> {
+    state.p2p.remove_trusted_peer(endpoint_id).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = resolve_data_dir();
-    let store = SevoStore::open(data_dir.clone()).expect("初始化 Sevo 本地存储失败");
+    let store = Arc::new(Mutex::new(
+        SevoStore::open(data_dir.clone()).expect("初始化 Sevo 本地存储失败"),
+    ));
+    let p2p = Arc::new(P2pManager::new(store.clone()));
+    let p2p_boot = p2p.clone();
 
     tauri::Builder::default()
         .manage(AppState {
             data_dir,
-            store: Mutex::new(store),
+            store,
+            p2p,
+        })
+        .setup(move |_app| {
+            tauri::async_runtime::spawn(async move {
+                let _ = p2p_boot.start_if_enabled().await;
+            });
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_overview,
@@ -468,6 +537,13 @@ pub fn run() {
             rename_project,
             discover_git_repos,
             pick_directory,
+            get_p2p_state,
+            update_p2p_settings,
+            create_pairing_ticket,
+            accept_pairing_ticket,
+            sync_peer,
+            sync_all_peers,
+            remove_trusted_peer,
         ])
         .run(tauri::generate_context!())
         .expect("运行 Sevo 桌面应用失败");

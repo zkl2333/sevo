@@ -1,6 +1,6 @@
 [package]
 name = "sevo"
-version = "0.1.1"
+version = "0.2.0"
 description = "Sevo 桌面知识工作台"
 authors = ["zkl <i@zkl2333.com>"]
 edition = "2021"
@@ -27,3 +27,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["clock"] }
+iroh = "1.6.0"
+iroh-mdns-address-lookup = "0.6.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+futures-util = "0.3"

@@ -278,3 +278,48 @@ export interface IngestState {
   lastScannedAt: string
   sources: IngestSourceStatus[]
 }
+
+export type PeerRole = 'personal' | 'team' | string
+
+export interface TrustedPeerView {
+  endpointId: string
+  shortId: string
+  deviceName: string
+  role: PeerRole
+  addrHints: string[]
+  lanOnline: boolean
+  lastSyncedAt: string
+  lastSyncStatus: string
+  createdAt: string
+}
+
+export interface P2pState {
+  enabled: boolean
+  lanOnly: boolean
+  endpointId: string
+  shortId: string
+  deviceName: string
+  running: boolean
+  listenAddrs: string[]
+  peers: TrustedPeerView[]
+}
+
+export interface PairingTicketInfo {
+  ticket: string
+  role: PeerRole
+  expiresAt: string
+}
+
+export interface SyncPeerResult {
+  endpointId: string
+  deviceName: string
+  role: PeerRole
+  ok: boolean
+  message: string
+  pulledNotes: number
+  pushedNotes: number
+  conflictProposals: number
+  syncedHabits: number
+  deliveredInboxItems: number
+  syncedAt: string
+}

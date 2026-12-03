@@ -14,6 +14,8 @@ import type {
   NoteRevision,
   NoteSummary,
   Overview,
+  P2pState,
+  PairingTicketInfo,
   ProjectBoundPath,
   ProjectRuleGroup,
   Proposal,
@@ -22,8 +24,10 @@ import type {
   SelfCheckResult,
   SkillSyncState,
   SyncedSkillSummary,
+  SyncPeerResult,
   TeamInboxItem,
   TeamState,
+  TrustedPeerView,
 } from './types'
 
 const notesDb: NoteDetail[] = [
@@ -290,6 +294,52 @@ let skillLastSyncedAt = '2026-12-02 10:00:00'
 let ingestLastScannedAt = '2026-12-02 19:20:00'
 const disabledIngestSources = new Set<string>()
 const inboxDb: TeamInboxItem[] = []
+
+let p2pEnabled = true
+let p2pLanOnly = false
+let p2pDeviceName = 'Office Workstation'
+const p2pLocalEndpointId = '7f3a9c12e4b8d051a2c3e4f5061728394a5b6c7d8e9f00112233445566778899'
+const p2pPeersDb: TrustedPeerView[] = [
+  {
+    endpointId: '1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809',
+    shortId: '1a2b3c4d5e',
+    deviceName: 'Home Laptop',
+    role: 'personal',
+    addrHints: ['192.168.1.24:51420'],
+    lanOnline: true,
+    lastSyncedAt: '2026-12-03 09:42:00',
+    lastSyncStatus: '同步完成（拉取 2 / 推送 1）',
+    createdAt: '2026-12-02 10:00:00',
+  },
+  {
+    endpointId: '9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d',
+    shortId: '9c8d7e6f5a',
+    deviceName: 'Team Hub Node',
+    role: 'team',
+    addrHints: ['10.0.12.8:51420'],
+    lanOnline: false,
+    lastSyncedAt: '2026-12-03 08:30:00',
+    lastSyncStatus: '已是最新',
+    createdAt: '2026-12-01 15:20:00',
+  },
+]
+
+function buildMockP2pState(): P2pState {
+  return {
+    enabled: p2pEnabled,
+    lanOnly: p2pLanOnly,
+    endpointId: p2pLocalEndpointId,
+    shortId: p2pLocalEndpointId.slice(0, 10),
+    deviceName: p2pDeviceName,
+    running: p2pEnabled,
+    listenAddrs: p2pEnabled
+      ? p2pLanOnly
+        ? ['192.168.1.18:51420']
+        : ['192.168.1.18:51420', 'https://aps1-1.relay.n0.iroh-canary.iroh.link./']
+      : [],
+    peers: p2pPeersDb.map((p) => ({ ...p, addrHints: [...p.addrHints] })),
+  }
+}
 
 interface MockIngestSourceMeta {
   id: string
@@ -1338,6 +1388,146 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         createdProposalIds: createdIds,
         warnings: [],
       } satisfies CurateResult
+    }
+    case 'get_p2p_state':
+      return buildMockP2pState()
+    case 'update_p2p_settings': {
+      p2pEnabled = Boolean(args.enabled)
+      p2pLanOnly = Boolean(args.lanOnly)
+      const name = String(args.deviceName ?? '').trim()
+      if (name) {
+        p2pDeviceName = name
+      }
+      return buildMockP2pState()
+    }
+    case 'create_pairing_ticket': {
+      const role = String(args.role ?? 'personal').trim()
+      if (role !== 'personal' && role !== 'team') {
+        throw new Error('配对角色仅支持 personal 或 team')
+      }
+      if (!p2pEnabled) {
+        throw new Error('请先开启设备互联服务后再生成配对码')
+      }
+      const payload = {
+        v: 1,
+        endpointId: p2pLocalEndpointId,
+        deviceName: p2pDeviceName,
+        role,
+        token: Math.random().toString(16).slice(2) + Date.now().toString(16),
+        ipAddrs: ['192.168.1.18:51420'],
+        relayUrl: p2pLanOnly ? null : 'https://aps1-1.relay.n0.iroh-canary.iroh.link./',
+      }
+      const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(payload))))
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/g, '')
+      const expires = new Date(Date.now() + 15 * 60 * 1000)
+      const pad = (n: number) => String(n).padStart(2, '0')
+      const expiresAt = `${expires.getFullYear()}-${pad(expires.getMonth() + 1)}-${pad(expires.getDate())} ${pad(expires.getHours())}:${pad(expires.getMinutes())}:${pad(expires.getSeconds())}`
+      return {
+        ticket: `sevo-peer://${encoded}`,
+        role,
+        expiresAt,
+      } satisfies PairingTicketInfo
+    }
+    case 'accept_pairing_ticket': {
+      const ticket = String(args.ticket ?? '').trim()
+      if (!ticket.startsWith('sevo-peer://')) {
+        throw new Error('配对码格式无效，应以 sevo-peer:// 开头')
+      }
+      let parsedRole: 'personal' | 'team' = 'personal'
+      let parsedName = 'Remote Laptop'
+      try {
+        const raw = ticket.slice('sevo-peer://'.length).replace(/-/g, '+').replace(/_/g, '/')
+        const padded = raw + '='.repeat((4 - (raw.length % 4)) % 4)
+        const json = decodeURIComponent(escape(atob(padded)))
+        const obj = JSON.parse(json) as { role?: string; deviceName?: string }
+        if (obj.role === 'team') parsedRole = 'team'
+        if (obj.deviceName && typeof obj.deviceName === 'string' && obj.deviceName.trim()) {
+          parsedName = obj.deviceName.trim()
+        }
+      } catch {
+        // 使用默认预览设备信息
+      }
+      const newId = `peer${Date.now().toString(16).padEnd(60, '0')}`.slice(0, 64)
+      const added: TrustedPeerView = {
+        endpointId: newId,
+        shortId: newId.slice(0, 10),
+        deviceName: parsedName,
+        role: parsedRole,
+        addrHints: ['192.168.1.66:51420'],
+        lanOnline: true,
+        lastSyncedAt: `2026-12-03 ${nowHhmm()}:00`,
+        lastSyncStatus: '同步完成（拉取 1 / 推送 0）',
+        createdAt: `2026-12-03 ${nowHhmm()}:00`,
+      }
+      p2pPeersDb.unshift(added)
+      return {
+        endpointId: added.endpointId,
+        deviceName: added.deviceName,
+        role: added.role,
+        ok: true,
+        message: added.lastSyncStatus,
+        pulledNotes: 1,
+        pushedNotes: 0,
+        conflictProposals: 0,
+        syncedHabits: 0,
+        deliveredInboxItems: 0,
+        syncedAt: added.lastSyncedAt,
+      } satisfies SyncPeerResult
+    }
+    case 'sync_peer': {
+      const eid = String(args.endpointId ?? '').trim()
+      const peer = p2pPeersDb.find((p) => p.endpointId === eid)
+      if (!peer) {
+        throw new Error(`未找到已配对设备: ${eid}`)
+      }
+      const syncedAt = `2026-12-03 ${nowHhmm()}:00`
+      peer.lastSyncedAt = syncedAt
+      peer.lastSyncStatus = '已是最新'
+      lastSyncedAt = nowHhmm()
+      return {
+        endpointId: peer.endpointId,
+        deviceName: peer.deviceName,
+        role: peer.role,
+        ok: true,
+        message: '已是最新',
+        pulledNotes: 0,
+        pushedNotes: 0,
+        conflictProposals: 0,
+        syncedHabits: 0,
+        deliveredInboxItems: 0,
+        syncedAt,
+      } satisfies SyncPeerResult
+    }
+    case 'sync_all_peers': {
+      const syncedAt = `2026-12-03 ${nowHhmm()}:00`
+      lastSyncedAt = nowHhmm()
+      return p2pPeersDb.map<SyncPeerResult>((peer) => {
+        peer.lastSyncedAt = syncedAt
+        peer.lastSyncStatus = '已是最新'
+        return {
+          endpointId: peer.endpointId,
+          deviceName: peer.deviceName,
+          role: peer.role,
+          ok: true,
+          message: '已是最新',
+          pulledNotes: 0,
+          pushedNotes: 0,
+          conflictProposals: 0,
+          syncedHabits: 0,
+          deliveredInboxItems: 0,
+          syncedAt,
+        }
+      })
+    }
+    case 'remove_trusted_peer': {
+      const eid = String(args.endpointId ?? '').trim()
+      const idx = p2pPeersDb.findIndex((p) => p.endpointId === eid)
+      if (idx >= 0) {
+        p2pPeersDb.splice(idx, 1)
+      }
+      return buildMockP2pState()
     }
     default:
       throw new Error(`Unknown command: ${cmd}`)

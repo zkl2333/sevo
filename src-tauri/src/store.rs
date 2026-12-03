@@ -12,10 +12,12 @@ use crate::collector::{self, CollectorRoots};
 use crate::models::{
     ApproveResult, BootstrapIndexItem, BootstrapPack, BootstrapPinnedItem, Clue, DiscoveredRepo,
     DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
-    Overview, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath, ProjectMappingRecord,
-    ProjectRuleGroup, Proposal, PublishResult, RejectedProposalHint, ResubmitRejectedResult,
-    SelfCheckItem, SelfCheckResult, SkillSyncState, SourceCursor, SubmitChangeInput,
-    SubmitChangeResult, TeamInboxItem, TeamState,
+    Overview, P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncHabit, PersonalSyncNote,
+    PersonalSyncSnapshot, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath,
+    ProjectMappingRecord, ProjectRuleGroup, Proposal, PublishResult, RejectedProposalHint,
+    ResubmitRejectedResult, SelfCheckItem, SelfCheckResult, SkillSyncState, SourceCursor,
+    SubmitChangeInput, SubmitChangeResult, TeamInboxItem, TeamState, TeamSyncApplyReport,
+    TeamSyncNote, TrustedPeer,
 };
 #[cfg(test)]
 use crate::seed::{seed_habits, seed_notes, seed_proposals};
@@ -1108,6 +1110,16 @@ impl SevoStore {
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS trusted_peers (
+                    endpoint_id TEXT PRIMARY KEY,
+                    device_name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    addr_hints_json TEXT NOT NULL DEFAULT '[]',
+                    last_synced_at TEXT NOT NULL DEFAULT '从未',
+                    last_sync_status TEXT NOT NULL DEFAULT '已配对',
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_clues_status ON clues(status);
                 CREATE INDEX IF NOT EXISTS idx_clues_thread ON clues(canonical_thread_id);
                 CREATE INDEX IF NOT EXISTS idx_project_mappings_project ON project_mappings(project);
@@ -1215,6 +1227,7 @@ impl SevoStore {
 
     fn init_default_settings(&self) -> Result<(), String> {
         let hhmm = now_hhmm();
+        let device_name = default_device_name();
         for (k, v) in [
             ("host_mode", "false"),
             ("team_version", "0"),
@@ -1222,6 +1235,9 @@ impl SevoStore {
             ("host_address", "http://192.168.31.88:7340/sevo"),
             ("skill_sync_enabled", "true"),
             ("skill_last_synced_at", ""),
+            ("p2p_enabled", "true"),
+            ("p2p_lan_only", "false"),
+            ("p2p_device_name", device_name.as_str()),
         ] {
             self.conn
                 .execute(
@@ -1229,6 +1245,13 @@ impl SevoStore {
                     params![k, v],
                 )
                 .map_err(|e| format!("初始化设置失败: {e}"))?;
+        }
+
+        let existing_key = self.get_setting("p2p_secret_key_hex", "")?;
+        if decode_hex_32(&existing_key).is_err() {
+            let secret = iroh::SecretKey::generate();
+            let hex = encode_hex(&secret.to_bytes());
+            self.set_setting("p2p_secret_key_hex", &hex)?;
         }
 
         Ok(())
@@ -4799,6 +4822,1201 @@ impl SevoStore {
             let _ = self.sync_all_skills();
         }
     }
+
+    pub fn is_host_mode(&self) -> Result<bool, String> {
+        Ok(self.get_setting("host_mode", "false")? == "true")
+    }
+
+    pub fn get_p2p_config(&self) -> Result<P2pStoredConfig, String> {
+        let mut secret_key_hex = self.get_setting("p2p_secret_key_hex", "")?;
+        if decode_hex_32(&secret_key_hex).is_err() {
+            let secret = iroh::SecretKey::generate();
+            secret_key_hex = encode_hex(&secret.to_bytes());
+            self.set_setting("p2p_secret_key_hex", &secret_key_hex)?;
+        }
+        let raw_name = self.get_setting("p2p_device_name", "")?;
+        let device_name = if raw_name.trim().is_empty() {
+            let fallback = default_device_name();
+            self.set_setting("p2p_device_name", &fallback)?;
+            fallback
+        } else {
+            raw_name.trim().to_string()
+        };
+        let enabled = self.get_setting("p2p_enabled", "true")? == "true";
+        let lan_only = self.get_setting("p2p_lan_only", "false")? == "true";
+
+        Ok(P2pStoredConfig {
+            secret_key_hex,
+            device_name,
+            enabled,
+            lan_only,
+        })
+    }
+
+    pub fn update_p2p_config(
+        &self,
+        enabled: bool,
+        lan_only: bool,
+        device_name: &str,
+    ) -> Result<P2pStoredConfig, String> {
+        let clean_name = device_name.trim();
+        let final_name = if clean_name.is_empty() {
+            default_device_name()
+        } else {
+            clean_name.to_string()
+        };
+        self.set_setting("p2p_enabled", if enabled { "true" } else { "false" })?;
+        self.set_setting("p2p_lan_only", if lan_only { "true" } else { "false" })?;
+        self.set_setting("p2p_device_name", &final_name)?;
+        self.get_p2p_config()
+    }
+
+    pub fn list_trusted_peers(&self) -> Result<Vec<TrustedPeer>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT endpoint_id, device_name, role, addr_hints_json, last_synced_at, last_sync_status, created_at
+                 FROM trusted_peers
+                 ORDER BY CASE role WHEN 'personal' THEN 0 ELSE 1 END, created_at DESC",
+            )
+            .map_err(|e| format!("查询互信设备列表失败: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let hints_json: String = row.get(3)?;
+                let addr_hints = serde_json::from_str::<Vec<String>>(&hints_json).unwrap_or_default();
+                Ok(TrustedPeer {
+                    endpoint_id: row.get(0)?,
+                    device_name: row.get(1)?,
+                    role: row.get(2)?,
+                    addr_hints,
+                    last_synced_at: row.get(4)?,
+                    last_sync_status: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })
+            .map_err(|e| format!("映射互信设备失败: {e}"))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("读取互信设备行失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn get_trusted_peer(&self, endpoint_id: &str) -> Result<Option<TrustedPeer>, String> {
+        self.conn
+            .query_row(
+                "SELECT endpoint_id, device_name, role, addr_hints_json, last_synced_at, last_sync_status, created_at
+                 FROM trusted_peers WHERE endpoint_id = ?1",
+                params![endpoint_id.trim()],
+                |row| {
+                    let hints_json: String = row.get(3)?;
+                    let addr_hints =
+                        serde_json::from_str::<Vec<String>>(&hints_json).unwrap_or_default();
+                    Ok(TrustedPeer {
+                        endpoint_id: row.get(0)?,
+                        device_name: row.get(1)?,
+                        role: row.get(2)?,
+                        addr_hints,
+                        last_synced_at: row.get(4)?,
+                        last_sync_status: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("查询互信设备失败: {e}"))
+    }
+
+    pub fn upsert_trusted_peer(
+        &self,
+        endpoint_id: &str,
+        device_name: &str,
+        role: &str,
+        addr_hints: &[String],
+        last_sync_status: &str,
+    ) -> Result<TrustedPeer, String> {
+        let clean_id = endpoint_id.trim();
+        if clean_id.is_empty() {
+            return Err("设备 EndpointId 不能为空".to_string());
+        }
+        let clean_role = role.trim();
+        if clean_role != "personal" && clean_role != "team" {
+            return Err(format!("不支持的设备角色: {clean_role}"));
+        }
+        let clean_name = if device_name.trim().is_empty() {
+            "Sevo 设备".to_string()
+        } else {
+            device_name.trim().to_string()
+        };
+        let dedup_hints = dedup_non_empty_strings(addr_hints);
+        let hints_json = serde_json::to_string(&dedup_hints)
+            .map_err(|e| format!("序列化节点地址提示失败: {e}"))?;
+        let now = now_str();
+        let status = if last_sync_status.trim().is_empty() {
+            "已配对"
+        } else {
+            last_sync_status.trim()
+        };
+
+        self.conn
+            .execute(
+                "INSERT INTO trusted_peers (endpoint_id, device_name, role, addr_hints_json, last_synced_at, last_sync_status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, '从未', ?5, ?6)
+                 ON CONFLICT(endpoint_id) DO UPDATE SET
+                    device_name = excluded.device_name,
+                    role = excluded.role,
+                    addr_hints_json = CASE
+                        WHEN excluded.addr_hints_json != '[]' THEN excluded.addr_hints_json
+                        ELSE trusted_peers.addr_hints_json
+                    END,
+                    last_sync_status = excluded.last_sync_status",
+                params![clean_id, clean_name, clean_role, hints_json, status, now],
+            )
+            .map_err(|e| format!("保存互信设备失败: {e}"))?;
+
+        self.get_trusted_peer(clean_id)?
+            .ok_or_else(|| "读取刚保存的互信设备失败".to_string())
+    }
+
+    pub fn update_peer_sync_status(
+        &self,
+        endpoint_id: &str,
+        status: &str,
+        synced_now: bool,
+        new_addr_hints: Option<&[String]>,
+    ) -> Result<(), String> {
+        let clean_id = endpoint_id.trim();
+        let Some(existing) = self.get_trusted_peer(clean_id)? else {
+            return Ok(());
+        };
+        let last_synced = if synced_now {
+            now_str()
+        } else {
+            existing.last_synced_at
+        };
+        let merged_hints = match new_addr_hints {
+            Some(hints) if !hints.is_empty() => {
+                let mut combined = dedup_non_empty_strings(hints);
+                for old in &existing.addr_hints {
+                    if !combined.contains(old) && combined.len() < 16 {
+                        combined.push(old.clone());
+                    }
+                }
+                combined
+            }
+            _ => existing.addr_hints,
+        };
+        let hints_json = serde_json::to_string(&merged_hints)
+            .map_err(|e| format!("序列化节点地址提示失败: {e}"))?;
+
+        self.conn
+            .execute(
+                "UPDATE trusted_peers
+                 SET last_synced_at = ?1, last_sync_status = ?2, addr_hints_json = ?3
+                 WHERE endpoint_id = ?4",
+                params![last_synced, status.trim(), hints_json, clean_id],
+            )
+            .map_err(|e| format!("更新设备同步状态失败: {e}"))?;
+        if synced_now {
+            let _ = self.set_setting("last_synced_at", &now_hhmm());
+        }
+        Ok(())
+    }
+
+    pub fn remove_trusted_peer(&self, endpoint_id: &str) -> Result<bool, String> {
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM trusted_peers WHERE endpoint_id = ?1",
+                params![endpoint_id.trim()],
+            )
+            .map_err(|e| format!("移除互信设备失败: {e}"))?;
+        Ok(affected > 0)
+    }
+
+    fn allocate_sync_note_id(&self, scope: &str, project: &str, slug: &str) -> Result<String, String> {
+        let base_id = format!("{scope}-{}-{slug}", project_folder(project));
+        let owner: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT scope, project, slug FROM notes WHERE id = ?1",
+                params![base_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| format!("检查笔记 ID 冲突失败: {e}"))?;
+
+        match owner {
+            None => Ok(base_id),
+            Some((s, p, sl)) if s == scope && p == project && sl == slug => Ok(base_id),
+            Some(_) => {
+                let suffix = &sha256_hex(&format!("{scope}:{project}:{slug}"))[..8];
+                Ok(format!("{base_id}-{suffix}"))
+            }
+        }
+    }
+
+    fn load_revision_hashes_for_note(&self, note_id: &str, current_hash: &str) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT content FROM revisions WHERE note_id = ?1 ORDER BY version ASC, id ASC")
+            .map_err(|e| format!("查询笔记历史修订失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![note_id], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("映射笔记历史修订失败: {e}"))?;
+
+        let mut seen = HashSet::new();
+        let mut hashes = Vec::new();
+        for item in rows {
+            let content = item.map_err(|e| format!("读取笔记历史修订失败: {e}"))?;
+            let h = content_hash(&content);
+            if seen.insert(h.clone()) {
+                hashes.push(h);
+            }
+        }
+        if seen.insert(current_hash.to_string()) {
+            hashes.push(current_hash.to_string());
+        }
+        Ok(hashes)
+    }
+
+    /// Export all local personal notes (with revision hash chains) and personal habits.
+    /// Deliberately excludes `project_mappings`, `clues`, and `team` notes.
+    pub fn export_personal_sync_snapshot(&self) -> Result<PersonalSyncSnapshot, String> {
+        let cfg = self.get_p2p_config()?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, project, slug, title, content, file_path, trigger_hint, pinned, version, updated_at
+                 FROM notes
+                 WHERE scope = 'personal'
+                 ORDER BY project ASC, slug ASC",
+            )
+            .map_err(|e| format!("导出个人笔记失败: {e}"))?;
+
+        let raw_notes = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)? != 0,
+                    row.get::<_, u32>(8)?,
+                    row.get::<_, String>(9)?,
+                ))
+            })
+            .map_err(|e| format!("映射个人同步笔记失败: {e}"))?;
+
+        let mut notes = Vec::new();
+        for row in raw_notes {
+            let (id, project, slug, title, db_content, file_path, trigger_hint, pinned, version, updated_at) =
+                row.map_err(|e| format!("读取个人同步笔记失败: {e}"))?;
+            let content = fs::read_to_string(&file_path).unwrap_or(db_content);
+            let c_hash = content_hash(&content);
+            let revision_hashes = self.load_revision_hashes_for_note(&id, &c_hash)?;
+            notes.push(PersonalSyncNote {
+                project,
+                slug,
+                title,
+                content,
+                content_hash: c_hash,
+                trigger_hint,
+                pinned,
+                version,
+                updated_at,
+                revision_hashes,
+            });
+        }
+
+        let habits = self
+            .list_habits()?
+            .into_iter()
+            .map(|h| PersonalSyncHabit {
+                rule_text: h.rule_text,
+                source_reason: h.source_reason,
+                created_at: h.created_at,
+            })
+            .collect();
+
+        Ok(PersonalSyncSnapshot {
+            device_name: cfg.device_name,
+            notes,
+            habits,
+        })
+    }
+
+    /// Apply a remote personal snapshot from a trusted `personal` device.
+    /// - Never touches `project_mappings` (files always land under local `~/.sevo/personal/<project>/<slug>.md`).
+    /// - Linear fast-forward updates local note + revision history.
+    /// - Concurrent divergence keeps local file untouched and creates a pending merge proposal (deduplicated).
+    /// - Triggers `sync_all_skills` when any note changes.
+    pub fn apply_personal_sync_snapshot(
+        &self,
+        peer_name: &str,
+        snapshot: &PersonalSyncSnapshot,
+    ) -> Result<PersonalSyncApplyReport, String> {
+        let mut report = PersonalSyncApplyReport::default();
+        let mut notes_changed = false;
+        let peer_label = if peer_name.trim().is_empty() {
+            if snapshot.device_name.trim().is_empty() {
+                "个人设备"
+            } else {
+                snapshot.device_name.trim()
+            }
+        } else {
+            peer_name.trim()
+        };
+        let now = now_str();
+
+        // 1. Merge personal habits (idempotent by UNIQUE rule_text)
+        for habit in &snapshot.habits {
+            let rule = habit.rule_text.trim();
+            if rule.is_empty() {
+                continue;
+            }
+            let reason = if habit.source_reason.trim().is_empty() {
+                format!("同步自设备「{peer_label}」")
+            } else {
+                habit.source_reason.trim().to_string()
+            };
+            let created = if habit.created_at.trim().is_empty() {
+                now.as_str()
+            } else {
+                habit.created_at.trim()
+            };
+            let inserted = self
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO habits (rule_text, source_reason, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![rule, reason, created],
+                )
+                .map_err(|e| format!("合并整理习惯失败: {e}"))?;
+            if inserted > 0 {
+                report.added_habits += 1;
+            }
+        }
+
+        // 2. Load existing local personal notes keyed by (project, slug)
+        struct LocalPersonalRow {
+            id: String,
+            title: String,
+            content: String,
+            content_hash: String,
+            file_path: String,
+            trigger_hint: String,
+            pinned: bool,
+            version: u32,
+            updated_at: String,
+            revision_hashes: HashSet<String>,
+        }
+
+        let mut local_map: HashMap<(String, String), LocalPersonalRow> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, project, slug, title, content, file_path, trigger_hint, pinned, version, updated_at
+                     FROM notes
+                     WHERE scope = 'personal'",
+                )
+                .map_err(|e| format!("查询本机个人笔记失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)? != 0,
+                        row.get::<_, u32>(8)?,
+                        row.get::<_, String>(9)?,
+                    ))
+                })
+                .map_err(|e| format!("映射本机个人笔记失败: {e}"))?;
+
+            for row in rows {
+                let (id, project, slug, title, db_content, file_path, trigger_hint, pinned, version, updated_at) =
+                    row.map_err(|e| format!("读取本机个人笔记失败: {e}"))?;
+                let content = fs::read_to_string(&file_path).unwrap_or(db_content);
+                let c_hash = content_hash(&content);
+                let rev_hashes: HashSet<String> = self
+                    .load_revision_hashes_for_note(&id, &c_hash)?
+                    .into_iter()
+                    .collect();
+                local_map.insert(
+                    (project, slug),
+                    LocalPersonalRow {
+                        id,
+                        title,
+                        content,
+                        content_hash: c_hash,
+                        file_path,
+                        trigger_hint,
+                        pinned,
+                        version,
+                        updated_at,
+                        revision_hashes: rev_hashes,
+                    },
+                );
+            }
+        }
+
+        // 3. Reconcile each remote personal note
+        for remote in &snapshot.notes {
+            let project = remote.project.trim();
+            let slug = remote.slug.trim();
+            if project.is_empty() || slug.is_empty() {
+                continue;
+            }
+            let remote_title = if remote.title.trim().is_empty() {
+                slug
+            } else {
+                remote.title.trim()
+            };
+            let remote_hash = content_hash(&remote.content);
+            let mut remote_rev_set: HashSet<String> =
+                remote.revision_hashes.iter().cloned().collect();
+            remote_rev_set.insert(remote_hash.clone());
+            let clean_remote_hint = clean_inline_trigger_text(&remote.trigger_hint);
+
+            let key = (project.to_string(), slug.to_string());
+            match local_map.get(&key) {
+                None => {
+                    // Remote-only note -> create locally under ~/.sevo/personal/<project_folder>/<slug>.md
+                    let note_id = self.allocate_sync_note_id("personal", project, slug)?;
+                    let disk_path = self.note_disk_path("personal", project, slug);
+                    self.write_note_file(&disk_path, &remote.content)?;
+                    let path_str = disk_path.to_string_lossy().to_string();
+                    let version = remote.version.max(1);
+                    let updated_at = if remote.updated_at.trim().is_empty() {
+                        now.as_str()
+                    } else {
+                        remote.updated_at.trim()
+                    };
+                    let pinned_int: i64 = if remote.pinned { 1 } else { 0 };
+
+                    self.conn
+                        .execute(
+                            "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned)
+                             VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                            params![
+                                note_id,
+                                project,
+                                slug,
+                                remote_title,
+                                remote.content,
+                                path_str,
+                                version,
+                                updated_at,
+                                clean_remote_hint,
+                                pinned_int
+                            ],
+                        )
+                        .map_err(|e| format!("写入同步笔记失败: {e}"))?;
+
+                    self.upsert_fts(&note_id, "personal", project, remote_title, &remote.content)?;
+
+                    self.conn
+                        .execute(
+                            "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                note_id,
+                                version,
+                                remote.content,
+                                format!("同步自设备「{peer_label}」"),
+                                now
+                            ],
+                        )
+                        .map_err(|e| format!("记录同步版本快照失败: {e}"))?;
+
+                    report.added_notes += 1;
+                    notes_changed = true;
+                }
+                Some(local) => {
+                    if local.content_hash == remote_hash {
+                        // Content identical -> idempotent skip (only propagate pin/trigger if remote is newer or fills empty hint)
+                        let mut meta_changed = false;
+                        let mut new_hint = local.trigger_hint.clone();
+                        let mut new_pinned = local.pinned;
+                        let mut new_title = local.title.clone();
+
+                        let remote_newer = remote.updated_at.as_str() > local.updated_at.as_str()
+                            || remote.version > local.version;
+
+                        if !clean_remote_hint.is_empty()
+                            && clean_remote_hint != local.trigger_hint
+                            && (local.trigger_hint.is_empty() || remote_newer)
+                        {
+                            new_hint = clean_remote_hint.clone();
+                            meta_changed = true;
+                        }
+                        if remote.pinned != local.pinned && (remote_newer || (remote.pinned && !local.pinned)) {
+                            new_pinned = remote.pinned;
+                            meta_changed = true;
+                        }
+                        if remote_title != local.title && remote_newer {
+                            new_title = remote_title.to_string();
+                            meta_changed = true;
+                        }
+
+                        if meta_changed {
+                            self.conn
+                                .execute(
+                                    "UPDATE notes SET title = ?1, trigger_hint = ?2, pinned = ?3 WHERE id = ?4",
+                                    params![
+                                        new_title,
+                                        new_hint,
+                                        if new_pinned { 1i64 } else { 0i64 },
+                                        local.id
+                                    ],
+                                )
+                                .map_err(|e| format!("同步笔记元信息失败: {e}"))?;
+                            self.upsert_fts(
+                                &local.id,
+                                "personal",
+                                project,
+                                &new_title,
+                                &local.content,
+                            )?;
+                            notes_changed = true;
+                        }
+                        continue;
+                    }
+
+                    let remote_contains_local = remote_rev_set.contains(&local.content_hash);
+                    let local_contains_remote = local.revision_hashes.contains(&remote_hash);
+
+                    if remote_contains_local && !local_contains_remote {
+                        // Linear fast-forward: remote evolved on top of local version
+                        let next_version = local.version.max(remote.version).max(local.version + 1);
+                        let merged_hint = if !clean_remote_hint.is_empty() {
+                            clean_remote_hint.clone()
+                        } else {
+                            local.trigger_hint.clone()
+                        };
+                        self.write_note_file(Path::new(&local.file_path), &remote.content)?;
+                        self.conn
+                            .execute(
+                                "UPDATE notes
+                                 SET title = ?1, content = ?2, trigger_hint = ?3, pinned = ?4, version = ?5, updated_at = ?6
+                                 WHERE id = ?7",
+                                params![
+                                    remote_title,
+                                    remote.content,
+                                    merged_hint,
+                                    if remote.pinned { 1i64 } else { 0i64 },
+                                    next_version,
+                                    now,
+                                    local.id
+                                ],
+                            )
+                            .map_err(|e| format!("快进更新个人笔记失败: {e}"))?;
+                        self.upsert_fts(
+                            &local.id,
+                            "personal",
+                            project,
+                            remote_title,
+                            &remote.content,
+                        )?;
+                        self.conn
+                            .execute(
+                                "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![
+                                    local.id,
+                                    next_version,
+                                    remote.content,
+                                    format!("同步自设备「{peer_label}」"),
+                                    now
+                                ],
+                            )
+                            .map_err(|e| format!("记录同步快进快照失败: {e}"))?;
+
+                        report.updated_notes += 1;
+                        notes_changed = true;
+                    } else if local_contains_remote && !remote_contains_local {
+                        // Local is linearly ahead of remote; keep local intact so remote fast-forwards from our snapshot
+                        continue;
+                    } else {
+                        // Concurrent divergence: never overwrite local file; create deduplicated pending merge proposal
+                        let already_exists = self.has_pending_sync_proposal(&local.id, &remote_hash)?;
+                        if !already_exists {
+                            let proposal_id = format!(
+                                "prop-sync-{}-{}",
+                                Local::now().timestamp_millis(),
+                                PROPOSAL_SEQ.fetch_add(1, Ordering::SeqCst)
+                            );
+                            let proposal_title = format!("同步冲突合并：{}", local.title);
+                            let source_context = format!(
+                                "来自个人设备「{peer_label}」的并发修改：两端均编辑了《{}》（{project}/{slug}），未覆盖本机文件，请在待处理中核对并决定是否采纳对端版本。",
+                                local.title
+                            );
+                            self.conn
+                                .execute(
+                                    "INSERT INTO proposals (
+                                        id, kind, title, project, target_note_id, target_slug,
+                                        source_context, before_text, after_text, compact_after_text,
+                                        trigger_hint, status, needs_rewrite, revision_count, created_at
+                                     ) VALUES (?1, '修正', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', 0, 0, ?11)",
+                                    params![
+                                        proposal_id,
+                                        proposal_title,
+                                        project,
+                                        local.id,
+                                        slug,
+                                        source_context,
+                                        local.content,
+                                        remote.content,
+                                        remote.content,
+                                        clean_remote_hint,
+                                        now
+                                    ],
+                                )
+                                .map_err(|e| format!("创建并发同步冲突提案失败: {e}"))?;
+                            report.conflict_proposals += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if notes_changed {
+            self.maybe_auto_sync_skills();
+        }
+        let _ = self.set_setting("last_synced_at", &now_hhmm());
+
+        Ok(report)
+    }
+
+    fn has_pending_sync_proposal(&self, target_note_id: &str, remote_content_hash: &str) -> Result<bool, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT after_text FROM proposals
+                 WHERE status = 'pending' AND target_note_id = ?1",
+            )
+            .map_err(|e| format!("检查重复冲突提案失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![target_note_id], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("映射待处理冲突提案失败: {e}"))?;
+        for item in rows {
+            let after_text = item.map_err(|e| format!("读取冲突提案正文失败: {e}"))?;
+            if content_hash(&after_text) == remote_content_hash {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Strict team boundary: ONLY reads `scope == 'team'` published notes.
+    /// Never accesses personal notes, clues, or personal habits.
+    pub fn export_team_notes(&self) -> Result<Vec<TeamSyncNote>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT project, slug, title, content, file_path, trigger_hint, version, updated_at
+                 FROM notes
+                 WHERE scope = 'team'
+                 ORDER BY project ASC, slug ASC",
+            )
+            .map_err(|e| format!("导出团队只读笔记失败: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, u32>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })
+            .map_err(|e| format!("映射团队只读笔记失败: {e}"))?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            let (project, slug, title, db_content, file_path, trigger_hint, version, updated_at) =
+                row.map_err(|e| format!("读取团队只读笔记失败: {e}"))?;
+            let content = fs::read_to_string(&file_path).unwrap_or(db_content);
+            let c_hash = content_hash(&content);
+            list.push(TeamSyncNote {
+                project,
+                slug,
+                title,
+                content,
+                content_hash: c_hash,
+                trigger_hint,
+                version,
+                updated_at,
+            });
+        }
+        Ok(list)
+    }
+
+    /// Strict team boundary: writes received team notes ONLY to `scope = 'team'` (`~/.sevo/team/...`).
+    pub fn apply_team_notes(
+        &self,
+        notes: &[TeamSyncNote],
+        peer_name: &str,
+    ) -> Result<TeamSyncApplyReport, String> {
+        let mut report = TeamSyncApplyReport::default();
+        let mut changed = false;
+        let now = now_str();
+        let peer_label = if peer_name.trim().is_empty() {
+            "团队节点"
+        } else {
+            peer_name.trim()
+        };
+
+        for remote in notes {
+            let project = remote.project.trim();
+            let slug = remote.slug.trim();
+            if project.is_empty() || slug.is_empty() {
+                continue;
+            }
+            let title = if remote.title.trim().is_empty() {
+                slug
+            } else {
+                remote.title.trim()
+            };
+            let remote_hash = content_hash(&remote.content);
+            let clean_hint = clean_inline_trigger_text(&remote.trigger_hint);
+
+            let existing: Option<(String, String, String, String, String, u32, String)> = self
+                .conn
+                .query_row(
+                    "SELECT id, title, content, file_path, trigger_hint, version, updated_at
+                     FROM notes
+                     WHERE scope = 'team' AND project = ?1 AND slug = ?2",
+                    params![project, slug],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| format!("查询本机团队笔记失败: {e}"))?;
+
+            match existing {
+                None => {
+                    let team_note_id = self.allocate_sync_note_id("team", project, slug)?;
+                    let disk_path = self.note_disk_path("team", project, slug);
+                    self.write_note_file(&disk_path, &remote.content)?;
+                    let path_str = disk_path.to_string_lossy().to_string();
+                    let ver = remote.version.max(1);
+                    let updated_at = if remote.updated_at.trim().is_empty() {
+                        now.as_str()
+                    } else {
+                        remote.updated_at.trim()
+                    };
+
+                    self.conn
+                        .execute(
+                            "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned)
+                             VALUES (?1, 'team', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+                            params![
+                                team_note_id,
+                                project,
+                                slug,
+                                title,
+                                remote.content,
+                                path_str,
+                                ver,
+                                updated_at,
+                                clean_hint
+                            ],
+                        )
+                        .map_err(|e| format!("落盘团队只读笔记失败: {e}"))?;
+
+                    self.upsert_fts(&team_note_id, "team", project, title, &remote.content)?;
+                    self.conn
+                        .execute(
+                            "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                team_note_id,
+                                ver,
+                                remote.content,
+                                format!("同步团队发布自「{peer_label}」"),
+                                now
+                            ],
+                        )
+                        .map_err(|e| format!("记录团队只读笔记快照失败: {e}"))?;
+
+                    report.added_notes += 1;
+                    changed = true;
+                }
+                Some((id, local_title, db_content, file_path, local_hint, local_ver, local_updated_at)) => {
+                    let local_content = fs::read_to_string(&file_path).unwrap_or(db_content);
+                    let local_hash = content_hash(&local_content);
+                    if local_hash == remote_hash
+                        && local_title == title
+                        && (clean_hint.is_empty() || local_hint == clean_hint)
+                    {
+                        continue;
+                    }
+                    let should_update = remote.version > local_ver
+                        || (remote.version == local_ver && remote.updated_at >= local_updated_at);
+                    if !should_update {
+                        continue;
+                    }
+
+                    let next_ver = remote.version.max(local_ver);
+                    let merged_hint = if !clean_hint.is_empty() {
+                        clean_hint
+                    } else {
+                        local_hint
+                    };
+                    let updated_at = if remote.updated_at.trim().is_empty() {
+                        now.as_str()
+                    } else {
+                        remote.updated_at.trim()
+                    };
+
+                    self.write_note_file(Path::new(&file_path), &remote.content)?;
+                    self.conn
+                        .execute(
+                            "UPDATE notes
+                             SET title = ?1, content = ?2, trigger_hint = ?3, version = ?4, updated_at = ?5
+                             WHERE id = ?6",
+                            params![title, remote.content, merged_hint, next_ver, updated_at, id],
+                        )
+                        .map_err(|e| format!("更新团队只读笔记失败: {e}"))?;
+                    self.upsert_fts(&id, "team", project, title, &remote.content)?;
+                    self.conn
+                        .execute(
+                            "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                id,
+                                next_ver,
+                                remote.content,
+                                format!("同步团队更新自「{peer_label}」"),
+                                now
+                            ],
+                        )
+                        .map_err(|e| format!("记录团队更新快照失败: {e}"))?;
+
+                    report.updated_notes += 1;
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            self.maybe_auto_sync_skills();
+        }
+        let _ = self.set_setting("last_synced_at", &now_hhmm());
+        Ok(report)
+    }
+
+    pub fn list_queued_team_inbox(&self) -> Result<Vec<TeamInboxItem>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, note_id, project, slug, title, content, summary, author, status, created_at
+                 FROM team_inbox
+                 WHERE status = 'queued'
+                 ORDER BY rowid ASC",
+            )
+            .map_err(|e| format!("查询待投递团队分享稿失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(TeamInboxItem {
+                    id: row.get(0)?,
+                    note_id: row.get(1)?,
+                    project: row.get(2)?,
+                    slug: row.get(3)?,
+                    title: row.get(4)?,
+                    content: row.get(5)?,
+                    summary: row.get(6)?,
+                    author: row.get(7)?,
+                    status: row.get(8)?,
+                    created_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| format!("映射待投递团队分享稿失败: {e}"))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("读取待投递团队分享稿失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    /// Receive remote team inbox contributions into host's `team_inbox` with idempotent deduplication.
+    /// Returns the list of item IDs accepted (including already-present duplicates so sender can mark delivered).
+    pub fn receive_team_inbox_items(
+        &self,
+        items: &[TeamInboxItem],
+        sender_device_name: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut accepted_ids = Vec::new();
+        let now = now_str();
+        let sender_label = if sender_device_name.trim().is_empty() {
+            "团队成员"
+        } else {
+            sender_device_name.trim()
+        };
+
+        for item in items {
+            let item_id = item.id.trim();
+            let project = item.project.trim();
+            let slug = item.slug.trim();
+            let title = item.title.trim();
+            if item_id.is_empty() || project.is_empty() || slug.is_empty() || title.is_empty() {
+                continue;
+            }
+
+            let exists_by_id: bool = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM team_inbox WHERE id = ?1",
+                    params![item_id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| format!("查重团队投稿 ID 失败: {e}"))?
+                .is_some();
+
+            if exists_by_id {
+                accepted_ids.push(item_id.to_string());
+                continue;
+            }
+
+            let exists_same_queued: bool = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM team_inbox
+                     WHERE status = 'queued' AND project = ?1 AND slug = ?2 AND content = ?3",
+                    params![project, slug, item.content],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| format!("查重团队投稿内容失败: {e}"))?
+                .is_some();
+
+            if exists_same_queued {
+                accepted_ids.push(item_id.to_string());
+                continue;
+            }
+
+            let author = if item.author.trim().is_empty() || item.author.trim() == "我（本机）" {
+                sender_label.to_string()
+            } else {
+                item.author.trim().to_string()
+            };
+            let summary = if item.summary.trim().is_empty() {
+                format!("来自「{sender_label}」的团队分享：《{title}》")
+            } else {
+                item.summary.trim().to_string()
+            };
+            let created_at = if item.created_at.trim().is_empty() {
+                now.as_str()
+            } else {
+                item.created_at.trim()
+            };
+
+            self.conn
+                .execute(
+                    "INSERT INTO team_inbox (id, note_id, project, slug, title, content, summary, author, status, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9)",
+                    params![
+                        item_id,
+                        item.note_id,
+                        project,
+                        slug,
+                        title,
+                        item.content,
+                        summary,
+                        author,
+                        created_at
+                    ],
+                )
+                .map_err(|e| format!("写入远端团队投稿失败: {e}"))?;
+
+            accepted_ids.push(item_id.to_string());
+        }
+
+        Ok(accepted_ids)
+    }
+
+    pub fn mark_team_inbox_items_delivered(&self, item_ids: &[String]) -> Result<usize, String> {
+        let mut updated = 0usize;
+        for id in item_ids {
+            let affected = self
+                .conn
+                .execute(
+                    "UPDATE team_inbox SET status = 'delivered' WHERE id = ?1 AND status = 'queued'",
+                    params![id.trim()],
+                )
+                .map_err(|e| format!("更新分享稿投递状态失败: {e}"))?;
+            updated += affected;
+        }
+        Ok(updated)
+    }
+}
+
+fn default_device_name() -> String {
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "Sevo Desktop".to_string()
+}
+
+fn dedup_non_empty_strings(items: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn decode_hex_32(hex_str: &str) -> Result<[u8; 32], String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 {
+        return Err("节点私钥十六进制长度无效".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char)
+            .to_digit(16)
+            .ok_or_else(|| "节点私钥包含无效十六进制字符".to_string())?;
+        let lo = (bytes[i * 2 + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "节点私钥包含无效十六进制字符".to_string())?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+/// Deterministic SHA-256 content digest over LF-normalized text.
+pub fn content_hash(content: &str) -> String {
+    let normalized = content.replace("\r\n", "\n");
+    sha256_hex(&normalized)
+}
+
+fn sha256_hex(input: &str) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let data = input.as_bytes();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut digest = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    encode_hex(&digest)
 }
 
 fn strip_markdown_ext(filename: &str) -> String {
