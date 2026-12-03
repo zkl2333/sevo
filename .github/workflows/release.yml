@@ -1,0 +1,121 @@
+name: Release Desktop (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签名（留空则自动使用 v<package.json version>）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            arch: aarch64-apple-darwin
+            bundle_config: src-tauri/tauri.bundle.macos.conf.json
+          - platform: windows-latest
+            arch: x86_64-pc-windows-msvc
+            bundle_config: src-tauri/tauri.bundle.conf.json
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG=$(node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const refType = process.env.REF_TYPE;
+            const refName = process.env.REF_NAME;
+            const inputTag = (process.env.INPUT_TAG || "").trim();
+            const tag = refType === "tag" ? refName : (inputTag || `v${pkg.version}`);
+            process.stdout.write(tag);
+          ')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $TAG"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run frontend typecheck & backend tests
+        run: |
+          pnpm exec tsc --noEmit
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build sevo-mcp binary
+        run: cargo build --release --bin sevo-mcp --target ${{ matrix.arch }} --manifest-path src-tauri/Cargo.toml
+
+      - name: Stage sevo-mcp for bundle resources
+        shell: bash
+        run: |
+          mkdir -p src-tauri/target/release
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "src-tauri/target/${{ matrix.arch }}/release/sevo-mcp.exe" "src-tauri/target/release/sevo-mcp.exe"
+          else
+            cp "src-tauri/target/${{ matrix.arch }}/release/sevo-mcp" "src-tauri/target/release/sevo-mcp"
+          fi
+
+      - name: Build & upload Tauri desktop bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: 'Sevo ${{ steps.meta.outputs.tag }}'
+          releaseDraft: true
+          prerelease: false
+          releaseBody: |
+            ### Sevo ${{ steps.meta.outputs.tag }}
+
+            - **Windows (x64)**：下载 `.exe`（NSIS 安装包）直接覆盖安装即可。
+            - **macOS (Apple Silicon)**：下载 `.dmg` 拖入「应用程序」文件夹。
+
+            > **macOS 首次打开提示**：当前版本暂未配置 Apple 开发者签名公证，如首次启动提示「无法验证开发者」或「已损坏」，请在终端执行以下命令放行隔离属性：
+            > ```bash
+            > xattr -cr /Applications/Sevo.app
+            > ```
+          args: --target ${{ matrix.arch }} --config ${{ matrix.bundle_config }}
