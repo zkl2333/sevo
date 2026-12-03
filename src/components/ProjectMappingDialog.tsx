@@ -12,11 +12,12 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Unlink,
   X,
 } from 'lucide-react'
 import { api, isTauriRuntime } from '../api'
-import type { DiscoveredRepo, ProjectRuleGroup } from '../types'
+import type { DiscoveredRepo, ProjectOrganizePlan, ProjectRuleGroup } from '../types'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import {
@@ -92,6 +93,12 @@ export function ProjectMappingPanel({
   const [scanningRepos, setScanningRepos] = useState(false)
   const [hasScannedRepos, setHasScannedRepos] = useState(false)
   const [bindingRepoPath, setBindingRepoPath] = useState<string | null>(null)
+
+  // AI 一键整理项目与目录映射
+  const [organizingAi, setOrganizingAi] = useState(false)
+  const [applyingAiPlan, setApplyingAiPlan] = useState(false)
+  const [aiPlan, setAiPlan] = useState<ProjectOrganizePlan | null>(null)
+  const [selectedSuggestionIdx, setSelectedSuggestionIdx] = useState<number[]>([])
 
   const notify = useCallback(
     (message: string, tone: 'success' | 'info' | 'error' = 'success') => {
@@ -394,13 +401,78 @@ export function ProjectMappingPanel({
     }
   }
 
+  const handleRunAiOrganize = async () => {
+    if (organizingAi || applyingAiPlan) return
+    setOrganizingAi(true)
+    try {
+      const plan = await api.suggestProjectOrganization(scanRootDir.trim() || undefined)
+      setAiPlan(plan)
+      setSelectedSuggestionIdx(plan.suggestions.map((_, idx) => idx))
+      if (plan.suggestions.length === 0) {
+        notify(plan.summary || '当前项目与目录已较整洁，暂无需要合并的项目', 'info')
+      }
+    } catch (err) {
+      notify(getErrorMessage(err, 'AI 项目整理失败'), 'error')
+    } finally {
+      setOrganizingAi(false)
+    }
+  }
+
+  const toggleSuggestionIndex = (idx: number) => {
+    setSelectedSuggestionIdx((prev) =>
+      prev.includes(idx) ? prev.filter((item) => item !== idx) : [...prev, idx]
+    )
+  }
+
+  const handleApplyAiPlan = async () => {
+    if (!aiPlan || applyingAiPlan || selectedSuggestionIdx.length === 0) return
+    setApplyingAiPlan(true)
+    let boundCount = 0
+    let renamedCount = 0
+    try {
+      const picked = aiPlan.suggestions.filter((_, idx) => selectedSuggestionIdx.includes(idx))
+      for (const item of picked) {
+        if (item.action === 'bind_repos') {
+          for (const dirPath of item.dirPaths) {
+            await api.addProjectPath(item.targetProject, dirPath)
+            boundCount += 1
+          }
+        } else if (item.action === 'rename_project') {
+          for (const src of item.sourceProjects) {
+            await api.renameProject(src, item.targetProject)
+            renamedCount += 1
+          }
+        }
+      }
+      setAiPlan(null)
+      setSelectedSuggestionIdx([])
+      await refreshAfterMutation()
+      const parts: string[] = []
+      if (boundCount > 0) parts.push(`绑定 ${boundCount} 个仓库`)
+      if (renamedCount > 0) parts.push(`归并 ${renamedCount} 个项目`)
+      notify(
+        parts.length > 0 ? `AI 整理已生效：${parts.join('，')}` : '已完成项目整理',
+        'success'
+      )
+    } catch (err) {
+      if (boundCount > 0 || renamedCount > 0) {
+        await refreshAfterMutation()
+      }
+      notify(getErrorMessage(err, '应用 AI 整理建议失败'), 'error')
+    } finally {
+      setApplyingAiPlan(false)
+    }
+  }
+
   const isBusy =
     addingPath ||
     addingForProject !== null ||
     removingPathId !== null ||
     renamingBusy ||
     bindingRepoPath !== null ||
-    batchBinding
+    batchBinding ||
+    organizingAi ||
+    applyingAiPlan
 
   useEffect(() => {
     onBusyChange?.(isBusy)
@@ -408,13 +480,27 @@ export function ProjectMappingPanel({
 
   return (
     <div className="space-y-4">
-      {/* 顶部清晰说明与两个直觉动作 */}
+      {/* 顶部清晰说明与直觉动作 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="min-w-0 flex-1 text-[13px] leading-5 text-pretty text-zinc-500">
-          未手动绑定时，Sevo 默认按 Git 仓库名自动归类；仅当多个仓库属于同一项目，或使用普通文件夹时才需要手动绑定。
+          默认按 Git 仓库名归类；多仓库合并或普通目录可在此绑定，也可用 AI 一键整理。
         </p>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex flex-wrap shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            disabled={organizingAi || applyingAiPlan}
+            onClick={() => void handleRunAiOrganize()}
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/85 bg-white px-2.5 text-xs leading-none font-medium text-zinc-700 transition-colors duration-150 hover:border-zinc-300 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {organizingAi ? (
+              <Loader2 className="size-3.5 shrink-0 animate-spin text-zinc-500" strokeWidth={1.8} />
+            ) : (
+              <Sparkles className="size-3.5 shrink-0 text-amber-500" strokeWidth={1.8} />
+            )}
+            <span>{organizingAi ? 'AI 分析中…' : 'AI 一键整理'}</span>
+          </button>
+
           <button
             type="button"
             onClick={handleToggleDiscover}
@@ -439,6 +525,160 @@ export function ProjectMappingPanel({
           </button>
         </div>
       </div>
+
+      {/* 展开区 0：AI 一键整理建议与确认清单 */}
+      {organizingAi && !aiPlan && (
+        <section className="flex items-center gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/75 px-4 py-3.5 text-xs text-zinc-600">
+          <Loader2 className="size-4 shrink-0 animate-spin text-zinc-500" strokeWidth={1.8} />
+          <span>正在调用本机 AI 引擎分析现有项目与本地 Git 仓库…</span>
+        </section>
+      )}
+
+      {aiPlan && (
+        <section className="rounded-xl border border-zinc-200/85 bg-zinc-50/80 p-4 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Sparkles className="size-3.5 shrink-0 text-amber-500" strokeWidth={1.9} />
+                <span className="text-xs font-medium text-zinc-900">AI 整理建议</span>
+                {aiPlan.engineUsed && (
+                  <Badge color="zinc" className="font-mono text-[10.5px]">
+                    {aiPlan.engineUsed}
+                  </Badge>
+                )}
+                {aiPlan.scannedRepoCount > 0 && (
+                  <span className="text-[11px] tabular-nums text-zinc-400">
+                    已分析 {aiPlan.scannedRepoCount} 个本地仓库
+                  </span>
+                )}
+              </div>
+              <p className="text-xs leading-5 text-zinc-500">{aiPlan.summary}</p>
+            </div>
+
+            <button
+              type="button"
+              disabled={applyingAiPlan}
+              onClick={() => {
+                setAiPlan(null)
+                setSelectedSuggestionIdx([])
+              }}
+              className="inline-flex size-6 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700 disabled:opacity-45"
+              aria-label="关闭 AI 整理建议"
+            >
+              <X className="size-3.5" strokeWidth={1.8} />
+            </button>
+          </div>
+
+          {aiPlan.suggestions.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-zinc-200 bg-white px-4 py-4 text-center text-xs text-zinc-500">
+              当前项目与本地仓库归类已较整洁，无需额外合并。
+            </div>
+          ) : (
+            <>
+              <ul className="divide-y divide-zinc-200/60 overflow-hidden rounded-lg border border-zinc-200/80 bg-white">
+                {aiPlan.suggestions.map((item, idx) => {
+                  const checked = selectedSuggestionIdx.includes(idx)
+                  const isBind = item.action === 'bind_repos'
+                  return (
+                    <li key={`${item.action}-${item.targetProject}-${idx}`}>
+                      <label className="flex cursor-pointer items-start gap-3 px-3.5 py-3 transition-colors hover:bg-zinc-50/80">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={applyingAiPlan}
+                          onChange={() => toggleSuggestionIndex(idx)}
+                          className="mt-0.5 size-3.5 shrink-0 rounded border-zinc-300 text-zinc-900 accent-zinc-900"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge color={isBind ? 'emerald' : 'amber'}>
+                              {isBind ? '合并仓库' : '归并项目'}
+                            </Badge>
+                            <span className="text-[13px] font-medium text-zinc-900">
+                              归入「{item.targetProject}」
+                            </span>
+                            {item.reason && (
+                              <span className="text-xs text-zinc-500">· {item.reason}</span>
+                            )}
+                          </div>
+
+                          {isBind ? (
+                            <div className="flex flex-wrap gap-1.5">
+                              {item.dirPaths.map((dirPath) => (
+                                <span
+                                  key={dirPath}
+                                  title={dirPath}
+                                  className="inline-flex max-w-full items-center gap-1 rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-zinc-700"
+                                >
+                                  <GitBranch
+                                    className="size-3 shrink-0 text-emerald-600/80"
+                                    strokeWidth={1.8}
+                                  />
+                                  <span className="truncate">{basenameFromPath(dirPath) || dirPath}</span>
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-600">
+                              {item.sourceProjects.map((src) => (
+                                <span
+                                  key={src}
+                                  className="rounded-md bg-amber-50 px-2 py-0.5 font-medium text-amber-800 ring-1 ring-amber-200/70"
+                                >
+                                  {src}
+                                </span>
+                              ))}
+                              <span className="text-zinc-400">→</span>
+                              <span className="font-medium text-zinc-900">
+                                {item.targetProject}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      </label>
+                    </li>
+                  )
+                })}
+              </ul>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <span className="text-xs tabular-nums text-zinc-500">
+                  已选 {selectedSuggestionIdx.length} / {aiPlan.suggestions.length} 项建议
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={applyingAiPlan}
+                    onClick={() => {
+                      setAiPlan(null)
+                      setSelectedSuggestionIdx([])
+                    }}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    size="xs"
+                    disabled={applyingAiPlan || selectedSuggestionIdx.length === 0}
+                    onClick={() => void handleApplyAiPlan()}
+                  >
+                    {applyingAiPlan ? (
+                      <Loader2 className="size-3 animate-spin" strokeWidth={1.9} />
+                    ) : (
+                      <Check className="size-3" strokeWidth={2.2} />
+                    )}
+                    <span>
+                      {applyingAiPlan
+                        ? '应用中…'
+                        : `应用所选整理 (${selectedSuggestionIdx.length})`}
+                    </span>
+                  </Button>
+                </div>
+              </div>
+            </>
+          )}
+        </section>
+      )}
 
       {/* 展开区 A：一步绑定新目录 / 新建项目 */}
       {showNewForm && (

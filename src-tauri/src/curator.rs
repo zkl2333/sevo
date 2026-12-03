@@ -15,7 +15,7 @@ use crate::acp;
 use crate::collector::INTERNAL_RUN_MARKER;
 use crate::models::{
     Clue, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo, CuratorEngineTestResult,
-    Habit, SubmitChangeInput,
+    DiscoveredRepo, Habit, ProjectOrganizePlan, ProjectOrganizeSuggestion, SubmitChangeInput,
 };
 use crate::store::{truncate_chars, SevoStore};
 
@@ -31,6 +31,27 @@ const ACP_HANDSHAKE_TIMEOUT_SECS: u64 = 12;
 const CURATE_HARD_TIMEOUT_SECS: u64 = 180;
 
 static CURATING: AtomicBool = AtomicBool::new(false);
+static ORGANIZING_PROJECTS: AtomicBool = AtomicBool::new(false);
+
+struct OrganizeProjectsGuard;
+
+impl OrganizeProjectsGuard {
+    fn acquire() -> Result<Self, String> {
+        if ORGANIZING_PROJECTS
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("AI 正在整理项目映射，请稍候".to_string());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for OrganizeProjectsGuard {
+    fn drop(&mut self) {
+        ORGANIZING_PROJECTS.store(false, Ordering::SeqCst);
+    }
+}
 
 struct SingleFlightGuard;
 
@@ -1413,6 +1434,338 @@ pub fn curate_clues_with_cli(
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct RawProjectOrganizeOutput {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    suggestions: Vec<RawProjectOrganizeSuggestion>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProjectOrganizeSuggestion {
+    action: String,
+    #[serde(default, alias = "targetProject")]
+    target_project: String,
+    #[serde(default, alias = "sourceProjects")]
+    source_projects: Vec<String>,
+    #[serde(default, alias = "dirPaths")]
+    dir_paths: Vec<String>,
+    #[serde(default)]
+    reason: String,
+}
+
+fn project_organize_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["summary", "suggestions"],
+        "properties": {
+            "summary": { "type": "string" },
+            "suggestions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["action", "target_project", "source_projects", "dir_paths", "reason"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["bind_repos", "rename_project"] },
+                        "target_project": { "type": "string" },
+                        "source_projects": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "dir_paths": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "reason": { "type": "string" }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn parse_project_organize_output(raw: &str) -> Result<RawProjectOrganizeOutput, String> {
+    let trimmed = strip_code_fences(raw);
+
+    if let Ok(parsed) = serde_json::from_str::<RawProjectOrganizeOutput>(trimmed) {
+        if raw.contains("\"suggestions\"") {
+            return Ok(parsed);
+        }
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if val.get("suggestions").is_some() {
+            if let Ok(parsed) = serde_json::from_value::<RawProjectOrganizeOutput>(val.clone()) {
+                return Ok(parsed);
+            }
+        }
+        for key in [
+            "structured_output",
+            "result",
+            "response",
+            "output",
+            "text",
+            "content",
+            "message",
+        ] {
+            if let Some(inner) = val.get(key) {
+                if inner.is_object() && inner.get("suggestions").is_some() {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<RawProjectOrganizeOutput>(inner.clone())
+                    {
+                        return Ok(parsed);
+                    }
+                }
+                if let Some(inner_str) = inner.as_str() {
+                    if let Ok(parsed) = parse_project_organize_output(inner_str) {
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(slice) = extract_json_object_slice(trimmed) {
+        if slice != trimmed {
+            if let Ok(parsed) = parse_project_organize_output(slice) {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    Err("未能从 AI 输出中解析出合法的项目整理建议 JSON".to_string())
+}
+
+fn sanitize_project_organize_suggestions(
+    raw_items: Vec<RawProjectOrganizeSuggestion>,
+    repos: &[DiscoveredRepo],
+    existing_projects: &HashSet<String>,
+) -> Vec<ProjectOrganizeSuggestion> {
+    let mut repo_by_lower: HashMap<String, &DiscoveredRepo> = HashMap::new();
+    for repo in repos {
+        repo_by_lower.insert(repo.dir_path.trim().to_lowercase(), repo);
+    }
+
+    let mut result = Vec::new();
+
+    for item in raw_items {
+        let action = item.action.trim();
+        let target_project = item.target_project.trim().to_string();
+        if target_project.is_empty() {
+            continue;
+        }
+        let reason = truncate_chars(item.reason.trim(), 60);
+
+        match action {
+            "bind_repos" => {
+                let mut seen_paths = HashSet::new();
+                let mut valid_paths = Vec::new();
+                let mut any_needs_change = false;
+                for raw_path in item.dir_paths {
+                    let key = raw_path.trim().to_lowercase();
+                    if let Some(repo) = repo_by_lower.get(&key) {
+                        if seen_paths.insert(key) {
+                            if repo.mapped_project.as_deref() != Some(target_project.as_str()) {
+                                any_needs_change = true;
+                            }
+                            valid_paths.push(repo.dir_path.clone());
+                        }
+                    }
+                }
+                if !valid_paths.is_empty() && any_needs_change {
+                    result.push(ProjectOrganizeSuggestion {
+                        action: "bind_repos".to_string(),
+                        target_project,
+                        source_projects: Vec::new(),
+                        dir_paths: valid_paths,
+                        reason,
+                    });
+                }
+            }
+            "rename_project" => {
+                let mut seen_src = HashSet::new();
+                let mut valid_sources = Vec::new();
+                for raw_src in item.source_projects {
+                    let clean = raw_src.trim();
+                    if clean.is_empty() || clean == target_project {
+                        continue;
+                    }
+                    if existing_projects.contains(clean) && seen_src.insert(clean.to_string()) {
+                        valid_sources.push(clean.to_string());
+                    }
+                }
+                if !valid_sources.is_empty() {
+                    result.push(ProjectOrganizeSuggestion {
+                        action: "rename_project".to_string(),
+                        target_project,
+                        source_projects: valid_sources,
+                        dir_paths: Vec::new(),
+                        reason,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    result
+}
+
+pub fn suggest_project_organization(
+    data_dir: PathBuf,
+    root_dir: Option<String>,
+    engine: Option<String>,
+) -> Result<ProjectOrganizePlan, String> {
+    let _guard = OrganizeProjectsGuard::acquire()?;
+
+    let store = SevoStore::open(data_dir.clone())?;
+    let mappings = store.list_project_mappings()?;
+    let all_projects = store.list_projects()?;
+    let discovered_repos = store.discover_git_repos(root_dir.as_deref(), 3)?;
+
+    let existing_project_set: HashSet<String> = mappings
+        .iter()
+        .map(|g| g.project.clone())
+        .chain(all_projects.iter().cloned())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+
+    if discovered_repos.is_empty() && existing_project_set.len() <= 1 {
+        return Ok(ProjectOrganizePlan {
+            engine_used: String::new(),
+            summary: "当前项目与本地目录已较整洁，暂无需整理。".to_string(),
+            scanned_repo_count: 0,
+            suggestions: Vec::new(),
+        });
+    }
+
+    let engines = list_curator_engines(&store)?;
+    let chosen_engine = match engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(req_id) => engines
+            .into_iter()
+            .find(|e| e.id.eq_ignore_ascii_case(req_id) && e.available)
+            .ok_or_else(|| format!("指定的引擎 `{req_id}` 不可用，请检查配置与本机安装状态"))?,
+        None => engines
+            .into_iter()
+            .find(|e| e.preferred && e.available)
+            .ok_or_else(|| {
+                "本机未检测到可用的 AI 引擎，请先在「采集与接入 → 提炼引擎」中配置".to_string()
+            })?,
+    };
+
+    let mapped_names: HashSet<&str> = mappings.iter().map(|g| g.project.as_str()).collect();
+    let unmapped_projects: Vec<&String> = all_projects
+        .iter()
+        .filter(|p| !p.trim().is_empty() && !mapped_names.contains(p.as_str()))
+        .collect();
+
+    let payload = json!({
+        "mapped_projects": mappings.iter().take(60).map(|g| json!({
+            "project": g.project,
+            "paths": g.paths.iter().map(|p| &p.dir_path).collect::<Vec<_>>(),
+            "noteCount": g.note_count,
+            "clueCount": g.clue_count,
+        })).collect::<Vec<_>>(),
+        "unmapped_auto_projects": unmapped_projects.iter().take(60).collect::<Vec<_>>(),
+        "discovered_git_repos": discovered_repos.iter().take(120).map(|r| json!({
+            "repoName": r.repo_name,
+            "dirPath": r.dir_path,
+            "mappedProject": r.mapped_project,
+        })).collect::<Vec<_>>(),
+    });
+
+    let prompt = format!(
+        "{INTERNAL_RUN_MARKER}\n\
+你正在协助用户整理本地知识库的项目与 Git 仓库目录映射。\n\
+请分析以下已有项目和本机扫描到的 Git 仓库，给出高把握的归类与合并建议，输出严格符合 JSON Schema 的纯 JSON 对象。\n\n\
+## 整理原则\n\
+1. 同一个业务产品下的多端/多模块仓库（例如 foo、foo-web、foo-mobile、foo-api、foo-pack、foo-wxt，或同一产品目录下高度关联的仓库），使用 `bind_repos` 合并归入同一个简洁主项目名（优先沿用已有主项目名，其次取公共主前缀如 `foo`）。\n\
+2. 未绑定但明显属于某个已有项目的仓库，也可用 `bind_repos` 归入该项目。\n\
+3. 如果 `unmapped_auto_projects` 或 `mapped_projects` 中存在明显碎片化/重复的项目名（例如某个主项目的子仓库名、大小写重复或旧名），使用 `rename_project` 合并到主项目名。\n\
+4. 保持克制：只提有明确把握的建议；彼此无关的独立仓库不要强行合并，单个独立 Git 仓库若默认按仓库名归类即可也无需多余绑定。\n\
+5. 严格约束：`dir_paths` 必须原样取自 `discovered_git_repos[].dirPath`，禁止编造或改写路径；`source_projects` 必须原样取自已有项目名且不能等于 `target_project`。\n\
+6. `summary` 用 1 句简明中文概括结果；每条 `reason` 不超过 25 字。若无需整理，`suggestions` 返回空数组 `[]`。\n\n\
+## 当前项目与仓库数据\n\
+```json\n{}\n```\n",
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sevo-organize-{}-{}",
+        std::process::id(),
+        Local::now().timestamp_millis()
+    ));
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("创建项目整理临时工作目录失败: {e}"))?;
+    let _tmp_guard = TempDirGuard {
+        path: tmp_dir.clone(),
+    };
+
+    let schema_val = project_organize_output_schema();
+    let schema_compact = serde_json::to_string(&schema_val)
+        .map_err(|e| format!("序列化项目整理 Schema 失败: {e}"))?;
+    let schema_path = tmp_dir.join("project_organize_schema.json");
+    fs::write(&schema_path, &schema_compact)
+        .map_err(|e| format!("写入项目整理 Schema 失败: {e}"))?;
+
+    let (raw_out, raw_err) = match invoke_curator_cli(
+        &chosen_engine,
+        &tmp_dir,
+        &schema_path,
+        &schema_compact,
+        &prompt,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            save_editor_error_log(&data_dir, &chosen_engine.id, &err);
+            return Err(err);
+        }
+    };
+
+    let parsed = match parse_project_organize_output(&raw_out) {
+        Ok(p) => p,
+        Err(parse_err) => {
+            save_editor_error_log(
+                &data_dir,
+                &chosen_engine.id,
+                &format!(
+                    "project_organize parse_err={parse_err}\n--- stdout ---\n{raw_out}\n--- stderr ---\n{raw_err}"
+                ),
+            );
+            return Err(format!(
+                "AI 整理返回格式解析失败（已记录日志到 ~/.sevo/logs/editor_last_error.txt）：{parse_err}"
+            ));
+        }
+    };
+
+    let suggestions =
+        sanitize_project_organize_suggestions(parsed.suggestions, &discovered_repos, &existing_project_set);
+
+    let engine_used = if chosen_engine.model.trim().is_empty() {
+        chosen_engine.id
+    } else {
+        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
+    };
+
+    let summary = if !parsed.summary.trim().is_empty() {
+        truncate_chars(parsed.summary.trim(), 120)
+    } else if suggestions.is_empty() {
+        "当前项目与仓库映射已较清晰，暂无需要合并的项目。".to_string()
+    } else {
+        format!("发现 {} 项可合并整理的项目建议", suggestions.len())
+    };
+
+    Ok(ProjectOrganizePlan {
+        engine_used,
+        summary,
+        scanned_repo_count: discovered_repos.len(),
+        suggestions,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1511,5 +1864,50 @@ mod tests {
         assert!(!after_del.iter().any(|e| e.id == "my-custom-acp"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_and_sanitize_project_organize_output() {
+        let wrapped = json!({
+            "type": "result",
+            "result": "```json\n{\"summary\":\"识别到弹幕工具系列多仓库\",\"suggestions\":[{\"action\":\"bind_repos\",\"target_project\":\"danmaku-catcher\",\"source_projects\":[],\"dir_paths\":[\"/work/danmaku-catcher\",\"/work/danmaku-catcher-mobile\",\"/work/hallucinated-repo\"],\"reason\":\"同属弹幕工具多端仓库\"},{\"action\":\"rename_project\",\"target_project\":\"danmaku-catcher\",\"source_projects\":[\"danmaku-catcher-mobile\",\"danmaku-catcher\",\"non-existent\"],\"dir_paths\":[],\"reason\":\"归并子仓库碎片项目名\"}]}\n```"
+        })
+        .to_string();
+
+        let parsed = parse_project_organize_output(&wrapped).expect("parse wrapped organize output");
+        assert_eq!(parsed.suggestions.len(), 2);
+
+        let repos = vec![
+            DiscoveredRepo {
+                dir_path: "/work/danmaku-catcher".to_string(),
+                repo_name: "danmaku-catcher".to_string(),
+                mapped_project: None,
+            },
+            DiscoveredRepo {
+                dir_path: "/work/danmaku-catcher-mobile".to_string(),
+                repo_name: "danmaku-catcher-mobile".to_string(),
+                mapped_project: None,
+            },
+        ];
+        let existing: HashSet<String> = ["danmaku-catcher", "danmaku-catcher-mobile"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let sanitized = sanitize_project_organize_suggestions(parsed.suggestions, &repos, &existing);
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(sanitized[0].action, "bind_repos");
+        assert_eq!(
+            sanitized[0].dir_paths,
+            vec![
+                "/work/danmaku-catcher".to_string(),
+                "/work/danmaku-catcher-mobile".to_string()
+            ]
+        );
+        assert_eq!(sanitized[1].action, "rename_project");
+        assert_eq!(
+            sanitized[1].source_projects,
+            vec!["danmaku-catcher-mobile".to_string()]
+        );
     }
 }

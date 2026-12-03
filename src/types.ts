@@ -98,6 +98,9 @@ export interface TeamInboxItem {
   author: string
   status: 'queued' | 'published' | string
   createdAt: string
+  existingTitle?: string | null
+  existingContent?: string | null
+  existingVersion?: number | null
 }
 
 export type ProjectSpaceMode = 'review' | 'peer' | string
@@ -270,6 +273,21 @@ export interface DiscoveredRepo {
   dirPath: string
   repoName: string
   mappedProject: string | null
+}
+
+export interface ProjectOrganizeSuggestion {
+  action: 'bind_repos' | 'rename_project'
+  targetProject: string
+  sourceProjects: string[]
+  dirPaths: string[]
+  reason: string
+}
+
+export interface ProjectOrganizePlan {
+  engineUsed: string
+  summary: string
+  scannedRepoCount: number
+  suggestions: ProjectOrganizeSuggestion[]
 }
 
 export interface BootstrapPinnedItem {

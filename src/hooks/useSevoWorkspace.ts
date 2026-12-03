@@ -18,7 +18,6 @@ import type {
   ProjectSpaceRole,
   Proposal,
   ScanSessionsResult,
-  SelfCheckResult,
   SkillSyncState,
   SyncPeerResult,
   TeamState,
@@ -69,7 +68,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [ingestState, setIngestState] = useState<IngestState | null>(null)
   const [skillSyncState, setSkillSyncState] = useState<SkillSyncState | null>(null)
   const [p2pState, setP2pState] = useState<P2pState | null>(null)
-  const [checkResults, setCheckResults] = useState<Record<string, SelfCheckResult>>({})
   const [pushedNoteIds, setPushedNoteIds] = useState<Record<string, boolean>>({})
   const [busyId, setBusyId] = useState<string | null>(null)
   const [clearingApproved, setClearingApproved] = useState(false)
@@ -94,26 +92,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const applySnapshot = useCallback(
     (ov: Overview, props: Proposal[], habs: Habit[], team: TeamState, clueList: Clue[]) => {
       setOverview((prev) => (JSON.stringify(prev) === JSON.stringify(ov) ? prev : ov))
-      setProposals((prev) => {
-        if (JSON.stringify(prev) === JSON.stringify(props)) return prev
-        const prevMap = new Map(prev.map((item) => [item.id, item]))
-        const changedIds = props
-          .filter((item) => {
-            const old = prevMap.get(item.id)
-            return !old || old.afterText !== item.afterText || old.status !== item.status
-          })
-          .map((item) => item.id)
-        if (changedIds.length > 0) {
-          setCheckResults((curr) => {
-            const copy = { ...curr }
-            for (const id of changedIds) {
-              delete copy[id]
-            }
-            return copy
-          })
-        }
-        return props
-      })
+      setProposals((prev) => (JSON.stringify(prev) === JSON.stringify(props) ? prev : props))
       setClues((prev) => (JSON.stringify(prev) === JSON.stringify(clueList) ? prev : clueList))
       setHabits((prev) => (JSON.stringify(prev) === JSON.stringify(habs) ? prev : habs))
       setTeamState((prev) => (JSON.stringify(prev) === JSON.stringify(team) ? prev : team))
@@ -232,18 +211,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     }
   }, [refreshAll])
 
-  const handleRunSelfCheck = async (proposalId: string) => {
-    setBusyId(proposalId)
-    try {
-      const res = await api.runSelfCheck(proposalId, false)
-      setCheckResults((prev) => ({ ...prev, [proposalId]: res }))
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
-    } finally {
-      setBusyId(null)
-    }
-  }
-
   const handleApprove = async (proposalId: string) => {
     setBusyId(proposalId)
     try {
@@ -261,11 +228,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     setBusyId(proposalId)
     try {
       await api.dismissProposal(proposalId)
-      setCheckResults((prev) => {
-        const copy = { ...prev }
-        delete copy[proposalId]
-        return copy
-      })
       showToast('已忽略该改动建议', 'info')
       await refreshAll()
     } catch (err) {
@@ -712,17 +674,19 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     }
   }
 
-  const handlePublishRelease = async (project?: string) => {
+  const handlePublishRelease = async (project?: string, inboxId?: string) => {
     setTeamBusy(true)
     try {
-      const res = await api.publishTeamRelease(project)
+      const res = await api.publishTeamRelease(project, inboxId)
       setTeamState(res.teamState)
       setOverview(await api.getOverview())
       await refreshAll(true)
       showToast(
-        project
-          ? `已发布项目「${project}」更新（${res.releasedCount} 项） · ${res.teamState.lastSyncedAt}`
-          : `已合并并发布共享更新（${res.releasedCount} 项） · ${res.teamState.lastSyncedAt}`,
+        inboxId
+          ? `已审核通过并合入项目「${project ?? ''}」共享知识库 · ${res.teamState.lastSyncedAt}`
+          : project
+            ? `已发布项目「${project}」更新（${res.releasedCount} 项） · ${res.teamState.lastSyncedAt}`
+            : `已合并并发布共享更新（${res.releasedCount} 项） · ${res.teamState.lastSyncedAt}`,
         'success'
       )
     } catch (err) {
@@ -878,7 +842,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     ingestState,
     skillSyncState,
     p2pState,
-    checkResults,
     pushedNoteIds,
     busyId,
     clearingApproved,
@@ -898,7 +861,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     loadError,
     projectVersion,
     refreshAll,
-    handleRunSelfCheck,
     handleApprove,
     handleDismissProposal,
     handleClearApproved,

@@ -462,7 +462,18 @@ function buildMockTeamState(): TeamState {
     lastSyncedAt,
     teamNoteCount: notesDb.filter((n) => n.scope === 'team').length,
     spaces,
-    inbox: inboxDb.filter((i) => i.status === 'queued'),
+    inbox: inboxDb
+      .filter((i) => i.status === 'queued')
+      .map((item) => {
+        const teamId = `team-${item.project}-${item.slug}`
+        const existing = notesDb.find((n) => n.id === teamId)
+        return {
+          ...item,
+          existingTitle: existing?.title ?? null,
+          existingContent: existing?.content ?? null,
+          existingVersion: existing?.version ?? null,
+        }
+      }),
   }
 }
 
@@ -968,6 +979,44 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         return { dirPath, repoName, mappedProject: mapped }
       })
     }
+    case 'suggest_project_organization': {
+      const base = normalizeDirPath(String(args.rootDir ?? '')) || 'E:/workspace/work'
+      const mockRepos = [
+        `${base}/sevo`,
+        `${base}/desktop-client`,
+        `${base}/cloud-web`,
+        `${base}/cloud-api`,
+        `${base}/cloud-worker`,
+      ]
+      const cloudPaths = mockRepos.filter((dirPath) => {
+        const name = dirPath.split('/').pop() || ''
+        const mapped = projectMappingsDb.find(
+          (m) => m.dirPath.toLowerCase() === dirPath.toLowerCase()
+        )?.project
+        return name.startsWith('cloud-') && mapped !== 'cloud'
+      })
+      const suggestions =
+        cloudPaths.length >= 2
+          ? [
+              {
+                action: 'bind_repos' as const,
+                targetProject: 'cloud',
+                sourceProjects: [],
+                dirPaths: cloudPaths,
+                reason: '同一产品的多端/服务仓库，建议合并管理',
+              },
+            ]
+          : []
+      return {
+        engineUsed: 'browser-preview',
+        summary:
+          suggestions.length > 0
+            ? `发现 ${suggestions.length} 组可合并的多仓库项目`
+            : '当前项目与仓库映射已较清晰，暂无需要合并的项目。',
+        scannedRepoCount: mockRepos.length,
+        suggestions,
+      }
+    }
     case 'pick_directory':
       return null
     case 'delete_note': {
@@ -1358,16 +1407,21 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       lastSyncedAt = nowHhmm()
       return buildMockTeamState()
     case 'publish_team_release': {
+      const inboxIdFilter = args.inboxId ? String(args.inboxId).trim() : null
       const projectFilter = args.project ? String(args.project).trim() : null
-      const queued = inboxDb.filter(
-        (i) => i.status === 'queued' && (!projectFilter || i.project === projectFilter)
-      )
+      const matchesTarget = (i: TeamInboxItem) => {
+        if (i.status !== 'queued') return false
+        if (inboxIdFilter) return i.id === inboxIdFilter
+        return !projectFilter || i.project === projectFilter
+      }
+      const queued = inboxDb.filter(matchesTarget)
       for (const item of queued) {
         const teamId = `team-${item.project}-${item.slug}`
         const existing = notesDb.find((n) => n.id === teamId)
         if (existing) {
           existing.title = item.title
           existing.content = item.content
+          existing.version += 1
           existing.updatedAt = nowHhmm()
         } else {
           notesDb.unshift({
@@ -1386,10 +1440,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         }
       }
       for (let i = inboxDb.length - 1; i >= 0; i -= 1) {
-        if (
-          inboxDb[i].status === 'queued' &&
-          (!projectFilter || inboxDb[i].project === projectFilter)
-        ) {
+        if (matchesTarget(inboxDb[i])) {
           inboxDb.splice(i, 1)
         }
       }

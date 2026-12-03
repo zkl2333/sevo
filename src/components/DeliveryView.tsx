@@ -3,7 +3,12 @@ import clsx from 'clsx'
 import {
   BadgeCheck,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
+  Eye,
+  FileDiff,
+  FileText,
   FolderOpen,
   Globe,
   KeyRound,
@@ -21,6 +26,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api'
+import { computeLineDiff } from '../lib/lineDiff'
 import type {
   P2pState,
   PairingTicketInfo,
@@ -30,11 +36,14 @@ import type {
   ProjectSpaceView,
   SkillSyncState,
   SyncPeerResult,
+  TeamInboxItem,
   TeamState,
   TrustedPeerView,
 } from '../types'
 import { Badge } from './catalyst/badge'
 import { Heading, Subheading } from './catalyst/heading'
+import { MarkdownViewer } from './MarkdownViewer'
+import { Dialog, DialogActions, DialogBody, DialogTitle } from './ui/dialog'
 import { UiSelect } from './ui/select'
 import { Switch } from './ui/switch'
 
@@ -65,7 +74,7 @@ interface DeliveryViewProps {
   onRemoveProjectSpace: (project: string) => void
   onDismissInboxItem: (inboxId: string) => void
   onCheckTeamSync: () => void
-  onPublishRelease: (project?: string) => void
+  onPublishRelease: (project?: string, inboxId?: string) => void
   onUpdateP2pSettings: (enabled: boolean, lanOnly: boolean, deviceName: string) => Promise<void>
   onCreatePairingTicket: (
     role: PeerRole,
@@ -162,6 +171,8 @@ export function DeliveryView({
   const [newSpaceRole, setNewSpaceRole] = useState<ProjectSpaceRole>('maintainer')
   const [spaceTicketMap, setSpaceTicketMap] = useState<Record<string, PairingTicketInfo>>({})
   const [copiedSpaceProject, setCopiedSpaceProject] = useState<string | null>(null)
+  const [reviewingInboxId, setReviewingInboxId] = useState<string | null>(null)
+  const [reviewViewMode, setReviewViewMode] = useState<'diff' | 'preview'>('diff')
 
   const skillsCopyTimerRef = useRef<number | null>(null)
   const endpointCopyTimerRef = useRef<number | null>(null)
@@ -188,6 +199,44 @@ export function DeliveryView({
   const skillItems = skillSyncState?.items ?? []
   const spaces = teamState?.spaces ?? []
   const queuedItems = teamState?.inbox.filter((item) => item.status === 'queued') ?? []
+  const reviewingItem: TeamInboxItem | null =
+    reviewingInboxId ? queuedItems.find((item) => item.id === reviewingInboxId) ?? null : null
+  const reviewingProjectQueue = reviewingItem
+    ? queuedItems.filter((item) => item.project === reviewingItem.project)
+    : []
+  const reviewingIndex = reviewingItem
+    ? reviewingProjectQueue.findIndex((item) => item.id === reviewingItem.id)
+    : -1
+  const reviewingSpace = reviewingItem
+    ? spaces.find((s) => s.project === reviewingItem.project) ?? null
+    : null
+  const canPublishReviewing = reviewingSpace
+    ? reviewingSpace.mode === 'peer' || reviewingSpace.localRole === 'maintainer'
+    : true
+  const reviewingHasExisting = Boolean(
+    reviewingItem?.existingContent !== null && reviewingItem?.existingContent !== undefined
+  )
+  const reviewingDiff = reviewingItem
+    ? computeLineDiff(reviewingItem.existingContent ?? '', reviewingItem.content)
+    : null
+
+  const openReviewItem = (item: TeamInboxItem) => {
+    setReviewingInboxId(item.id)
+    setReviewViewMode(
+      item.existingContent !== null && item.existingContent !== undefined ? 'diff' : 'preview'
+    )
+  }
+
+  const advanceAfterReviewAction = (currentItem: TeamInboxItem) => {
+    const siblings = queuedItems.filter(
+      (i) => i.project === currentItem.project && i.id !== currentItem.id
+    )
+    if (siblings.length > 0) {
+      openReviewItem(siblings[0])
+    } else {
+      setReviewingInboxId(null)
+    }
+  }
   const peers = p2pState?.peers ?? []
   const p2pEnabled = p2pState?.enabled ?? false
   const canSyncAllPeers = p2pEnabled && peers.length > 0
@@ -516,7 +565,7 @@ export function DeliveryView({
         {isEditingProjects && !isPersonal && (
           <div className="mt-3 rounded-lg border border-zinc-200/80 bg-white p-3 space-y-2.5">
             <div className="text-xs font-medium text-zinc-700">
-              勾选允许与「{peer.deviceName}」同步的共享项目（其他项目与个人笔记物理隔离）
+              选择与「{peer.deviceName}」共享的项目
             </div>
             <div className="flex flex-wrap gap-1.5">
               {allProjectChoices.length === 0 ? (
@@ -1010,7 +1059,7 @@ export function DeliveryView({
                 <div className="space-y-0.5">
                   <Subheading className="text-[14px]! text-zinc-900">配对新设备</Subheading>
                   <p className="text-xs leading-5 text-pretty text-zinc-500">
-                    通过一次性加密配对码完成双向公钥互信，全程端到端加密，无需暴露公网端口。
+                    通过一次性配对码建立端到端加密连接。
                   </p>
                 </div>
 
@@ -1024,8 +1073,8 @@ export function DeliveryView({
                         </div>
                         <p className="text-xs leading-5 text-zinc-500">
                           {inviteRole === 'personal'
-                            ? '授权为「我的设备」：双向同步全部个人笔记与整理习惯。'
-                            : '授权为「项目协作成员」：仅同步下方勾选项目的共享知识，其他项目与个人笔记物理隔离。'}
+                            ? '同步全部个人笔记与整理习惯。'
+                            : '仅同步下方勾选项目的共享笔记。'}
                         </p>
                       </div>
 
@@ -1324,7 +1373,7 @@ export function DeliveryView({
               <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <Subheading className="text-[14.5px]! text-zinc-900">
-                    按项目协作（多团队隔离）
+                    项目协作
                   </Subheading>
                   <Badge color="sky" className="tabular-nums">
                     已同步 · {teamState.lastSyncedAt}
@@ -1334,7 +1383,7 @@ export function DeliveryView({
                   </Badge>
                 </div>
                 <p className="text-[13px] leading-5 text-pretty text-zinc-500">
-                  每个项目独立维护自己的协作圈与成员授权，不同团队之间物理隔离；个人私有笔记永不越界。
+                  选择项目开启共享，并邀请对应成员参与协作。
                 </p>
               </div>
 
@@ -1385,8 +1434,8 @@ export function DeliveryView({
                 value={newSpaceMode}
                 onValueChange={(val) => setNewSpaceMode(val as ProjectSpaceMode)}
                 options={[
-                  { value: 'review', label: '审稿发布（维护者合入）' },
-                  { value: 'peer', label: '平等互信（免主节点）' },
+                  { value: 'review', label: '审稿发布' },
+                  { value: 'peer', label: '平等互信' },
                 ]}
               />
 
@@ -1417,7 +1466,7 @@ export function DeliveryView({
 
           {spaces.length === 0 ? (
             <section className="rounded-xl border border-dashed border-zinc-200/90 bg-white px-6 py-10 text-center text-xs leading-6 text-zinc-500">
-              尚未开启任何项目的共享协作。在上方选择项目并开启，即可针对单个项目邀请不同团队成员，互不干扰。
+              还没有开启协作的项目，在上方选择一个项目即可开始。
             </section>
           ) : (
             <div className="space-y-3.5">
@@ -1454,10 +1503,10 @@ export function DeliveryView({
                         </div>
                         <p className="text-xs leading-5 text-zinc-500">
                           {space.mode === 'peer'
-                            ? '平等互信模式：成员间双向加密同步本项目共享知识，并发修改自动生成待审合并提案，无需指定主节点。'
+                            ? '成员间直接双向同步，冲突时生成待审合并提案。'
                             : space.localRole === 'maintainer'
-                              ? '审稿发布模式：由维护者审核并合入成员投稿，避免知识库被随意污染；支持多位维护者。'
-                              : '审稿发布模式：当前为协作者，自动拉取该项目共享更新，分享笔记后同步递交给维护者合入。'}
+                              ? '成员投稿需由维护者确认后合入。'
+                              : '自动获取共享更新，提交的笔记交由维护者合入。'}
                         </p>
                       </div>
 
@@ -1540,7 +1589,7 @@ export function DeliveryView({
                       <span className="text-zinc-400">协作成员：</span>
                       {spaceMembers.length === 0 ? (
                         <span className="text-zinc-400">
-                          暂未绑定成员，点击右侧「邀请成员」生成仅限本项目的加密邀请码
+                          暂无成员，点击右侧「邀请成员」生成邀请码
                         </span>
                       ) : (
                         spaceMembers.map((member) => (
@@ -1562,8 +1611,7 @@ export function DeliveryView({
                       <div className="rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-3 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-[11.5px] font-medium text-zinc-700">
-                            「{space.project}」专属一次性加密邀请码（对方仅可同步本项目，有效期至{' '}
-                            {ticketInfo.expiresAt}）
+                            「{space.project}」邀请码（有效期至 {ticketInfo.expiresAt}）
                           </span>
                           <div className="flex items-center gap-1.5">
                             <button
@@ -1616,7 +1664,7 @@ export function DeliveryView({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             <span className="text-xs font-medium text-zinc-800">
-                              本项目待审投稿
+                              待审投稿
                             </span>
                             <Badge color="amber" className="tabular-nums">
                               {spaceInbox.length} 条
@@ -1631,7 +1679,7 @@ export function DeliveryView({
                               className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-2.5 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               <BadgeCheck className="size-3.5 shrink-0" strokeWidth={1.8} />
-                              <span>合并并发布本项目</span>
+                              <span>全部通过发布 ({spaceInbox.length})</span>
                             </button>
                           ) : (
                             <span className="text-[11.5px] text-zinc-400">
@@ -1642,35 +1690,101 @@ export function DeliveryView({
 
                         <ul className="divide-y divide-zinc-200/50 rounded-xl bg-zinc-900/[0.025]">
                           {spaceInbox.map((item) => {
+                            const isUpdate =
+                              item.existingContent !== null && item.existingContent !== undefined
+                            const diffStat = isUpdate
+                              ? computeLineDiff(item.existingContent ?? '', item.content)
+                              : null
+                            const lineCount = item.content.trim()
+                              ? item.content.split('\n').length
+                              : 0
                             const preview = buildContentPreview(item.content)
                             return (
-                              <li key={item.id} className="space-y-1.5 px-3.5 py-2.5">
+                              <li key={item.id} className="space-y-1.5 px-3.5 py-3">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <Badge color="amber">待合并</Badge>
-                                    <span className="text-[13px] font-medium text-zinc-900">
+                                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                    <Badge color={isUpdate ? 'sky' : 'emerald'}>
+                                      {isUpdate
+                                        ? `更新 v${item.existingVersion ?? 1}`
+                                        : '新增笔记'}
+                                    </Badge>
+                                    <button
+                                      type="button"
+                                      onClick={() => openReviewItem(item)}
+                                      className="truncate text-left text-[13px] font-medium text-zinc-900 hover:underline"
+                                    >
                                       {item.title}
+                                    </button>
+                                    <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                                      {isUpdate && diffStat ? (
+                                        diffStat.hasChanges ? (
+                                          <>
+                                            <span className="text-red-600/80">
+                                              -{diffStat.removedCount}
+                                            </span>
+                                            <span className="mx-0.5 text-zinc-300">/</span>
+                                            <span className="text-emerald-700/85">
+                                              +{diffStat.addedCount} 行
+                                            </span>
+                                          </>
+                                        ) : (
+                                          '内容一致'
+                                        )
+                                      ) : (
+                                        <span className="text-emerald-700/85">
+                                          +{lineCount} 行
+                                        </span>
+                                      )}
                                     </span>
                                   </div>
-                                  <div className="flex items-center gap-2">
-                                    <span className="text-[11.5px] leading-none tabular-nums text-zinc-400">
+
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    <span className="mr-1.5 text-[11.5px] leading-none tabular-nums text-zinc-400">
                                       {item.author} · {item.createdAt}
                                     </span>
                                     <button
                                       type="button"
+                                      onClick={() => openReviewItem(item)}
+                                      className="inline-flex h-6 items-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:border-zinc-300 hover:text-zinc-900"
+                                    >
+                                      {isUpdate ? (
+                                        <FileDiff className="size-3 text-zinc-500" strokeWidth={1.8} />
+                                      ) : (
+                                        <Eye className="size-3 text-zinc-500" strokeWidth={1.8} />
+                                      )}
+                                      <span>审阅</span>
+                                    </button>
+                                    {canPublish && (
+                                      <button
+                                        type="button"
+                                        disabled={teamBusy}
+                                        onClick={() => onPublishRelease(space.project, item.id)}
+                                        className="inline-flex h-6 items-center gap-1 rounded-md bg-zinc-800 px-2 text-[11.5px] font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
+                                      >
+                                        <Check className="size-3" strokeWidth={2.2} />
+                                        <span>通过</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
                                       disabled={teamBusy}
                                       onClick={() => onDismissInboxItem(item.id)}
-                                      className="inline-flex h-6 items-center rounded-md px-1.5 text-[11.5px] text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700"
+                                      className="inline-flex h-6 items-center rounded-md px-1.5 text-[11.5px] text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700 disabled:opacity-45"
                                     >
                                       忽略
                                     </button>
                                   </div>
                                 </div>
-                                <p className="text-xs leading-5 text-pretty text-zinc-600">
-                                  {item.summary}
-                                </p>
+                                {item.summary && (
+                                  <p className="text-xs leading-5 text-pretty text-zinc-600">
+                                    {item.summary}
+                                  </p>
+                                )}
                                 {preview && (
-                                  <div className="rounded-lg bg-white/80 px-3 py-1.5 font-mono text-[11px] leading-5 text-zinc-600 line-clamp-2">
+                                  <div
+                                    onClick={() => openReviewItem(item)}
+                                    className="cursor-pointer rounded-lg bg-white/85 px-3 py-1.5 text-[11.5px] leading-5 text-zinc-500 line-clamp-2 transition-colors hover:bg-white hover:text-zinc-700"
+                                  >
                                     {preview}
                                   </div>
                                 )}
@@ -1687,6 +1801,244 @@ export function DeliveryView({
           )}
         </div>
       )}
+
+      {/* 投稿审阅弹窗：支持全文 Markdown 预览、与现网共享笔记逐行 Diff、逐条切换与单独通过/忽略 */}
+      <Dialog
+        open={reviewingItem !== null}
+        onClose={() => setReviewingInboxId(null)}
+        size="3xl"
+      >
+        {reviewingItem && (
+          <>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge color="zinc">{reviewingItem.project}</Badge>
+                  <Badge color={reviewingHasExisting ? 'sky' : 'emerald'}>
+                    {reviewingHasExisting
+                      ? `更新现有笔记 (v${reviewingItem.existingVersion ?? 1})`
+                      : '新增共享笔记'}
+                  </Badge>
+                  <span className="text-xs tabular-nums text-zinc-400">
+                    {reviewingItem.author} · {reviewingItem.createdAt}
+                  </span>
+                </div>
+                <DialogTitle className="text-[16px]">
+                  {reviewingItem.title}
+                </DialogTitle>
+                {reviewingHasExisting &&
+                  reviewingItem.existingTitle &&
+                  reviewingItem.existingTitle !== reviewingItem.title && (
+                    <div className="text-xs text-zinc-500">
+                      原标题：<span className="line-through">{reviewingItem.existingTitle}</span>
+                    </div>
+                  )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {reviewingHasExisting && (
+                  <div
+                    role="tablist"
+                    aria-label="审阅视图模式"
+                    className="inline-flex items-center rounded-lg bg-zinc-900/[0.05] p-0.5"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={reviewViewMode === 'diff'}
+                      onClick={() => setReviewViewMode('diff')}
+                      className={clsx(
+                        'inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors',
+                        reviewViewMode === 'diff'
+                          ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      )}
+                    >
+                      <FileDiff className="size-3.5" strokeWidth={1.75} />
+                      <span>改动对比</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={reviewViewMode === 'preview'}
+                      onClick={() => setReviewViewMode('preview')}
+                      className={clsx(
+                        'inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors',
+                        reviewViewMode === 'preview'
+                          ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                          : 'text-zinc-500 hover:text-zinc-800'
+                      )}
+                    >
+                      <FileText className="size-3.5" strokeWidth={1.75} />
+                      <span>全文预览</span>
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setReviewingInboxId(null)}
+                  className="inline-flex size-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+                  aria-label="关闭审阅窗口"
+                >
+                  <X className="size-4" strokeWidth={1.8} />
+                </button>
+              </div>
+            </div>
+
+            <DialogBody className="mt-4 space-y-3">
+              {reviewingItem.summary && (
+                <div className="rounded-lg bg-zinc-900/[0.03] px-3.5 py-2.5 text-xs leading-5 text-zinc-600">
+                  <span className="font-medium text-zinc-700">投稿说明：</span>
+                  {reviewingItem.summary}
+                </div>
+              )}
+
+              {reviewingHasExisting && reviewViewMode === 'diff' && reviewingDiff ? (
+                <div className="overflow-hidden rounded-xl border border-zinc-200/75 bg-white">
+                  <div className="flex items-center justify-between gap-2 border-b border-zinc-200/60 bg-zinc-50/80 px-3.5 py-2 text-xs">
+                    <span className="font-medium text-zinc-600">
+                      与当前共享版本（v{reviewingItem.existingVersion ?? 1}）逐行对比
+                    </span>
+                    <span className="font-mono text-[11.5px] tabular-nums">
+                      {reviewingDiff.hasChanges ? (
+                        <>
+                          <span className="text-red-600">-{reviewingDiff.removedCount} 行</span>
+                          <span className="mx-1.5 text-zinc-300">/</span>
+                          <span className="text-emerald-700">+{reviewingDiff.addedCount} 行</span>
+                        </>
+                      ) : (
+                        <span className="text-zinc-400">正文内容完全一致</span>
+                      )}
+                    </span>
+                  </div>
+
+                  {!reviewingDiff.hasChanges ? (
+                    <div className="px-4 py-8 text-center text-xs text-zinc-500">
+                      本次投稿正文与当前共享笔记一致，可切换「全文预览」核对。
+                    </div>
+                  ) : (
+                    <div className="max-h-[54vh] overflow-y-auto font-mono text-xs leading-5">
+                      {reviewingDiff.lines.map((line, idx) => {
+                        if (line.kind === 'hunk') {
+                          return (
+                            <div
+                              key={idx}
+                              className="border-y border-zinc-200/60 bg-zinc-50 px-3.5 py-1 text-center text-[11px] text-zinc-400"
+                            >
+                              {line.text}
+                            </div>
+                          )
+                        }
+                        return (
+                          <div
+                            key={idx}
+                            className={clsx(
+                              'flex items-start px-3 py-0.5',
+                              line.kind === 'add' && 'bg-emerald-50/65 text-emerald-950',
+                              line.kind === 'remove' && 'bg-red-50/65 text-red-900',
+                              line.kind === 'context' && 'text-zinc-600'
+                            )}
+                          >
+                            <span className="w-8 shrink-0 select-none pr-2 text-right text-[10.5px] tabular-nums text-zinc-400">
+                              {line.oldLine ?? ''}
+                            </span>
+                            <span className="w-8 shrink-0 select-none pr-2 text-right text-[10.5px] tabular-nums text-zinc-400">
+                              {line.newLine ?? ''}
+                            </span>
+                            <span className="w-4 shrink-0 select-none font-semibold opacity-70">
+                              {line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' '}
+                            </span>
+                            <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                              {line.text || ' '}
+                            </span>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="max-h-[56vh] overflow-y-auto rounded-xl border border-zinc-200/75 bg-white px-5 py-4">
+                  <MarkdownViewer content={reviewingItem.content} />
+                </div>
+              )}
+            </DialogBody>
+
+            <DialogActions className="flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5">
+                {reviewingProjectQueue.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={reviewingIndex <= 0}
+                      onClick={() => openReviewItem(reviewingProjectQueue[reviewingIndex - 1])}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2 text-xs text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-40"
+                    >
+                      <ChevronLeft className="size-3.5" strokeWidth={1.8} />
+                      <span>上一条</span>
+                    </button>
+                    <span className="px-1 text-xs tabular-nums text-zinc-400">
+                      {reviewingIndex + 1} / {reviewingProjectQueue.length}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={
+                        reviewingIndex < 0 || reviewingIndex >= reviewingProjectQueue.length - 1
+                      }
+                      onClick={() => openReviewItem(reviewingProjectQueue[reviewingIndex + 1])}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2 text-xs text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-40"
+                    >
+                      <span>下一条</span>
+                      <ChevronRight className="size-3.5" strokeWidth={1.8} />
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {canPublishReviewing ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={teamBusy}
+                      onClick={() => {
+                        const target = reviewingItem
+                        advanceAfterReviewAction(target)
+                        onDismissInboxItem(target.id)
+                      }}
+                      className="inline-flex h-8 items-center rounded-lg border border-zinc-200/85 bg-white px-3 text-xs font-medium text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-45"
+                    >
+                      忽略此条
+                    </button>
+                    <button
+                      type="button"
+                      disabled={teamBusy}
+                      onClick={() => {
+                        const target = reviewingItem
+                        advanceAfterReviewAction(target)
+                        onPublishRelease(target.project, target.id)
+                      }}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 text-xs font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] hover:bg-zinc-700 disabled:opacity-45"
+                    >
+                      <BadgeCheck className="size-3.5" strokeWidth={1.8} />
+                      <span>通过并合入</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setReviewingInboxId(null)}
+                    className="inline-flex h-8 items-center rounded-lg border border-zinc-200/85 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+                  >
+                    关闭
+                  </button>
+                )}
+              </div>
+            </DialogActions>
+          </>
+        )}
+      </Dialog>
     </div>
   )
 }

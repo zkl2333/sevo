@@ -20,6 +20,7 @@ import type {
   P2pState,
   PairingTicketInfo,
   PeerRole,
+  ProjectOrganizePlan,
   ProjectRuleGroup,
   ProjectSpaceMode,
   ProjectSpaceRole,
@@ -72,6 +73,11 @@ export const api = {
     callCommand<DiscoveredRepo[]>('discover_git_repos', {
       rootDir: rootDir ?? null,
       maxDepth: maxDepth ?? null,
+    }),
+  suggestProjectOrganization: (rootDir?: string, engine?: string) =>
+    callCommand<ProjectOrganizePlan>('suggest_project_organization', {
+      rootDir: rootDir ?? null,
+      engine: engine ?? null,
     }),
   pickDirectory: () => callCommand<string | null>('pick_directory'),
   searchNotes: (query?: string, scope?: string, project?: string) =>
@@ -127,8 +133,11 @@ export const api = {
   dismissTeamInboxItem: (inboxId: string) =>
     callCommand<TeamState>('dismiss_team_inbox_item', { inboxId }),
   checkTeamSync: () => callCommand<TeamState>('check_team_sync'),
-  publishTeamRelease: (project?: string) =>
-    callCommand<PublishResult>('publish_team_release', { project: project ?? null }),
+  publishTeamRelease: (project?: string, inboxId?: string) =>
+    callCommand<PublishResult>('publish_team_release', {
+      project: project ?? null,
+      inboxId: inboxId ?? null,
+    }),
 
   listClues: (status?: string) =>
     callCommand<Clue[]>('list_clues', { status: status ?? null }),

@@ -2988,6 +2988,9 @@ impl SevoStore {
                         author: row.get(7)?,
                         status: row.get(8)?,
                         created_at: row.get(9)?,
+                        existing_title: None,
+                        existing_content: None,
+                        existing_version: None,
                     })
                 },
             )
@@ -3049,13 +3052,32 @@ impl SevoStore {
                     author: row.get(7)?,
                     status: row.get(8)?,
                     created_at: row.get(9)?,
+                    existing_title: None,
+                    existing_content: None,
+                    existing_version: None,
                 })
             })
             .map_err(|e| format!("映射投稿收件箱失败: {e}"))?;
 
         let mut inbox = Vec::new();
         for row in rows {
-            inbox.push(row.map_err(|e| format!("读取收件箱条目失败: {e}"))?);
+            let mut item = row.map_err(|e| format!("读取收件箱条目失败: {e}"))?;
+            let team_note_id = format!("team-{}-{}", project_folder(&item.project), item.slug);
+            let existing: Option<(String, String, u32)> = self
+                .conn
+                .query_row(
+                    "SELECT title, content, version FROM notes WHERE id = ?1",
+                    params![team_note_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            if let Some((et, ec, ev)) = existing {
+                item.existing_title = Some(et);
+                item.existing_content = Some(ec);
+                item.existing_version = Some(ev);
+            }
+            inbox.push(item);
         }
 
         Ok(TeamState {
@@ -3070,6 +3092,46 @@ impl SevoStore {
         self.set_setting("last_synced_at", &now_hhmm())?;
         self.maybe_auto_sync_skills();
         self.get_team_state()
+    }
+
+    pub fn publish_team_inbox_item(&self, inbox_id: &str) -> Result<PublishResult, String> {
+        let clean = inbox_id.trim();
+        if clean.is_empty() {
+            return Err("投稿 ID 不能为空".to_string());
+        }
+        let row: Option<(String, String, String, String, String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, note_id, project, slug, title, content, summary
+                 FROM team_inbox WHERE status = 'queued' AND id = ?1",
+                params![clean],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| format!("查询待审投稿失败: {e}"))?;
+
+        let Some(item) = row else {
+            return Err("未找到该待审投稿或已处理".to_string());
+        };
+        if let Some((mode, local_role)) = self.get_project_space_record(&item.2)? {
+            if mode == "review" && local_role != "maintainer" {
+                return Err(format!(
+                    "当前你在项目「{}」为协作者角色，投稿将在同步时自动递交给项目维护者",
+                    item.2
+                ));
+            }
+        }
+        self.publish_queued_team_items(vec![item])
     }
 
     pub fn publish_team_release(&self, project_filter: Option<&str>) -> Result<PublishResult, String> {
@@ -3137,6 +3199,14 @@ impl SevoStore {
                 }
             }
         }
+
+        self.publish_queued_team_items(queued)
+    }
+
+    fn publish_queued_team_items(
+        &self,
+        queued: Vec<(String, String, String, String, String, String, String)>,
+    ) -> Result<PublishResult, String> {
 
         if queued.is_empty() {
             return Err("当前没有可合并发布的待审投稿".to_string());
@@ -6242,6 +6312,9 @@ impl SevoStore {
                     author: row.get(7)?,
                     status: row.get(8)?,
                     created_at: row.get(9)?,
+                    existing_title: None,
+                    existing_content: None,
+                    existing_version: None,
                 })
             })
             .map_err(|e| format!("映射待投递项目分享稿失败: {e}"))?;
@@ -8309,5 +8382,67 @@ mod tests {
         assert!(reenabled.enabled);
         assert_eq!(reenabled.synced_count, 1);
         assert!(skills_dir.join("sevo-gammaproj").join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn test_team_inbox_single_item_publish_and_existing_diff_hydration() {
+        let tmp = TempDirGuard::new("team-review-single");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        store
+            .upsert_project_space("Alpha", "review", "maintainer")
+            .expect("create review space");
+
+        let n1 = store
+            .create_note("Alpha", "部署规范", "# 部署规范\n\n- 使用 Node 24\n")
+            .expect("create n1");
+        let n2 = store
+            .create_note("Alpha", "排障手册", "# 排障手册\n\n- 先看日志\n")
+            .expect("create n2");
+
+        let i1 = store
+            .promote_to_team(&n1.id, Some("新增部署规范"))
+            .expect("promote n1");
+        let i2 = store
+            .promote_to_team(&n2.id, Some("新增排障手册"))
+            .expect("promote n2");
+
+        let state_before = store.get_team_state().expect("get state before");
+        assert_eq!(state_before.inbox.len(), 2);
+        assert!(state_before.inbox.iter().all(|x| x.existing_content.is_none()));
+
+        // Publish ONLY i1 -> i2 must remain queued
+        let res1 = store
+            .publish_team_inbox_item(&i1.id)
+            .expect("publish single item");
+        assert_eq!(res1.released_count, 1);
+        assert_eq!(res1.team_state.inbox.len(), 1);
+        assert_eq!(res1.team_state.inbox[0].id, i2.id);
+
+        // Update n1 and promote again -> get_team_state should hydrate existing_content & version
+        store
+            .save_note(
+                &n1.id,
+                "部署规范",
+                "# 部署规范\n\n- 使用 Node 24\n- 禁用全局安装\n",
+                Some("补充禁用全局安装"),
+            )
+            .expect("save updated n1");
+        let i1_v2 = store
+            .promote_to_team(&n1.id, Some("更新部署规范"))
+            .expect("promote updated n1");
+
+        let state_after = store.get_team_state().expect("get state after");
+        let hydrated = state_after
+            .inbox
+            .iter()
+            .find(|x| x.id == i1_v2.id)
+            .expect("find v2 inbox item");
+        assert_eq!(hydrated.existing_title.as_deref(), Some("部署规范"));
+        assert!(hydrated
+            .existing_content
+            .as_deref()
+            .unwrap_or("")
+            .contains("使用 Node 24"));
+        assert!(hydrated.existing_version.unwrap_or(0) >= 1);
     }
 }

@@ -120,6 +120,12 @@ pub struct TeamInboxItem {
     pub author: String,
     pub status: String,
     pub created_at: String,
+    #[serde(default)]
+    pub existing_title: Option<String>,
+    #[serde(default)]
+    pub existing_content: Option<String>,
+    #[serde(default)]
+    pub existing_version: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -619,4 +625,27 @@ pub struct TeamSyncApplyReport {
     pub added_notes: usize,
     pub updated_notes: usize,
     pub conflict_proposals: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectOrganizeSuggestion {
+    /// "bind_repos" | "rename_project"
+    pub action: String,
+    pub target_project: String,
+    #[serde(default)]
+    pub source_projects: Vec<String>,
+    #[serde(default)]
+    pub dir_paths: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectOrganizePlan {
+    pub engine_used: String,
+    pub summary: String,
+    pub scanned_repo_count: usize,
+    pub suggestions: Vec<ProjectOrganizeSuggestion>,
 }

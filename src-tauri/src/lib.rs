@@ -19,9 +19,9 @@ use tauri::{Emitter, Manager, State};
 use crate::models::{
     ApproveResult, BootstrapPack, Clue, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
     CuratorEngineTestResult, DiscoveredRepo, DropClueInput, Habit, ImportFileInput, IngestState,
-    NoteDetail, NoteRevision, NoteSummary, Overview, P2pState, PairingTicketInfo, ProjectRuleGroup,
-    Proposal, PublishResult, ScanSessionsResult, SelfCheckResult, SkillSyncState, SyncPeerResult,
-    TeamInboxItem, TeamState,
+    NoteDetail, NoteRevision, NoteSummary, Overview, P2pState, PairingTicketInfo,
+    ProjectOrganizePlan, ProjectRuleGroup, Proposal, PublishResult, ScanSessionsResult,
+    SelfCheckResult, SkillSyncState, SyncPeerResult, TeamInboxItem, TeamState,
 };
 use crate::p2p::P2pManager;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -215,8 +215,14 @@ fn check_team_sync(state: State<AppState>) -> Result<TeamState, String> {
 fn publish_team_release(
     state: State<AppState>,
     project: Option<String>,
+    inbox_id: Option<String>,
 ) -> Result<PublishResult, String> {
-    lock_store(&state)?.publish_team_release(project.as_deref())
+    let store = lock_store(&state)?;
+    if let Some(id) = inbox_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        store.publish_team_inbox_item(id)
+    } else {
+        store.publish_team_release(project.as_deref())
+    }
 }
 
 #[tauri::command]
@@ -519,6 +525,20 @@ async fn curate_clues(
 }
 
 #[tauri::command]
+async fn suggest_project_organization(
+    state: State<'_, AppState>,
+    root_dir: Option<String>,
+    engine: Option<String>,
+) -> Result<ProjectOrganizePlan, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        curator::suggest_project_organization(data_dir, root_dir, engine)
+    })
+    .await
+    .map_err(|e| format!("后台 AI 项目整理任务异常: {e}"))?
+}
+
+#[tauri::command]
 async fn get_p2p_state(state: State<'_, AppState>) -> Result<P2pState, String> {
     state.p2p.get_p2p_state().await
 }
@@ -768,6 +788,7 @@ pub fn run() {
             set_default_curator_engine,
             test_curator_engine,
             curate_clues,
+            suggest_project_organization,
             list_project_mappings,
             add_project_path,
             remove_project_path,

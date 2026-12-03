@@ -313,7 +313,6 @@ export default function App() {
               clues={ws.clues}
               curatorEngines={ws.curatorEngines}
               habits={ws.habits}
-              checkResults={ws.checkResults}
               pushedNoteIds={ws.pushedNoteIds}
               busyId={ws.busyId}
               clearingApproved={ws.clearingApproved}
@@ -321,7 +320,6 @@ export default function App() {
               curatingTarget={ws.curatingTarget}
               dismissingClueId={ws.dismissingClueId}
               clearingProcessedClues={ws.clearingProcessedClues}
-              onRunSelfCheck={ws.handleRunSelfCheck}
               onApprove={(id) => void ws.handleApprove(id)}
               onDismiss={ws.handleDismissProposal}
               onClearApproved={ws.handleClearApproved}
@@ -333,7 +331,6 @@ export default function App() {
               onAddHabit={ws.handleAddHabit}
               onUpdateHabit={ws.handleUpdateHabit}
               onDeleteHabit={ws.handleDeleteHabit}
-              onOpenProjectMapping={handleOpenProjectMapping}
               onOpenCuratorEngines={handleOpenCuratorEngines}
             />
           )}
@@ -401,7 +398,9 @@ export default function App() {
               onRemoveProjectSpace={(project) => void ws.handleRemoveProjectSpace(project)}
               onDismissInboxItem={(inboxId) => void ws.handleDismissTeamInboxItem(inboxId)}
               onCheckTeamSync={() => void ws.handleCheckTeamSync()}
-              onPublishRelease={(project) => void ws.handlePublishRelease(project)}
+              onPublishRelease={(project, inboxId) =>
+                void ws.handlePublishRelease(project, inboxId)
+              }
               onUpdateP2pSettings={ws.handleUpdateP2pSettings}
               onCreatePairingTicket={ws.handleCreatePairingTicket}
               onUpdatePeerProjects={ws.handleUpdatePeerProjects}

@@ -1,12 +1,8 @@
 import { useMemo, useState } from 'react'
 import {
-  AlertTriangle,
-  CheckCircle2,
   ChevronDown,
-  FolderGit2,
   Loader2,
   Pencil,
-  Play,
   Plus,
   RefreshCw,
   Settings2,
@@ -37,7 +33,6 @@ import type {
   Habit,
   Proposal,
   ScanSessionsResult,
-  SelfCheckResult,
 } from '../types'
 
 type PendingTab = 'pending' | 'approved' | 'all' | 'clues'
@@ -48,7 +43,6 @@ interface PendingViewProps {
   clues: Clue[]
   curatorEngines: CuratorEngineInfo[]
   habits: Habit[]
-  checkResults: Record<string, SelfCheckResult>
   pushedNoteIds: Record<string, boolean>
   busyId: string | null
   clearingApproved: boolean
@@ -56,7 +50,6 @@ interface PendingViewProps {
   curatingTarget: string | null
   dismissingClueId: string | null
   clearingProcessedClues: boolean
-  onRunSelfCheck: (proposalId: string) => void
   onApprove: (proposalId: string) => void
   onDismiss: (proposalId: string) => Promise<void>
   onClearApproved: () => Promise<void>
@@ -68,7 +61,6 @@ interface PendingViewProps {
   onAddHabit: (ruleText: string) => Promise<void>
   onUpdateHabit: (id: number, ruleText: string) => Promise<void>
   onDeleteHabit: (id: number) => Promise<void>
-  onOpenProjectMapping?: () => void
   onOpenCuratorEngines?: () => void
 }
 
@@ -130,7 +122,6 @@ export function PendingView({
   clues,
   curatorEngines,
   habits,
-  checkResults,
   pushedNoteIds,
   busyId,
   clearingApproved,
@@ -138,7 +129,6 @@ export function PendingView({
   curatingTarget,
   dismissingClueId,
   clearingProcessedClues,
-  onRunSelfCheck,
   onApprove,
   onDismiss,
   onClearApproved,
@@ -150,11 +140,11 @@ export function PendingView({
   onAddHabit,
   onUpdateHabit,
   onDeleteHabit,
-  onOpenProjectMapping,
   onOpenCuratorEngines,
 }: PendingViewProps) {
   const [filter, setFilter] = useState<PendingTab>('pending')
   const [clueSubFilter, setClueSubFilter] = useState<ClueSubFilter>('pending')
+  const [projectFilter, setProjectFilter] = useState<string>('')
   const [selectedEngine, setSelectedEngine] = useState<string>('')
   const [expandedSnippets, setExpandedSnippets] = useState<Record<string, boolean>>({})
   const [dismissTarget, setDismissTarget] = useState<Proposal | null>(null)
@@ -166,11 +156,63 @@ export function PendingView({
   const [editingHabitText, setEditingHabitText] = useState('')
   const [editingHabitSaving, setEditingHabitSaving] = useState(false)
 
-  const pendingCount = proposals.filter((p) => p.status === 'pending').length
-  const approvedCount = proposals.filter((p) => p.status === 'approved').length
+  const projectOptions = useMemo(() => {
+    const counts = new Map<string, { total: number; pending: number }>()
+    for (const p of proposals) {
+      const name = p.project.trim()
+      if (!name) continue
+      const entry = counts.get(name) ?? { total: 0, pending: 0 }
+      entry.total += 1
+      if (p.status === 'pending') entry.pending += 1
+      counts.set(name, entry)
+    }
+    for (const c of clues) {
+      const name = c.project.trim()
+      if (!name) continue
+      const entry = counts.get(name) ?? { total: 0, pending: 0 }
+      entry.total += 1
+      if (c.status === 'pending') entry.pending += 1
+      counts.set(name, entry)
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => {
+        if (b[1].pending !== a[1].pending) return b[1].pending - a[1].pending
+        if (b[1].total !== a[1].total) return b[1].total - a[1].total
+        return a[0].localeCompare(b[0], 'zh-CN')
+      })
+      .map(([name, stat]) => ({
+        value: name,
+        label: stat.pending > 0 ? `${name} (${stat.pending})` : name,
+        description: `共 ${stat.total} 条`,
+      }))
+  }, [proposals, clues])
 
-  const pendingClues = useMemo(() => clues.filter((c) => c.status === 'pending'), [clues])
-  const processedClues = useMemo(() => clues.filter((c) => c.status !== 'pending'), [clues])
+  const effectiveProjectFilter = useMemo(() => {
+    if (!projectFilter) return ''
+    return projectOptions.some((opt) => opt.value === projectFilter) ? projectFilter : ''
+  }, [projectFilter, projectOptions])
+
+  const scopedProposals = useMemo(
+    () =>
+      effectiveProjectFilter
+        ? proposals.filter((p) => p.project.trim() === effectiveProjectFilter)
+        : proposals,
+    [proposals, effectiveProjectFilter]
+  )
+
+  const scopedClues = useMemo(
+    () =>
+      effectiveProjectFilter
+        ? clues.filter((c) => c.project.trim() === effectiveProjectFilter)
+        : clues,
+    [clues, effectiveProjectFilter]
+  )
+
+  const pendingCount = scopedProposals.filter((p) => p.status === 'pending').length
+  const approvedCount = scopedProposals.filter((p) => p.status === 'approved').length
+
+  const pendingClues = useMemo(() => scopedClues.filter((c) => c.status === 'pending'), [scopedClues])
+  const processedClues = useMemo(() => scopedClues.filter((c) => c.status !== 'pending'), [scopedClues])
   const pendingClueCount = pendingClues.length
   const processedClueCount = processedClues.length
 
@@ -197,12 +239,14 @@ export function PendingView({
   )
 
   const isAnyCurating = curatingTarget !== null
-  const isCuratingAll = curatingTarget === '__all__'
+  const isCuratingBatch =
+    curatingTarget === '__all__' ||
+    (curatingTarget !== null && pendingClues.length > 0 && curatingTarget === pendingClues[0]?.id)
   const canCurate = availableEngines.length > 0 && pendingClueCount > 0 && !isAnyCurating && !scanningSessions
 
   const visibleClues = clueSubFilter === 'pending' ? pendingClues : processedClues
 
-  const filteredProposals = proposals.filter((proposal) => {
+  const filteredProposals = scopedProposals.filter((proposal) => {
     if (filter === 'pending') return proposal.status === 'pending'
     if (filter === 'approved') return proposal.status === 'approved'
     return true
@@ -214,7 +258,10 @@ export function PendingView({
 
   const handleCurateAction = async (clueIds?: string[]) => {
     if (availableEngines.length === 0) return
-    const res = await onCurateClues(clueIds, effectiveEngine || undefined)
+    const targetIds =
+      clueIds ??
+      (effectiveProjectFilter ? pendingClues.map((clue) => clue.id) : undefined)
+    const res = await onCurateClues(targetIds, effectiveEngine || undefined)
     if (res && res.createdProposalCount > 0) {
       setFilter('pending')
     }
@@ -311,7 +358,7 @@ export function PendingView({
                 color={
                   pendingCount > 0
                     ? 'amber'
-                    : proposals.length > 0
+                    : scopedProposals.length > 0
                       ? 'green'
                       : 'zinc'
                 }
@@ -319,7 +366,7 @@ export function PendingView({
               >
                 {pendingCount > 0
                   ? `${pendingCount} 条待确认`
-                  : proposals.length > 0
+                  : scopedProposals.length > 0
                     ? '已全部处理'
                     : pendingClueCount > 0
                       ? `${pendingClueCount} 条线索待提炼`
@@ -334,8 +381,22 @@ export function PendingView({
           </p>
         </div>
 
-        {/* 状态筛选与已采纳清理操作栏 */}
+        {/* 项目筛选、状态筛选与已采纳清理操作栏 */}
         <div className="flex flex-wrap items-center gap-2">
+          {projectOptions.length > 0 && (
+            <UiSelect
+              ariaLabel="按项目筛选待处理内容"
+              size="sm"
+              value={effectiveProjectFilter}
+              onValueChange={(val) => setProjectFilter(val)}
+              className="h-8 min-w-[128px] bg-white"
+              options={[
+                { value: '', label: '全部项目' },
+                ...projectOptions,
+              ]}
+            />
+          )}
+
           <div
             role="tablist"
             aria-label="待处理队列状态筛选"
@@ -432,18 +493,6 @@ export function PendingView({
                   <span>{clearingProcessedClues ? '清理中…' : '清理已处理'}</span>
                 </button>
               )}
-
-              {onOpenProjectMapping && (
-                <button
-                  type="button"
-                  onClick={onOpenProjectMapping}
-                  title="配置项目划分与目录映射"
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-900"
-                >
-                  <FolderGit2 className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
-                  <span>项目映射</span>
-                </button>
-              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -517,12 +566,18 @@ export function PendingView({
                 onClick={() => void handleCurateAction()}
                 className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
               >
-                {isCuratingAll ? (
+                {isCuratingBatch ? (
                   <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
                 ) : (
                   <Sparkles className="size-3.5 shrink-0" strokeWidth={1.75} />
                 )}
-                <span>{isCuratingAll ? '总编核实提炼中…' : '一键提炼提案'}</span>
+                <span>
+                  {isCuratingBatch
+                    ? '总编核实提炼中…'
+                    : effectiveProjectFilter
+                      ? '提炼当前项目'
+                      : '一键提炼提案'}
+                </span>
               </button>
             </div>
           </div>
@@ -713,7 +768,7 @@ export function PendingView({
         </div>
       ) : (
         <div className="space-y-4">
-          {proposals.length === 0 ? (
+          {scopedProposals.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-300/80 bg-white/75 px-6 py-11 text-center">
               {pendingClueCount > 0 ? (
                 <>
@@ -736,22 +791,39 @@ export function PendingView({
                         onClick={() => void handleCurateAction()}
                         className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
                       >
-                        {isCuratingAll ? (
+                        {isCuratingBatch ? (
                           <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
                         ) : (
                           <Sparkles className="size-3.5 shrink-0" strokeWidth={1.75} />
                         )}
-                        <span>{isCuratingAll ? '总编核实提炼中…' : '一键提炼提案'}</span>
+                        <span>
+                          {isCuratingBatch
+                            ? '总编核实提炼中…'
+                            : effectiveProjectFilter
+                              ? '提炼当前项目'
+                              : '一键提炼提案'}
+                        </span>
                       </button>
                     )}
                   </div>
                 </>
               ) : (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700">暂无待处理改动</div>
+                  <div className="text-sm font-semibold text-zinc-700">
+                    {effectiveProjectFilter ? `「${effectiveProjectFilter}」暂无待处理改动` : '暂无待处理改动'}
+                  </div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
-                    前往左侧「采集与接入」扫描本机会话/记忆或复制 MCP 接入配置，日常排障沉淀的笔记改动建议会出现在这里等待你的确认。
+                    {effectiveProjectFilter
+                      ? '可切换其他项目或查看全部项目记录。'
+                      : '前往左侧「采集与接入」扫描本机会话/记忆或复制 MCP 接入配置，日常排障沉淀的笔记改动建议会出现在这里等待你的确认。'}
                   </p>
+                  {effectiveProjectFilter && (
+                    <div className="mt-4">
+                      <Button outline onClick={() => setProjectFilter('')}>
+                        显示全部项目
+                      </Button>
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -779,12 +851,18 @@ export function PendingView({
                         onClick={() => void handleCurateAction()}
                         className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
                       >
-                        {isCuratingAll ? (
+                        {isCuratingBatch ? (
                           <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
                         ) : (
                           <Sparkles className="size-3.5 shrink-0" strokeWidth={1.75} />
                         )}
-                        <span>{isCuratingAll ? '总编核实提炼中…' : '一键提炼提案'}</span>
+                        <span>
+                          {isCuratingBatch
+                            ? '总编核实提炼中…'
+                            : effectiveProjectFilter
+                              ? '提炼当前项目'
+                              : '一键提炼提案'}
+                        </span>
                       </button>
                     )}
                     {approvedCount > 0 && (
@@ -838,10 +916,8 @@ export function PendingView({
             </div>
           ) : (
             filteredProposals.map((proposal) => {
-              const check = checkResults[proposal.id]
               const isBusy = busyId === proposal.id
               const isApproved = proposal.status === 'approved'
-              const blockedByCheck = Boolean(check && !check.allPassed)
               const pushed = Boolean(pushedNoteIds[proposal.targetNoteId])
               const removedLines = countTextLines(proposal.beforeText)
               const addedLines = countTextLines(proposal.afterText)
@@ -923,62 +999,12 @@ export function PendingView({
                         </div>
                       </div>
                     </div>
-
-                    {/* 3. 自检 — 浅底色差替代套框 */}
-                    <div className="rounded-lg bg-zinc-900/[0.028] px-3.5 py-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex items-center gap-2.5">
-                          <span className="text-xs font-medium text-zinc-700">自检</span>
-                          {check ? (
-                            <Badge color={check.allPassed ? 'green' : 'red'}>
-                              {check.allPassed ? `${check.items.length} 项全部通过` : '发现风险项，已拦截'}
-                            </Badge>
-                          ) : (
-                            <span className="text-xs text-zinc-500">采纳前可核对分端隔离、原文锚点与篇幅</span>
-                          )}
-                        </div>
-
-                        <Button
-                          outline
-                          disabled={isBusy}
-                          onClick={() => onRunSelfCheck(proposal.id)}
-                        >
-                          <Play data-slot="icon" strokeWidth={1.75} />
-                          <span>运行自检</span>
-                        </Button>
-                      </div>
-
-                      {check && (
-                        <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
-                          {check.items.map((item) => (
-                            <div
-                              key={item.key}
-                              className="flex items-start gap-2 rounded-lg bg-white px-3 py-2 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
-                            >
-                              {item.passed ? (
-                                <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-600" strokeWidth={1.9} />
-                              ) : (
-                                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-red-500" strokeWidth={1.9} />
-                              )}
-                              <div className="min-w-0">
-                                <div className="font-medium text-zinc-800">{item.label}</div>
-                                <div className={item.passed ? 'text-zinc-500' : 'text-red-700'}>
-                                  {item.detail}
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
                   </div>
 
                   {/* 操作栏 */}
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/55 pt-3.5">
                     <div className="text-xs text-zinc-500">
-                      {blockedByCheck
-                        ? '自检未通过，请忽略或核对问题后再决定是否采纳。'
-                        : '采纳后立即改写本地 Markdown 文件并保存版本快照。'}
+                      采纳后立即改写本地 Markdown 文件并保存版本快照。
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -1002,7 +1028,7 @@ export function PendingView({
                           </Button>
                           <Button
                             color="dark/zinc"
-                            disabled={isBusy || blockedByCheck}
+                            disabled={isBusy}
                             onClick={() => onApprove(proposal.id)}
                           >
                             采纳
