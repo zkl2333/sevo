@@ -14,6 +14,7 @@ import {
   Users,
 } from 'lucide-react'
 import type {
+  AutomationRuntimeState,
   AutomationSettings,
   Clue,
   CuratorEngineInfo,
@@ -27,6 +28,7 @@ import type {
   TeamState,
 } from '../types'
 import { Heading } from './ui/heading'
+import { AutomationPipelineCard } from './AutomationPipelineCard'
 import { RsiHealthPanel } from './RsiHealthPanel'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -50,12 +52,15 @@ interface DashboardViewProps {
   sanitizingClues: boolean
   healingNoteKey: string | null
   automationSettings: AutomationSettings | null
+  automationRuntime: AutomationRuntimeState | null
   savingAutomation: boolean
   onRefreshRsi: () => void
   onSanitizeClues: () => void
   onPinRsiNote: (noteId: string, pinned: boolean) => void
   onSelfHealNote: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
   onUpdateAutomation: (next: AutomationSettings) => void
+  onRunAutomationNow: () => void
+  onStopAutomation: () => void
   onScanSessions: () => void
   onSyncAllPeers: () => void
   onSyncPeer: (endpointId: string) => void
@@ -87,12 +92,15 @@ export function DashboardView({
   sanitizingClues,
   healingNoteKey,
   automationSettings,
+  automationRuntime,
   savingAutomation,
   onRefreshRsi,
   onSanitizeClues,
   onPinRsiNote,
   onSelfHealNote,
   onUpdateAutomation,
+  onRunAutomationNow,
+  onStopAutomation,
   onScanSessions,
   onSyncAllPeers,
   onSyncPeer,
@@ -362,6 +370,19 @@ export function DashboardView({
         </button>
       </div>
 
+      {/* 自动消化流水线（事件串联 + 清仓流 + 实时状态与运行日志） */}
+      <AutomationPipelineCard
+        settings={automationSettings}
+        runtime={automationRuntime}
+        engines={curatorEngines}
+        saving={savingAutomation}
+        onUpdateSettings={onUpdateAutomation}
+        onRunNow={onRunAutomationNow}
+        onStop={onStopAutomation}
+        onOpenModels={onOpenCuratorEngines}
+        onOpenPending={onOpenPending}
+      />
+
       {/* 知识库健康与自进化体检 */}
       <RsiHealthPanel
         report={rsiReport}
@@ -374,9 +395,6 @@ export function DashboardView({
         onSanitizeClues={onSanitizeClues}
         onPinNote={onPinRsiNote}
         onSelfHealNote={onSelfHealNote}
-        automation={automationSettings}
-        savingAutomation={savingAutomation}
-        onUpdateAutomation={onUpdateAutomation}
       />
 
       {/* 主体两栏态势 */}
@@ -534,23 +552,62 @@ export function DashboardView({
               </Button>
             </CardHeader>
             <CardContent className="space-y-3">
-              <div className="rounded-lg bg-zinc-900/[0.028] dark:bg-white/[0.04] px-3.5 py-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">当前默认总编</span>
-                  <Badge tone={preferredEngine ? 'emerald' : 'amber'}>
-                    {preferredEngine ? `已就绪 (${readyEngineCount})` : '未检测到'}
-                  </Badge>
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                  <span className="text-[13.5px] font-medium text-zinc-900 dark:text-zinc-100">
-                    {preferredEngine ? preferredEngine.label : '尚未就绪任何 ACP / CLI 引擎'}
-                  </span>
-                  {preferredEngine?.model && (
-                    <Badge tone="violet" className="font-mono text-[10.5px]">
-                      {preferredEngine.model}
+              <div className="rounded-lg bg-zinc-900/[0.028] dark:bg-white/[0.04] px-3.5 py-3 space-y-2.5">
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">高质量总编</span>
+                    <Badge tone={preferredEngine ? 'emerald' : 'amber'}>
+                      {preferredEngine ? `已就绪 (${readyEngineCount})` : '未检测到'}
                     </Badge>
-                  )}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                    {(() => {
+                      const qId = automationSettings?.qualityEngineId?.trim() || ''
+                      const qEngine =
+                        (qId ? curatorEngines.find((e) => e.id === qId && e.available) : null) ??
+                        preferredEngine
+                      const qModel = automationSettings?.qualityModel?.trim() || qEngine?.model || ''
+                      return (
+                        <>
+                          <span className="text-[13.5px] font-medium text-zinc-900 dark:text-zinc-100">
+                            {qEngine ? qEngine.label : '尚未就绪任何 CLI 或 HTTP API 连接'}
+                          </span>
+                          {qModel && (
+                            <Badge tone="violet" className="font-mono text-[10.5px]">
+                              {qModel}
+                            </Badge>
+                          )}
+                        </>
+                      )
+                    })()}
+                  </div>
                 </div>
+
+                {preferredEngine && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11.5px]">
+                    <span className="text-zinc-500 dark:text-zinc-400">快模型（批量初筛）</span>
+                    <span className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-300">
+                      {(() => {
+                        const fastId = automationSettings?.fastEngineId?.trim() || ''
+                        const fastModel = automationSettings?.fastModel?.trim() || ''
+                        const fastEngine = fastId
+                          ? curatorEngines.find((e) => e.id === fastId && e.available) ?? preferredEngine
+                          : preferredEngine
+                        const label = fastId || fastModel ? fastEngine.label : '跟随总编'
+                        return (
+                          <>
+                            <span>{label}</span>
+                            {fastModel && (
+                              <Badge tone="emerald" className="font-mono text-[10px]">
+                                {fastModel}
+                              </Badge>
+                            )}
+                          </>
+                        )
+                      })()}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <button

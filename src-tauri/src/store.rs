@@ -10,8 +10,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::collector::{self, CollectorRoots};
 use crate::models::{
-    ApproveResult, AutomationSettings, BootstrapIndexItem, BootstrapPack, BootstrapPinnedItem,
-    Clue, CuratorEngineConfigInput, CuratorModelOption, DiscoveredRepo, DismissalFeedbackItem,
+    ApproveResult, AutomationRunLog, AutomationSettings, BootstrapIndexItem, BootstrapPack,
+    BootstrapPinnedItem, Clue, CuratorEngineConfigInput, CuratorModelOption, DiscoveredRepo, DismissalFeedbackItem,
     DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
     Overview, P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncHabit, PersonalSyncNote,
     PersonalSyncSnapshot, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath,
@@ -1477,8 +1477,47 @@ impl SevoStore {
             .map_err(|e| format!("初始化表结构失败: {e}"))?;
         self.ensure_note_columns()?;
         self.ensure_proposal_columns()?;
+        self.ensure_clue_columns()?;
         self.ensure_trusted_peer_columns()?;
         self.backfill_project_identities_from_mappings();
+        Ok(())
+    }
+
+    fn ensure_clue_columns(&self) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(clues)")
+            .map_err(|e| format!("检查 clues 表结构失败: {e}"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("读取 clues 字段失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析 clues 字段失败: {e}"))?;
+
+        if !cols.iter().any(|c| c == "triage_status") {
+            self.conn
+                .execute(
+                    "ALTER TABLE clues ADD COLUMN triage_status TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 clues.triage_status 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "triage_priority") {
+            self.conn
+                .execute(
+                    "ALTER TABLE clues ADD COLUMN triage_priority INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("迁移 clues.triage_priority 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "triage_reason") {
+            self.conn
+                .execute(
+                    "ALTER TABLE clues ADD COLUMN triage_reason TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 clues.triage_reason 失败: {e}"))?;
+        }
         Ok(())
     }
 
@@ -4029,6 +4068,9 @@ impl SevoStore {
             status: row.get(10)?,
             proposal_id: row.get(11)?,
             created_at: row.get(12)?,
+            triage_status: row.get::<_, String>(13).unwrap_or_default(),
+            triage_priority: row.get::<_, u8>(14).unwrap_or(0),
+            triage_reason: row.get::<_, String>(15).unwrap_or_default(),
         })
     }
 
@@ -4042,7 +4084,8 @@ impl SevoStore {
             .conn
             .prepare(
                 "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
-                        title, summary, anchors_json, snippet, status, proposal_id, created_at
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                        triage_status, triage_priority, triage_reason
                  FROM clues
                  WHERE project = ?1 AND status != 'dismissed'
                  ORDER BY rowid DESC
@@ -4077,7 +4120,8 @@ impl SevoStore {
             .conn
             .prepare(
                 "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
-                        title, summary, anchors_json, snippet, status, proposal_id, created_at
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                        triage_status, triage_priority, triage_reason
                  FROM clues
                  WHERE canonical_thread_id = ?1
                  ORDER BY rowid DESC
@@ -4470,7 +4514,8 @@ impl SevoStore {
         self.conn
             .query_row(
                 "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
-                        title, summary, anchors_json, snippet, status, proposal_id, created_at
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                        triage_status, triage_priority, triage_reason
                  FROM clues WHERE id = ?1",
                 params![clue_id],
                 Self::parse_clue_row,
@@ -4491,10 +4536,11 @@ impl SevoStore {
                 .conn
                 .prepare(
                     "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
-                            title, summary, anchors_json, snippet, status, proposal_id, created_at
+                            title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                            triage_status, triage_priority, triage_reason
                      FROM clues
                      WHERE status = ?1
-                     ORDER BY rowid DESC",
+                     ORDER BY triage_priority DESC, rowid DESC",
                 )
                 .map_err(|e| format!("查询线索列表失败: {e}"))?;
             let rows = stmt
@@ -4508,9 +4554,10 @@ impl SevoStore {
                 .conn
                 .prepare(
                     "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
-                            title, summary, anchors_json, snippet, status, proposal_id, created_at
+                            title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                            triage_status, triage_priority, triage_reason
                      FROM clues
-                     ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'curated' THEN 1 ELSE 2 END, rowid DESC",
+                     ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'curated' THEN 1 ELSE 2 END, triage_priority DESC, rowid DESC",
                 )
                 .map_err(|e| format!("查询全部线索列表失败: {e}"))?;
             let rows = stmt
@@ -4521,6 +4568,53 @@ impl SevoStore {
             }
         }
         Ok(list)
+    }
+
+    pub fn apply_clue_triage(
+        &self,
+        clue_id: &str,
+        keep: bool,
+        priority: u8,
+        reason: &str,
+    ) -> Result<bool, String> {
+        let clean_reason = truncate_chars(reason.trim(), 120);
+        let affected = if keep {
+            let prio = priority.clamp(1, 5) as i64;
+            self.conn
+                .execute(
+                    "UPDATE clues
+                     SET triage_status = 'keep', triage_priority = ?1, triage_reason = ?2
+                     WHERE id = ?3 AND status = 'pending'",
+                    params![prio, clean_reason, clue_id],
+                )
+                .map_err(|e| format!("标记线索初筛保留失败: {e}"))?
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE clues
+                     SET status = 'dismissed', triage_status = 'dismissed', triage_priority = 0, triage_reason = ?1
+                     WHERE id = ?2 AND status = 'pending'",
+                    params![clean_reason, clue_id],
+                )
+                .map_err(|e| format!("标记线索初筛归档失败: {e}"))?
+        };
+        Ok(affected > 0)
+    }
+
+    pub fn restore_clue(&self, clue_id: &str) -> Result<Clue, String> {
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE clues
+                 SET status = 'pending', triage_status = 'keep', triage_priority = CASE WHEN triage_priority > 0 THEN triage_priority ELSE 4 END
+                 WHERE id = ?1 AND status = 'dismissed'",
+                params![clue_id],
+            )
+            .map_err(|e| format!("恢复已忽略线索失败: {e}"))?;
+        if affected == 0 {
+            return Err(format!("未找到可恢复的已忽略线索: {clue_id}"));
+        }
+        self.get_clue(clue_id)
     }
 
     pub fn get_clues_by_ids(&self, clue_ids: &[String]) -> Result<Vec<Clue>, String> {
@@ -4646,20 +4740,58 @@ impl SevoStore {
         if raw.trim().is_empty() {
             return Ok(AutomationSettings::default());
         }
-        serde_json::from_str::<AutomationSettings>(&raw)
-            .map_err(|e| format!("解析后台自动化设置失败: {e}"))
+        let mut settings: AutomationSettings =
+            serde_json::from_str(&raw).unwrap_or_else(|_| AutomationSettings::default());
+        if !matches!(settings.mode.as_str(), "manual" | "triage_only" | "full_pipeline") {
+            settings.mode = "manual".to_string();
+        }
+        Ok(settings)
     }
 
     pub fn save_automation_settings(&self, settings: &AutomationSettings) -> Result<(), String> {
+        let mode = match settings.mode.trim() {
+            "triage_only" => "triage_only",
+            "full_pipeline" => "full_pipeline",
+            _ => "manual",
+        }
+        .to_string();
+        let quality_engine_id = settings.quality_engine_id.trim().to_string();
         let clamped = AutomationSettings {
-            auto_scan_enabled: settings.auto_scan_enabled,
-            auto_scan_interval_mins: settings.auto_scan_interval_mins.clamp(5, 24 * 60),
+            mode,
+            scan_interval_mins: settings.scan_interval_mins.clamp(5, 24 * 60),
             auto_sync_enabled: settings.auto_sync_enabled,
             auto_sync_interval_mins: settings.auto_sync_interval_mins.clamp(5, 24 * 60),
+            quality_engine_id: quality_engine_id.clone(),
+            quality_model: settings.quality_model.trim().to_string(),
+            fast_engine_id: settings.fast_engine_id.trim().to_string(),
+            fast_model: settings.fast_model.trim().to_string(),
+            max_triage_batches_per_run: settings.max_triage_batches_per_run.clamp(1, 20),
+            min_clues_to_curate: settings.min_clues_to_curate.clamp(1, 20),
+            max_curate_batches_per_run: settings.max_curate_batches_per_run.clamp(1, 10),
+            max_pending_proposals: settings.max_pending_proposals.clamp(1, 50),
         };
         let raw = serde_json::to_string(&clamped)
             .map_err(|e| format!("序列化后台自动化设置失败: {e}"))?;
-        self.set_setting("automation_settings", &raw)
+        self.set_setting("automation_settings", &raw)?;
+        if !quality_engine_id.is_empty() {
+            let _ = self.set_setting("curator_default_engine", &quality_engine_id);
+        }
+        Ok(())
+    }
+
+    pub fn list_automation_run_logs(&self) -> Result<Vec<AutomationRunLog>, String> {
+        let raw = self.get_setting("automation_run_logs_json", "[]")?;
+        Ok(serde_json::from_str::<Vec<AutomationRunLog>>(&raw).unwrap_or_default())
+    }
+
+    pub fn append_automation_run_log(&self, entry: AutomationRunLog) -> Result<Vec<AutomationRunLog>, String> {
+        let mut logs = self.list_automation_run_logs().unwrap_or_default();
+        logs.insert(0, entry);
+        logs.truncate(15);
+        let raw = serde_json::to_string(&logs)
+            .map_err(|e| format!("序列化自动化运行日志失败: {e}"))?;
+        self.set_setting("automation_run_logs_json", &raw)?;
+        Ok(logs)
     }
 
     /// 规范清洗存量待处理线索中的脏锚点（Markdown 链接/目录/正则噪音）与伪项目名（UUID/BotID/已删 Worktree/已同步仓库指纹）
@@ -7557,13 +7689,32 @@ impl SevoStore {
         if label.is_empty() {
             return Err("引擎名称不能为空".to_string());
         }
-        let command = input.command.trim().to_string();
-        if command.is_empty() {
-            return Err("启动命令不能为空".to_string());
-        }
         let protocol = match input.protocol.trim() {
-            "acp" | "cli_codex" | "cli_claude" | "cli_agy" => input.protocol.trim().to_string(),
+            "acp" | "cli_codex" | "cli_claude" | "cli_agy" | "openai_api" | "anthropic_api" => {
+                input.protocol.trim().to_string()
+            }
             other => return Err(format!("不支持的协议类型: {other}")),
+        };
+        let base_url = input.base_url.trim().trim_end_matches('/').to_string();
+        let api_key = input.api_key.trim().to_string();
+        let is_http_api = protocol == "openai_api" || protocol == "anthropic_api";
+        let command = if is_http_api {
+            if base_url.is_empty() {
+                return Err(
+                    "API Base URL 不能为空（例如 https://api.deepseek.com/v1、https://api.anthropic.com 或 http://127.0.0.1:11434/v1）"
+                        .to_string(),
+                );
+            }
+            if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+                return Err("API Base URL 必须以 http:// 或 https:// 开头".to_string());
+            }
+            "http".to_string()
+        } else {
+            let cmd = input.command.trim().to_string();
+            if cmd.is_empty() {
+                return Err("启动命令不能为空".to_string());
+            }
+            cmd
         };
 
         let clean = CuratorEngineConfigInput {
@@ -7590,6 +7741,8 @@ impl SevoStore {
                 })
                 .collect(),
             model: input.model.trim().to_string(),
+            base_url,
+            api_key,
             enabled: input.enabled,
             note: input.note.trim().to_string(),
         };
@@ -7622,7 +7775,13 @@ impl SevoStore {
     }
 
     pub fn set_default_curator_engine(&self, engine_id: &str) -> Result<(), String> {
-        self.set_setting("curator_default_engine", engine_id.trim())
+        let clean = engine_id.trim();
+        self.set_setting("curator_default_engine", clean)?;
+        if let Ok(mut auto) = self.get_automation_settings() {
+            auto.quality_engine_id = clean.to_string();
+            let _ = self.save_automation_settings(&auto);
+        }
+        Ok(())
     }
 
     pub fn get_curator_engine_models_cache(
@@ -8156,15 +8315,16 @@ mod tests {
         // 2. 自动化设置：持久化 + 边界夹取
         store
             .save_automation_settings(&AutomationSettings {
-                auto_scan_enabled: false,
-                auto_scan_interval_mins: 1,
+                mode: "full_pipeline".to_string(),
+                scan_interval_mins: 1,
                 auto_sync_enabled: true,
                 auto_sync_interval_mins: 999_999,
+                ..AutomationSettings::default()
             })
             .expect("save automation settings");
         let loaded = store.get_automation_settings().expect("load settings");
-        assert!(!loaded.auto_scan_enabled);
-        assert_eq!(loaded.auto_scan_interval_mins, 5);
+        assert_eq!(loaded.mode, "full_pipeline");
+        assert_eq!(loaded.scan_interval_mins, 5);
         assert!(loaded.auto_sync_enabled);
         assert_eq!(loaded.auto_sync_interval_mins, 24 * 60);
 
@@ -9914,5 +10074,102 @@ mod tests {
         assert_eq!(peer_ids[0].project, "sevo");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_clue_triage_priority_restore_and_dual_model_automation_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-triage-store-test-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let store = SevoStore::open(dir.clone()).expect("open test store");
+
+        let c1 = store
+            .insert_collected_clue(
+                "codex",
+                Some("th-1"),
+                None,
+                "sevo",
+                "踩坑排障",
+                "正在运行单元测试",
+                "中间过程态播报",
+                &[],
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let c2 = store
+            .insert_collected_clue(
+                "tspace",
+                Some("th-2"),
+                None,
+                "sevo",
+                "用户纠正",
+                "统一使用加密直连文案",
+                "面向用户界面禁止出现 P2P",
+                &[],
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        let c3 = store
+            .insert_collected_clue(
+                "codex",
+                Some("th-3"),
+                None,
+                "sevo",
+                "踩坑排障",
+                "SQLite WAL 锁超时排查",
+                "需要设置 busy_timeout",
+                &[],
+                "",
+            )
+            .unwrap()
+            .unwrap();
+
+        assert!(store.apply_clue_triage(&c1.id, false, 0, "过程态播报").unwrap());
+        assert!(store.apply_clue_triage(&c2.id, true, 5, "持久文案规范").unwrap());
+        assert!(store.apply_clue_triage(&c3.id, true, 3, "数据库锁经验").unwrap());
+
+        let pending = store.list_clues(Some("pending")).unwrap();
+        assert_eq!(pending.len(), 2);
+        // Priority 5 must sort ahead of priority 3
+        assert_eq!(pending[0].id, c2.id);
+        assert_eq!(pending[0].triage_status, "keep");
+        assert_eq!(pending[0].triage_priority, 5);
+        assert_eq!(pending[0].triage_reason, "持久文案规范");
+        assert_eq!(pending[1].id, c3.id);
+
+        // Dismissed clue can be restored in one click
+        let restored = store.restore_clue(&c1.id).expect("restore dismissed clue");
+        assert_eq!(restored.status, "pending");
+        assert_eq!(restored.triage_status, "keep");
+        assert_eq!(store.list_clues(Some("pending")).unwrap().len(), 3);
+
+        // Dual-model automation settings roundtrip & clamping
+        let mut settings = store.get_automation_settings().unwrap();
+        settings.mode = "full_pipeline".to_string();
+        settings.quality_engine_id = "codex".to_string();
+        settings.quality_model = "gpt-5.4".to_string();
+        settings.fast_engine_id = "antigravity".to_string();
+        settings.fast_model = "gemini-2.5-flash".to_string();
+        settings.max_triage_batches_per_run = 6;
+        settings.min_clues_to_curate = 4;
+        settings.max_curate_batches_per_run = 3;
+        settings.max_pending_proposals = 12;
+        store.save_automation_settings(&settings).unwrap();
+
+        let reloaded = store.get_automation_settings().unwrap();
+        assert_eq!(reloaded.mode, "full_pipeline");
+        assert_eq!(reloaded.quality_engine_id, "codex");
+        assert_eq!(reloaded.quality_model, "gpt-5.4");
+        assert_eq!(reloaded.fast_engine_id, "antigravity");
+        assert_eq!(reloaded.fast_model, "gemini-2.5-flash");
+        assert_eq!(reloaded.max_triage_batches_per_run, 6);
+        assert_eq!(reloaded.min_clues_to_curate, 4);
+        assert_eq!(reloaded.max_curate_batches_per_run, 3);
+        assert_eq!(reloaded.max_pending_proposals, 12);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

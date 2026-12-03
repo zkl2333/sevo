@@ -11,6 +11,7 @@ import {
   Terminal,
 } from 'lucide-react'
 import type {
+  AutomationSettings,
   CuratorEngineConfigInput,
   CuratorEngineInfo,
   CuratorEngineTestResult,
@@ -34,6 +35,11 @@ interface IngestViewProps {
   refreshingEngines: boolean
   savingEngine: boolean
   testingEngineId: string | null
+  testingSlot?: 'quality' | 'fast' | null
+  automationSettings?: AutomationSettings | null
+  savingAutomation?: boolean
+  onUpdateAutomation?: (next: AutomationSettings) => void
+  onTestModelSlot?: (role: 'quality' | 'fast') => Promise<CuratorEngineTestResult | null>
   scanningTarget: string | null
   togglingSourceId: string | null
   mcpBinaryPath: string
@@ -77,6 +83,11 @@ export function IngestView({
   refreshingEngines,
   savingEngine,
   testingEngineId,
+  testingSlot,
+  automationSettings,
+  savingAutomation,
+  onUpdateAutomation,
+  onTestModelSlot,
   scanningTarget,
   togglingSourceId,
   mcpBinaryPath,
@@ -489,6 +500,11 @@ export function IngestView({
           refreshing={refreshingEngines}
           saving={savingEngine}
           testingEngineId={testingEngineId}
+          testingSlot={testingSlot}
+          automation={automationSettings}
+          savingAutomation={savingAutomation}
+          onUpdateAutomation={onUpdateAutomation}
+          onTestModelSlot={onTestModelSlot}
           onRefresh={onRefreshCuratorEngines}
           onSaveEngine={onSaveCuratorEngine}
           onDeleteEngine={onDeleteCuratorEngine}

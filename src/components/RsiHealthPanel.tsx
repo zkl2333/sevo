@@ -13,10 +13,8 @@ import {
   Sparkles,
   Wrench,
 } from 'lucide-react'
-import type { AutomationSettings, RsiHealthReport } from '../types'
+import type { RsiHealthReport } from '../types'
 import { Badge } from './ui/badge'
-import { UiSelect } from './ui/select'
-import { Switch } from './ui/switch'
 
 interface RsiHealthPanelProps {
   report: RsiHealthReport | null
@@ -29,9 +27,6 @@ interface RsiHealthPanelProps {
   onSanitizeClues?: () => void
   onPinNote?: (noteId: string, pinned: boolean) => void
   onSelfHealNote?: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
-  automation?: AutomationSettings | null
-  savingAutomation?: boolean
-  onUpdateAutomation?: (next: AutomationSettings) => void
 }
 
 type HealthTab = 'recurring' | 'stale' | 'dormant'
@@ -47,9 +42,6 @@ export function RsiHealthPanel({
   onSanitizeClues,
   onPinNote,
   onSelfHealNote,
-  automation,
-  savingAutomation = false,
-  onUpdateAutomation,
 }: RsiHealthPanelProps) {
   const [activeTab, setActiveTab] = useState<HealthTab>('recurring')
 
@@ -438,78 +430,6 @@ export function RsiHealthPanel({
           )}
         </div>
       ) : null}
-
-      {/* 后台自动化控制条 */}
-      {automation && onUpdateAutomation && (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3.5 text-xs">
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="flex items-center gap-2">
-              <Switch
-                aria-label="后台定时自动采集"
-                color="dark/zinc"
-                checked={automation.autoScanEnabled}
-                disabled={savingAutomation}
-                onChange={(checked) =>
-                  onUpdateAutomation({ ...automation, autoScanEnabled: checked })
-                }
-              />
-              <span className="font-medium text-foreground/85">后台自动采集</span>
-              {automation.autoScanEnabled && (
-                <UiSelect
-                  ariaLabel="自动采集周期"
-                  size="xs"
-                  disabled={savingAutomation}
-                  value={String(automation.autoScanIntervalMins)}
-                  onValueChange={(val) =>
-                    onUpdateAutomation({
-                      ...automation,
-                      autoScanIntervalMins: Number(val) || 15,
-                    })
-                  }
-                  options={[
-                    { value: '10', label: '每 10 分钟' },
-                    { value: '15', label: '每 15 分钟' },
-                    { value: '30', label: '每 30 分钟' },
-                    { value: '60', label: '每 60 分钟' },
-                  ]}
-                />
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <Switch
-                aria-label="后台定时同步可信设备"
-                color="dark/zinc"
-                checked={automation.autoSyncEnabled}
-                disabled={savingAutomation}
-                onChange={(checked) =>
-                  onUpdateAutomation({ ...automation, autoSyncEnabled: checked })
-                }
-              />
-              <span className="font-medium text-foreground/85">后台自动同步设备</span>
-              {automation.autoSyncEnabled && (
-                <UiSelect
-                  ariaLabel="自动同步周期"
-                  size="xs"
-                  disabled={savingAutomation}
-                  value={String(automation.autoSyncIntervalMins)}
-                  onValueChange={(val) =>
-                    onUpdateAutomation({
-                      ...automation,
-                      autoSyncIntervalMins: Number(val) || 10,
-                    })
-                  }
-                  options={[
-                    { value: '5', label: '每 5 分钟' },
-                    { value: '10', label: '每 10 分钟' },
-                    { value: '30', label: '每 30 分钟' },
-                  ]}
-                />
-              )}
-            </div>
-          </div>
-        </div>
-      )}
     </section>
   )
 }

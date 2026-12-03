@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { runBrowserFallback } from './browserFallback'
 import type {
   ApproveResult,
+  AutomationRuntimeState,
   AutomationSettings,
   BootstrapPack,
   Clue,
@@ -36,6 +37,7 @@ import type {
   SyncPeerResult,
   TeamInboxItem,
   TeamState,
+  TriageResult,
 } from './types'
 
 export function isTauriRuntime(): boolean {
@@ -147,6 +149,7 @@ export const api = {
     callCommand<Clue[]>('list_clues', { status: status ?? null }),
   dropClue: (input: DropClueInput) => callCommand<Clue>('drop_clue', { input }),
   dismissClue: (clueId: string) => callCommand<void>('dismiss_clue', { clueId }),
+  restoreClue: (clueId: string) => callCommand<Clue>('restore_clue', { clueId }),
   clearProcessedClues: () => callCommand<number>('clear_processed_clues'),
   getIngestState: () => callCommand<IngestState>('get_ingest_state'),
   toggleIngestSource: (sourceId: string, enabled: boolean) =>
@@ -163,6 +166,14 @@ export const api = {
     callCommand<CuratorEngineInfo[]>('set_default_curator_engine', { engineId }),
   testCuratorEngine: (engineId: string) =>
     callCommand<CuratorEngineTestResult>('test_curator_engine', { engineId }),
+  testModelSlot: (role: 'quality' | 'fast') =>
+    callCommand<CuratorEngineTestResult>('test_model_slot', { role }),
+  triageClues: (clueIds?: string[], project?: string, maxBatch?: number) =>
+    callCommand<TriageResult>('triage_clues', {
+      clueIds: clueIds ?? null,
+      project: project ?? null,
+      maxBatch: maxBatch ?? null,
+    }),
   curateClues: (clueIds?: string[], engine?: string, runId?: string) =>
     callCommand<CurateResult>('curate_clues', {
       clueIds: clueIds ?? null,
@@ -188,6 +199,9 @@ export const api = {
   getAutomationSettings: () => callCommand<AutomationSettings>('get_automation_settings'),
   saveAutomationSettings: (settings: AutomationSettings) =>
     callCommand<AutomationSettings>('save_automation_settings', { settings }),
+  getAutomationRuntime: () => callCommand<AutomationRuntimeState>('get_automation_runtime'),
+  runAutomationPipelineNow: () => callCommand<boolean>('run_automation_pipeline_now'),
+  stopAutomationPipeline: () => callCommand<boolean>('stop_automation_pipeline'),
 
   getP2pState: () => callCommand<P2pState>('get_p2p_state'),
   updateP2pSettings: (enabled: boolean, lanOnly: boolean, deviceName: string) =>

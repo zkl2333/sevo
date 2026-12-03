@@ -346,6 +346,7 @@ export default function App() {
               sanitizingClues={ws.sanitizingClues}
               healingNoteKey={ws.healingNoteKey}
               automationSettings={ws.automationSettings}
+              automationRuntime={ws.automationRuntime}
               savingAutomation={ws.savingAutomation}
               onRefreshRsi={() => void ws.refreshRsiReport()}
               onSanitizeClues={() => void ws.handleSanitizeClues()}
@@ -354,6 +355,8 @@ export default function App() {
                 void ws.handleSelfHealRsiNote(kind, noteId, clueId)
               }
               onUpdateAutomation={(next) => void ws.handleUpdateAutomation(next)}
+              onRunAutomationNow={() => void ws.handleRunAutomationNow()}
+              onStopAutomation={() => void ws.handleStopAutomation()}
               onScanSessions={() => void ws.handleScanSessions()}
               onSyncAllPeers={() => void ws.handleSyncAllPeers()}
               onSyncPeer={(id) => void ws.handleSyncPeer(id)}
@@ -373,6 +376,7 @@ export default function App() {
               proposals={ws.proposals}
               clues={ws.clues}
               curatorEngines={ws.curatorEngines}
+              automationSettings={ws.automationSettings}
               habits={ws.habits}
               pushedNoteIds={ws.pushedNoteIds}
               busyId={ws.busyId}
@@ -382,15 +386,19 @@ export default function App() {
               curateProgress={ws.curateProgress}
               curateStreamText={ws.curateStreamText}
               cancellingCurate={ws.cancellingCurate}
+              triagingClues={ws.triagingClues}
               dismissingClueId={ws.dismissingClueId}
+              restoringClueId={ws.restoringClueId}
               clearingProcessedClues={ws.clearingProcessedClues}
               onApprove={(id) => void ws.handleApprove(id)}
               onDismiss={ws.handleDismissProposal}
               onClearApproved={ws.handleClearApproved}
               onScanSessions={() => ws.handleScanSessions()}
+              onTriageClues={ws.handleTriageClues}
               onCurateClues={ws.handleCurateClues}
               onCancelCurate={() => void ws.handleCancelCurate()}
               onDismissClue={ws.handleDismissClue}
+              onRestoreClue={ws.handleRestoreClue}
               onClearProcessedClues={ws.handleClearProcessedClues}
               onPromoteToTeam={(noteId, title, project) =>
                 void ws.handlePromoteToTeam(noteId, title, project)
@@ -429,6 +437,11 @@ export default function App() {
               refreshingEngines={ws.refreshingEngines}
               savingEngine={ws.savingEngine}
               testingEngineId={ws.testingEngineId}
+              testingSlot={ws.testingSlot}
+              automationSettings={ws.automationSettings}
+              savingAutomation={ws.savingAutomation}
+              onUpdateAutomation={(next) => void ws.handleUpdateAutomation(next)}
+              onTestModelSlot={ws.handleTestModelSlot}
               scanningTarget={ws.scanningTarget}
               togglingSourceId={ws.togglingSourceId}
               mcpBinaryPath={mcpBinaryPath}

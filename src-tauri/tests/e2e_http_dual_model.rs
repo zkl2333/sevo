@@ -1,0 +1,382 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use sevo_lib::curator::{
+    curate_clues_with_cli, test_curator_engine, test_model_slot, triage_pending_clues,
+};
+use sevo_lib::models::{AutomationSettings, CuratorEngineConfigInput, DropClueInput};
+use sevo_lib::store::SevoStore;
+
+fn spawn_mock_http_server<F>(handler: F) -> (String, thread::JoinHandle<()>)
+where
+    F: Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}/v1");
+    let handler = Arc::new(handler);
+
+    let handle = thread::spawn(move || {
+        // Accept up to 32 requests in this test server
+        for stream in listener.incoming().take(32) {
+            let Ok(mut stream) = stream else { break };
+            let handler = Arc::clone(&handler);
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+
+                loop {
+                    let Ok(n) = stream.read(&mut chunk) else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                }
+
+                let Some(end) = header_end else { return };
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let body = String::from_utf8_lossy(&buf[end..]).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+
+                let (status, resp_body) = handler(method, &format!("{path}\n{head}"), &body);
+                let status_text = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    (base_url, handle)
+}
+
+#[test]
+fn test_e2e_dual_http_engines_triage_curate_and_restore() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sevo-e2e-http-{}-{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_millis()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let store = SevoStore::open(temp_dir.clone()).unwrap();
+
+    // Seed two pending clues: one high-value architectural rule, one noisy status log
+    let high_clue = store
+        .drop_clue(DropClueInput {
+            project: "Sevo".to_string(),
+            title: "Rust MutexGuard 不能跨 await 持有".to_string(),
+            summary: "在 Tauri async_runtime::spawn 里，match store.lock() 的 Err 分支若包含 tokio::time::sleep().await，会触发 future cannot be sent between threads safely，必须先释放锁再 await。".to_string(),
+            snippet: None,
+            anchors: vec!["src-tauri/src/lib.rs".to_string()],
+            signal_kind: Some("correction".to_string()),
+            project_path: None,
+        })
+        .unwrap();
+    let noise_clue = store
+        .drop_clue(DropClueInput {
+            project: "Sevo".to_string(),
+            title: "正在运行类型检查".to_string(),
+            summary: "pnpm exec tsc --noEmit 正在运行，请稍候。".to_string(),
+            snippet: None,
+            anchors: vec!["pnpm exec tsc --noEmit".to_string()],
+            signal_kind: Some("manual".to_string()),
+            project_path: None,
+        })
+        .unwrap();
+
+    let high_id_for_openai = high_clue.id.clone();
+    let noise_id_for_openai = noise_clue.id.clone();
+    let json_mode_400_hits = Arc::new(AtomicUsize::new(0));
+    let json_mode_400_hits_clone = Arc::clone(&json_mode_400_hits);
+
+    // 1. Mock OpenAI-compatible HTTP Server (fast model)
+    // Intentionally rejects response_format=json_object with HTTP 400 to test automatic fallback!
+    let (openai_base, _openai_handle) = spawn_mock_http_server(move |method, path_and_head, body| {
+        let path = path_and_head.lines().next().unwrap_or("");
+        if method == "GET" && path.ends_with("/models") {
+            return (
+                200,
+                serde_json::json!({
+                    "data": [
+                        { "id": "deepseek-chat" },
+                        { "id": "deepseek-reasoner" }
+                    ]
+                })
+                .to_string(),
+            );
+        }
+        if method == "POST" && path.ends_with("/chat/completions") {
+            if body.contains("json_object") {
+                json_mode_400_hits_clone.fetch_add(1, Ordering::SeqCst);
+                return (
+                    400,
+                    r#"{"error":{"message":"response_format json_object unsupported"}}"#.to_string(),
+                );
+            }
+            let content = if body.contains("初筛分诊员") {
+                serde_json::json!({
+                    "decisions": [
+                        {
+                            "clue_id": high_id_for_openai,
+                            "verdict": "keep",
+                            "priority": 5,
+                            "reason": "明确 Rust 异步锁避坑规则"
+                        },
+                        {
+                            "clue_id": noise_id_for_openai,
+                            "verdict": "dismiss",
+                            "priority": 1,
+                            "reason": "纯过程态播报无复用价值"
+                        }
+                    ]
+                })
+                .to_string()
+            } else {
+                r#"{"ok":true}"#.to_string()
+            };
+            return (
+                200,
+                serde_json::json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": content }
+                    }]
+                })
+                .to_string(),
+            );
+        }
+        (404, "{}".to_string())
+    });
+
+    // 2. Mock Anthropic Messages API Server (quality model)
+    let high_id_for_anthropic = high_clue.id.clone();
+    let anthropic_header_ok = Arc::new(AtomicUsize::new(0));
+    let anthropic_header_ok_clone = Arc::clone(&anthropic_header_ok);
+
+    let (anthropic_base, _anthropic_handle) =
+        spawn_mock_http_server(move |method, path_and_head, body| {
+            let path = path_and_head.lines().next().unwrap_or("");
+            let head_lower = path_and_head.to_ascii_lowercase();
+            if head_lower.contains("x-api-key: sk-ant-e2e-test")
+                && head_lower.contains("anthropic-version: 2023-06-01")
+            {
+                anthropic_header_ok_clone.fetch_add(1, Ordering::SeqCst);
+            }
+            if method == "GET" && path.ends_with("/models") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "data": [
+                            { "id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6" }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && path.ends_with("/messages") {
+                let text = if body.contains("只回复 JSON") {
+                    r#"{"ok":true}"#.to_string()
+                } else {
+                    serde_json::json!({
+                        "actions": [{
+                            "decision": "propose",
+                            "source_clue_ids": [high_id_for_anthropic],
+                            "reason": "高频异步编程避坑规则，值得沉淀",
+                            "project": "Sevo",
+                            "kind": "新增",
+                            "title": "Rust MutexGuard 严禁跨 await 持有",
+                            "scene": "Tauri 后台异步任务读取 Mutex 锁数据时",
+                            "trigger_hint": "在 Tauri/Tokio async 任务中读取 Mutex 锁数据时",
+                            "after_text": "## 规则\n\n在 `tokio::spawn` 或 `tauri::async_runtime::spawn` 中读取 `std::sync::Mutex` 时，必须先提取数据并释放 `MutexGuard`，严禁在 `match lock()` 的分支里直接 `.await`。\n"
+                        }]
+                    })
+                    .to_string()
+                };
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "msg_e2e_01",
+                        "content": [{ "type": "text", "text": text }]
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        });
+
+    // Save both HTTP API engines via Store API
+    store
+        .save_curator_engine_override(&CuratorEngineConfigInput {
+            id: "api-deepseek-e2e".to_string(),
+            label: "DeepSeek 测试".to_string(),
+            protocol: "openai_api".to_string(),
+            command: String::new(),
+            base_url: openai_base,
+            api_key: "sk-ds-e2e".to_string(),
+            args: vec![],
+            env: Default::default(),
+            model: "deepseek-chat".to_string(),
+            note: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+
+    store
+        .save_curator_engine_override(&CuratorEngineConfigInput {
+            id: "api-anthropic-e2e".to_string(),
+            label: "Anthropic 测试".to_string(),
+            protocol: "anthropic_api".to_string(),
+            command: String::new(),
+            base_url: anthropic_base,
+            api_key: "sk-ant-e2e-test".to_string(),
+            args: vec![],
+            env: Default::default(),
+            model: "claude-sonnet-4-6".to_string(),
+            note: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+
+    // Configure symmetric dual model slots
+    let settings = AutomationSettings {
+        mode: "full_pipeline".to_string(),
+        quality_engine_id: "api-anthropic-e2e".to_string(),
+        quality_model: "claude-sonnet-4-6".to_string(),
+        fast_engine_id: "api-deepseek-e2e".to_string(),
+        fast_model: "deepseek-chat".to_string(),
+        ..AutomationSettings::default()
+    };
+    store.save_automation_settings(&settings).unwrap();
+
+    // Test connection discovery (/models) on OpenAI engine
+    let conn_test = test_curator_engine(temp_dir.clone(), "api-deepseek-e2e").unwrap();
+    assert!(conn_test.ok, "OpenAI connection test failed: {}", conn_test.message);
+    assert_eq!(conn_test.available_models.len(), 2);
+
+    // Test symmetric dual slots (real ping)
+    let fast_slot_test = test_model_slot(temp_dir.clone(), "fast").unwrap();
+    assert!(fast_slot_test.ok, "fast slot failed: {}", fast_slot_test.message);
+    assert!(
+        json_mode_400_hits.load(Ordering::SeqCst) >= 1,
+        "should have triggered 400 fallback for response_format=json_object"
+    );
+
+    let quality_slot_test = test_model_slot(temp_dir.clone(), "quality").unwrap();
+    assert!(
+        quality_slot_test.ok,
+        "quality slot failed: {}",
+        quality_slot_test.message
+    );
+    assert!(
+        anthropic_header_ok.load(Ordering::SeqCst) >= 1,
+        "Anthropic headers x-api-key and anthropic-version must be sent"
+    );
+
+    // Step A: Fast model triage
+    let triage_res = triage_pending_clues(temp_dir.clone(), None, None, None, None).unwrap();
+    assert_eq!(triage_res.scanned_count, 2);
+    assert_eq!(triage_res.kept_count, 1);
+    assert_eq!(triage_res.dismissed_count, 1);
+
+    let pending_after_triage = store.list_clues(Some("pending")).unwrap();
+    assert_eq!(pending_after_triage.len(), 1);
+    assert_eq!(pending_after_triage[0].id, high_clue.id);
+    assert_eq!(pending_after_triage[0].triage_status, "keep");
+    assert_eq!(pending_after_triage[0].triage_priority, 5);
+
+    // Step B: Restore dismissed clue works cleanly (safety net)
+    let restored_clue = store.restore_clue(&noise_clue.id).unwrap();
+    assert_eq!(restored_clue.status, "pending");
+    assert_eq!(restored_clue.triage_status, "keep");
+    assert_eq!(restored_clue.triage_priority, 4);
+    let pending_after_restore = store.list_clues(Some("pending")).unwrap();
+    assert_eq!(pending_after_restore.len(), 2);
+    // High priority clue (P5) stays sorted first!
+    assert_eq!(pending_after_restore[0].id, high_clue.id);
+    let restored = pending_after_restore
+        .iter()
+        .find(|c| c.id == noise_clue.id)
+        .unwrap();
+    assert_eq!(restored.triage_status, "keep");
+
+    // Step C: Quality model curates high-value clue into a real Proposal
+    let curate_res = curate_clues_with_cli(
+        temp_dir.clone(),
+        Some(vec![high_clue.id.clone()]),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(curate_res.created_proposal_count, 1);
+    let proposals = store.list_proposals().unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].title, "Rust MutexGuard 严禁跨 await 持有");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_real_user_db_copy_schema_migration_if_present() {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return;
+    };
+    let real_db = PathBuf::from(home).join(".sevo").join("sevo.db");
+    if !real_db.exists() {
+        return;
+    }
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sevo-real-db-copy-{}-{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_millis()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    std::fs::copy(&real_db, temp_dir.join("sevo.db")).unwrap();
+
+    let store = SevoStore::open(temp_dir.clone()).expect("open temp copy of real ~/.sevo/sevo.db");
+    let pending = store.list_clues(Some("pending")).unwrap();
+    let settings = store.get_automation_settings().unwrap();
+    let logs = store.list_automation_run_logs().unwrap();
+    assert!(!pending.is_empty(), "expected pending clues in real db copy");
+    assert!(["manual", "triage_only", "full_pipeline"].contains(&settings.mode.as_str()));
+    assert!(logs.len() <= 20);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

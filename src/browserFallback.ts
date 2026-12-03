@@ -1,5 +1,7 @@
 import type {
   ApproveResult,
+  AutomationRunLog,
+  AutomationRuntimeState,
   AutomationSettings,
   BootstrapPack,
   Clue,
@@ -34,15 +36,26 @@ import type {
   SyncPeerResult,
   TeamInboxItem,
   TeamState,
+  TriageResult,
   TrustedPeerView,
 } from './types'
 
 let automationSettingsDb: AutomationSettings = {
-  autoScanEnabled: false,
-  autoScanIntervalMins: 15,
-  autoSyncEnabled: false,
+  mode: 'triage_only',
+  scanIntervalMins: 15,
+  autoSyncEnabled: true,
   autoSyncIntervalMins: 10,
+  qualityEngineId: '',
+  qualityModel: '',
+  fastEngineId: '',
+  fastModel: '',
+  maxTriageBatchesPerRun: 4,
+  minCluesToCurate: 3,
+  maxCurateBatchesPerRun: 2,
+  maxPendingProposals: 10,
 }
+
+const automationRunLogsDb: AutomationRunLog[] = []
 
 const notesDb: NoteDetail[] = [
   {
@@ -1593,16 +1606,20 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       }))
     case 'save_curator_engine': {
       const cfg = args.config as CuratorEngineConfigInput
+      const isHttp = cfg.protocol === 'openai_api' || cfg.protocol === 'anthropic_api'
       const existing = curatorEnginesMock.find((e) => e.id === cfg.id)
       if (existing) {
         existing.label = cfg.label
         existing.protocol = cfg.protocol
-        existing.command = cfg.command
+        existing.command = isHttp ? 'http' : cfg.command
         existing.args = [...cfg.args]
         existing.env = { ...cfg.env }
         existing.model = cfg.model ?? ''
+        existing.baseUrl = cfg.baseUrl ?? ''
+        existing.apiKey = cfg.apiKey ?? ''
+        existing.binaryPath = isHttp ? (cfg.baseUrl ?? '') : (existing.binaryPath || cfg.command)
         existing.enabled = cfg.enabled
-        existing.available = cfg.enabled && Boolean(existing.binaryPath || cfg.command)
+        existing.available = cfg.enabled && Boolean(existing.binaryPath)
         existing.customized = true
         existing.note = cfg.note || existing.note
       } else {
@@ -1610,18 +1627,24 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           id: cfg.id,
           label: cfg.label,
           protocol: cfg.protocol,
-          command: cfg.command,
+          command: isHttp ? 'http' : cfg.command,
           args: [...cfg.args],
           env: { ...cfg.env },
           model: cfg.model ?? '',
-          availableModels: [],
-          binaryPath: cfg.command,
+          baseUrl: cfg.baseUrl ?? '',
+          apiKey: cfg.apiKey ?? '',
+          availableModels: isHttp
+            ? [
+                { id: cfg.model || 'deepseek-chat', label: cfg.model || 'deepseek-chat', description: '' },
+              ]
+            : [],
+          binaryPath: isHttp ? (cfg.baseUrl ?? '') : cfg.command,
           available: cfg.enabled,
           enabled: cfg.enabled,
           preferred: false,
           builtin: false,
           customized: true,
-          note: cfg.note || '自定义 ACP 引擎（预览模式）',
+          note: cfg.note || (isHttp ? 'HTTP API 连接（预览模式）' : '自定义 ACP 引擎（预览模式）'),
         })
       }
       return curatorEnginesMock.map((e) => ({
@@ -1923,13 +1946,115 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       return { ...automationSettingsDb }
     case 'save_automation_settings': {
       const next = args.settings as AutomationSettings
+      const mode =
+        next?.mode === 'triage_only' || next?.mode === 'full_pipeline' ? next.mode : 'manual'
       automationSettingsDb = {
-        autoScanEnabled: Boolean(next?.autoScanEnabled),
-        autoScanIntervalMins: Math.min(Math.max(Number(next?.autoScanIntervalMins) || 15, 5), 24 * 60),
+        mode,
+        scanIntervalMins: Math.min(Math.max(Number(next?.scanIntervalMins) || 15, 5), 24 * 60),
         autoSyncEnabled: Boolean(next?.autoSyncEnabled),
         autoSyncIntervalMins: Math.min(Math.max(Number(next?.autoSyncIntervalMins) || 10, 5), 24 * 60),
+        qualityEngineId: String(next?.qualityEngineId ?? '').trim(),
+        qualityModel: String(next?.qualityModel ?? '').trim(),
+        fastEngineId: String(next?.fastEngineId ?? '').trim(),
+        fastModel: String(next?.fastModel ?? '').trim(),
+        maxTriageBatchesPerRun: Math.min(Math.max(Number(next?.maxTriageBatchesPerRun) || 4, 1), 20),
+        minCluesToCurate: Math.min(Math.max(Number(next?.minCluesToCurate) || 3, 1), 20),
+        maxCurateBatchesPerRun: Math.min(Math.max(Number(next?.maxCurateBatchesPerRun) || 2, 1), 10),
+        maxPendingProposals: Math.min(Math.max(Number(next?.maxPendingProposals) || 10, 1), 50),
       }
       return { ...automationSettingsDb }
+    }
+    case 'get_automation_runtime': {
+      const pendingClues = cluesDb.filter((c) => c.status === 'pending')
+      return {
+        phase: 'idle',
+        running: false,
+        detail: '',
+        lastRunAt: automationRunLogsDb[0]?.finishedAt ?? '',
+        nextRunAt: automationSettingsDb.mode === 'manual' ? '' : '15 分钟后',
+        lastError: '',
+        untriagedClueCount: pendingClues.filter((c) => !c.triageStatus).length,
+        readyToCurateCount: pendingClues.filter((c) => c.triageStatus === 'keep').length,
+        pendingProposalCount: proposalsDb.filter((p) => p.status === 'pending').length,
+        recentRuns: [...automationRunLogsDb],
+      } satisfies AutomationRuntimeState
+    }
+    case 'run_automation_pipeline_now': {
+      const now = new Date().toLocaleString('zh-CN', { hour12: false })
+      automationRunLogsDb.unshift({
+        id: `run-${Date.now()}`,
+        startedAt: now,
+        finishedAt: now,
+        trigger: 'manual',
+        ok: true,
+        summary: '预览模式已模拟完成一轮流水线巡检',
+        scannedAdded: 0,
+        triagedKept: 1,
+        triagedDismissed: 1,
+        proposalsCreated: 0,
+        fastEngineUsed: automationSettingsDb.fastEngineId || 'mock-fast',
+        qualityEngineUsed: automationSettingsDb.qualityEngineId || 'mock-quality',
+        error: '',
+      })
+      return true
+    }
+    case 'stop_automation_pipeline':
+      return false
+    case 'test_model_slot': {
+      const role = String(args.role ?? 'quality')
+      const eid =
+        role === 'fast'
+          ? automationSettingsDb.fastEngineId || automationSettingsDb.qualityEngineId || 'antigravity'
+          : automationSettingsDb.qualityEngineId || 'antigravity'
+      const m = role === 'fast' ? automationSettingsDb.fastModel : automationSettingsDb.qualityModel
+      return {
+        engineId: eid,
+        ok: true,
+        protocol: 'acp',
+        binaryPath: '/usr/local/bin/mock',
+        agentName: eid,
+        agentVersion: 'mock',
+        currentModel: m || 'default',
+        availableModels: [],
+        latencyMs: 120,
+        message: `模型槽位（${role === 'fast' ? '快模型' : '高质量模型'}）预览连通正常（120ms）`,
+      } satisfies CuratorEngineTestResult
+    }
+    case 'restore_clue': {
+      const cid = String(args.clueId ?? '')
+      const found = cluesDb.find((c) => c.id === cid)
+      if (!found) throw new Error(`未找到线索 ${cid}`)
+      found.status = 'pending'
+      found.triageStatus = 'keep'
+      found.triagePriority = found.triagePriority || 4
+      return { ...found }
+    }
+    case 'triage_clues': {
+      const pending = cluesDb.filter((c) => c.status === 'pending' && !c.triageStatus)
+      const batch = pending.slice(0, Number(args.maxBatch) || 25)
+      let keptCount = 0
+      let dismissedCount = 0
+      batch.forEach((clue, idx) => {
+        if (idx % 2 === 0) {
+          clue.triageStatus = 'keep'
+          clue.triagePriority = 4
+          clue.triageReason = '明确排障结论，建议总编提炼'
+          keptCount += 1
+        } else {
+          clue.status = 'dismissed'
+          clue.triageStatus = 'dismissed'
+          clue.triagePriority = 0
+          clue.triageReason = '过程态播报，已静音归档'
+          dismissedCount += 1
+        }
+      })
+      return {
+        scannedCount: batch.length,
+        keptCount,
+        dismissedCount,
+        engineUsed: automationSettingsDb.fastEngineId || 'mock-fast',
+        warnings: [],
+      } satisfies TriageResult
     }
     case 'get_rsi_health_report': {
       const totalHits = notesDb.reduce((acc, n) => acc + (n.hitCount ?? 0), 0)

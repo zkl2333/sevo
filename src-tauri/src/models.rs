@@ -264,6 +264,12 @@ pub struct Clue {
     pub status: String,
     pub proposal_id: Option<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub triage_status: String,
+    #[serde(default)]
+    pub triage_priority: u8,
+    #[serde(default)]
+    pub triage_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,8 +332,9 @@ pub struct CuratorModelOption {
 pub struct CuratorEngineConfigInput {
     pub id: String,
     pub label: String,
-    /// Protocol driver: `"acp"` | `"cli_codex"` | `"cli_claude"` | `"cli_agy"`
+    /// Protocol driver: `"acp"` | `"cli_codex"` | `"cli_claude"` | `"cli_agy"` | `"openai_api"`
     pub protocol: String,
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -335,6 +342,12 @@ pub struct CuratorEngineConfigInput {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub model: String,
+    /// OpenAI 兼容 HTTP API 地址（仅 `protocol == "openai_api"` 使用，如 https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1）
+    #[serde(default)]
+    pub base_url: String,
+    /// OpenAI 兼容 HTTP API Key（本地 Ollama 可留空）
+    #[serde(default)]
+    pub api_key: String,
     pub enabled: bool,
     #[serde(default)]
     pub note: String,
@@ -350,6 +363,10 @@ pub struct CuratorEngineInfo {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub model: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
     pub available_models: Vec<CuratorModelOption>,
     pub binary_path: String,
     pub available: bool,
@@ -373,6 +390,16 @@ pub struct CuratorEngineTestResult {
     pub available_models: Vec<CuratorModelOption>,
     pub latency_ms: u64,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageResult {
+    pub scanned_count: usize,
+    pub kept_count: usize,
+    pub dismissed_count: usize,
+    pub engine_used: String,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -683,24 +710,130 @@ pub struct ProjectOrganizePlan {
     pub suggestions: Vec<ProjectOrganizeSuggestion>,
 }
 
+fn default_automation_mode() -> String {
+    "triage_only".to_string()
+}
+
+fn default_scan_interval_mins() -> u32 {
+    15
+}
+
+fn default_sync_interval_mins() -> u32 {
+    10
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_triage_batches_per_run() -> u32 {
+    4
+}
+
+fn default_min_clues_to_curate() -> u32 {
+    3
+}
+
+fn default_max_curate_batches_per_run() -> u32 {
+    2
+}
+
+fn default_max_pending_proposals() -> u32 {
+    10
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationSettings {
-    pub auto_scan_enabled: bool,
-    pub auto_scan_interval_mins: u32,
+    /// 流水线运行模式：`"manual"`（仅手动）| `"triage_only"`（半自动：采集 → 快模型分批清仓初筛）| `"full_pipeline"`（全自动：采集 → 快筛 → 高质量提炼成待审提案）
+    #[serde(default = "default_automation_mode")]
+    pub mode: String,
+    /// 后台巡检/采集周期（分钟）
+    #[serde(default = "default_scan_interval_mins")]
+    pub scan_interval_mins: u32,
+    /// 后台定时同步可信设备
+    #[serde(default = "default_true")]
     pub auto_sync_enabled: bool,
+    #[serde(default = "default_sync_interval_mins")]
     pub auto_sync_interval_mins: u32,
+    /// 高质量模型（主力总编）引擎 ID；空表示自动选首个可用引擎
+    #[serde(default)]
+    pub quality_engine_id: String,
+    /// 高质量模型 ID（空表示跟随引擎默认模型）
+    #[serde(default)]
+    pub quality_model: String,
+    /// 快模型（量大管饱）引擎 ID；空表示与高质量模型共用同一引擎
+    #[serde(default)]
+    pub fast_engine_id: String,
+    /// 快模型 ID（空表示跟随所选引擎默认模型）
+    #[serde(default)]
+    pub fast_model: String,
+    /// 单轮清仓最多连续执行的快模型初筛批次数（每批最多 25 条）
+    #[serde(default = "default_max_triage_batches_per_run")]
+    pub max_triage_batches_per_run: u32,
+    /// 触发高质量提炼所需的最小「已初筛保留」线索数
+    #[serde(default = "default_min_clues_to_curate")]
+    pub min_clues_to_curate: u32,
+    /// 单轮清仓最多连续执行的高质量提炼批次数（每批最多 8 条）
+    #[serde(default = "default_max_curate_batches_per_run")]
+    pub max_curate_batches_per_run: u32,
+    /// 待确认提案达到此上限时自动暂停提炼，保留人工确认门禁不打扰
+    #[serde(default = "default_max_pending_proposals")]
+    pub max_pending_proposals: u32,
 }
 
 impl Default for AutomationSettings {
     fn default() -> Self {
         Self {
-            auto_scan_enabled: true,
-            auto_scan_interval_mins: 15,
+            mode: "manual".to_string(),
+            scan_interval_mins: default_scan_interval_mins(),
             auto_sync_enabled: true,
-            auto_sync_interval_mins: 10,
+            auto_sync_interval_mins: default_sync_interval_mins(),
+            quality_engine_id: String::new(),
+            quality_model: String::new(),
+            fast_engine_id: String::new(),
+            fast_model: String::new(),
+            max_triage_batches_per_run: default_max_triage_batches_per_run(),
+            min_clues_to_curate: default_min_clues_to_curate(),
+            max_curate_batches_per_run: default_max_curate_batches_per_run(),
+            max_pending_proposals: default_max_pending_proposals(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRunLog {
+    pub id: String,
+    pub started_at: String,
+    pub finished_at: String,
+    /// "auto" | "manual" | "scan_event"
+    pub trigger: String,
+    pub ok: bool,
+    pub summary: String,
+    pub scanned_added: usize,
+    pub triaged_kept: usize,
+    pub triaged_dismissed: usize,
+    pub proposals_created: usize,
+    pub fast_engine_used: String,
+    pub quality_engine_used: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRuntimeState {
+    /// "idle" | "scanning" | "triaging" | "curating" | "paused"
+    pub phase: String,
+    pub running: bool,
+    pub detail: String,
+    pub last_run_at: String,
+    pub next_run_at: String,
+    pub last_error: String,
+    pub untriaged_clue_count: usize,
+    pub ready_to_curate_count: usize,
+    pub pending_proposal_count: usize,
+    pub recent_runs: Vec<AutomationRunLog>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

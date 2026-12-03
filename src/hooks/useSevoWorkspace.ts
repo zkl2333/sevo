@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { api, isTauriRuntime } from '../api'
 import type {
+  AutomationRuntimeState,
   AutomationSettings,
   Clue,
   CurateProgressEvent,
@@ -85,8 +86,12 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [sanitizingClues, setSanitizingClues] = useState(false)
   const [healingNoteKey, setHealingNoteKey] = useState<string | null>(null)
   const [automationSettings, setAutomationSettings] = useState<AutomationSettings | null>(null)
+  const [automationRuntime, setAutomationRuntime] = useState<AutomationRuntimeState | null>(null)
   const [savingAutomation, setSavingAutomation] = useState(false)
+  const [testingSlot, setTestingSlot] = useState<'quality' | 'fast' | null>(null)
+  const [triagingClues, setTriagingClues] = useState(false)
   const [dismissingClueId, setDismissingClueId] = useState<string | null>(null)
+  const [restoringClueId, setRestoringClueId] = useState<string | null>(null)
   const [clearingProcessedClues, setClearingProcessedClues] = useState(false)
   const [teamBusy, setTeamBusy] = useState(false)
   const [skillSyncBusy, setSkillSyncBusy] = useState(false)
@@ -216,6 +221,10 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       .getAutomationSettings()
       .then((s) => setAutomationSettings(s))
       .catch(() => {})
+    void api
+      .getAutomationRuntime()
+      .then((rt) => setAutomationRuntime(rt))
+      .catch(() => {})
     void refreshRsiReport(true)
   }, [refreshAll, refreshRsiReport])
 
@@ -253,12 +262,23 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     window.addEventListener('focus', onFocus)
 
     let unlistenTray: (() => void) | undefined
+    let unlistenAuto: (() => void) | undefined
     if (isTauriRuntime()) {
       void listen<string>('sevo:refresh', () => {
         void refreshAll(true)
+        void api.getAutomationRuntime().then((rt) => setAutomationRuntime(rt)).catch(() => {})
       })
         .then((fn) => {
           unlistenTray = fn
+        })
+        .catch(() => {})
+      void listen<AutomationRuntimeState>('sevo:automation-status', (event) => {
+        if (event.payload) {
+          setAutomationRuntime(event.payload)
+        }
+      })
+        .then((fn) => {
+          unlistenAuto = fn
         })
         .catch(() => {})
     }
@@ -267,6 +287,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       window.clearInterval(timer)
       window.removeEventListener('focus', onFocus)
       unlistenTray?.()
+      unlistenAuto?.()
     }
   }, [refreshAll])
 
@@ -421,11 +442,63 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     try {
       const saved = await api.saveAutomationSettings(next)
       setAutomationSettings(saved)
+      const [refreshedEngines, rt] = await Promise.all([
+        api.listCuratorEngines().catch(() => null),
+        api.getAutomationRuntime().catch(() => null),
+      ])
+      if (refreshedEngines) setCuratorEngines(refreshedEngines)
+      if (rt) setAutomationRuntime(rt)
     } catch (err) {
       setAutomationSettings(prev)
       showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
       setSavingAutomation(false)
+    }
+  }
+
+  const handleRunAutomationNow = async () => {
+    try {
+      const started = await api.runAutomationPipelineNow()
+      if (started) {
+        showToast('已启动一轮自动消化流水线', 'info')
+      } else {
+        showToast('流水线正在运行中', 'info')
+      }
+      const rt = await api.getAutomationRuntime().catch(() => null)
+      if (rt) setAutomationRuntime(rt)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleStopAutomation = async () => {
+    try {
+      await api.stopAutomationPipeline()
+      showToast('正在停止当前流水线…', 'info')
+      const rt = await api.getAutomationRuntime().catch(() => null)
+      if (rt) setAutomationRuntime(rt)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleTestModelSlot = async (
+    role: 'quality' | 'fast'
+  ): Promise<CuratorEngineTestResult | null> => {
+    setTestingSlot(role)
+    try {
+      const res = await api.testModelSlot(role)
+      showToast(res.message, res.ok ? 'success' : 'error')
+      if (res.ok && res.availableModels.length > 0) {
+        const refreshed = await api.listCuratorEngines().catch(() => null)
+        if (refreshed) setCuratorEngines(refreshed)
+      }
+      return res
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return null
+    } finally {
+      setTestingSlot(null)
     }
   }
 
@@ -490,6 +563,39 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
       setDismissingClueId(null)
+    }
+  }
+
+  const handleRestoreClue = async (clueId: string) => {
+    if (restoringClueId !== null) return
+    setRestoringClueId(clueId)
+    try {
+      await api.restoreClue(clueId)
+      showToast('已恢复到待提炼队列', 'success')
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setRestoringClueId(null)
+    }
+  }
+
+  const handleTriageClues = async (project?: string) => {
+    if (triagingClues || curatingTarget !== null) return null
+    setTriagingClues(true)
+    try {
+      const res = await api.triageClues(undefined, project)
+      showToast(
+        `快模型初筛 ${res.scannedCount} 条（${res.engineUsed}）：保留 ${res.keptCount} 条高价值 · 静音归档 ${res.dismissedCount} 条`,
+        res.dismissedCount > 0 || res.keptCount > 0 ? 'success' : 'info'
+      )
+      await refreshAll()
+      return res
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return null
+    } finally {
+      setTriagingClues(false)
     }
   }
 
@@ -1020,8 +1126,12 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     sanitizingClues,
     healingNoteKey,
     automationSettings,
+    automationRuntime,
     savingAutomation,
+    testingSlot,
+    triagingClues,
     dismissingClueId,
+    restoringClueId,
     clearingProcessedClues,
     teamBusy,
     skillSyncBusy,
@@ -1046,7 +1156,12 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handlePinRsiNote,
     handleSelfHealRsiNote,
     handleUpdateAutomation,
+    handleRunAutomationNow,
+    handleStopAutomation,
+    handleTestModelSlot,
+    handleTriageClues,
     handleDismissClue,
+    handleRestoreClue,
     handleClearProcessedClues,
     handlePromoteToTeam,
     handleAddHabit,

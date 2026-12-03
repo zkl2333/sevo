@@ -16,8 +16,9 @@ use crate::acp;
 use crate::collector::INTERNAL_RUN_MARKER;
 use crate::models::{
     Clue, CurateProgressEvent, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
-    CuratorEngineTestResult, DiscoveredRepo, DismissalFeedbackItem, Habit, ProjectOrganizePlan,
-    ProjectOrganizeSuggestion, SelfHealResult, SubmitChangeInput,
+    CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DismissalFeedbackItem, Habit,
+    ProjectOrganizePlan, ProjectOrganizeSuggestion, SelfHealResult, SubmitChangeInput,
+    TriageResult,
 };
 use crate::rsi;
 use crate::store::{truncate_chars, SevoStore};
@@ -41,12 +42,17 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const MAX_CLUES_PER_BATCH: usize = 8;
+const MAX_TRIAGE_CLUES_PER_BATCH: usize = 25;
 const PROBE_TIMEOUT_SECS: u64 = 5;
 const ACP_HANDSHAKE_TIMEOUT_SECS: u64 = 12;
 const CURATE_HARD_TIMEOUT_SECS: u64 = 180;
 
 static CURATING: AtomicBool = AtomicBool::new(false);
 static ORGANIZING_PROJECTS: AtomicBool = AtomicBool::new(false);
+
+pub fn is_curator_busy() -> bool {
+    CURATING.load(Ordering::SeqCst)
+}
 
 struct OrganizeProjectsGuard;
 
@@ -645,6 +651,8 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
             args,
             env,
             model,
+            base_url: custom.map(|c| c.base_url.clone()).unwrap_or_default(),
+            api_key: custom.map(|c| c.api_key.clone()).unwrap_or_default(),
             available_models,
             binary_path,
             available,
@@ -656,24 +664,44 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
         });
     }
 
-    // Append user-defined custom engines
+    // Append user-defined custom engines (ACP / CLI / OpenAI API / Anthropic API)
     for custom in overrides {
         if builtin_ids.contains(custom.id.as_str()) {
             continue;
         }
-        let resolved = resolve_engine_binary(&custom.command, &[]);
-        let base_note = if custom.note.trim().is_empty() {
-            format!("自定义引擎（{}）", custom.protocol.to_uppercase())
+        let is_http_api =
+            custom.protocol == "openai_api" || custom.protocol == "anthropic_api";
+        let (binary_path, available, note) = if is_http_api {
+            let base = custom.base_url.trim().trim_end_matches('/').to_string();
+            let base_note = if custom.note.trim().is_empty() {
+                if custom.protocol == "anthropic_api" {
+                    "Anthropic 兼容 HTTP API 连接".to_string()
+                } else {
+                    "OpenAI 兼容 HTTP API 连接".to_string()
+                }
+            } else {
+                custom.note.clone()
+            };
+            if base.is_empty() {
+                (String::new(), false, format!("未配置 API Base URL · {base_note}"))
+            } else {
+                (base, custom.enabled, base_note)
+            }
         } else {
-            custom.note.clone()
-        };
-        let (binary_path, available, note) = match resolved {
-            Some(path) => (path.to_string_lossy().to_string(), custom.enabled, base_note),
-            None => (
-                String::new(),
-                false,
-                format!("本机未检测到 `{}` · {base_note}", custom.command),
-            ),
+            let resolved = resolve_engine_binary(&custom.command, &[]);
+            let base_note = if custom.note.trim().is_empty() {
+                format!("自定义引擎（{}）", custom.protocol.to_uppercase())
+            } else {
+                custom.note.clone()
+            };
+            match resolved {
+                Some(path) => (path.to_string_lossy().to_string(), custom.enabled, base_note),
+                None => (
+                    String::new(),
+                    false,
+                    format!("本机未检测到 `{}` · {base_note}", custom.command),
+                ),
+            }
         };
         let available_models = models_cache.get(&custom.id).cloned().unwrap_or_default();
         engines.push(CuratorEngineInfo {
@@ -684,6 +712,8 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
             args: custom.args,
             env: custom.env,
             model: custom.model,
+            base_url: custom.base_url,
+            api_key: custom.api_key,
             available_models,
             binary_path,
             available,
@@ -695,12 +725,21 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
         });
     }
 
-    // Resolve active preferred/default engine
+    // Resolve active preferred/default engine (aligned with AutomationSettings.quality_engine_id)
+    let auto_quality_id = store
+        .get_automation_settings()
+        .map(|s| s.quality_engine_id)
+        .unwrap_or_default();
+    let effective_default_id = if !auto_quality_id.trim().is_empty() {
+        auto_quality_id
+    } else {
+        saved_default_id
+    };
     let mut assigned = false;
-    if !saved_default_id.is_empty() {
+    if !effective_default_id.is_empty() {
         if let Some(found) = engines
             .iter_mut()
-            .find(|e| e.id.eq_ignore_ascii_case(&saved_default_id) && e.available)
+            .find(|e| e.id.eq_ignore_ascii_case(&effective_default_id) && e.available)
         {
             found.preferred = true;
             assigned = true;
@@ -715,18 +754,399 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
     Ok(engines)
 }
 
+fn build_http_endpoint(base_url: &str, suffix: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let suf = suffix.trim_start_matches('/');
+    if base.ends_with(&format!("/{suf}")) {
+        return base.to_string();
+    }
+    if suf.starts_with("v1/") && base.ends_with("/v1") {
+        return format!("{}/{}", base, suf.trim_start_matches("v1/"));
+    }
+    format!("{base}/{suf}")
+}
+
+fn run_http_future<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("初始化 HTTP 运行时失败: {e}"))?;
+    rt.block_on(fut)
+}
+
+async fn probe_http_api_engine(
+    engine: &CuratorEngineInfo,
+    model_override: Option<&str>,
+) -> Result<(Vec<CuratorModelOption>, String), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+    let base = engine.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("API Base URL 不能为空".to_string());
+    }
+
+    let is_anthropic = engine.protocol == "anthropic_api";
+    let models_url = if is_anthropic {
+        build_http_endpoint(base, "v1/models")
+    } else {
+        build_http_endpoint(base, "models")
+    };
+
+    let mut req = client.get(&models_url);
+    if !engine.api_key.trim().is_empty() {
+        if is_anthropic {
+            req = req
+                .header("x-api-key", engine.api_key.trim())
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.bearer_auth(engine.api_key.trim());
+        }
+    } else if is_anthropic {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
+
+    let mut discovered: Vec<CuratorModelOption> = Vec::new();
+    let mut models_ok = false;
+    let mut last_err = String::new();
+
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            models_ok = true;
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let label = item
+                            .get("display_name")
+                            .or_else(|| item.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(id);
+                        discovered.push(CuratorModelOption {
+                            id: id.to_string(),
+                            label: label.to_string(),
+                            description: String::new(),
+                        });
+                    }
+                }
+            }
+            discovered.sort_by(|a, b| a.id.cmp(&b.id));
+            discovered.dedup_by(|a, b| a.id == b.id);
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            last_err = format!("GET {models_url} 返回 HTTP {status}: {}", truncate_chars(&body, 180));
+        }
+        Err(err) => {
+            last_err = format!("连接 {models_url} 失败: {err}");
+        }
+    }
+
+    let chosen_model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let m = engine.model.trim();
+            if m.is_empty() { None } else { Some(m) }
+        });
+
+    // 若针对槽位验活（指定了模型），或 /models 不可用时，发一次真实极简请求验活
+    if let Some(m) = chosen_model {
+        if !models_ok || model_override.is_some() {
+            let _ = invoke_http_api_async(
+                engine,
+                Some(m),
+                "请只回复 JSON：{\"ok\":true}",
+                Duration::from_secs(20),
+                None,
+            )
+            .await?;
+            return Ok((discovered, format!("模型 `{m}` 实测连通正常")));
+        }
+    }
+
+    if models_ok {
+        let msg = if discovered.is_empty() {
+            "API 连通正常（未返回模型列表，可手填模型 ID）".to_string()
+        } else {
+            format!("API 连通正常，已拉取 {} 个可用模型", discovered.len())
+        };
+        Ok((discovered, msg))
+    } else {
+        Err(last_err)
+    }
+}
+
+async fn invoke_http_api_async(
+    engine: &CuratorEngineInfo,
+    model_override: Option<&str>,
+    prompt: &str,
+    timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<String, String> {
+    let base = engine.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(format!("引擎 `{}` 未配置 API Base URL", engine.label));
+    }
+    let model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let m = engine.model.trim();
+            if m.is_empty() { None } else { Some(m) }
+        })
+        .ok_or_else(|| {
+            format!(
+                "HTTP API 连接 `{}` 尚未指定模型，请在双模型配置中选择或填写模型 ID",
+                engine.label
+            )
+        })?;
+
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+
+    let is_anthropic = engine.protocol == "anthropic_api";
+
+    let send_once = |use_json_mode: bool| {
+        let client = client.clone();
+        let base = base.to_string();
+        let api_key = engine.api_key.trim().to_string();
+        let model = model.to_string();
+        let prompt = prompt.to_string();
+        async move {
+            if is_anthropic {
+                let url = build_http_endpoint(&base, "v1/messages");
+                let body = json!({
+                    "model": model,
+                    "max_tokens": 4096,
+                    "temperature": 0.1,
+                    "system": "你是严谨的工程知识整理助手。必须严格按要求仅输出合法纯 JSON 对象，不要包含额外说明。",
+                    "messages": [{ "role": "user", "content": prompt }],
+                });
+                let mut req = client
+                    .post(&url)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&body);
+                if !api_key.is_empty() {
+                    req = req.header("x-api-key", api_key);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| (0u16, format!("请求 Anthropic API 失败: {e}")))?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err((
+                        status.as_u16(),
+                        format!("Anthropic API 返回 HTTP {status}: {}", truncate_chars(&text, 320)),
+                    ));
+                }
+                let parsed: Value = serde_json::from_str(&text)
+                    .map_err(|e| (500u16, format!("解析 Anthropic 响应 JSON 失败: {e}")))?;
+                let content = parsed
+                    .get("content")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                if content.trim().is_empty() {
+                    return Err((500u16, "Anthropic API 返回内容为空".to_string()));
+                }
+                Ok(content)
+            } else {
+                let url = build_http_endpoint(&base, "chat/completions");
+                let mut body = json!({
+                    "model": model,
+                    "temperature": 0.1,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "你是严谨的工程知识整理助手。必须严格按要求仅输出合法纯 JSON 对象，不要输出额外说明。"
+                        },
+                        {
+                            "role": "user",
+                            "content": prompt
+                        }
+                    ]
+                });
+                if use_json_mode {
+                    body["response_format"] = json!({ "type": "json_object" });
+                }
+                let mut req = client.post(&url).json(&body);
+                if !api_key.is_empty() {
+                    req = req.bearer_auth(api_key);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| (0u16, format!("请求 OpenAI 兼容 API 失败: {e}")))?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err((
+                        status.as_u16(),
+                        format!(
+                            "OpenAI 兼容 API 返回 HTTP {status}: {}",
+                            truncate_chars(&text, 320)
+                        ),
+                    ));
+                }
+                let parsed: Value = serde_json::from_str(&text)
+                    .map_err(|e| (500u16, format!("解析 OpenAI 兼容 API 响应 JSON 失败: {e}")))?;
+                let content = parsed
+                    .get("choices")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| {
+                        if let Some(s) = c.as_str() {
+                            Some(s.to_string())
+                        } else if let Some(parts) = c.as_array() {
+                            Some(
+                                parts
+                                    .iter()
+                                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                if content.trim().is_empty() {
+                    return Err((500u16, "OpenAI 兼容 API 返回内容为空".to_string()));
+                }
+                Ok(content)
+            }
+        }
+    };
+
+    let run_with_cancel = |use_json_mode: bool| {
+        let cancel_clone = cancel.clone();
+        async move {
+            if let Some(flag) = cancel_clone {
+                let mut fut = Box::pin(send_once(use_json_mode));
+                loop {
+                    tokio::select! {
+                        res = &mut fut => return res,
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                            if flag.load(Ordering::SeqCst) {
+                                return Err((499u16, "已手动取消本次任务".to_string()));
+                            }
+                        }
+                    }
+                }
+            } else {
+                send_once(use_json_mode).await
+            }
+        }
+    };
+
+    match run_with_cancel(!is_anthropic).await {
+        Ok(content) => Ok(content),
+        // 部分中转或本地 Ollama 模型不支持 response_format=json_object（HTTP 400/422），自动降级重发
+        Err((code, _)) if !is_anthropic && (code == 400 || code == 422) => {
+            run_with_cancel(false).await.map_err(|(_, msg)| msg)
+        }
+        Err((_, msg)) => Err(msg),
+    }
+}
+
 pub fn test_curator_engine(
     data_dir: PathBuf,
     engine_id: &str,
+) -> Result<CuratorEngineTestResult, String> {
+    test_curator_engine_with_model(data_dir, engine_id, None)
+}
+
+pub fn test_model_slot(data_dir: PathBuf, role: &str) -> Result<CuratorEngineTestResult, String> {
+    let store = SevoStore::open(data_dir.clone())?;
+    let chosen = match role.trim() {
+        "fast" => resolve_fast_engine(&store)?,
+        _ => resolve_quality_engine(&store, None)?,
+    };
+    let model_override = if chosen.model.trim().is_empty() {
+        None
+    } else {
+        Some(chosen.model.as_str())
+    };
+    test_curator_engine_with_model(data_dir, &chosen.id, model_override)
+}
+
+fn test_curator_engine_with_model(
+    data_dir: PathBuf,
+    engine_id: &str,
+    model_override: Option<&str>,
 ) -> Result<CuratorEngineTestResult, String> {
     let store = SevoStore::open(data_dir.clone())?;
     let engines = list_curator_engines(&store)?;
     let target = engines
         .into_iter()
         .find(|e| e.id.eq_ignore_ascii_case(engine_id.trim()))
-        .ok_or_else(|| format!("未找到引擎配置: {engine_id}"))?;
+        .ok_or_else(|| format!("未找到模型连接: {engine_id}"))?;
 
     let start = Instant::now();
+    if target.protocol == "openai_api" || target.protocol == "anthropic_api" {
+        return match run_http_future(probe_http_api_engine(&target, model_override)) {
+            Ok((models, msg)) => {
+                if !models.is_empty() {
+                    let _ = store.save_curator_engine_models_cache(&target.id, &models);
+                }
+                let latency_ms = start.elapsed().as_millis() as u64;
+                let active_model = model_override
+                    .map(str::to_string)
+                    .unwrap_or_else(|| target.model.clone());
+                Ok(CuratorEngineTestResult {
+                    engine_id: target.id,
+                    ok: true,
+                    protocol: target.protocol,
+                    binary_path: target.base_url,
+                    agent_name: target.label,
+                    agent_version: "HTTP API".to_string(),
+                    current_model: active_model,
+                    available_models: models,
+                    latency_ms,
+                    message: format!("{msg}（{latency_ms}ms）"),
+                })
+            }
+            Err(err) => Ok(CuratorEngineTestResult {
+                engine_id: target.id,
+                ok: false,
+                protocol: target.protocol,
+                binary_path: target.base_url,
+                agent_name: target.label,
+                agent_version: String::new(),
+                current_model: String::new(),
+                available_models: Vec::new(),
+                latency_ms: start.elapsed().as_millis() as u64,
+                message: err,
+            }),
+        };
+    }
+
     if target.binary_path.trim().is_empty() {
         return Ok(CuratorEngineTestResult {
             engine_id: target.id,
@@ -1078,6 +1498,22 @@ fn invoke_curator_cli(
     let bin_path = Path::new(&engine.binary_path);
 
     match engine.protocol.as_str() {
+        "openai_api" | "anthropic_api" => {
+            let api_prompt = format!(
+                "{prompt}\n\n## 严格输出格式（JSON Schema）\n请直接输出严格满足以下 JSON Schema 的单个纯 JSON 对象，不要输出额外解释或 Markdown 围栏：\n```json\n{schema_compact}\n```\n"
+            );
+            let content = run_http_future(invoke_http_api_async(
+                engine,
+                None,
+                &api_prompt,
+                timeout,
+                cancel,
+            ))?;
+            if let Some(cb) = on_chunk {
+                cb(&content);
+            }
+            Ok((content, String::new()))
+        }
         "acp" => {
             let acp_prompt = format!(
                 "{prompt}\n\n## 严格输出格式（JSON Schema）\n请直接输出严格满足以下 JSON Schema 的单个纯 JSON 对象，不要调用任何工具，也不要输出额外解释或 Markdown 围栏：\n```json\n{schema_compact}\n```\n"
@@ -1297,17 +1733,7 @@ pub fn curate_clues_with_cli(
 
     emit_phase("", "connecting", "正在探测本机提炼引擎…", 0);
 
-    let engines = list_curator_engines(&store)?;
-    let chosen_engine = match engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(req_id) => engines
-            .into_iter()
-            .find(|e| e.id.eq_ignore_ascii_case(req_id) && e.available)
-            .ok_or_else(|| format!("指定的总编引擎 `{req_id}` 不可用，请检查配置与本机安装状态"))?,
-        None => engines
-            .into_iter()
-            .find(|e| e.preferred && e.available)
-            .ok_or_else(|| "本机未检测到可用的提炼引擎，请在「采集与接入 → 提炼引擎」中配置 ACP 或 CLI".to_string())?,
-    };
+    let chosen_engine = resolve_quality_engine(&store, engine.as_deref())?;
 
     let engine_label = if chosen_engine.model.trim().is_empty() {
         chosen_engine.id.clone()
@@ -1669,21 +2095,7 @@ pub fn self_heal_rsi_note(
         return Err("共享只读副本不支持直接修订，请在原个人笔记中修订后推送".to_string());
     }
 
-    let engines = list_curator_engines(&store)?;
-    let chosen_engine = match preferred_engine.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(req_id) => engines
-            .into_iter()
-            .find(|e| e.id.eq_ignore_ascii_case(req_id) && e.available)
-            .ok_or_else(|| format!("指定的总编引擎 `{req_id}` 不可用，请检查配置与本机安装状态"))?,
-        None => engines
-            .into_iter()
-            .find(|e| e.preferred && e.available)
-            .or_else(|| list_curator_engines(&store).ok()?.into_iter().find(|e| e.available))
-            .ok_or_else(|| {
-                "本机未检测到可用的提炼引擎，请在「采集与接入 → 提炼引擎」中配置 ACP 或 CLI"
-                    .to_string()
-            })?,
-    };
+    let chosen_engine = resolve_quality_engine(&store, preferred_engine)?;
     let habits = store.list_habits().unwrap_or_default();
 
     // 收集该项目绑定的有效本地目录，便于引擎核对当前真实源码
@@ -2082,19 +2494,7 @@ pub fn suggest_project_organization(
         });
     }
 
-    let engines = list_curator_engines(&store)?;
-    let chosen_engine = match engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(req_id) => engines
-            .into_iter()
-            .find(|e| e.id.eq_ignore_ascii_case(req_id) && e.available)
-            .ok_or_else(|| format!("指定的引擎 `{req_id}` 不可用，请检查配置与本机安装状态"))?,
-        None => engines
-            .into_iter()
-            .find(|e| e.preferred && e.available)
-            .ok_or_else(|| {
-                "本机未检测到可用的 AI 引擎，请先在「采集与接入 → 提炼引擎」中配置".to_string()
-            })?,
-    };
+    let chosen_engine = resolve_quality_engine(&store, engine.as_deref())?;
 
     let mapped_names: HashSet<&str> = mappings.iter().map(|g| g.project.as_str()).collect();
     let unmapped_projects: Vec<&String> = all_projects
@@ -2208,6 +2608,389 @@ pub fn suggest_project_organization(
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct TriageOutput {
+    decisions: Vec<TriageDecision>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TriageDecision {
+    clue_id: String,
+    /// "keep" | "dismiss"
+    verdict: String,
+    #[serde(default)]
+    priority: u8,
+    #[serde(default)]
+    reason: String,
+}
+
+fn triage_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "clue_id": { "type": "string" },
+                        "verdict": { "type": "string", "enum": ["keep", "dismiss"] },
+                        "priority": { "type": "integer", "minimum": 1, "maximum": 5 },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["clue_id", "verdict", "priority", "reason"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["decisions"],
+        "additionalProperties": false
+    })
+}
+
+fn parse_triage_output(raw: &str) -> Result<TriageOutput, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("快模型返回为空".to_string());
+    }
+    if let Ok(parsed) = serde_json::from_str::<TriageOutput>(trimmed) {
+        return Ok(parsed);
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(s) = val.get("result").and_then(|v| v.as_str()) {
+            let inner = strip_code_fences(s);
+            if let Ok(parsed) = serde_json::from_str::<TriageOutput>(inner) {
+                return Ok(parsed);
+            }
+        }
+        if let Some(obj) = val.get("structured_output") {
+            if let Ok(parsed) = serde_json::from_value::<TriageOutput>(obj.clone()) {
+                return Ok(parsed);
+            }
+        }
+        if let Some(s) = val.get("content").and_then(|v| v.as_str()) {
+            let inner = strip_code_fences(s);
+            if let Ok(parsed) = serde_json::from_str::<TriageOutput>(inner) {
+                return Ok(parsed);
+            }
+        }
+    }
+    let unfenced = strip_code_fences(trimmed);
+    if let Ok(parsed) = serde_json::from_str::<TriageOutput>(unfenced) {
+        return Ok(parsed);
+    }
+    if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}')) {
+        if end > start {
+            if let Ok(parsed) = serde_json::from_str::<TriageOutput>(&unfenced[start..=end]) {
+                return Ok(parsed);
+            }
+        }
+    }
+    Err("未能从快模型返回内容中解析出有效的初筛 JSON".to_string())
+}
+
+/// 解析「高质量模型（主力/总编）」槽位：支持显式 engine_override，否则读取对称槽位 `quality_engine_id + quality_model`，再回退首个可用连接。
+pub fn resolve_quality_engine(
+    store: &SevoStore,
+    engine_override: Option<&str>,
+) -> Result<CuratorEngineInfo, String> {
+    let settings = store.get_automation_settings().unwrap_or_default();
+    let engines = list_curator_engines(store)?;
+
+    let explicit = engine_override.map(str::trim).filter(|s| !s.is_empty());
+    let mut chosen = if let Some(req_id) = explicit {
+        engines
+            .iter()
+            .find(|e| e.id.eq_ignore_ascii_case(req_id) && e.available)
+            .cloned()
+            .ok_or_else(|| format!("指定的模型连接 `{req_id}` 不可用，请检查配置与本机状态"))?
+    } else if !settings.quality_engine_id.trim().is_empty() {
+        engines
+            .iter()
+            .find(|e| e.id.eq_ignore_ascii_case(settings.quality_engine_id.trim()) && e.available)
+            .cloned()
+            .or_else(|| engines.iter().find(|e| e.preferred && e.available).cloned())
+            .or_else(|| engines.iter().find(|e| e.available).cloned())
+            .ok_or_else(|| {
+                "尚未检测到可用的模型连接，请在「采集与接入 → 模型与引擎」中配置本机 CLI 或 HTTP API"
+                    .to_string()
+            })?
+    } else {
+        engines
+            .iter()
+            .find(|e| e.preferred && e.available)
+            .cloned()
+            .or_else(|| engines.iter().find(|e| e.available).cloned())
+            .ok_or_else(|| {
+                "尚未检测到可用的模型连接，请在「采集与接入 → 模型与引擎」中配置本机 CLI 或 HTTP API"
+                    .to_string()
+            })?
+    };
+
+    if explicit.is_none() && !settings.quality_model.trim().is_empty() {
+        chosen.model = settings.quality_model.trim().to_string();
+    }
+    Ok(chosen)
+}
+
+/// 解析「快模型（量大管饱）」槽位：读取 `fast_engine_id + fast_model`；未指定连接时自动复用高质量模型连接。
+pub fn resolve_fast_engine(store: &SevoStore) -> Result<CuratorEngineInfo, String> {
+    let settings = store.get_automation_settings().unwrap_or_default();
+    let engines = list_curator_engines(store)?;
+
+    let mut chosen = if !settings.fast_engine_id.trim().is_empty() {
+        engines
+            .iter()
+            .find(|e| e.id.eq_ignore_ascii_case(settings.fast_engine_id.trim()) && e.available)
+            .cloned()
+            .or_else(|| resolve_quality_engine(store, None).ok())
+    } else {
+        resolve_quality_engine(store, None).ok()
+    }
+    .ok_or_else(|| {
+        "尚未检测到可用的模型连接，请在「采集与接入 → 模型与引擎」中配置本机 CLI 或 HTTP API"
+            .to_string()
+    })?;
+
+    if !settings.fast_model.trim().is_empty() {
+        chosen.model = settings.fast_model.trim().to_string();
+    } else if settings.fast_engine_id.trim().is_empty() && !settings.quality_model.trim().is_empty()
+    {
+        chosen.model = settings.quality_model.trim().to_string();
+    }
+    Ok(chosen)
+}
+
+/// 使用快模型（量大管饱）对未初筛待处理线索做大批量去噪与优先级打分：
+/// - 过程态废话、一次性琐事、已完全被现有笔记覆盖的线索自动归档（可随时一键恢复）；
+/// - 真正有长期复用价值的踩坑/规范/纠偏保留并标记 1..5 优先级，供高质量模型精准提炼。
+pub fn triage_pending_clues(
+    data_dir: PathBuf,
+    clue_ids: Option<Vec<String>>,
+    project_filter: Option<String>,
+    max_batch: Option<usize>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<TriageResult, String> {
+    let _guard = SingleFlightGuard::acquire()?;
+    let store = SevoStore::open(data_dir.clone())?;
+    let batch_limit = max_batch.unwrap_or(MAX_TRIAGE_CLUES_PER_BATCH).clamp(1, 40);
+
+    let pending_all = store.list_clues(Some("pending"))?;
+    let proj_clean = project_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "全部");
+
+    let batch: Vec<Clue> = match clue_ids {
+        Some(ref ids) if !ids.is_empty() => {
+            let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+            pending_all
+                .into_iter()
+                .filter(|c| id_set.contains(c.id.as_str()))
+                .take(batch_limit)
+                .collect()
+        }
+        _ => pending_all
+            .into_iter()
+            .filter(|c| c.triage_status.trim().is_empty())
+            .filter(|c| proj_clean.map(|p| c.project == p).unwrap_or(true))
+            .take(batch_limit)
+            .collect(),
+    };
+
+    if batch.is_empty() {
+        return Err("当前没有未初筛的待处理线索".to_string());
+    }
+
+    let chosen_engine = resolve_fast_engine(&store)?;
+    let engine_used = if chosen_engine.model.trim().is_empty() {
+        chosen_engine.id.clone()
+    } else {
+        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
+    };
+
+    // 收集相关项目的现有笔记标题 + 触发场景（仅轻量索引，不传全文，保证快模型极速省 Token）
+    let mut projects_in_batch: Vec<String> = Vec::new();
+    for c in &batch {
+        if !projects_in_batch.iter().any(|p| p == &c.project) {
+            projects_in_batch.push(c.project.clone());
+        }
+    }
+    if !projects_in_batch.iter().any(|p| p == "通用") {
+        projects_in_batch.push("通用".to_string());
+    }
+
+    let mut existing_index: Vec<Value> = Vec::new();
+    for proj in &projects_in_batch {
+        if let Ok(notes) = store.search_notes(None, Some("personal"), Some(proj)) {
+            for n in notes.into_iter().take(25) {
+                existing_index.push(json!({
+                    "project": n.project,
+                    "title": n.title,
+                    "trigger_hint": n.trigger_hint,
+                }));
+            }
+        }
+    }
+
+    let dismissal_feedback = store.list_dismissal_feedback(10).unwrap_or_default();
+    let feedback_json: Vec<Value> = dismissal_feedback
+        .iter()
+        .map(|f| {
+            json!({
+                "project": f.project,
+                "kind": f.kind,
+                "title": f.title,
+            })
+        })
+        .collect();
+
+    let clues_json: Vec<Value> = batch
+        .iter()
+        .map(|c| {
+            json!({
+                "clue_id": c.id,
+                "project": c.project,
+                "signal_kind": c.signal_kind,
+                "title": c.title,
+                "summary": c.summary,
+                "anchors": c.anchors.iter().take(5).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    let payload = json!({
+        "clues": clues_json,
+        "existing_notes_index": existing_index,
+        "user_dismissal_preferences": feedback_json,
+    });
+
+    let prompt = format!(
+        "{INTERNAL_RUN_MARKER}\n\
+你是一名极速、冷静的工程知识库「初筛分诊员」。\n\
+请对下面这批原始会话线索逐条判断：哪些值得交给高质量总编深度核实并沉淀进知识库（`keep`），哪些属于噪音应直接静音归档（`dismiss`）。\n\n\
+## 判定标准\n\
+1. 必须 `dismiss`（宁缺毋滥，积极去噪）：\n\
+   - 过程态播报、无结论的中间汇报（如「正在运行类型检查/测试/构建/等待结果」「已推送 main」「探针已就绪」）；\n\
+   - 一次性临时操作或偶发环境命令，缺乏跨会话长期复用价值；\n\
+   - 与 `existing_notes_index` 中已有笔记结论高度重复且明显没有新信息；\n\
+   - 明显命中 `user_dismissal_preferences` 中用户反复忽略过的同类噪音。\n\
+2. 必须 `keep`（并打 1~5 分，5 分最高）：\n\
+   - 明确包含「用户纠正」且属于持久规则、偏好、架构红线或避坑要求（通常 4~5 分）；\n\
+   - 明确给出排障根因、非显然坑点或稳定可复用的解决方案（通常 3~5 分）；\n\
+   - 尚未被现有笔记覆盖的跨项目通用规范或关键模块契约（3~4 分）。\n\
+3. 严禁编造 `clue_id`；`reason` 用不超过 24 字的简明中文说明理由。\n\
+4. 不要调用任何外部工具，直接输出满足 JSON Schema 的纯 JSON 对象。\n\n\
+## 待初筛数据\n\
+```json\n{}\n```\n",
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "sevo-triage-{}-{}",
+        std::process::id(),
+        Local::now().timestamp_millis()
+    ));
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("创建快模型初筛临时工作目录失败: {e}"))?;
+    let _tmp_guard = TempDirGuard {
+        path: tmp_dir.clone(),
+    };
+
+    let schema_val = triage_output_schema();
+    let schema_compact = serde_json::to_string(&schema_val)
+        .map_err(|e| format!("序列化初筛 Schema 失败: {e}"))?;
+    let schema_path = tmp_dir.join("triage_schema.json");
+    fs::write(&schema_path, &schema_compact)
+        .map_err(|e| format!("写入初筛 Schema 失败: {e}"))?;
+
+    let (raw_out, raw_err) = match invoke_curator_cli(
+        &chosen_engine,
+        &tmp_dir,
+        &schema_path,
+        &schema_compact,
+        &prompt,
+        None,
+        cancel,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            save_editor_error_log(&data_dir, &chosen_engine.id, &err);
+            return Err(err);
+        }
+    };
+
+    let parsed = match parse_triage_output(&raw_out) {
+        Ok(p) => p,
+        Err(parse_err) => {
+            save_editor_error_log(
+                &data_dir,
+                &chosen_engine.id,
+                &format!(
+                    "triage parse_err={parse_err}\n--- stdout ---\n{raw_out}\n--- stderr ---\n{raw_err}"
+                ),
+            );
+            return Err(format!(
+                "快模型初筛返回格式解析失败（已记录日志到 ~/.sevo/logs/editor_last_error.txt）：{parse_err}"
+            ));
+        }
+    };
+
+    let valid_ids: HashSet<&str> = batch.iter().map(|c| c.id.as_str()).collect();
+    let mut handled: HashSet<String> = HashSet::new();
+    let mut kept_count = 0usize;
+    let mut dismissed_count = 0usize;
+    let mut warnings = Vec::new();
+
+    for dec in parsed.decisions {
+        let cid = dec.clue_id.trim();
+        if !valid_ids.contains(cid) || !handled.insert(cid.to_string()) {
+            continue;
+        }
+        let verdict = dec.verdict.trim().to_ascii_lowercase();
+        let reason = if dec.reason.trim().is_empty() {
+            if verdict == "keep" {
+                "快模型初筛保留".to_string()
+            } else {
+                "快模型初筛判定低价值噪音".to_string()
+            }
+        } else {
+            dec.reason.trim().to_string()
+        };
+        match verdict.as_str() {
+            "keep" => {
+                let prio = if dec.priority == 0 { 3 } else { dec.priority.clamp(1, 5) };
+                if store.apply_clue_triage(cid, true, prio, &reason)? {
+                    kept_count += 1;
+                }
+            }
+            "dismiss" => {
+                if store.apply_clue_triage(cid, false, 0, &reason)? {
+                    dismissed_count += 1;
+                }
+            }
+            other => {
+                warnings.push(format!("忽略未知初筛判定 `{other}` (clue={cid})"));
+            }
+        }
+    }
+
+    let missing_count = batch.len().saturating_sub(handled.len());
+    if missing_count > 0 {
+        warnings.push(format!(
+            "有 {missing_count} 条线索未被快模型覆盖，已保持原待处理状态"
+        ));
+    }
+
+    Ok(TriageResult {
+        scanned_count: batch.len(),
+        kept_count,
+        dismissed_count,
+        engine_used,
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2274,6 +3057,8 @@ mod tests {
                 args: vec!["--acp".to_string(), "--strict".to_string()],
                 env: BTreeMap::from([("ACP_MODE".to_string(), "readonly".to_string())]),
                 model: "my-model-pro".to_string(),
+                base_url: String::new(),
+                api_key: String::new(),
                 enabled: true,
                 note: "测试自定义 ACP".to_string(),
             })
@@ -2355,5 +3140,87 @@ mod tests {
             sanitized[1].source_projects,
             vec!["danmaku-catcher-mobile".to_string()]
         );
+    }
+
+    #[test]
+    fn test_parse_triage_output_and_fast_engine_resolution() {
+        let wrapped = json!({
+            "type": "result",
+            "result": "```json\n{\"decisions\":[{\"clue_id\":\"c1\",\"verdict\":\"keep\",\"priority\":5,\"reason\":\"明确用户纠正规范\"},{\"clue_id\":\"c2\",\"verdict\":\"dismiss\",\"priority\":1,\"reason\":\"过程态单测播报\"}]}\n```"
+        })
+        .to_string();
+        let parsed = parse_triage_output(&wrapped).expect("parse triage output");
+        assert_eq!(parsed.decisions.len(), 2);
+        assert_eq!(parsed.decisions[0].verdict, "keep");
+        assert_eq!(parsed.decisions[0].priority, 5);
+        assert_eq!(parsed.decisions[1].verdict, "dismiss");
+
+        // Verify resolve_fast_engine supports same-engine lighter model override
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-fast-engine-test-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let store = SevoStore::open(dir.clone()).expect("open test store");
+        let existing_bin = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .to_string();
+        store
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "primary-test".to_string(),
+                label: "主力引擎".to_string(),
+                protocol: "acp".to_string(),
+                command: existing_bin,
+                args: vec!["--acp".to_string()],
+                env: BTreeMap::new(),
+                model: "claude-opus".to_string(),
+                base_url: String::new(),
+                api_key: String::new(),
+                enabled: true,
+                note: String::new(),
+            })
+            .expect("save primary engine");
+        store
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "deepseek-api".to_string(),
+                label: "DeepSeek API".to_string(),
+                protocol: "openai_api".to_string(),
+                command: String::new(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                model: "deepseek-chat".to_string(),
+                base_url: "https://api.deepseek.com/v1".to_string(),
+                api_key: "sk-test".to_string(),
+                enabled: true,
+                note: "便宜快模型".to_string(),
+            })
+            .expect("save openai_api engine");
+
+        let mut auto = store.get_automation_settings().unwrap();
+        auto.quality_engine_id = "primary-test".to_string();
+        auto.quality_model = "claude-sonnet-4-5".to_string();
+        auto.fast_engine_id = "deepseek-api".to_string();
+        auto.fast_model = "deepseek-chat".to_string();
+        store.save_automation_settings(&auto).expect("save auto");
+
+        let quality = resolve_quality_engine(&store, None).expect("resolve quality engine");
+        assert_eq!(quality.id, "primary-test");
+        assert_eq!(quality.model, "claude-sonnet-4-5");
+
+        let fast = resolve_fast_engine(&store).expect("resolve fast engine");
+        assert_eq!(fast.id, "deepseek-api");
+        assert_eq!(fast.protocol, "openai_api");
+        assert_eq!(fast.model, "deepseek-chat");
+        assert_eq!(fast.base_url, "https://api.deepseek.com/v1");
+
+        // Same-engine lighter model override still works cleanly
+        auto.fast_engine_id = String::new();
+        auto.fast_model = "gemini-flash-lite".to_string();
+        store.save_automation_settings(&auto).expect("save same-engine fast");
+        let fast2 = resolve_fast_engine(&store).expect("resolve same-engine fast");
+        assert_eq!(fast2.id, "primary-test");
+        assert_eq!(fast2.model, "gemini-flash-lite");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

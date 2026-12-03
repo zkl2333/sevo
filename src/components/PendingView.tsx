@@ -5,11 +5,13 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Settings2,
   Share2,
   Sparkles,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -25,6 +27,7 @@ import { Separator } from './ui/separator'
 import { Heading, Subheading } from './ui/heading'
 import { Input } from './ui/input'
 import type {
+  AutomationSettings,
   Clue,
   ClueSignalKind,
   ClueSource,
@@ -34,6 +37,7 @@ import type {
   Habit,
   Proposal,
   ScanSessionsResult,
+  TriageResult,
 } from '../types'
 import { CurateStreamBanner } from './CurateStreamBanner'
 
@@ -44,6 +48,7 @@ interface PendingViewProps {
   proposals: Proposal[]
   clues: Clue[]
   curatorEngines: CuratorEngineInfo[]
+  automationSettings?: AutomationSettings | null
   habits: Habit[]
   pushedNoteIds: Record<string, boolean>
   busyId: string | null
@@ -53,15 +58,19 @@ interface PendingViewProps {
   curateProgress: CurateProgressEvent | null
   curateStreamText: string
   cancellingCurate: boolean
+  triagingClues?: boolean
   dismissingClueId: string | null
+  restoringClueId?: string | null
   clearingProcessedClues: boolean
   onApprove: (proposalId: string) => void
   onDismiss: (proposalId: string) => Promise<void>
   onClearApproved: () => Promise<void>
   onScanSessions: () => Promise<ScanSessionsResult | null>
+  onTriageClues?: (project?: string) => Promise<TriageResult | null>
   onCurateClues: (clueIds?: string[], engine?: string) => Promise<CurateResult | null>
   onCancelCurate: () => void
   onDismissClue: (clueId: string) => Promise<void>
+  onRestoreClue?: (clueId: string) => Promise<void>
   onClearProcessedClues: () => Promise<void>
   onPromoteToTeam: (noteId: string, title: string, project?: string) => void
   onAddHabit: (ruleText: string) => Promise<void>
@@ -126,6 +135,7 @@ export function PendingView({
   proposals,
   clues,
   curatorEngines,
+  automationSettings,
   habits,
   pushedNoteIds,
   busyId,
@@ -135,15 +145,19 @@ export function PendingView({
   curateProgress,
   curateStreamText,
   cancellingCurate,
+  triagingClues = false,
   dismissingClueId,
+  restoringClueId = null,
   clearingProcessedClues,
   onApprove,
   onDismiss,
   onClearApproved,
   onScanSessions,
+  onTriageClues,
   onCurateClues,
   onCancelCurate,
   onDismissClue,
+  onRestoreClue,
   onClearProcessedClues,
   onPromoteToTeam,
   onAddHabit,
@@ -154,7 +168,6 @@ export function PendingView({
   const [filter, setFilter] = useState<PendingTab>('pending')
   const [clueSubFilter, setClueSubFilter] = useState<ClueSubFilter>('pending')
   const [projectFilter, setProjectFilter] = useState<string>('')
-  const [selectedEngine, setSelectedEngine] = useState<string>('')
   const [expandedSnippets, setExpandedSnippets] = useState<Record<string, boolean>>({})
   const [dismissTarget, setDismissTarget] = useState<Proposal | null>(null)
   const [dismissSubmitting, setDismissSubmitting] = useState(false)
@@ -223,6 +236,10 @@ export function PendingView({
   const pendingClues = useMemo(() => scopedClues.filter((c) => c.status === 'pending'), [scopedClues])
   const processedClues = useMemo(() => scopedClues.filter((c) => c.status !== 'pending'), [scopedClues])
   const pendingClueCount = pendingClues.length
+  const untriagedClueCount = useMemo(
+    () => pendingClues.filter((c) => !c.triageStatus).length,
+    [pendingClues]
+  )
   const processedClueCount = processedClues.length
 
   const availableEngines = useMemo(
@@ -235,23 +252,51 @@ export function PendingView({
     [availableEngines]
   )
 
-  const effectiveEngine = useMemo(() => {
-    if (selectedEngine && availableEngines.some((engine) => engine.id === selectedEngine)) {
-      return selectedEngine
-    }
-    return preferredEngine?.id ?? ''
-  }, [selectedEngine, availableEngines, preferredEngine])
+  const qualitySlotSummary = useMemo(() => {
+    const qId = automationSettings?.qualityEngineId?.trim() || ''
+    const eng = (qId ? availableEngines.find((e) => e.id === qId) : null) ?? preferredEngine
+    if (!eng) return '未配置'
+    const m = automationSettings?.qualityModel?.trim() || eng.model
+    const shortModel = m ? m.split('/').pop() : ''
+    return shortModel ? `${formatEngineLabel(eng.label)} · ${shortModel}` : formatEngineLabel(eng.label)
+  }, [automationSettings?.qualityEngineId, automationSettings?.qualityModel, availableEngines, preferredEngine])
 
-  const activeEngineInfo = useMemo(
-    () => availableEngines.find((engine) => engine.id === effectiveEngine) ?? null,
-    [availableEngines, effectiveEngine]
-  )
+  const fastSlotSummary = useMemo(() => {
+    const fId = automationSettings?.fastEngineId?.trim() || ''
+    const qId = automationSettings?.qualityEngineId?.trim() || ''
+    const eng =
+      (fId ? availableEngines.find((e) => e.id === fId) : null) ??
+      (qId ? availableEngines.find((e) => e.id === qId) : null) ??
+      preferredEngine
+    if (!eng) return '未配置'
+    const m =
+      automationSettings?.fastModel?.trim() ||
+      (!fId ? automationSettings?.qualityModel?.trim() : '') ||
+      eng.model
+    const shortModel = m ? m.split('/').pop() : ''
+    return shortModel ? `${formatEngineLabel(eng.label)} · ${shortModel}` : formatEngineLabel(eng.label)
+  }, [
+    automationSettings?.fastEngineId,
+    automationSettings?.fastModel,
+    automationSettings?.qualityEngineId,
+    automationSettings?.qualityModel,
+    availableEngines,
+    preferredEngine,
+  ])
 
   const isAnyCurating = curatingTarget !== null
   const isCuratingBatch =
     curatingTarget === '__all__' ||
     (curatingTarget !== null && pendingClues.length > 0 && curatingTarget === pendingClues[0]?.id)
-  const canCurate = availableEngines.length > 0 && pendingClueCount > 0 && !isAnyCurating && !scanningSessions
+  const canCurate =
+    availableEngines.length > 0 && pendingClueCount > 0 && !isAnyCurating && !triagingClues && !scanningSessions
+  const canTriage =
+    availableEngines.length > 0 &&
+    untriagedClueCount > 0 &&
+    !isAnyCurating &&
+    !triagingClues &&
+    !scanningSessions &&
+    Boolean(onTriageClues)
 
   const visibleClues = clueSubFilter === 'pending' ? pendingClues : processedClues
 
@@ -270,7 +315,7 @@ export function PendingView({
     const targetIds =
       clueIds ??
       (effectiveProjectFilter ? pendingClues.map((clue) => clue.id) : undefined)
-    const res = await onCurateClues(targetIds, effectiveEngine || undefined)
+    const res = await onCurateClues(targetIds, undefined)
     if (res && res.createdProposalCount > 0) {
       setFilter('pending')
     }
@@ -528,42 +573,18 @@ export function PendingView({
                 <span>{scanningSessions ? '扫描中…' : '扫描已启用源'}</span>
               </button>
 
-              {availableEngines.length > 0 ? (
-                <div className="inline-flex items-center gap-1">
-                  <UiSelect
-                    ariaLabel="选择总编提炼引擎"
-                    size="sm"
-                    value={effectiveEngine}
-                    disabled={isAnyCurating}
-                    className="h-8 bg-zinc-50/75 dark:bg-zinc-800/75"
-                    title={
-                      activeEngineInfo
-                        ? `${activeEngineInfo.label} (${activeEngineInfo.protocol.toUpperCase()})${activeEngineInfo.model ? ` · 模型: ${activeEngineInfo.model}` : ' · 默认模型'} · ${activeEngineInfo.note}`
-                        : '选择总编提炼引擎'
-                    }
-                    onValueChange={(val) => setSelectedEngine(val)}
-                    options={availableEngines.map((engine) => ({
-                      value: engine.id,
-                      label: engine.model
-                        ? `${formatEngineLabel(engine.label)} · ${engine.model.split('/').pop()}`
-                        : formatEngineLabel(engine.label),
-                      description: engine.model
-                        ? `${engine.protocol.toUpperCase()} · ${engine.model}`
-                        : `${engine.protocol.toUpperCase()} · 默认模型`,
-                    }))}
-                  />
-                  {onOpenCuratorEngines && (
-                    <button
-                      type="button"
-                      onClick={onOpenCuratorEngines}
-                      title="配置 ACP / CLI 提炼引擎与预设"
-                      aria-label="配置提炼引擎"
-                      className="inline-flex size-8 items-center justify-center rounded-lg text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
-                    >
-                      <Settings2 className="size-3.5 shrink-0" strokeWidth={1.75} />
-                    </button>
-                  )}
-                </div>
+              {availableEngines.length > 0 && onOpenCuratorEngines ? (
+                <button
+                  type="button"
+                  onClick={onOpenCuratorEngines}
+                  title={`点击调整双模型配置（快模型：${fastSlotSummary} · 高质量模型：${qualitySlotSummary}）`}
+                  className="inline-flex h-8 max-w-[260px] items-center gap-1.5 rounded-lg border border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/75 dark:bg-zinc-800/60 px-2.5 text-[11.5px] leading-none text-zinc-600 dark:text-zinc-300 transition-colors hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100"
+                >
+                  <Settings2 className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
+                  <span className="truncate font-mono">
+                    快:{fastSlotSummary} · 主:{qualitySlotSummary}
+                  </span>
+                </button>
               ) : onOpenCuratorEngines ? (
                 <button
                   type="button"
@@ -571,12 +592,35 @@ export function PendingView({
                   className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] px-2.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100"
                 >
                   <Settings2 className="size-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>配置 ACP / CLI 引擎</span>
+                  <span>配置模型连接</span>
                 </button>
               ) : (
                 <span className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.035] dark:bg-white/[0.04] px-2.5 text-xs leading-none text-zinc-500 dark:text-zinc-400">
-                  未检测到本机引擎，可在「采集与接入」中配置 ACP
+                  未检测到可用模型连接
                 </span>
+              )}
+
+              {onTriageClues && (
+                <button
+                  type="button"
+                  disabled={!canTriage}
+                  onClick={() => void onTriageClues(effectiveProjectFilter || undefined)}
+                  title="使用快模型（量大管饱）每批初筛最多 25 条未筛选线索，静音归档过程态噪音并按价值分级"
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50/90 dark:hover:bg-zinc-800/90 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {triagingClues ? (
+                    <Loader2 className="size-3.5 shrink-0 animate-spin text-emerald-500" strokeWidth={1.85} />
+                  ) : (
+                    <Zap className="size-3.5 shrink-0 text-emerald-500" strokeWidth={1.85} />
+                  )}
+                  <span>
+                    {triagingClues
+                      ? '快模型初筛中…'
+                      : untriagedClueCount > 0
+                        ? `快模型初筛 (${untriagedClueCount})`
+                        : '已全部初筛'}
+                  </span>
+                </button>
               )}
 
               <button
@@ -680,6 +724,11 @@ export function PendingView({
                         <span className="inline-flex items-center justify-center gap-1 rounded-md bg-zinc-900/[0.035] dark:bg-white/[0.04] px-1.5 py-[3.5px] text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400">
                           {clue.project}
                         </span>
+                        {isPendingClue && clue.triageStatus === 'keep' && (
+                          <Badge tone="emerald">
+                            已初筛 · P{clue.triagePriority || 3}
+                          </Badge>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1">
@@ -726,10 +775,31 @@ export function PendingView({
                         ) : clue.status === 'curated' ? (
                           <Badge tone="green">已转为提案</Badge>
                         ) : (
-                          <Badge tone="zinc">已忽略</Badge>
+                          <div className="flex items-center gap-1.5">
+                            <Badge tone="zinc">已忽略</Badge>
+                            {onRestoreClue && (
+                              <button
+                                type="button"
+                                disabled={restoringClueId === clue.id}
+                                onClick={() => void onRestoreClue(clue.id)}
+                                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400 transition-colors hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
+                                title="恢复此条线索到待提炼队列"
+                              >
+                                <RotateCcw className="size-3 shrink-0" strokeWidth={1.8} />
+                                <span>{restoringClueId === clue.id ? '恢复中…' : '恢复'}</span>
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     </div>
+
+                    {clue.triageReason && (
+                      <div className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-zinc-900/[0.03] dark:bg-white/[0.04] px-2 py-1 text-[11.5px] text-zinc-500 dark:text-zinc-400">
+                        <Zap className="size-3 shrink-0 text-emerald-500" strokeWidth={1.85} />
+                        <span>初筛说明：{clue.triageReason}</span>
+                      </div>
+                    )}
 
                     {/* 主体：14px 标题 + 13px 摘要 */}
                     <h3 className="mt-2.5 break-words text-[14px] leading-snug font-semibold text-zinc-900 dark:text-zinc-100">

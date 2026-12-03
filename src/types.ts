@@ -171,6 +171,9 @@ export interface Clue {
   status: ClueStatus
   proposalId: string | null
   createdAt: string
+  triageStatus?: '' | 'keep' | 'dismissed' | string
+  triagePriority?: number
+  triageReason?: string
 }
 
 export interface DropClueInput {
@@ -197,7 +200,13 @@ export interface ScanSessionsResult {
   scannedAt: string
 }
 
-export type CuratorEngineProtocol = 'acp' | 'cli_codex' | 'cli_claude' | 'cli_agy'
+export type CuratorEngineProtocol =
+  | 'acp'
+  | 'cli_codex'
+  | 'cli_claude'
+  | 'cli_agy'
+  | 'openai_api'
+  | 'anthropic_api'
 
 export interface CuratorModelOption {
   id: string
@@ -213,6 +222,8 @@ export interface CuratorEngineConfigInput {
   args: string[]
   env: Record<string, string>
   model: string
+  baseUrl?: string
+  apiKey?: string
   enabled: boolean
   note: string
 }
@@ -225,6 +236,8 @@ export interface CuratorEngineInfo {
   args: string[]
   env: Record<string, string>
   model: string
+  baseUrl?: string
+  apiKey?: string
   availableModels: CuratorModelOption[]
   binaryPath: string
   available: boolean
@@ -248,6 +261,14 @@ export interface CuratorEngineTestResult {
   message: string
 }
 
+export interface TriageResult {
+  scannedCount: number
+  keptCount: number
+  dismissedCount: number
+  engineUsed: string
+  warnings: string[]
+}
+
 export interface CurateResult {
   processedCount: number
   createdProposalCount: number
@@ -268,11 +289,50 @@ export interface CurateProgressEvent {
   totalChars: number
 }
 
+export type AutomationMode = 'manual' | 'triage_only' | 'full_pipeline'
+
 export interface AutomationSettings {
-  autoScanEnabled: boolean
-  autoScanIntervalMins: number
+  mode: AutomationMode
+  scanIntervalMins: number
   autoSyncEnabled: boolean
   autoSyncIntervalMins: number
+  qualityEngineId: string
+  qualityModel: string
+  fastEngineId: string
+  fastModel: string
+  maxTriageBatchesPerRun: number
+  minCluesToCurate: number
+  maxCurateBatchesPerRun: number
+  maxPendingProposals: number
+}
+
+export interface AutomationRunLog {
+  id: string
+  startedAt: string
+  finishedAt: string
+  trigger: 'auto' | 'manual' | 'scan_event' | string
+  ok: boolean
+  summary: string
+  scannedAdded: number
+  triagedKept: number
+  triagedDismissed: number
+  proposalsCreated: number
+  fastEngineUsed: string
+  qualityEngineUsed: string
+  error: string
+}
+
+export interface AutomationRuntimeState {
+  phase: 'idle' | 'scanning' | 'triaging' | 'curating' | 'paused' | string
+  running: boolean
+  detail: string
+  lastRunAt: string
+  nextRunAt: string
+  lastError: string
+  untriagedClueCount: number
+  readyToCurateCount: number
+  pendingProposalCount: number
+  recentRuns: AutomationRunLog[]
 }
 
 export interface RsiStaleAnchorItem {
