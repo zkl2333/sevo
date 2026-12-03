@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { getVersion } from '@tauri-apps/api/app'
+import { listen } from '@tauri-apps/api/event'
+import { relaunch } from '@tauri-apps/plugin-process'
+import { check, type Update } from '@tauri-apps/plugin-updater'
 import {
   CheckCircleIcon,
   ExclamationCircleIcon,
@@ -9,16 +13,18 @@ import {
   ArrowDownToLine,
   ArrowUpFromLine,
   BookOpen,
+  Download,
   FolderOpen,
   Inbox,
+  RefreshCw,
 } from 'lucide-react'
-import { listen } from '@tauri-apps/api/event'
 import { AnimatePresence, motion } from 'motion/react'
 import { api, isTauriRuntime } from './api'
 import { DeliveryView, type DeliverySubTab } from './components/DeliveryView'
 import { IngestView, type IngestSubTab } from './components/IngestView'
 import { KnowledgeView } from './components/KnowledgeView'
 import { PendingView } from './components/PendingView'
+import { UpdateModal, type AvailableUpdateView } from './components/UpdateModal'
 import { WindowTitleBar } from './components/WindowTitleBar'
 import { Badge } from './components/catalyst/badge'
 import { Navbar, NavbarItem, NavbarSection } from './components/catalyst/navbar'
@@ -96,6 +102,16 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [projectVersion, setProjectVersion] = useState(0)
+  const [appVersion, setAppVersion] = useState('0.3.0')
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdateView | null>(null)
+  const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [installingUpdate, setInstallingUpdate] = useState(false)
+  const [updateDownloadedBytes, setUpdateDownloadedBytes] = useState(0)
+  const [updateTotalBytes, setUpdateTotalBytes] = useState<number | null>(null)
+  const pendingUpdateRef = useRef<Update | null>(null)
+  const checkingUpdateRef = useRef(false)
+  const startupUpdateCheckedRef = useRef(false)
   const toastTimerRef = useRef<number | null>(null)
   const toastIdRef = useRef(0)
   const refreshingRef = useRef(false)
@@ -219,6 +235,73 @@ export default function App() {
       })
   }, [refreshAll])
 
+  const handleCheckForUpdates = useCallback(
+    async (silent = false) => {
+      if (!isTauriRuntime()) {
+        if (!silent) {
+          showToast('当前为浏览器预览模式，桌面端安装包支持一键检查更新', 'info')
+        }
+        return
+      }
+      if (checkingUpdateRef.current) return
+      checkingUpdateRef.current = true
+      setCheckingUpdate(true)
+      try {
+        const update = await check()
+        if (update) {
+          pendingUpdateRef.current = update
+          setAvailableUpdate({
+            version: update.version,
+            currentVersion: update.currentVersion,
+            date: update.date,
+            body: update.body,
+          })
+          if (!silent) {
+            setUpdateModalOpen(true)
+          } else {
+            showToast(`发现新版本 v${update.version}，点击左下角即可更新`, 'info')
+          }
+        } else if (!silent) {
+          showToast(`当前已是最新版本 (v${appVersion})`, 'success')
+        }
+      } catch (err) {
+        if (!silent) {
+          const msg = err instanceof Error ? err.message : String(err)
+          showToast(`检查更新失败：${msg}`, 'error')
+        }
+      } finally {
+        checkingUpdateRef.current = false
+        setCheckingUpdate(false)
+      }
+    },
+    [appVersion, showToast]
+  )
+
+  const handleInstallUpdate = async () => {
+    const update = pendingUpdateRef.current
+    if (!update || installingUpdate) return
+    setInstallingUpdate(true)
+    setUpdateDownloadedBytes(0)
+    setUpdateTotalBytes(null)
+    try {
+      let downloaded = 0
+      await update.downloadAndInstall((event) => {
+        if (event.event === 'Started') {
+          setUpdateTotalBytes(event.data.contentLength ?? null)
+        } else if (event.event === 'Progress') {
+          downloaded += event.data.chunkLength
+          setUpdateDownloadedBytes(downloaded)
+        }
+      })
+      showToast('更新包安装完成，正在重启 Sevo…', 'success')
+      await relaunch()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      showToast(`下载或安装更新失败：${msg}`, 'error')
+      setInstallingUpdate(false)
+    }
+  }
+
   useEffect(() => {
     const onFocus = () => {
       void refreshAll(true)
@@ -229,12 +312,23 @@ export default function App() {
     window.addEventListener('focus', onFocus)
 
     let unlistenTray: (() => void) | undefined
+    let unlistenUpdate: (() => void) | undefined
     if (isTauriRuntime()) {
+      void getVersion()
+        .then((ver) => setAppVersion(ver))
+        .catch(() => {})
       void listen<string>('sevo:refresh', () => {
         void refreshAll(true)
       })
         .then((fn) => {
           unlistenTray = fn
+        })
+        .catch(() => {})
+      void listen<string>('sevo:check-update', () => {
+        void handleCheckForUpdates(false)
+      })
+        .then((fn) => {
+          unlistenUpdate = fn
         })
         .catch(() => {})
     }
@@ -243,8 +337,18 @@ export default function App() {
       window.clearInterval(timer)
       window.removeEventListener('focus', onFocus)
       unlistenTray?.()
+      unlistenUpdate?.()
     }
-  }, [refreshAll])
+  }, [refreshAll, handleCheckForUpdates])
+
+  useEffect(() => {
+    if (!isTauriRuntime() || startupUpdateCheckedRef.current) return
+    startupUpdateCheckedRef.current = true
+    const timer = window.setTimeout(() => {
+      void handleCheckForUpdates(true)
+    }, 4500)
+    return () => window.clearTimeout(timer)
+  }, [handleCheckForUpdates])
 
   useEffect(() => {
     return () => {
@@ -985,7 +1089,36 @@ export default function App() {
               </div>
             </SidebarBody>
 
-            <SidebarFooter className="border-t-zinc-950/[0.045]! px-3.5! py-2.5!">
+            <SidebarFooter className="space-y-1 border-t-zinc-950/[0.045]! px-3.5! py-2.5!">
+              <div className="flex items-center justify-between gap-2 px-2 py-0.5">
+                <span className="font-mono text-[10.5px] leading-none text-zinc-400">
+                  v{appVersion}
+                </span>
+                {availableUpdate ? (
+                  <button
+                    type="button"
+                    onClick={() => setUpdateModalOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-md bg-emerald-500/[0.11] px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 transition-colors hover:bg-emerald-500/[0.18]"
+                  >
+                    <Download className="size-3 shrink-0" strokeWidth={1.9} />
+                    <span>更新 v{availableUpdate.version}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={checkingUpdate}
+                    onClick={() => void handleCheckForUpdates(false)}
+                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] leading-none font-medium text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.04] hover:text-zinc-600 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`size-2.5 shrink-0 ${checkingUpdate ? 'animate-spin' : ''}`}
+                      strokeWidth={1.9}
+                    />
+                    <span>{checkingUpdate ? '检查中…' : '检查更新'}</span>
+                  </button>
+                )}
+              </div>
+
               {overview?.dataDir && (
                 <button
                   type="button"
@@ -1121,6 +1254,16 @@ export default function App() {
           />
         )}
       </SidebarLayout>
+
+      <UpdateModal
+        open={updateModalOpen}
+        update={availableUpdate}
+        installing={installingUpdate}
+        downloadedBytes={updateDownloadedBytes}
+        totalBytes={updateTotalBytes}
+        onClose={() => setUpdateModalOpen(false)}
+        onInstall={() => void handleInstallUpdate()}
+      />
 
       {/* 右下角固定浮动 Toast（不占位、零布局抖动） */}
       <div

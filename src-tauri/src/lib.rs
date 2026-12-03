@@ -587,6 +587,8 @@ pub fn run() {
     let quitting_tray = quitting.clone();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(AppState {
             data_dir,
             store,
@@ -603,13 +605,23 @@ pub fn run() {
                 MenuItem::with_id(app, "tray_scan", "立即采集线索", true, None::<&str>)?;
             let sync_item =
                 MenuItem::with_id(app, "tray_sync", "同步全部设备", true, None::<&str>)?;
+            let update_item =
+                MenuItem::with_id(app, "tray_update", "检查更新", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "tray_quit", "退出 Sevo", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
 
             let menu = Menu::with_items(
                 app,
-                &[&open_item, &sep1, &scan_item, &sync_item, &sep2, &quit_item],
+                &[
+                    &open_item,
+                    &sep1,
+                    &scan_item,
+                    &sync_item,
+                    &update_item,
+                    &sep2,
+                    &quit_item,
+                ],
             )?;
 
             let mut tray_builder = TrayIconBuilder::with_id("sevo-tray")
@@ -645,6 +657,10 @@ pub fn run() {
                             let _ = p2p_bg.sync_all_peers().await;
                             let _ = app_emit.emit("sevo:refresh", "tray_sync");
                         });
+                    }
+                    "tray_update" => {
+                        show_main_window(app_handle);
+                        let _ = app_handle.emit("sevo:check-update", "tray");
                     }
                     "tray_quit" => {
                         quitting_tray.store(true, Ordering::SeqCst);
