@@ -9,6 +9,7 @@ pub mod rsi;
 mod seed;
 pub mod skill_sync;
 pub mod store;
+pub mod updater;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -95,6 +96,10 @@ impl AutomationController {
         false
     }
 
+    fn is_running(&self) -> bool {
+        self.runtime.lock().map(|rt| rt.running).unwrap_or(false)
+    }
+
     fn snapshot_with_store(&self, store: &SevoStore) -> AutomationRuntimeState {
         let mut state = self
             .runtime
@@ -146,6 +151,8 @@ struct AppState {
     store: Arc<Mutex<SevoStore>>,
     p2p: Arc<P2pManager>,
     automation: Arc<AutomationController>,
+    updater: Arc<updater::UpdaterController>,
+    quitting: Arc<AtomicBool>,
     curate_cancel: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
@@ -885,7 +892,92 @@ async fn remove_trusted_peer(
     state.p2p.remove_trusted_peer(endpoint_id).await
 }
 
+#[tauri::command]
+fn get_update_state(state: State<'_, AppState>) -> updater::UpdateStateSnapshot {
+    state.updater.snapshot(state.automation.is_running())
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    manual: Option<bool>,
+) -> Result<updater::UpdateStateSnapshot, String> {
+    let updater = state.updater.clone();
+    let running = state.automation.is_running();
+    updater
+        .check_for_updates(&app, manual.unwrap_or(true), running)
+        .await
+}
+
+#[tauri::command]
+async fn download_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<updater::UpdateStateSnapshot, String> {
+    let updater = state.updater.clone();
+    let running = state.automation.is_running();
+    updater.download_cached(&app, running).await
+}
+
+#[tauri::command]
+async fn install_update_now(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    stop_busy_tasks: Option<bool>,
+) -> Result<updater::UpdateStateSnapshot, String> {
+    if stop_busy_tasks.unwrap_or(false) {
+        let _ = state.automation.request_stop();
+        if let Ok(map) = state.curate_cancel.lock() {
+            for flag in map.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        // 给正在停止的任务最多 3 秒释放锁
+        for _ in 0..15 {
+            if !state.automation.is_running() && !curator::is_curator_busy() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    let updater = state.updater.clone();
+    let p2p = state.p2p.clone();
+    let quitting = state.quitting.clone();
+    let running = state.automation.is_running();
+    updater
+        .install_ready(&app, &p2p, &quitting, "manual", running)
+        .await?;
+    Ok(updater.snapshot(state.automation.is_running()))
+}
+
+#[tauri::command]
+fn snooze_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> updater::UpdateStateSnapshot {
+    state.updater.snooze(&app, state.automation.is_running())
+}
+
+#[tauri::command]
+fn set_update_preferences(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    auto_download: Option<bool>,
+    auto_install: Option<bool>,
+) -> updater::UpdateStateSnapshot {
+    state.updater.set_preferences(
+        &app,
+        auto_download,
+        auto_install,
+        state.automation.is_running(),
+    )
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.updater.set_window_visible(true);
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -896,6 +988,27 @@ fn show_main_window(app: &tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = resolve_data_dir();
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+
+    // Windows 退出即升完成后 NSIS /S /R 会短暂拉起新版本：检测一次性标记后立即验活并静默退出
+    if updater::take_startup_marker(&data_dir, updater::EXIT_AFTER_UPGRADE_MARKER) {
+        let mut prefs = updater::load_prefs(&data_dir);
+        if prefs.pending_upgrade_version == current_version {
+            prefs.pending_upgrade_version.clear();
+            updater::save_prefs(&data_dir, &prefs);
+        }
+        return;
+    }
+
+    let relaunch_hidden = updater::take_startup_marker(&data_dir, updater::RELAUNCH_HIDDEN_MARKER);
+    let updater_ctrl = Arc::new(updater::UpdaterController::new(
+        data_dir.clone(),
+        current_version,
+    ));
+    let updater_bg = updater_ctrl.clone();
+    let updater_tray = updater_ctrl.clone();
+    let updater_window = updater_ctrl.clone();
+
     let store = Arc::new(Mutex::new(
         SevoStore::open(data_dir.clone()).expect("初始化 Sevo 本地存储失败"),
     ));
@@ -906,17 +1019,21 @@ pub fn run() {
         .unwrap_or_default();
     let automation = Arc::new(AutomationController::new(initial_run_logs));
     let automation_bg = automation.clone();
+    let automation_upd = automation.clone();
+    let automation_tray = automation.clone();
 
     let p2p = Arc::new(P2pManager::new(store.clone()));
     let p2p_boot = p2p.clone();
     let p2p_tray = p2p.clone();
     let p2p_auto = p2p.clone();
+    let p2p_upd = p2p.clone();
     let store_auto = store.clone();
     let data_dir_tray = data_dir.clone();
     let data_dir_auto = data_dir.clone();
     let quitting = Arc::new(AtomicBool::new(false));
     let quitting_window = quitting.clone();
     let quitting_tray = quitting.clone();
+    let quitting_upd = quitting.clone();
 
     let builder = tauri::Builder::default();
     // 单实例锁：重复启动时聚焦已有窗口，避免多进程争抢 SQLite 与 P2P 端口
@@ -933,12 +1050,80 @@ pub fn run() {
             store,
             p2p,
             automation,
+            updater: updater_ctrl,
+            quitting,
             curate_cancel: Arc::new(Mutex::new(HashMap::new())),
         })
         .setup(move |app| {
+            // 若由托盘闲置自动无感升级重启而来，保持窗口静默隐藏在托盘
+            if relaunch_hidden {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                updater_bg.set_window_visible(false);
+            } else {
+                updater_bg.set_window_visible(true);
+            }
+
             let p2p_start = p2p_boot.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = p2p_start.start_if_enabled().await;
+            });
+
+            // 后台无感升级调度器：15s 启动验活 + 4h 静默巡检预下载 + 托盘闲置 10 分钟无任务自动静默升级
+            let upd_app = app.handle().clone();
+            let upd_ctrl = updater_bg.clone();
+            let upd_auto = automation_upd.clone();
+            let upd_p2p = p2p_upd.clone();
+            let upd_quit = quitting_upd.clone();
+            tauri::async_runtime::spawn(async move {
+                // 稳定运行 15 秒后确认本次升级健康，清除 pending_upgrade_version
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                upd_ctrl.mark_startup_healthy();
+
+                // 启动 30 秒后开始首次静默巡检（开发构建跳过后台自动巡检，仅响应手动检查）
+                let is_dev = cfg!(debug_assertions);
+                let mut first_round = true;
+                loop {
+                    if !is_dev {
+                        if first_round {
+                            first_round = false;
+                            let initial_wait = upd_ctrl.next_delay_ms().max(15_000);
+                            upd_ctrl
+                                .wait_for_wake_or(std::time::Duration::from_millis(initial_wait))
+                                .await;
+                        }
+                        if !upd_ctrl.is_ready_to_install() && upd_ctrl.next_delay_ms() == 0 {
+                            let _ = upd_ctrl
+                                .check_for_updates(&upd_app, false, upd_auto.is_running())
+                                .await;
+                        }
+
+                        // 若更新包已下载验签就绪，检查是否满足托盘闲置 10 分钟全自动静默升级护栏
+                        if upd_ctrl.is_ready_to_install() {
+                            let window_visible = upd_app
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(true);
+                            if upd_ctrl.should_auto_install_now(window_visible, upd_auto.is_running())
+                            {
+                                let _ = upd_ctrl
+                                    .install_ready(
+                                        &upd_app,
+                                        &upd_p2p,
+                                        &upd_quit,
+                                        "silent_idle",
+                                        upd_auto.is_running(),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    // 每 60 秒唤醒一次评估闲置时长与下一次巡检窗口
+                    upd_ctrl
+                        .wait_for_wake_or(std::time::Duration::from_secs(60))
+                        .await;
+                }
             });
 
             // 事件串联 + 清仓流 + 可观测后台自动化调度器
@@ -1396,7 +1581,31 @@ pub fn run() {
                         quitting_tray.store(true, Ordering::SeqCst);
                         let p2p_stop = p2p_tray.clone();
                         let app_exit = app_handle.clone();
+                        let upd_quit = updater_tray.clone();
+                        let auto_quit = automation_tray.clone();
+                        let quit_flag = quitting_tray.clone();
                         tauri::async_runtime::spawn(async move {
+                            // 退出即升（Install on Quit）：若更新包已验签就绪且无后台任务，静默完成替换再退出
+                            let snap = upd_quit.snapshot(auto_quit.is_running());
+                            if !snap.is_dev_build
+                                && snap.auto_install
+                                && upd_quit.is_ready_to_install()
+                                && !snap.busy_blocked
+                            {
+                                if upd_quit
+                                    .install_ready(
+                                        &app_exit,
+                                        &p2p_stop,
+                                        &quit_flag,
+                                        "on_quit",
+                                        false,
+                                    )
+                                    .await
+                                    .is_ok()
+                                {
+                                    return;
+                                }
+                            }
                             p2p_stop.stop_runtime().await;
                             app_exit.exit(0);
                         });
@@ -1420,6 +1629,7 @@ pub fn run() {
                 if !quitting_window.load(Ordering::SeqCst) {
                     api.prevent_close();
                     let _ = window.hide();
+                    updater_window.set_window_visible(false);
                 }
             }
         })
@@ -1498,6 +1708,12 @@ pub fn run() {
             sync_peer,
             sync_all_peers,
             remove_trusted_peer,
+            get_update_state,
+            check_for_updates,
+            download_update,
+            install_update_now,
+            snooze_update,
+            set_update_preferences,
         ])
         .build(tauri::generate_context!())
         .expect("构建 Sevo 桌面应用失败");

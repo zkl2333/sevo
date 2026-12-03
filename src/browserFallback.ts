@@ -38,7 +38,33 @@ import type {
   TeamState,
   TriageResult,
   TrustedPeerView,
+  UpdateStateSnapshot,
 } from './types'
+
+let mockUpdateState: UpdateStateSnapshot = {
+  currentVersion: '0.3.5',
+  supported: true,
+  isDevBuild: true,
+  phase: 'idle',
+  version: '',
+  date: '',
+  body: '',
+  downloadedBytes: 0,
+  totalBytes: null,
+  autoDownload: true,
+  autoInstall: true,
+  checkedAt: null,
+  attemptedAt: null,
+  failures: 0,
+  snoozedVersion: '',
+  snoozedUntil: 0,
+  skippedVersions: [],
+  busyBlocked: false,
+  errorReason: '',
+  errorMessage: '',
+  errorDetail: '',
+  lastBackupPath: '',
+}
 
 let automationSettingsDb: AutomationSettings = {
   mode: 'triage_only',
@@ -2086,6 +2112,50 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         project: note?.project ?? '通用',
         engineUsed: 'preview-mock',
       }
+    }
+    case 'get_update_state': {
+      return { ...mockUpdateState } satisfies UpdateStateSnapshot
+    }
+    case 'check_for_updates': {
+      mockUpdateState = {
+        ...mockUpdateState,
+        phase: 'current',
+        checkedAt: Date.now(),
+        attemptedAt: Date.now(),
+        errorReason: '',
+        errorMessage: '',
+        errorDetail: '',
+      }
+      return { ...mockUpdateState } satisfies UpdateStateSnapshot
+    }
+    case 'download_update': {
+      mockUpdateState = {
+        ...mockUpdateState,
+        phase: 'ready',
+      }
+      return { ...mockUpdateState } satisfies UpdateStateSnapshot
+    }
+    case 'install_update_now': {
+      return { ...mockUpdateState } satisfies UpdateStateSnapshot
+    }
+    case 'snooze_update': {
+      if (mockUpdateState.version) {
+        mockUpdateState = {
+          ...mockUpdateState,
+          snoozedVersion: mockUpdateState.version,
+          snoozedUntil: Date.now() + 24 * 60 * 60 * 1000,
+        }
+      }
+      return { ...mockUpdateState } satisfies UpdateStateSnapshot
+    }
+    case 'set_update_preferences': {
+      if (typeof args.autoDownload === 'boolean') {
+        mockUpdateState.autoDownload = args.autoDownload
+      }
+      if (typeof args.autoInstall === 'boolean') {
+        mockUpdateState.autoInstall = args.autoInstall
+      }
+      return { ...mockUpdateState } satisfies UpdateStateSnapshot
     }
     default:
       throw new Error(`Unknown command: ${cmd}`)

@@ -534,3 +534,39 @@ export interface SyncPeerResult {
   deliveredInboxItems: number
   syncedAt: string
 }
+
+export type UpdatePhase =
+  | 'unsupported'
+  | 'idle'
+  | 'checking'
+  | 'current'
+  | 'available'
+  | 'downloading'
+  | 'ready'
+  | 'installing'
+  | 'error'
+
+export interface UpdateStateSnapshot {
+  currentVersion: string
+  supported: boolean
+  isDevBuild: boolean
+  phase: UpdatePhase
+  version: string
+  date: string
+  body: string
+  downloadedBytes: number
+  totalBytes: number | null
+  autoDownload: boolean
+  autoInstall: boolean
+  checkedAt: number | null
+  attemptedAt: number | null
+  failures: number
+  snoozedVersion: string
+  snoozedUntil: number
+  skippedVersions: string[]
+  busyBlocked: boolean
+  errorReason: '' | 'network' | 'location' | 'download' | 'install' | string
+  errorMessage: string
+  errorDetail: string
+  lastBackupPath: string
+}

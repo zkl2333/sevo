@@ -41,7 +41,10 @@
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUwMjIwQjdEQkIwNzQ0MUMKUldRY1JBZTdmUXNpVUM1OE5hbWNzMnFlZVNMOE5TR1pqd2sveU9lMUl4a3poV1hZeFcvMTZZakoK",
       "endpoints": [
         "https://github.com/zkl2333/sevo/releases/latest/download/latest.json"
-      ]
+      ],
+      "windows": {
+        "installMode": "quiet"
+      }
     }
   }
 }

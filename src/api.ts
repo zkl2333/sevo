@@ -38,6 +38,7 @@ import type {
   TeamInboxItem,
   TeamState,
   TriageResult,
+  UpdateStateSnapshot,
 } from './types'
 
 export function isTauriRuntime(): boolean {
@@ -229,4 +230,19 @@ export const api = {
   syncAllPeers: () => callCommand<SyncPeerResult[]>('sync_all_peers'),
   removeTrustedPeer: (endpointId: string) =>
     callCommand<P2pState>('remove_trusted_peer', { endpointId }),
+
+  getUpdateState: () => callCommand<UpdateStateSnapshot>('get_update_state'),
+
+  checkForUpdates: (manual = true) =>
+    callCommand<UpdateStateSnapshot>('check_for_updates', { manual }),
+
+  downloadUpdate: () => callCommand<UpdateStateSnapshot>('download_update'),
+
+  installUpdateNow: (stopBusyTasks = false) =>
+    callCommand<UpdateStateSnapshot>('install_update_now', { stopBusyTasks }),
+
+  snoozeUpdate: () => callCommand<UpdateStateSnapshot>('snooze_update'),
+
+  setUpdatePreferences: (prefs: { autoDownload?: boolean; autoInstall?: boolean }) =>
+    callCommand<UpdateStateSnapshot>('set_update_preferences', prefs),
 }

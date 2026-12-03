@@ -263,23 +263,50 @@ export default function App() {
 
               <SidebarFooter className="space-y-1">
                 <div className="flex items-center justify-between gap-2 px-2 py-0.5">
-                  <span className="font-mono text-[10.5px] leading-none text-muted-foreground">
+                  <button
+                    type="button"
+                    onClick={() => void updater.openUpdateCenter(false)}
+                    title="查看软件更新与无感升级设置"
+                    className="cursor-pointer font-mono text-[10.5px] leading-none text-muted-foreground transition-colors hover:text-foreground"
+                  >
                     v{updater.appVersion}
-                  </span>
-                  {updater.availableUpdate ? (
+                  </button>
+                  {updater.shouldShowReminder && updater.state.phase === 'ready' ? (
                     <button
                       type="button"
-                      onClick={() => updater.setUpdateModalOpen(true)}
+                      onClick={() => void updater.openUpdateCenter(false)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-400"
+                    >
+                      <RefreshCw className="size-2.5 shrink-0" strokeWidth={1.9} />
+                      <span>重启更新 v{updater.state.version}</span>
+                    </button>
+                  ) : updater.state.phase === 'downloading' ? (
+                    <button
+                      type="button"
+                      onClick={() => void updater.openUpdateCenter(false)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-muted px-1.5 py-1 text-[10.5px] leading-none font-medium text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      <Download className="size-2.5 shrink-0 animate-pulse" strokeWidth={1.9} />
+                      <span className="tabular-nums">
+                        {updater.state.totalBytes && updater.state.totalBytes > 0
+                          ? `下载 ${Math.min(100, Math.round((updater.state.downloadedBytes / updater.state.totalBytes) * 100))}%`
+                          : '后台下载中…'}
+                      </span>
+                    </button>
+                  ) : updater.shouldShowReminder && updater.state.phase === 'available' ? (
+                    <button
+                      type="button"
+                      onClick={() => void updater.openUpdateCenter(false)}
                       className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-400"
                     >
                       <Download className="size-3 shrink-0" strokeWidth={1.9} />
-                      <span>更新 v{updater.availableUpdate.version}</span>
+                      <span>新版本 v{updater.state.version}</span>
                     </button>
                   ) : (
                     <button
                       type="button"
                       disabled={updater.checkingUpdate}
-                      onClick={() => void updater.checkForUpdates(false)}
+                      onClick={() => void updater.openUpdateCenter(true)}
                       className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] leading-none font-medium text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground disabled:opacity-50"
                     >
                       <RefreshCw
@@ -500,12 +527,13 @@ export default function App() {
 
         <UpdateModal
           open={updater.updateModalOpen}
-          update={updater.availableUpdate}
-          installing={updater.installingUpdate}
-          downloadedBytes={updater.updateDownloadedBytes}
-          totalBytes={updater.updateTotalBytes}
+          state={updater.state}
           onClose={() => updater.setUpdateModalOpen(false)}
-          onInstall={() => void updater.installUpdate()}
+          onCheck={() => void updater.checkForUpdates(true)}
+          onDownload={() => void updater.downloadUpdate()}
+          onInstall={(stopBusy) => void updater.installUpdate(stopBusy)}
+          onSnooze={() => void updater.snoozeUpdate()}
+          onUpdatePrefs={(prefs) => void updater.setPreferences(prefs)}
         />
 
         {/* 右下角固定浮动 Toast */}
