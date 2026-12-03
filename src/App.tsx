@@ -1000,7 +1000,7 @@ export default function App() {
   }, [ingestState])
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden border border-zinc-950/[0.07] bg-[#F5F5F7]">
+    <div className="flex h-screen flex-col overflow-clip border border-zinc-950/[0.07] bg-[#F5F5F7]">
       <WindowTitleBar />
 
       <SidebarLayout

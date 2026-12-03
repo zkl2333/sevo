@@ -52,7 +52,7 @@ export function SidebarLayout({
   let [showSidebar, setShowSidebar] = useState(false)
 
   return (
-    <div className="relative isolate flex min-h-0 flex-1 w-full bg-[#FCFCFD] max-lg:flex-col lg:bg-[#F5F5F7] dark:bg-zinc-900 dark:lg:bg-zinc-950">
+    <div className="relative isolate flex min-h-0 flex-1 w-full overflow-clip bg-[#FCFCFD] max-lg:flex-col lg:bg-[#F5F5F7] dark:bg-zinc-900 dark:lg:bg-zinc-950">
       {/* Sidebar on desktop */}
       <div className="hidden lg:flex lg:h-full lg:w-60 lg:shrink-0 lg:flex-col">{sidebar}</div>
 
@@ -73,7 +73,7 @@ export function SidebarLayout({
 
       {/* Content */}
       <main className="flex min-h-0 flex-1 flex-col lg:min-w-0 lg:pt-2 lg:pr-2 lg:pb-2">
-        <div className="flex-1 overflow-y-auto bg-[#FCFCFD] px-5 py-4 lg:rounded-xl lg:border lg:border-zinc-200/65 lg:px-6 lg:py-5 lg:shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:lg:border-white/10 dark:lg:bg-zinc-900">
+        <div className="relative flex-1 overflow-y-auto bg-[#FCFCFD] px-5 py-4 lg:rounded-xl lg:border lg:border-zinc-200/65 lg:px-6 lg:py-5 lg:shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:lg:border-white/10 dark:lg:bg-zinc-900">
           <div className="mx-auto max-w-6xl">{children}</div>
         </div>
       </main>

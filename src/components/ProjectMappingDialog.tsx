@@ -783,7 +783,7 @@ export function ProjectMappingPanel({
                     <label
                       key={repo.dirPath}
                       className={clsx(
-                        'flex cursor-pointer items-center gap-3 px-3.5 py-2 transition-colors duration-150',
+                        'relative flex cursor-pointer items-center gap-3 px-3.5 py-2 transition-colors duration-150',
                         checked ? 'bg-zinc-900/[0.03]' : 'hover:bg-zinc-900/[0.018]'
                       )}
                     >
@@ -792,7 +792,7 @@ export function ProjectMappingPanel({
                         checked={checked}
                         disabled={mergingRepos}
                         onChange={() => toggleRepoSelect(repo.dirPath)}
-                        className="sr-only"
+                        className="sr-only left-3.5 top-1/2"
                       />
                       <span
                         aria-hidden="true"
