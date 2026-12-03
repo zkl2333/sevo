@@ -105,7 +105,7 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [projectVersion, setProjectVersion] = useState(0)
-  const [appVersion, setAppVersion] = useState('0.3.1')
+  const [appVersion, setAppVersion] = useState('0.3.2')
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdateView | null>(null)
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
