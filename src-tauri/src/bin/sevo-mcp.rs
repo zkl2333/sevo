@@ -123,7 +123,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sevo_prepare_change",
-            "description": "自进化前置上下文拉取：在踩坑、发现旧知识有误或被用户纠正时先调用此工具。一次性返回用户全部整理习惯（habits）、该项目现有个人笔记片段（便于决定修正/新增/清理/转脚本，避免重复新建），以及界面被打回待重写的提案与打回原因。",
+            "description": "自进化前置上下文拉取：在踩坑、发现旧知识有误或被用户纠正时先调用此工具。一次性返回用户全部整理习惯（habits）、该项目现有个人笔记片段（便于决定修正/新增/清理，避免重复新建），以及界面被打回待重写的提案与打回原因。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -145,7 +145,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sevo_submit_change",
-            "description": "提交知识库变更提案（修正/新增/清理/转脚本）。入库前会执行硬自检（PC/移动端端隔离串词、篇幅与整理习惯、原文命中校验）；自检不通过将直接拦截并返回具体原因，需修正后再提交。",
+            "description": "提交知识库变更提案（修正/新增/清理）。入库前会执行硬自检（篇幅与整理习惯、原文命中校验、平台边界检查）；自检不通过将直接拦截并返回具体原因，需修正后再提交。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -155,8 +155,8 @@ fn tool_definitions() -> Value {
                     },
                     "kind": {
                         "type": "string",
-                        "enum": ["修正", "新增", "清理", "转脚本"],
-                        "description": "变更类型：修正、新增、清理、转脚本"
+                        "enum": ["修正", "新增", "清理"],
+                        "description": "变更类型：修正、新增、清理"
                     },
                     "title": {
                         "type": "string",
