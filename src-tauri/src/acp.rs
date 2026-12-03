@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -224,6 +225,8 @@ impl AcpSessionClient {
         params: Value,
         deadline: Instant,
         mut collected_text: Option<&mut String>,
+        on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
@@ -236,6 +239,11 @@ impl AcpSessionClient {
         }))?;
 
         loop {
+            if let Some(flag) = cancel {
+                if flag.load(Ordering::SeqCst) {
+                    return Err("已手动取消本次提炼".to_string());
+                }
+            }
             let now = Instant::now();
             if now >= deadline {
                 let err_tail = self.stderr_snapshot();
@@ -245,15 +253,17 @@ impl AcpSessionClient {
                     format!("ACP 调用 {method} 超时（stderr: {err_tail}）")
                 });
             }
-            let wait = deadline.saturating_duration_since(now);
-            let msg = self.rx.recv_timeout(wait).map_err(|_| {
-                let err_tail = self.stderr_snapshot();
-                if err_tail.is_empty() {
-                    format!("ACP 调用 {method} 超时")
-                } else {
-                    format!("ACP 调用 {method} 超时（stderr: {err_tail}）")
+            // 切片等待，保证取消标记在 300ms 内被响应
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(300));
+            let msg = match self.rx.recv_timeout(wait) {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!("ACP 进程消息通道意外断开（调用 {method}）"));
                 }
-            })?;
+            };
 
             let Some(line) = msg else {
                 let status_note = match self.guard.child.try_wait() {
@@ -302,7 +312,13 @@ impl AcpSessionClient {
             // 3. Streaming notification (`session/update`)
             if val.get("method").and_then(Value::as_str) == Some("session/update") {
                 if let Some(buf) = collected_text.as_deref_mut() {
+                    let before_len = buf.len();
                     extract_session_update_text(val.get("params"), buf);
+                    if let Some(cb) = on_chunk {
+                        if buf.len() > before_len {
+                            cb(&buf[before_len..]);
+                        }
+                    }
                 }
             }
         }
@@ -505,6 +521,8 @@ pub fn probe_acp_handshake(
         }),
         deadline,
         None,
+        None,
+        None,
     )?;
 
     let protocol_version = init_res
@@ -546,6 +564,8 @@ pub fn probe_acp_handshake(
         }),
         deadline,
         None,
+        None,
+        None,
     ) {
         let (cur, opts, _) = extract_models_from_session_new(&session_res);
         current_model = cur;
@@ -571,6 +591,8 @@ pub fn run_acp_prompt(
     model: Option<&str>,
     prompt: &str,
     timeout: Duration,
+    on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(String, String), String> {
     let deadline = Instant::now() + timeout;
     let mut client = AcpSessionClient::spawn(binary, args, extra_env, workdir, extra_path_dirs)?;
@@ -587,6 +609,8 @@ pub fn run_acp_prompt(
         }),
         deadline,
         None,
+        None,
+        None,
     )?;
 
     let cwd_str = workdir.to_string_lossy().to_string();
@@ -597,6 +621,8 @@ pub fn run_acp_prompt(
             "mcpServers": []
         }),
         deadline,
+        None,
+        None,
         None,
     )?;
     let session_id = session_res
@@ -621,6 +647,8 @@ pub fn run_acp_prompt(
                         }),
                         deadline,
                         None,
+                        None,
+                        None,
                     )
                     .map_err(|e| format!("切换 ACP 模型 `{target_model}` 失败: {e}"))?;
             } else if session_res.get("models").is_some() {
@@ -632,6 +660,8 @@ pub fn run_acp_prompt(
                             "modelId": target_model
                         }),
                         deadline,
+                        None,
+                        None,
                         None,
                     )
                     .map_err(|e| format!("切换 ACP 模型 `{target_model}` 失败: {e}"))?;
@@ -646,6 +676,8 @@ pub fn run_acp_prompt(
                     }),
                     deadline,
                     None,
+                    None,
+                    None,
                 );
                 if first_try.is_err() {
                     client
@@ -656,6 +688,8 @@ pub fn run_acp_prompt(
                                 "modelId": target_model
                             }),
                             deadline,
+                            None,
+                            None,
                             None,
                         )
                         .map_err(|e| format!("切换 ACP 模型 `{target_model}` 失败: {e}"))?;
@@ -678,6 +712,8 @@ pub fn run_acp_prompt(
         }),
         deadline,
         Some(&mut collected),
+        on_chunk,
+        cancel,
     )?;
 
     // Fallback: some implementations also place text directly inside the prompt result
@@ -856,6 +892,8 @@ for line in sys.stdin:
             Some("fake-pro"),
             "hello curator",
             Duration::from_secs(5),
+            None,
+            None,
         )
         .expect("run prompt on fake acp");
         assert_eq!(text, r#"{"actions":[]}"#);

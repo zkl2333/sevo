@@ -8,7 +8,7 @@ import type { AvailableUpdateView } from '../components/UpdateModal'
 import type { ToastTone } from './useToast'
 
 export function useUpdater(showToast: (message: string, tone?: ToastTone) => void) {
-  const [appVersion, setAppVersion] = useState('0.3.4')
+  const [appVersion, setAppVersion] = useState('0.3.5')
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdateView | null>(null)
   const [updateModalOpen, setUpdateModalOpen] = useState(false)

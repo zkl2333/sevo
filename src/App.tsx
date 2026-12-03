@@ -293,6 +293,12 @@ export default function App() {
               scanningSessions={ws.scanningTarget !== null}
               syncingAllPeers={ws.syncingAllPeers}
               syncingPeerId={ws.syncingPeerId}
+              rsiReport={ws.rsiReport}
+              rsiLoading={ws.rsiLoading}
+              automationSettings={ws.automationSettings}
+              savingAutomation={ws.savingAutomation}
+              onRefreshRsi={() => void ws.refreshRsiReport()}
+              onUpdateAutomation={(next) => void ws.handleUpdateAutomation(next)}
               onScanSessions={() => void ws.handleScanSessions()}
               onSyncAllPeers={() => void ws.handleSyncAllPeers()}
               onSyncPeer={(id) => void ws.handleSyncPeer(id)}
@@ -318,6 +324,9 @@ export default function App() {
               clearingApproved={ws.clearingApproved}
               scanningSessions={ws.scanningTarget !== null}
               curatingTarget={ws.curatingTarget}
+              curateProgress={ws.curateProgress}
+              curateStreamText={ws.curateStreamText}
+              cancellingCurate={ws.cancellingCurate}
               dismissingClueId={ws.dismissingClueId}
               clearingProcessedClues={ws.clearingProcessedClues}
               onApprove={(id) => void ws.handleApprove(id)}
@@ -325,6 +334,7 @@ export default function App() {
               onClearApproved={ws.handleClearApproved}
               onScanSessions={() => ws.handleScanSessions()}
               onCurateClues={ws.handleCurateClues}
+              onCancelCurate={() => void ws.handleCancelCurate()}
               onDismissClue={ws.handleDismissClue}
               onClearProcessedClues={ws.handleClearProcessedClues}
               onPromoteToTeam={(noteId, title) => void ws.handlePromoteToTeam(noteId, title)}

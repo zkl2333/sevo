@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { runBrowserFallback } from './browserFallback'
 import type {
   ApproveResult,
+  AutomationSettings,
   BootstrapPack,
   Clue,
   CurateResult,
@@ -26,6 +27,7 @@ import type {
   ProjectSpaceRole,
   Proposal,
   PublishResult,
+  RsiHealthReport,
   ScanSessionsResult,
   SelfCheckResult,
   SkillSyncState,
@@ -48,8 +50,8 @@ async function callCommand<T>(cmd: string, args?: Record<string, unknown>): Prom
 export const api = {
   getOverview: () => callCommand<Overview>('get_overview'),
   listProposals: () => callCommand<Proposal[]>('list_proposals'),
-  runSelfCheck: (proposalId: string, simulateIssue: boolean) =>
-    callCommand<SelfCheckResult>('run_self_check', { proposalId, simulateIssue }),
+  runSelfCheck: (proposalId: string) =>
+    callCommand<SelfCheckResult>('run_self_check', { proposalId }),
   approveProposal: (proposalId: string) =>
     callCommand<ApproveResult>('approve_proposal', { proposalId }),
   dismissProposal: (proposalId: string) =>
@@ -159,11 +161,18 @@ export const api = {
     callCommand<CuratorEngineInfo[]>('set_default_curator_engine', { engineId }),
   testCuratorEngine: (engineId: string) =>
     callCommand<CuratorEngineTestResult>('test_curator_engine', { engineId }),
-  curateClues: (clueIds?: string[], engine?: string) =>
+  curateClues: (clueIds?: string[], engine?: string, runId?: string) =>
     callCommand<CurateResult>('curate_clues', {
       clueIds: clueIds ?? null,
       engine: engine ?? null,
+      runId: runId ?? null,
     }),
+  cancelCurate: (runId: string) => callCommand<boolean>('cancel_curate', { runId }),
+
+  getRsiHealthReport: () => callCommand<RsiHealthReport>('get_rsi_health_report'),
+  getAutomationSettings: () => callCommand<AutomationSettings>('get_automation_settings'),
+  saveAutomationSettings: (settings: AutomationSettings) =>
+    callCommand<AutomationSettings>('save_automation_settings', { settings }),
 
   getP2pState: () => callCommand<P2pState>('get_p2p_state'),
   updateP2pSettings: (enabled: boolean, lanOnly: boolean, deviceName: string) =>

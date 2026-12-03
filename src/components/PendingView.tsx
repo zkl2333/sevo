@@ -28,12 +28,14 @@ import type {
   Clue,
   ClueSignalKind,
   ClueSource,
+  CurateProgressEvent,
   CurateResult,
   CuratorEngineInfo,
   Habit,
   Proposal,
   ScanSessionsResult,
 } from '../types'
+import { CurateStreamBanner } from './CurateStreamBanner'
 
 type PendingTab = 'pending' | 'approved' | 'all' | 'clues'
 type ClueSubFilter = 'pending' | 'processed'
@@ -48,6 +50,9 @@ interface PendingViewProps {
   clearingApproved: boolean
   scanningSessions: boolean
   curatingTarget: string | null
+  curateProgress: CurateProgressEvent | null
+  curateStreamText: string
+  cancellingCurate: boolean
   dismissingClueId: string | null
   clearingProcessedClues: boolean
   onApprove: (proposalId: string) => void
@@ -55,6 +60,7 @@ interface PendingViewProps {
   onClearApproved: () => Promise<void>
   onScanSessions: () => Promise<ScanSessionsResult | null>
   onCurateClues: (clueIds?: string[], engine?: string) => Promise<CurateResult | null>
+  onCancelCurate: () => void
   onDismissClue: (clueId: string) => Promise<void>
   onClearProcessedClues: () => Promise<void>
   onPromoteToTeam: (noteId: string, title: string) => void
@@ -64,10 +70,9 @@ interface PendingViewProps {
   onOpenCuratorEngines?: () => void
 }
 
-function kindBadgeColor(kind: string): 'amber' | 'green' | 'zinc' | 'sky' {
+function kindBadgeColor(kind: string): 'amber' | 'green' | 'zinc' {
   if (kind === '修正') return 'amber'
   if (kind === '新增') return 'green'
-  if (kind === '转脚本') return 'sky'
   return 'zinc'
 }
 
@@ -127,6 +132,9 @@ export function PendingView({
   clearingApproved,
   scanningSessions,
   curatingTarget,
+  curateProgress,
+  curateStreamText,
+  cancellingCurate,
   dismissingClueId,
   clearingProcessedClues,
   onApprove,
@@ -134,6 +142,7 @@ export function PendingView({
   onClearApproved,
   onScanSessions,
   onCurateClues,
+  onCancelCurate,
   onDismissClue,
   onClearProcessedClues,
   onPromoteToTeam,
@@ -445,6 +454,15 @@ export function PendingView({
           )}
         </div>
       </header>
+
+      {/* 总编流式进度横幅 */}
+      <CurateStreamBanner
+        active={curatingTarget !== null}
+        progress={curateProgress}
+        streamText={curateStreamText}
+        cancelling={cancellingCurate}
+        onCancel={onCancelCurate}
+      />
 
       {filter === 'clues' ? (
         <div className="space-y-3.5">

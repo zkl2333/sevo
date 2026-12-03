@@ -3,7 +3,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,10 +15,23 @@ use serde_json::{json, Value};
 use crate::acp;
 use crate::collector::INTERNAL_RUN_MARKER;
 use crate::models::{
-    Clue, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo, CuratorEngineTestResult,
-    DiscoveredRepo, Habit, ProjectOrganizePlan, ProjectOrganizeSuggestion, SubmitChangeInput,
+    Clue, CurateProgressEvent, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
+    CuratorEngineTestResult, DiscoveredRepo, DismissalFeedbackItem, Habit, ProjectOrganizePlan,
+    ProjectOrganizeSuggestion, SubmitChangeInput,
 };
 use crate::store::{truncate_chars, SevoStore};
+
+/// 提炼进度推送回调（由 Tauri 层注入，用于向前端发送流式事件）
+pub type CurateProgressSink = Arc<dyn Fn(CurateProgressEvent) + Send + Sync>;
+/// 流式输出分块回调
+pub type StreamChunkCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn cancel_requested(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel
+        .as_ref()
+        .map(|flag| flag.load(Ordering::SeqCst))
+        .unwrap_or(false)
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -144,6 +158,8 @@ fn run_command_with_timeout(
     mut cmd: Command,
     stdin_payload: Option<&[u8]>,
     timeout: Duration,
+    on_chunk: Option<StreamChunkCallback>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(i32, String, String), String> {
     configure_no_window(&mut cmd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -170,7 +186,21 @@ fn run_command_with_timeout(
     let stdout_handle = child.stdout.take().map(|mut out| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
+            let mut tmp = [0u8; 4096];
+            loop {
+                match out.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Some(cb) = &on_chunk {
+                            let delta = String::from_utf8_lossy(&tmp[..n]);
+                            if !delta.trim().is_empty() {
+                                cb(&delta);
+                            }
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                }
+            }
             String::from_utf8_lossy(&buf).to_string()
         })
     });
@@ -188,6 +218,11 @@ fn run_command_with_timeout(
         match child.try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(-1),
             Ok(None) => {
+                if cancel_requested(&cancel) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("已手动取消本次提炼".to_string());
+                }
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -535,9 +570,13 @@ fn probe_binary_version(path: &Path, extra_env: &BTreeMap<String, String>) -> Op
         }
     }
 
-    let Ok((code, stdout, stderr)) =
-        run_command_with_timeout(cmd, None, Duration::from_secs(PROBE_TIMEOUT_SECS))
-    else {
+    let Ok((code, stdout, stderr)) = run_command_with_timeout(
+        cmd,
+        None,
+        Duration::from_secs(PROBE_TIMEOUT_SECS),
+        None,
+        None,
+    ) else {
         return None;
     };
     if code != 0 {
@@ -839,7 +878,7 @@ fn build_curator_json_schema() -> Value {
                         "reason": { "type": "string" },
                         "kind": {
                             "type": "string",
-                            "enum": ["修正", "新增", "清理", "转脚本", ""]
+                            "enum": ["修正", "新增", "清理", ""]
                         },
                         "project": { "type": "string" },
                         "title": { "type": "string" },
@@ -860,16 +899,18 @@ fn build_curator_prompt(
     clues: &[Clue],
     habits: &[Habit],
     existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
+    dismissal_feedback: &[DismissalFeedbackItem],
 ) -> String {
     let mut prompt = String::with_capacity(8192);
     prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
     prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
     prompt.push_str("## 审编规则\n");
     prompt.push_str("1. 逐条审视线索：若只是日常琐事、一次性临时操作、无跨会话复用价值的噪音，输出 `decision: \"dismiss\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，在 `reason` 中简述丢弃原因。\n");
-    prompt.push_str("2. 若确有跨会话复用的排查锚点、架构边界、用户明确纠正或常见问题处理经验，合并同类线索输出 `decision: \"propose\"`，并填齐 `kind`（修正/新增/清理/转脚本）、`project`、`title`、`scene`、`after_text`、`trigger_hint`、`source_clue_ids`。其中 `trigger_hint` 必须用一句简短的话（≤50 字）说明适用场景（即后续在什么具体开发或排查场景下需要查阅此笔记，例如：排查连接断开与心跳超时问题时查阅）。\n");
+    prompt.push_str("2. 若确有跨会话复用的排查锚点、架构边界、用户明确纠正或常见问题处理经验，合并同类线索输出 `decision: \"propose\"`，并填齐 `kind`（修正/新增/清理）、`project`、`title`、`scene`、`after_text`、`trigger_hint`、`source_clue_ids`。其中 `trigger_hint` 必须用一句简短的话（≤50 字）说明适用场景（即后续在什么具体开发或排查场景下需要查阅此笔记，例如：排查连接断开与心跳超时问题时查阅）。\n");
     prompt.push_str("3. 若已有高度相关的个人笔记，填写对应的 `target_note_id` 与精准的 `before_text`（必须与下方现有笔记原文完全一致，若为文末追加则 `before_text` 留空）；若无相关笔记则 `kind` 用 `新增`、`target_note_id` 留空。\n");
-    prompt.push_str("4. 严守用户整理习惯：结论先行、精简不超 240 字、保留真实源码路径/字段名/日志索引，PC 与移动端严格分端隔离不串词。\n");
-    prompt.push_str("5. 每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n\n");
+    prompt.push_str("4. 严守用户整理习惯：结论先行、精简不超 240 字、保留真实源码路径/字段名/日志索引；项目特有的边界约束以用户习惯为准。\n");
+    prompt.push_str("5. 每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n");
+    prompt.push_str("6. 对照下方「用户近期忽略记录」：若线索与其中条目属于同类噪音或同主题低价值内容，直接 `dismiss` 并在 `reason` 中注明与历史忽略同类。\n\n");
 
     prompt.push_str("## 用户整理习惯 (Habits)\n");
     if habits.is_empty() {
@@ -877,6 +918,24 @@ fn build_curator_prompt(
     } else {
         for h in habits {
             prompt.push_str(&format!("- {}\n", h.rule_text));
+        }
+    }
+
+    if !dismissal_feedback.is_empty() {
+        prompt.push_str("\n## 用户近期忽略记录（同类内容请勿再提议案）\n");
+        for item in dismissal_feedback {
+            let summary_part = if item.summary.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", truncate_chars(item.summary.trim(), 60))
+            };
+            prompt.push_str(&format!(
+                "- [{}·{}] {}{}\n",
+                item.project,
+                item.kind,
+                item.title,
+                summary_part
+            ));
         }
     }
 
@@ -1011,6 +1070,8 @@ fn invoke_curator_cli(
     schema_path: &Path,
     schema_compact: &str,
     prompt: &str,
+    on_chunk: Option<StreamChunkCallback>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(String, String), String> {
     let timeout = Duration::from_secs(CURATE_HARD_TIMEOUT_SECS);
     let bin_path = Path::new(&engine.binary_path);
@@ -1034,6 +1095,8 @@ fn invoke_curator_cli(
                 selected_model,
                 &acp_prompt,
                 timeout,
+                on_chunk.as_deref(),
+                cancel.as_deref(),
             )
         }
         "cli_agy" => {
@@ -1063,8 +1126,13 @@ fn invoke_curator_cli(
                 }
             }
 
-            let (code, stdout, stderr) =
-                run_command_with_timeout(cmd, Some(prompt.as_bytes()), timeout)?;
+            let (code, stdout, stderr) = run_command_with_timeout(
+                cmd,
+                Some(prompt.as_bytes()),
+                timeout,
+                on_chunk.clone(),
+                cancel.clone(),
+            )?;
             if code != 0 && stdout.trim().is_empty() {
                 return Err(format!("agy 执行失败 (exit {code}): {}", truncate_chars(&stderr, 400)));
             }
@@ -1114,8 +1182,13 @@ fn invoke_curator_cli(
                 }
             }
 
-            let (code, stdout, stderr) =
-                run_command_with_timeout(cmd, Some(prompt.as_bytes()), timeout)?;
+            let (code, stdout, stderr) = run_command_with_timeout(
+                cmd,
+                Some(prompt.as_bytes()),
+                timeout,
+                on_chunk.clone(),
+                cancel.clone(),
+            )?;
 
             if let Ok(file_out) = fs::read_to_string(&out_path) {
                 if !file_out.trim().is_empty() {
@@ -1157,8 +1230,13 @@ fn invoke_curator_cli(
                 }
             }
 
-            let (code, stdout, stderr) =
-                run_command_with_timeout(cmd, Some(prompt.as_bytes()), timeout)?;
+            let (code, stdout, stderr) = run_command_with_timeout(
+                cmd,
+                Some(prompt.as_bytes()),
+                timeout,
+                on_chunk.clone(),
+                cancel.clone(),
+            )?;
             if code != 0 && stdout.trim().is_empty() {
                 return Err(format!(
                     "claude 执行失败 (exit {code}): {}",
@@ -1175,8 +1253,28 @@ pub fn curate_clues_with_cli(
     data_dir: PathBuf,
     clue_ids: Option<Vec<String>>,
     engine: Option<String>,
+    run_id: Option<String>,
+    progress: Option<CurateProgressSink>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<CurateResult, String> {
     let _guard = SingleFlightGuard::acquire()?;
+    let run_id = run_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("curate-{}", Local::now().timestamp_millis()));
+
+    let emit_phase = |engine_label: &str, phase: &str, message: &str, total_chars: usize| {
+        if let Some(sink) = &progress {
+            sink(CurateProgressEvent {
+                run_id: run_id.clone(),
+                phase: phase.to_string(),
+                engine: engine_label.to_string(),
+                message: message.to_string(),
+                chunk: String::new(),
+                total_chars,
+            });
+        }
+    };
 
     let store = SevoStore::open(data_dir.clone())?;
     let pending_all = store.list_clues(Some("pending"))?;
@@ -1196,6 +1294,8 @@ pub fn curate_clues_with_cli(
         return Err("当前没有待提炼的线索".to_string());
     }
 
+    emit_phase("", "connecting", "正在探测本机提炼引擎…", 0);
+
     let engines = list_curator_engines(&store)?;
     let chosen_engine = match engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(req_id) => engines
@@ -1208,7 +1308,25 @@ pub fn curate_clues_with_cli(
             .ok_or_else(|| "本机未检测到可用的提炼引擎，请在「采集与接入 → 提炼引擎」中配置 ACP 或 CLI".to_string())?,
     };
 
+    let engine_label = if chosen_engine.model.trim().is_empty() {
+        chosen_engine.id.clone()
+    } else {
+        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
+    };
+
+    if cancel_requested(&cancel) {
+        return Err("已手动取消本次提炼".to_string());
+    }
+
+    emit_phase(
+        &engine_label,
+        "connecting",
+        &format!("已选择引擎 {engine_label}，正在整理上下文…"),
+        0,
+    );
+
     let habits = store.list_habits()?;
+    let dismissal_feedback = store.list_dismissal_feedback(12).unwrap_or_default();
 
     // Gather existing personal notes for the projects present in this batch
     let mut projects_seen: HashSet<String> = HashSet::new();
@@ -1233,7 +1351,7 @@ pub fn curate_clues_with_cli(
         }
     }
 
-    let prompt = build_curator_prompt(&batch, &habits, &existing_notes);
+    let prompt = build_curator_prompt(&batch, &habits, &existing_notes, &dismissal_feedback);
     let schema = build_curator_json_schema();
     let schema_pretty =
         serde_json::to_string_pretty(&schema).map_err(|e| format!("序列化 Schema 失败: {e}"))?;
@@ -1251,19 +1369,62 @@ pub fn curate_clues_with_cli(
     let schema_path = temp_dir.join("curator_schema.json");
     fs::write(&schema_path, &schema_pretty).map_err(|e| format!("写入 Schema 文件失败: {e}"))?;
 
+    if cancel_requested(&cancel) {
+        return Err("已手动取消本次提炼".to_string());
+    }
+
+    // 流式分块回调：将引擎原始输出增量推送到前端
+    let total_chars = Arc::new(AtomicUsize::new(0));
+    let on_chunk: Option<StreamChunkCallback> = progress.as_ref().map(|sink| {
+        let sink = sink.clone();
+        let run_id = run_id.clone();
+        let engine_label = engine_label.clone();
+        let total_chars = total_chars.clone();
+        Arc::new(move |chunk: &str| {
+            let total = total_chars.fetch_add(chunk.chars().count(), Ordering::SeqCst)
+                + chunk.chars().count();
+            sink(CurateProgressEvent {
+                run_id: run_id.clone(),
+                phase: "streaming".to_string(),
+                engine: engine_label.clone(),
+                message: "正在流式生成审编结果…".to_string(),
+                chunk: chunk.to_string(),
+                total_chars: total,
+            });
+        }) as StreamChunkCallback
+    });
+
+    emit_phase(
+        &engine_label,
+        "streaming",
+        &format!("正在等待 {engine_label} 输出…"),
+        0,
+    );
+
     let (raw_stdout, raw_stderr) = match invoke_curator_cli(
         &chosen_engine,
         &temp_dir,
         &schema_path,
         &schema_compact,
         &prompt,
+        on_chunk,
+        cancel.clone(),
     ) {
         Ok(out) => out,
         Err(err) => {
-            save_editor_error_log(&data_dir, &chosen_engine.id, &err);
+            if !err.contains("取消") {
+                save_editor_error_log(&data_dir, &chosen_engine.id, &err);
+            }
             return Err(err);
         }
     };
+
+    emit_phase(
+        &engine_label,
+        "parsing",
+        "引擎输出完成，正在校验并落盘提案…",
+        total_chars.load(Ordering::SeqCst),
+    );
 
     let parsed = match parse_curator_output(&raw_stdout) {
         Ok(p) => p,
@@ -1334,7 +1495,7 @@ pub fn curate_clues_with_cli(
                     .trim()
                     .to_string();
                 let mut kind = match action.kind.trim() {
-                    "修正" | "新增" | "清理" | "转脚本" => action.kind.trim().to_string(),
+                    "修正" | "新增" | "清理" => action.kind.trim().to_string(),
                     _ => {
                         if note_id.is_empty() {
                             "新增".to_string()
@@ -1717,6 +1878,8 @@ pub fn suggest_project_organization(
         &schema_path,
         &schema_compact,
         &prompt,
+        None,
+        None,
     ) {
         Ok(res) => res,
         Err(err) => {

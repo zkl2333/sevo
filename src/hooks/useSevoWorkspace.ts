@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { api, isTauriRuntime } from '../api'
 import type {
+  AutomationSettings,
   Clue,
+  CurateProgressEvent,
   CurateResult,
   CuratorEngineConfigInput,
   CuratorEngineInfo,
@@ -17,6 +19,7 @@ import type {
   ProjectSpaceMode,
   ProjectSpaceRole,
   Proposal,
+  RsiHealthReport,
   ScanSessionsResult,
   SkillSyncState,
   SyncPeerResult,
@@ -74,6 +77,13 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [scanningTarget, setScanningTarget] = useState<string | null>(null)
   const [togglingSourceId, setTogglingSourceId] = useState<string | null>(null)
   const [curatingTarget, setCuratingTarget] = useState<string | null>(null)
+  const [curateProgress, setCurateProgress] = useState<CurateProgressEvent | null>(null)
+  const [curateStreamText, setCurateStreamText] = useState('')
+  const [cancellingCurate, setCancellingCurate] = useState(false)
+  const [rsiReport, setRsiReport] = useState<RsiHealthReport | null>(null)
+  const [rsiLoading, setRsiLoading] = useState(false)
+  const [automationSettings, setAutomationSettings] = useState<AutomationSettings | null>(null)
+  const [savingAutomation, setSavingAutomation] = useState(false)
   const [dismissingClueId, setDismissingClueId] = useState<string | null>(null)
   const [clearingProcessedClues, setClearingProcessedClues] = useState(false)
   const [teamBusy, setTeamBusy] = useState(false)
@@ -88,6 +98,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [projectVersion, setProjectVersion] = useState(0)
 
   const refreshingRef = useRef(false)
+  const activeCurateRunIdRef = useRef<string | null>(null)
 
   const applySnapshot = useCallback(
     (ov: Overview, props: Proposal[], habs: Habit[], team: TeamState, clueList: Clue[]) => {
@@ -176,13 +187,59 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     [applySnapshot]
   )
 
+  const refreshRsiReport = useCallback(
+    async (silent = false) => {
+      if (!silent) setRsiLoading(true)
+      try {
+        const report = await api.getRsiHealthReport()
+        setRsiReport(report)
+      } catch (err) {
+        if (!silent) {
+          showToast(err instanceof Error ? err.message : String(err), 'error')
+        }
+      } finally {
+        setRsiLoading(false)
+      }
+    },
+    [showToast]
+  )
+
   useEffect(() => {
     void refreshAll(false)
     void api
       .listCuratorEngines()
       .then((engines) => setCuratorEngines(engines))
       .catch(() => {})
-  }, [refreshAll])
+    void api
+      .getAutomationSettings()
+      .then((s) => setAutomationSettings(s))
+      .catch(() => {})
+    void refreshRsiReport(true)
+  }, [refreshAll, refreshRsiReport])
+
+  // 总编流式进度事件订阅（仅 Tauri 桌面端）
+  useEffect(() => {
+    if (!isTauriRuntime()) return
+    let unlisten: (() => void) | undefined
+    void listen<CurateProgressEvent>('sevo:curate-progress', (event) => {
+      const payload = event.payload
+      if (!payload || payload.runId !== activeCurateRunIdRef.current) return
+      setCurateProgress(payload)
+      if (payload.chunk) {
+        setCurateStreamText((prev) => {
+          const next = prev + payload.chunk
+          return next.length > 6000 ? next.slice(-6000) : next
+        })
+      }
+    })
+      .then((fn) => {
+        unlisten = fn
+      })
+      .catch(() => {})
+    return () => {
+      unlisten?.()
+    }
+  }, [])
 
   useEffect(() => {
     const onFocus = () => {
@@ -304,9 +361,14 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   ): Promise<CurateResult | null> => {
     if (curatingTarget !== null) return null
     const targetKey = clueIds && clueIds.length === 1 ? clueIds[0] : '__all__'
+    const runId = `curate-${Date.now()}`
+    activeCurateRunIdRef.current = runId
+    setCurateProgress(null)
+    setCurateStreamText('')
+    setCancellingCurate(false)
     setCuratingTarget(targetKey)
     try {
-      const res = await api.curateClues(clueIds, engine)
+      const res = await api.curateClues(clueIds, engine, runId)
       if (res.createdProposalCount > 0) {
         const noisePart = res.dismissedCount > 0 ? `，过滤 ${res.dismissedCount} 条噪音` : ''
         showToast(`总编已生成 ${res.createdProposalCount} 条提案${noisePart}`, 'success')
@@ -318,12 +380,50 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
         )
       }
       await refreshAll()
+      void refreshRsiReport(true)
       return res
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
+      const message = err instanceof Error ? err.message : String(err)
+      showToast(message, message.includes('取消') ? 'info' : 'error')
       return null
     } finally {
       setCuratingTarget(null)
+      activeCurateRunIdRef.current = null
+      setCurateProgress(null)
+      setCurateStreamText('')
+      setCancellingCurate(false)
+    }
+  }
+
+  const handleCancelCurate = async () => {
+    const runId = activeCurateRunIdRef.current
+    if (!runId || cancellingCurate) return
+    setCancellingCurate(true)
+    setCurateProgress((prev) =>
+      prev
+        ? { ...prev, phase: 'cancelling', message: '正在中止本机引擎执行…' }
+        : { runId, phase: 'cancelling', engine: '', message: '正在中止本机引擎执行…', chunk: '', totalChars: 0 }
+    )
+    try {
+      await api.cancelCurate(runId)
+    } catch {
+      setCancellingCurate(false)
+    }
+  }
+
+  const handleUpdateAutomation = async (next: AutomationSettings) => {
+    if (savingAutomation) return
+    const prev = automationSettings
+    setAutomationSettings(next)
+    setSavingAutomation(true)
+    try {
+      const saved = await api.saveAutomationSettings(next)
+      setAutomationSettings(saved)
+    } catch (err) {
+      setAutomationSettings(prev)
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSavingAutomation(false)
     }
   }
 
@@ -848,6 +948,13 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     scanningTarget,
     togglingSourceId,
     curatingTarget,
+    curateProgress,
+    curateStreamText,
+    cancellingCurate,
+    rsiReport,
+    rsiLoading,
+    automationSettings,
+    savingAutomation,
     dismissingClueId,
     clearingProcessedClues,
     teamBusy,
@@ -867,6 +974,9 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handleToggleIngestSource,
     handleScanSessions,
     handleCurateClues,
+    handleCancelCurate,
+    refreshRsiReport,
+    handleUpdateAutomation,
     handleDismissClue,
     handleClearProcessedClues,
     handlePromoteToTeam,

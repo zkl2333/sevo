@@ -1,5 +1,6 @@
 import type {
   ApproveResult,
+  AutomationSettings,
   BootstrapPack,
   Clue,
   CurateResult,
@@ -25,6 +26,7 @@ import type {
   ProjectSpaceView,
   Proposal,
   PublishResult,
+  RsiHealthReport,
   ScanSessionsResult,
   SelfCheckResult,
   SkillSyncState,
@@ -34,6 +36,13 @@ import type {
   TeamState,
   TrustedPeerView,
 } from './types'
+
+let automationSettingsDb: AutomationSettings = {
+  autoScanEnabled: false,
+  autoScanIntervalMins: 15,
+  autoSyncEnabled: false,
+  autoSyncIntervalMins: 10,
+}
 
 const notesDb: NoteDetail[] = [
   {
@@ -49,6 +58,8 @@ const notesDb: NoteDetail[] = [
     filePath: '.sevo/personal/desktop-client/client-identity.md',
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
+    hitCount: 0,
+    lastHitAt: '',
   },
   {
     id: 'personal-cloud-console-elk-domains',
@@ -63,6 +74,8 @@ const notesDb: NoteDetail[] = [
     filePath: '.sevo/personal/cloud-console/elk-domains.md',
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
+    hitCount: 0,
+    lastHitAt: '',
   },
   {
     id: 'personal-mobile-app-gray-release-check',
@@ -77,6 +90,8 @@ const notesDb: NoteDetail[] = [
     filePath: '.sevo/personal/mobile-app/gray-release-check.md',
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
+    hitCount: 0,
+    lastHitAt: '',
   },
   {
     id: 'team-desktop-client-ws-error-codes',
@@ -91,6 +106,8 @@ const notesDb: NoteDetail[] = [
     filePath: '.sevo/team/desktop-client/ws-error-codes.md',
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
+    hitCount: 0,
+    lastHitAt: '',
   },
 ]
 
@@ -132,7 +149,7 @@ const proposalsDb: Proposal[] = [
   },
   {
     id: 'prop-gray-script',
-    kind: '转脚本',
+    kind: '修正',
     title: '灰度上线核查查询固化为命令',
     project: '移动端 App',
     targetNoteId: 'personal-mobile-app-gray-release-check',
@@ -781,18 +798,16 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       return [...proposalsDb]
     case 'run_self_check': {
       const pid = String(args.proposalId)
-      const sim = Boolean(args.simulateIssue)
       return {
         proposalId: pid,
-        allPassed: !sim,
-        simulatedIssue: sim,
+        allPassed: true,
         checkedAt: '刚刚',
         items: [
           {
             key: 'isolation',
             label: '端隔离串词检查',
-            passed: !sim,
-            detail: sim ? '发现跨端混写风险：DesktopClient.exe' : 'PC 与移动端标识、路径边界清晰，无串词',
+            passed: true,
+            detail: '未检出跨端混写标记',
           },
           { key: 'length', label: '篇幅检查', passed: true, detail: '符合简洁标准' },
           { key: 'regression', label: '回归检查', passed: true, detail: `通过 ${habitsDb.length} 条整理习惯校验` },
@@ -1129,6 +1144,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           filePath: `.sevo/personal/${folder}/${slug}.md`,
           version: 1,
           updatedAt: '刚刚',
+          hitCount: 0,
+          lastHitAt: '',
         }
         notesDb.unshift(detail)
         revisionsDb.unshift({
@@ -1180,6 +1197,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           filePath: n.filePath,
           version: n.version,
           updatedAt: n.updatedAt,
+          hitCount: n.hitCount ?? 0,
+          lastHitAt: n.lastHitAt ?? '',
         }))
     }
     case 'read_note':
@@ -1309,6 +1328,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         filePath: `.sevo/personal/${Date.now()}.md`,
         version: 1,
         updatedAt: '刚刚',
+        hitCount: 0,
+        lastHitAt: '',
       }
       notesDb.unshift(n)
       revisionsDb.unshift({ id: revisionsDb.length + 1, noteId: id, version: 1, content: n.content, summary: '新建笔记', createdAt: '刚刚' })
@@ -1436,6 +1457,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
             filePath: `.sevo/team/${item.slug}.md`,
             version: 1,
             updatedAt: nowHhmm(),
+            hitCount: 0,
+            lastHitAt: '',
           })
         }
       }
@@ -1889,6 +1912,33 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         p2pPeersDb.splice(idx, 1)
       }
       return buildMockP2pState()
+    }
+    case 'cancel_curate':
+      return true
+    case 'get_automation_settings':
+      return { ...automationSettingsDb }
+    case 'save_automation_settings': {
+      const next = args.settings as AutomationSettings
+      automationSettingsDb = {
+        autoScanEnabled: Boolean(next?.autoScanEnabled),
+        autoScanIntervalMins: Math.min(Math.max(Number(next?.autoScanIntervalMins) || 15, 5), 24 * 60),
+        autoSyncEnabled: Boolean(next?.autoSyncEnabled),
+        autoSyncIntervalMins: Math.min(Math.max(Number(next?.autoSyncIntervalMins) || 10, 5), 24 * 60),
+      }
+      return { ...automationSettingsDb }
+    }
+    case 'get_rsi_health_report': {
+      const totalHits = notesDb.reduce((acc, n) => acc + (n.hitCount ?? 0), 0)
+      return {
+        checkedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+        totalNotes: notesDb.filter((n) => n.scope === 'personal').length,
+        totalHits,
+        globalNoteCount: notesDb.filter((n) => n.project === '通用').length,
+        dismissalFeedbackCount: 0,
+        staleAnchors: [],
+        recurringPitfalls: [],
+        dormantNotes: [],
+      } satisfies RsiHealthReport
     }
     default:
       throw new Error(`Unknown command: ${cmd}`)

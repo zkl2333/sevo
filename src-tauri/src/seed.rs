@@ -105,7 +105,7 @@ pub fn seed_proposals() -> Vec<SeedProposal> {
         },
         SeedProposal {
             id: "prop-gray-script",
-            kind: "转脚本",
+            kind: "修正",
             title: "灰度上线核查查询固化为命令",
             project: "移动端 App",
             target_note_id: "personal-mobile-app-gray-release-check",

@@ -10,16 +10,18 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::collector::{self, CollectorRoots};
 use crate::models::{
-    ApproveResult, BootstrapIndexItem, BootstrapPack, BootstrapPinnedItem, Clue,
-    CuratorEngineConfigInput, CuratorModelOption, DiscoveredRepo, DropClueInput, Habit,
-    ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary, Overview,
-    P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncHabit, PersonalSyncNote,
+    ApproveResult, AutomationSettings, BootstrapIndexItem, BootstrapPack, BootstrapPinnedItem,
+    Clue, CuratorEngineConfigInput, CuratorModelOption, DiscoveredRepo, DismissalFeedbackItem,
+    DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
+    Overview, P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncHabit, PersonalSyncNote,
     PersonalSyncSnapshot, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath,
     ProjectMappingRecord, ProjectRuleGroup, ProjectSpaceView, Proposal, PublishResult,
-    RejectedProposalHint, ResubmitRejectedResult, SelfCheckItem, SelfCheckResult, SkillSyncState,
+    RejectedProposalHint, ResubmitRejectedResult, RsiDormantNoteItem, RsiHealthReport,
+    RsiRecurringItem, RsiStaleAnchorItem, SelfCheckItem, SelfCheckResult, SkillSyncState,
     SourceCursor, SubmitChangeInput, SubmitChangeResult, TeamInboxItem, TeamState,
     TeamSyncApplyReport, TeamSyncNote, TrustedPeer,
 };
+use crate::rsi;
 #[cfg(test)]
 use crate::seed::{seed_habits, seed_notes, seed_proposals};
 use crate::skill_sync::{
@@ -1157,7 +1159,17 @@ impl SevoStore {
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS dismissal_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_clues_status ON clues(status);
+                CREATE INDEX IF NOT EXISTS idx_dismissal_feedback_created ON dismissal_feedback(created_at);
                 CREATE INDEX IF NOT EXISTS idx_clues_thread ON clues(canonical_thread_id);
                 CREATE INDEX IF NOT EXISTS idx_project_mappings_project ON project_mappings(project);
                 ",
@@ -1194,6 +1206,22 @@ impl SevoStore {
                     [],
                 )
                 .map_err(|e| format!("迁移 notes.pinned 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "hit_count") {
+            self.conn
+                .execute(
+                    "ALTER TABLE notes ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("迁移 notes.hit_count 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "last_hit_at") {
+            self.conn
+                .execute(
+                    "ALTER TABLE notes ADD COLUMN last_hit_at TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 notes.last_hit_at 失败: {e}"))?;
         }
         Ok(())
     }
@@ -1632,7 +1660,6 @@ impl SevoStore {
         target_note_id: &str,
         before_text: &str,
         after_text: &str,
-        simulate_issue: bool,
     ) -> Result<SelfCheckResult, String> {
         let target_note = if target_note_id.trim().is_empty() {
             None
@@ -1641,16 +1668,21 @@ impl SevoStore {
         };
         let habits = self.list_habits()?;
 
-        let checked_text = if simulate_issue {
-            format!(
-                "{}\n[模拟异常] 移动端同步检查注册表 HKEY_LOCAL_MACHINE\\Software\\DesktopClient.exe",
-                after_text
-            )
-        } else {
-            after_text.to_string()
-        };
+        let checked_text = after_text.to_string();
 
-        // 1. 通用端隔离串词检查（按项目名语义与用户隔离习惯检查，不硬编码特定产品名）
+        // 1. 通用端隔离串词检查（仅使用通用平台标记，具体业务边界由用户习惯驱动）
+        const DESKTOP_MARKERS: &[&str] = &[
+            "HKEY_LOCAL_MACHINE",
+            "HKEY_CURRENT_USER",
+            ".exe",
+            "注册表",
+        ];
+        const MOBILE_MARKERS: &[&str] = &[
+            "AndroidManifest",
+            "Info.plist",
+            "AppDelegate",
+            "Podfile",
+        ];
         let mut isolation_hits: Vec<String> = Vec::new();
         let project_lower = project.to_ascii_lowercase();
         let mentions_mobile = project.contains("移动")
@@ -1670,30 +1702,22 @@ impl SevoStore {
                 || h.rule_text.contains("混写")
         });
 
-        if simulate_issue {
-            isolation_hits.push("HKEY_LOCAL_MACHINE\\Software\\DesktopClient.exe".to_string());
-        } else if is_mobile_project {
-            for term in ["HKEY_LOCAL_MACHINE", ".exe", "pc_client_id"] {
-                if checked_text.contains(term) {
-                    isolation_hits.push(term.to_string());
-                }
-            }
+        let desktop_hits: Vec<&str> = DESKTOP_MARKERS
+            .iter()
+            .copied()
+            .filter(|term| checked_text.contains(term))
+            .collect();
+        let mobile_hits: Vec<&str> = MOBILE_MARKERS
+            .iter()
+            .copied()
+            .filter(|term| checked_text.contains(term))
+            .collect();
+
+        if is_mobile_project {
+            isolation_hits.extend(desktop_hits.iter().map(|s| s.to_string()));
         } else if is_desktop_project {
-            for term in ["AndroidManifest", "Info.plist", "AppDelegate"] {
-                if checked_text.contains(term) {
-                    isolation_hits.push(term.to_string());
-                }
-            }
-            if checked_text.contains("mobile_device_id")
-                && !checked_text.contains("移动端")
-                && !checked_text.to_ascii_lowercase().contains("mobile")
-            {
-                isolation_hits.push("未标明移动端专用字段".to_string());
-            }
-        } else if has_isolation_habit
-            && checked_text.contains("HKEY_LOCAL_MACHINE")
-            && (checked_text.contains("AndroidManifest") || checked_text.contains("Info.plist"))
-        {
+            isolation_hits.extend(mobile_hits.iter().map(|s| s.to_string()));
+        } else if has_isolation_habit && !desktop_hits.is_empty() && !mobile_hits.is_empty() {
             isolation_hits.push("桌面端与移动端专属路径混写".to_string());
         }
 
@@ -1785,17 +1809,12 @@ impl SevoStore {
         Ok(SelfCheckResult {
             proposal_id: proposal_id.to_string(),
             all_passed,
-            simulated_issue: simulate_issue,
             items,
             checked_at: now_str(),
         })
     }
 
-    pub fn run_self_check(
-        &self,
-        proposal_id: &str,
-        simulate_issue: bool,
-    ) -> Result<SelfCheckResult, String> {
+    pub fn run_self_check(&self, proposal_id: &str) -> Result<SelfCheckResult, String> {
         let (proposal, _, _) = self.get_proposal_raw(proposal_id)?;
         self.evaluate_self_check(
             &proposal.id,
@@ -1804,7 +1823,6 @@ impl SevoStore {
             &proposal.target_note_id,
             &proposal.before_text,
             &proposal.after_text,
-            simulate_issue,
         )
     }
 
@@ -2012,7 +2030,7 @@ impl SevoStore {
 
         if let Some(fts_expr) = build_fts_query(q_trimmed) {
             let mut sql = String::from(
-                "SELECT n.id, n.scope, n.project, n.slug, n.title, n.content, n.file_path, n.version, n.updated_at, n.trigger_hint, n.pinned
+                "SELECT n.id, n.scope, n.project, n.slug, n.title, n.content, n.file_path, n.version, n.updated_at, n.trigger_hint, n.pinned, n.hit_count, n.last_hit_at
                  FROM notes_fts f
                  JOIN notes n ON n.id = f.note_id
                  WHERE notes_fts MATCH ?1",
@@ -2056,6 +2074,8 @@ impl SevoStore {
                         file_path: row.get(6)?,
                         version: row.get(7)?,
                         updated_at: row.get(8)?,
+                        hit_count: row.get::<_, u32>(11).unwrap_or(0),
+                        last_hit_at: row.get(12).unwrap_or_default(),
                     })
                 })
                 .map_err(|e| format!("执行全文搜索失败: {e}"))?;
@@ -2067,7 +2087,7 @@ impl SevoStore {
         }
 
         let mut sql = String::from(
-            "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned
+            "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, hit_count, last_hit_at
              FROM notes WHERE 1=1",
         );
         let mut param_values: Vec<String> = Vec::new();
@@ -2109,6 +2129,8 @@ impl SevoStore {
                     file_path: row.get(6)?,
                     version: row.get(7)?,
                     updated_at: row.get(8)?,
+                    hit_count: row.get::<_, u32>(11).unwrap_or(0),
+                    last_hit_at: row.get(12).unwrap_or_default(),
                 })
             })
             .map_err(|e| format!("查询笔记列表失败: {e}"))?;
@@ -2123,7 +2145,7 @@ impl SevoStore {
         let (mut detail, raw_hint): (NoteDetail, String) = self
             .conn
             .query_row(
-                "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned
+                "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, hit_count, last_hit_at
                  FROM notes WHERE id = ?1",
                 params![note_id],
                 |row| {
@@ -2142,6 +2164,8 @@ impl SevoStore {
                             file_path: row.get(6)?,
                             version: row.get(7)?,
                             updated_at: row.get(8)?,
+                            hit_count: row.get::<_, u32>(11).unwrap_or(0),
+                            last_hit_at: row.get(12).unwrap_or_default(),
                         },
                         raw_hint,
                     ))
@@ -2483,8 +2507,8 @@ impl SevoStore {
         if project.is_empty() {
             return Err("project 不能为空".to_string());
         }
-        if !["修正", "新增", "清理", "转脚本"].contains(&kind) {
-            return Err("kind 必须是「修正」「新增」「清理」「转脚本」之一".to_string());
+        if !["修正", "新增", "清理"].contains(&kind) {
+            return Err("kind 必须是「修正」「新增」「清理」之一".to_string());
         }
         if title.is_empty() {
             return Err("title 不能为空".to_string());
@@ -2506,7 +2530,6 @@ impl SevoStore {
             note_id,
             before_text,
             after_text,
-            false,
         )?;
 
         if !self_check.all_passed && !force_draft {
@@ -2600,7 +2623,6 @@ impl SevoStore {
             &proposal.target_note_id,
             &proposal.before_text,
             after_text,
-            false,
         )?;
 
         if !self_check.all_passed {
@@ -3640,6 +3662,7 @@ impl SevoStore {
     }
 
     pub fn dismiss_proposal(&self, proposal_id: &str) -> Result<(), String> {
+        let (proposal, _, _) = self.get_proposal_raw(proposal_id)?;
         let affected = self
             .conn
             .execute("DELETE FROM proposals WHERE id = ?1", params![proposal_id])
@@ -3647,6 +3670,13 @@ impl SevoStore {
         if affected == 0 {
             return Err(format!("未找到对应建议: {proposal_id}"));
         }
+        // 记录用户忽略偏好，供总编后续提炼时避让同类噪音
+        let _ = self.record_dismissal_feedback(
+            &proposal.project,
+            &format!("提案·{}", proposal.kind),
+            &proposal.title,
+            &proposal.source_context,
+        );
         Ok(())
     }
 
@@ -4240,6 +4270,260 @@ impl SevoStore {
             return Err(format!("未找到对应线索: {clue_id}"));
         }
         Ok(())
+    }
+
+    /// 用户在界面上手动忽略线索：除标记状态外，额外记录忽略偏好供总编反哺
+    pub fn dismiss_clue_by_user(&self, clue_id: &str) -> Result<(), String> {
+        let meta: Option<(String, String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT project, signal_kind, title, summary FROM clues WHERE id = ?1",
+                params![clue_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("查询线索失败: {e}"))?;
+        self.dismiss_clue(clue_id)?;
+        if let Some((project, signal_kind, title, summary)) = meta {
+            let _ = self.record_dismissal_feedback(
+                &project,
+                &format!("线索·{signal_kind}"),
+                &title,
+                &summary,
+            );
+        }
+        Ok(())
+    }
+
+    fn record_dismissal_feedback(
+        &self,
+        project: &str,
+        kind: &str,
+        title: &str,
+        summary: &str,
+    ) -> Result<(), String> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Ok(());
+        }
+        let short_summary: String = summary.trim().chars().take(160).collect();
+        self.conn
+            .execute(
+                "INSERT INTO dismissal_feedback (project, kind, title, summary, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![project.trim(), kind.trim(), clean_title, short_summary, now_str()],
+            )
+            .map_err(|e| format!("记录忽略偏好失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_dismissal_feedback(&self, limit: usize) -> Result<Vec<DismissalFeedbackItem>, String> {
+        let capped = limit.clamp(1, 200) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, project, kind, title, summary, created_at
+                 FROM dismissal_feedback ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("准备忽略偏好查询失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![capped], |row| {
+                Ok(DismissalFeedbackItem {
+                    id: row.get(0)?,
+                    project: row.get(1)?,
+                    kind: row.get(2)?,
+                    title: row.get(3)?,
+                    summary: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| format!("查询忽略偏好失败: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("读取忽略偏好失败: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// 记录笔记被 AI 实际召回（MCP bootstrap / read），用于命中统计与沉睡检测
+    pub fn record_note_hits(&self, note_ids: &[String]) -> Result<u32, String> {
+        let now = now_str();
+        let mut updated = 0u32;
+        for raw in note_ids {
+            let id = raw.trim();
+            if id.is_empty() {
+                continue;
+            }
+            let affected = self
+                .conn
+                .execute(
+                    "UPDATE notes SET hit_count = hit_count + 1, last_hit_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )
+                .map_err(|e| format!("记录笔记命中失败: {e}"))?;
+            updated += affected as u32;
+        }
+        Ok(updated)
+    }
+
+    pub fn get_automation_settings(&self) -> Result<AutomationSettings, String> {
+        let raw = self.get_setting("automation_settings", "")?;
+        if raw.trim().is_empty() {
+            return Ok(AutomationSettings::default());
+        }
+        serde_json::from_str::<AutomationSettings>(&raw)
+            .map_err(|e| format!("解析后台自动化设置失败: {e}"))
+    }
+
+    pub fn save_automation_settings(&self, settings: &AutomationSettings) -> Result<(), String> {
+        let clamped = AutomationSettings {
+            auto_scan_enabled: settings.auto_scan_enabled,
+            auto_scan_interval_mins: settings.auto_scan_interval_mins.clamp(5, 24 * 60),
+            auto_sync_enabled: settings.auto_sync_enabled,
+            auto_sync_interval_mins: settings.auto_sync_interval_mins.clamp(5, 24 * 60),
+        };
+        let raw = serde_json::to_string(&clamped)
+            .map_err(|e| format!("序列化后台自动化设置失败: {e}"))?;
+        self.set_setting("automation_settings", &raw)
+    }
+
+    /// 汇总知识库健康与自进化体检报告（锚点失效 / 同类踩坑复发 / 沉睡条目 / 命中统计）
+    pub fn get_rsi_health_report(&self) -> Result<RsiHealthReport, String> {
+        let summaries = self.search_notes(None, Some("personal"), None)?;
+        let total_hits: u64 = summaries.iter().map(|n| n.hit_count as u64).sum();
+        let global_note_count = summaries.iter().filter(|n| n.project == "通用").count();
+        let dismissal_feedback_count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM dismissal_feedback", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|v| v.max(0) as usize)
+            .unwrap_or(0);
+
+        // 项目 → 已绑定且存在的本地目录
+        let mut project_dirs: HashMap<String, Vec<String>> = HashMap::new();
+        for group in self.list_project_mappings()? {
+            let dirs: Vec<String> = group
+                .paths
+                .iter()
+                .filter(|p| p.exists)
+                .map(|p| p.dir_path.clone())
+                .collect();
+            if !dirs.is_empty() {
+                project_dirs.insert(group.project, dirs);
+            }
+        }
+
+        // 1. 源码锚点失效体检（仅检查已绑定目录的项目）
+        let mut stale_anchors: Vec<RsiStaleAnchorItem> = Vec::new();
+        for summary in &summaries {
+            let Some(dirs) = project_dirs.get(&summary.project) else {
+                continue;
+            };
+            let Ok(detail) = self.read_note(&summary.id) else {
+                continue;
+            };
+            let missing = rsi::find_missing_anchors(&detail.content, dirs);
+            if !missing.is_empty() {
+                stale_anchors.push(RsiStaleAnchorItem {
+                    note_id: summary.id.clone(),
+                    project: summary.project.clone(),
+                    title: summary.title.clone(),
+                    missing_anchors: missing,
+                });
+            }
+            if stale_anchors.len() >= 30 {
+                break;
+            }
+        }
+
+        // 2. 同类踩坑复发检测（待处理线索 vs 同项目与「通用」笔记）
+        let mut recurring_pitfalls: Vec<RsiRecurringItem> = Vec::new();
+        let pending_clues = self.list_clues(Some("pending"))?;
+        if !pending_clues.is_empty() {
+            let mut note_cache: HashMap<String, Vec<(String, String, String, String)>> =
+                HashMap::new();
+            let load_notes = |project: &str,
+                                  cache: &mut HashMap<String, Vec<(String, String, String, String)>>|
+             -> Vec<(String, String, String, String)> {
+                let mut out: Vec<(String, String, String, String)> = Vec::new();
+                for scope_project in [project, "通用"] {
+                    let entries = cache.entry(scope_project.to_string()).or_insert_with(|| {
+                        summaries
+                            .iter()
+                            .filter(|n| n.project == scope_project)
+                            .map(|n| {
+                                let content = self
+                                    .read_note(&n.id)
+                                    .map(|d| d.content)
+                                    .unwrap_or_else(|_| n.excerpt.clone());
+                                (
+                                    n.id.clone(),
+                                    n.title.clone(),
+                                    n.trigger_hint.clone(),
+                                    content,
+                                )
+                            })
+                            .collect()
+                    });
+                    out.extend(entries.iter().cloned());
+                }
+                out
+            };
+
+            for clue in pending_clues.iter().take(60) {
+                let notes = load_notes(&clue.project, &mut note_cache);
+                if notes.is_empty() {
+                    continue;
+                }
+                if let Some((note_id, note_title, reason)) = rsi::detect_clue_note_recurrence(
+                    &clue.title,
+                    &clue.summary,
+                    &clue.anchors,
+                    &notes,
+                ) {
+                    recurring_pitfalls.push(RsiRecurringItem {
+                        clue_id: clue.id.clone(),
+                        clue_title: clue.title.clone(),
+                        note_id,
+                        project: clue.project.clone(),
+                        note_title,
+                        reason,
+                    });
+                }
+                if recurring_pitfalls.len() >= 20 {
+                    break;
+                }
+            }
+        }
+
+        // 3. 沉睡条目（创建超过 14 天且从未被 AI 召回）
+        let dormant_cutoff = (Local::now() - chrono::Duration::days(14))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let mut dormant_notes: Vec<RsiDormantNoteItem> = summaries
+            .iter()
+            .filter(|n| n.hit_count == 0 && n.updated_at.as_str() < dormant_cutoff.as_str())
+            .map(|n| RsiDormantNoteItem {
+                note_id: n.id.clone(),
+                project: n.project.clone(),
+                title: n.title.clone(),
+                updated_at: n.updated_at.clone(),
+            })
+            .collect();
+        dormant_notes.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+        dormant_notes.truncate(30);
+
+        Ok(RsiHealthReport {
+            checked_at: now_str(),
+            total_notes: summaries.len(),
+            total_hits,
+            global_note_count,
+            dismissal_feedback_count,
+            stale_anchors,
+            recurring_pitfalls,
+            dormant_notes,
+        })
     }
 
     pub fn mark_clues_curated(&self, clue_ids: &[String], proposal_id: &str) -> Result<usize, String> {
@@ -6884,25 +7168,34 @@ mod tests {
     }
 
     #[test]
-    fn test_self_check_normal_and_simulated_issue() {
+    fn test_self_check_clean_passes_and_cross_platform_markers_blocked() {
         let tmp = TempDirGuard::new("selfcheck");
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
         store.seed_demo_data().expect("seed demo data");
 
         let clean = store
-            .run_self_check("prop-client-identity", false)
+            .run_self_check("prop-client-identity")
             .expect("clean self check");
         assert!(clean.all_passed, "expected clean check to pass: {:?}", clean.items);
         assert_eq!(clean.items.len(), 3);
-        assert!(clean.items.iter().all(|i| i.key != "sensitive"));
 
-        let flagged = store
-            .run_self_check("prop-client-identity", true)
-            .expect("flagged self check");
-        assert!(!flagged.all_passed);
-        assert_eq!(flagged.items.len(), 3);
-        let isolation = flagged.items.iter().find(|i| i.key == "isolation").unwrap();
-        assert!(!isolation.passed);
+        // 移动端项目混入桌面端通用标记（注册表 / .exe）必须被拦下
+        let err = store
+            .submit_change(SubmitChangeInput {
+                project: "移动端 App".to_string(),
+                kind: "新增".to_string(),
+                title: "移动端同步排查".to_string(),
+                scene: "排查移动端同步失败".to_string(),
+                note_id: None,
+                target_slug: Some("mobile-sync-check".to_string()),
+                before_text: None,
+                after_text: "- 先检查 HKEY_LOCAL_MACHINE 注册表与 DesktopClient.exe 进程".to_string(),
+                trigger_hint: None,
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .expect_err("cross-platform markers must be blocked");
+        assert!(err.contains("端隔离串词检查"));
     }
 
     #[test]
@@ -7039,6 +7332,84 @@ mod tests {
     }
 
     #[test]
+    fn test_rsi_hit_telemetry_dismissal_feedback_and_health_report() {
+        let tmp = TempDirGuard::new("rsi-telemetry");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+        store.seed_demo_data().expect("seed demo data");
+
+        // 1. 命中遥测：存在的笔记累加命中，不存在的 ID 忽略
+        let updated = store
+            .record_note_hits(&[
+                "personal-desktop-client-client-identity".to_string(),
+                "note-not-exist".to_string(),
+            ])
+            .expect("record hits");
+        assert_eq!(updated, 1);
+        let detail = store
+            .read_note("personal-desktop-client-client-identity")
+            .expect("read note");
+        assert_eq!(detail.hit_count, 1);
+        assert!(!detail.last_hit_at.is_empty());
+
+        // 2. 自动化设置：持久化 + 边界夹取
+        store
+            .save_automation_settings(&AutomationSettings {
+                auto_scan_enabled: false,
+                auto_scan_interval_mins: 1,
+                auto_sync_enabled: true,
+                auto_sync_interval_mins: 999_999,
+            })
+            .expect("save automation settings");
+        let loaded = store.get_automation_settings().expect("load settings");
+        assert!(!loaded.auto_scan_enabled);
+        assert_eq!(loaded.auto_scan_interval_mins, 5);
+        assert!(loaded.auto_sync_enabled);
+        assert_eq!(loaded.auto_sync_interval_mins, 24 * 60);
+
+        // 3. 忽略反馈：忽略提案时自动沉淀偏好
+        store
+            .dismiss_proposal("prop-client-identity")
+            .expect("dismiss proposal");
+        let feedback = store.list_dismissal_feedback(10).expect("list feedback");
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].kind, "提案·修正");
+        assert_eq!(feedback[0].title, "桌面客户端与移动端上报标识分开写");
+
+        // 4. 体检报告：命中统计 + 沉睡条目（手动把某笔记时间改老且不命中）
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET updated_at = '2020-01-01 00:00:00' WHERE id = 'personal-desktop-client-reconnect-guide'",
+                [],
+            )
+            .expect("backdate note");
+        let report = store.get_rsi_health_report().expect("rsi report");
+        assert_eq!(report.total_hits, 1);
+        assert_eq!(report.dismissal_feedback_count, 1);
+        assert!(
+            report
+                .dormant_notes
+                .iter()
+                .any(|n| n.note_id == "personal-desktop-client-reconnect-guide"),
+            "backdated never-hit note should be dormant: {:?}",
+            report.dormant_notes
+        );
+        // 被命中过的笔记即使时间很老也不应列为沉睡
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET updated_at = '2020-01-01 00:00:00' WHERE id = 'personal-desktop-client-client-identity'",
+                [],
+            )
+            .expect("backdate hit note");
+        let report2 = store.get_rsi_health_report().expect("rsi report 2");
+        assert!(!report2
+            .dormant_notes
+            .iter()
+            .any(|n| n.note_id == "personal-desktop-client-client-identity"));
+    }
+
+    #[test]
     fn test_submit_new_note_proposal_self_check_and_approve_creates_file_and_fts() {
         let tmp = TempDirGuard::new("mcp-new-note");
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
@@ -7065,7 +7436,7 @@ mod tests {
         assert!(submitted.proposal.target_note_id.is_empty());
 
         let check = store
-            .run_self_check(&submitted.proposal.id, false)
+            .run_self_check(&submitted.proposal.id)
             .expect("run self check on new note proposal");
         assert!(check.all_passed);
 

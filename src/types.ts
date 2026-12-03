@@ -13,7 +13,7 @@ export interface Overview {
 
 export interface Proposal {
   id: string
-  kind: '修正' | '新增' | '清理' | '转脚本' | string
+  kind: '修正' | '新增' | '清理' | string
   title: string
   project: string
   targetNoteId: string
@@ -38,7 +38,6 @@ export interface SelfCheckItem {
 export interface SelfCheckResult {
   proposalId: string
   allPassed: boolean
-  simulatedIssue: boolean
   items: SelfCheckItem[]
   checkedAt: string
 }
@@ -62,6 +61,8 @@ export interface NoteSummary {
   filePath: string
   version: number
   updatedAt: string
+  hitCount: number
+  lastHitAt: string
 }
 
 export interface NoteDetail {
@@ -76,6 +77,8 @@ export interface NoteDetail {
   filePath: string
   version: number
   updatedAt: string
+  hitCount: number
+  lastHitAt: string
 }
 
 export interface NoteRevision {
@@ -252,6 +255,58 @@ export interface CurateResult {
   engineUsed: string
   createdProposalIds: string[]
   warnings: string[]
+}
+
+export type CuratePhase = 'connecting' | 'streaming' | 'parsing' | 'cancelling' | string
+
+export interface CurateProgressEvent {
+  runId: string
+  phase: CuratePhase
+  engine: string
+  message: string
+  chunk: string
+  totalChars: number
+}
+
+export interface AutomationSettings {
+  autoScanEnabled: boolean
+  autoScanIntervalMins: number
+  autoSyncEnabled: boolean
+  autoSyncIntervalMins: number
+}
+
+export interface RsiStaleAnchorItem {
+  noteId: string
+  project: string
+  title: string
+  missingAnchors: string[]
+}
+
+export interface RsiRecurringItem {
+  clueId: string
+  clueTitle: string
+  noteId: string
+  project: string
+  noteTitle: string
+  reason: string
+}
+
+export interface RsiDormantNoteItem {
+  noteId: string
+  project: string
+  title: string
+  updatedAt: string
+}
+
+export interface RsiHealthReport {
+  checkedAt: string
+  totalNotes: number
+  totalHits: number
+  globalNoteCount: number
+  dismissalFeedbackCount: number
+  staleAnchors: RsiStaleAnchorItem[]
+  recurringPitfalls: RsiRecurringItem[]
+  dormantNotes: RsiDormantNoteItem[]
 }
 
 export interface ProjectBoundPath {

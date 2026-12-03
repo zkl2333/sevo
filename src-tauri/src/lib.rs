@@ -3,11 +3,13 @@ pub mod collector;
 pub mod curator;
 pub mod models;
 pub mod p2p;
+pub mod rsi;
 #[cfg(test)]
 mod seed;
 pub mod skill_sync;
 pub mod store;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,11 +19,12 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Emitter, Manager, State};
 
 use crate::models::{
-    ApproveResult, BootstrapPack, Clue, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
-    CuratorEngineTestResult, DiscoveredRepo, DropClueInput, Habit, ImportFileInput, IngestState,
-    NoteDetail, NoteRevision, NoteSummary, Overview, P2pState, PairingTicketInfo,
-    ProjectOrganizePlan, ProjectRuleGroup, Proposal, PublishResult, ScanSessionsResult,
-    SelfCheckResult, SkillSyncState, SyncPeerResult, TeamInboxItem, TeamState,
+    ApproveResult, AutomationSettings, BootstrapPack, Clue, CurateProgressEvent, CurateResult,
+    CuratorEngineConfigInput, CuratorEngineInfo, CuratorEngineTestResult, DiscoveredRepo,
+    DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
+    Overview, P2pState, PairingTicketInfo, ProjectOrganizePlan, ProjectRuleGroup, Proposal,
+    PublishResult, RsiHealthReport, ScanSessionsResult, SelfCheckResult, SkillSyncState,
+    SyncPeerResult, TeamInboxItem, TeamState,
 };
 use crate::p2p::P2pManager;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -32,6 +35,7 @@ struct AppState {
     data_dir: PathBuf,
     store: Arc<Mutex<SevoStore>>,
     p2p: Arc<P2pManager>,
+    curate_cancel: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 fn lock_store<'a>(state: &'a State<'a, AppState>) -> Result<std::sync::MutexGuard<'a, SevoStore>, String> {
@@ -55,9 +59,8 @@ fn list_proposals(state: State<AppState>) -> Result<Vec<Proposal>, String> {
 fn run_self_check(
     state: State<AppState>,
     proposal_id: String,
-    simulate_issue: bool,
 ) -> Result<SelfCheckResult, String> {
-    lock_store(&state)?.run_self_check(&proposal_id, simulate_issue)
+    lock_store(&state)?.run_self_check(&proposal_id)
 }
 
 #[tauri::command]
@@ -285,7 +288,41 @@ fn drop_clue(state: State<AppState>, input: DropClueInput) -> Result<Clue, Strin
 
 #[tauri::command]
 fn dismiss_clue(state: State<AppState>, clue_id: String) -> Result<(), String> {
-    lock_store(&state)?.dismiss_clue(&clue_id)
+    lock_store(&state)?.dismiss_clue_by_user(&clue_id)
+}
+
+#[tauri::command]
+fn get_rsi_health_report(state: State<AppState>) -> Result<RsiHealthReport, String> {
+    lock_store(&state)?.get_rsi_health_report()
+}
+
+#[tauri::command]
+fn get_automation_settings(state: State<AppState>) -> Result<AutomationSettings, String> {
+    lock_store(&state)?.get_automation_settings()
+}
+
+#[tauri::command]
+fn save_automation_settings(
+    state: State<AppState>,
+    settings: AutomationSettings,
+) -> Result<AutomationSettings, String> {
+    let store = lock_store(&state)?;
+    store.save_automation_settings(&settings)?;
+    store.get_automation_settings()
+}
+
+#[tauri::command]
+fn cancel_curate(state: State<AppState>, run_id: String) -> Result<bool, String> {
+    let map = state
+        .curate_cancel
+        .lock()
+        .map_err(|_| "内部状态锁异常，请重试".to_string())?;
+    if let Some(flag) = map.get(run_id.trim()) {
+        flag.store(true, Ordering::SeqCst);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 #[tauri::command]
@@ -512,16 +549,49 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
 #[tauri::command]
 async fn curate_clues(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     clue_ids: Option<Vec<String>>,
     engine: Option<String>,
+    run_id: Option<String>,
 ) -> Result<CurateResult, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        curator::curate_clues_with_cli(data_dir, clue_ids, engine)
+    let run_id = run_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("curate-{}", chrono::Local::now().timestamp_millis()));
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = state
+            .curate_cancel
+            .lock()
+            .map_err(|_| "内部状态锁异常，请重试".to_string())?;
+        map.insert(run_id.clone(), cancel_flag.clone());
+    }
+    let cancel_registry = state.curate_cancel.clone();
+    let run_id_for_task = run_id.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let sink: curator::CurateProgressSink = Arc::new(move |event: CurateProgressEvent| {
+            let _ = app.emit("sevo:curate-progress", &event);
+        });
+        curator::curate_clues_with_cli(
+            data_dir,
+            clue_ids,
+            engine,
+            Some(run_id_for_task),
+            Some(sink),
+            Some(cancel_flag),
+        )
     })
     .await
-    .map_err(|e| format!("后台总编提炼任务异常: {e}"))?
+    .map_err(|e| format!("后台总编提炼任务异常: {e}"))?;
+
+    if let Ok(mut map) = cancel_registry.lock() {
+        map.remove(&run_id);
+    }
+    result
 }
 
 #[tauri::command]
@@ -628,23 +698,91 @@ pub fn run() {
     let p2p = Arc::new(P2pManager::new(store.clone()));
     let p2p_boot = p2p.clone();
     let p2p_tray = p2p.clone();
+    let p2p_auto = p2p.clone();
+    let store_auto = store.clone();
     let data_dir_tray = data_dir.clone();
+    let data_dir_auto = data_dir.clone();
     let quitting = Arc::new(AtomicBool::new(false));
     let quitting_window = quitting.clone();
     let quitting_tray = quitting.clone();
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // 单实例锁：重复启动时聚焦已有窗口，避免多进程争抢 SQLite 与 P2P 端口
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        show_main_window(app);
+    }));
+
+    let app = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(AppState {
             data_dir,
             store,
             p2p,
+            curate_cancel: Arc::new(Mutex::new(HashMap::new())),
         })
         .setup(move |app| {
             let p2p_start = p2p_boot.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = p2p_start.start_if_enabled().await;
+            });
+
+            // 后台自动化引擎：按用户设置的周期自动采集线索与同步可信设备
+            let auto_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_scan = std::time::Instant::now();
+                let mut last_sync = std::time::Instant::now();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    let settings = match store_auto.lock() {
+                        Ok(guard) => guard.get_automation_settings().unwrap_or_default(),
+                        Err(_) => continue,
+                    };
+                    let mut did_work = false;
+
+                    if settings.auto_scan_enabled
+                        && last_scan.elapsed()
+                            >= std::time::Duration::from_secs(
+                                settings.auto_scan_interval_mins as u64 * 60,
+                            )
+                    {
+                        last_scan = std::time::Instant::now();
+                        let scan_dir = data_dir_auto.clone();
+                        let scan_res = tauri::async_runtime::spawn_blocking(move || {
+                            collector::scan_sessions(&scan_dir, None)
+                        })
+                        .await;
+                        if let Ok(Ok(scan)) = scan_res {
+                            if scan.total_added > 0 {
+                                did_work = true;
+                            }
+                        }
+                    }
+
+                    if settings.auto_sync_enabled
+                        && last_sync.elapsed()
+                            >= std::time::Duration::from_secs(
+                                settings.auto_sync_interval_mins as u64 * 60,
+                            )
+                    {
+                        last_sync = std::time::Instant::now();
+                        if let Ok(results) = p2p_auto.sync_all_peers().await {
+                            if results.iter().any(|r| {
+                                r.ok && (r.pulled_notes > 0
+                                    || r.pushed_notes > 0
+                                    || r.synced_habits > 0
+                                    || r.delivered_inbox_items > 0)
+                            }) {
+                                did_work = true;
+                            }
+                        }
+                    }
+
+                    if did_work {
+                        let _ = auto_app.emit("sevo:refresh", "auto");
+                    }
+                }
             });
 
             let open_item = MenuItem::with_id(app, "tray_open", "打开 Sevo", true, None::<&str>)?;
@@ -788,6 +926,10 @@ pub fn run() {
             set_default_curator_engine,
             test_curator_engine,
             curate_clues,
+            cancel_curate,
+            get_rsi_health_report,
+            get_automation_settings,
+            save_automation_settings,
             suggest_project_organization,
             list_project_mappings,
             add_project_path,

@@ -14,6 +14,7 @@ import {
   Users,
 } from 'lucide-react'
 import type {
+  AutomationSettings,
   Clue,
   CuratorEngineInfo,
   IngestState,
@@ -21,10 +22,12 @@ import type {
   P2pState,
   ProjectRuleGroup,
   Proposal,
+  RsiHealthReport,
   SkillSyncState,
   TeamState,
 } from '../types'
 import { Heading } from './catalyst/heading'
+import { RsiHealthPanel } from './RsiHealthPanel'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card'
@@ -42,6 +45,12 @@ interface DashboardViewProps {
   scanningSessions: boolean
   syncingAllPeers: boolean
   syncingPeerId: string | null
+  rsiReport: RsiHealthReport | null
+  rsiLoading: boolean
+  automationSettings: AutomationSettings | null
+  savingAutomation: boolean
+  onRefreshRsi: () => void
+  onUpdateAutomation: (next: AutomationSettings) => void
   onScanSessions: () => void
   onSyncAllPeers: () => void
   onSyncPeer: (endpointId: string) => void
@@ -68,6 +77,12 @@ export function DashboardView({
   scanningSessions,
   syncingAllPeers,
   syncingPeerId,
+  rsiReport,
+  rsiLoading,
+  automationSettings,
+  savingAutomation,
+  onRefreshRsi,
+  onUpdateAutomation,
   onScanSessions,
   onSyncAllPeers,
   onSyncPeer,
@@ -336,6 +351,18 @@ export function DashboardView({
           </div>
         </button>
       </div>
+
+      {/* 知识库健康与自进化体检 */}
+      <RsiHealthPanel
+        report={rsiReport}
+        loading={rsiLoading}
+        onRefresh={onRefreshRsi}
+        onOpenNote={(project) => onOpenKnowledge(project)}
+        onOpenPendingClues={onOpenPending}
+        automation={automationSettings}
+        savingAutomation={savingAutomation}
+        onUpdateAutomation={onUpdateAutomation}
+      />
 
       {/* 主体两栏态势 */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">

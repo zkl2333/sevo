@@ -856,6 +856,11 @@ export function KnowledgeView({
                     <div className="mt-2 flex items-center gap-1.5 text-[11px] leading-none tabular-nums text-zinc-400">
                       <Clock className="size-3 shrink-0 text-zinc-400/75" strokeWidth={1.75} />
                       <span>{item.updatedAt}</span>
+                      {item.hitCount > 0 && (
+                        <span className="ml-1 rounded bg-emerald-50 px-1 py-0.5 text-[10px] leading-none text-emerald-700">
+                          命中 {item.hitCount}
+                        </span>
+                      )}
                     </div>
                   </button>
                 )
@@ -960,6 +965,11 @@ export function KnowledgeView({
                   </Subheading>
                   <span className="shrink-0 text-xs tabular-nums text-zinc-400">
                     更新于 {detail.updatedAt}
+                    {detail.hitCount > 0 && (
+                      <span className="ml-1.5 rounded bg-emerald-50 px-1 py-0.5 text-[10.5px] leading-none text-emerald-700">
+                        AI 命中 {detail.hitCount} 次
+                      </span>
+                    )}
                   </span>
                 </div>
 

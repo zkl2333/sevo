@@ -342,7 +342,16 @@ fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value
             let project = optional_str(args, "project");
             let project_path = optional_str(args, "project_path");
             match store.bootstrap_project(project.as_deref(), project_path.as_deref()) {
-                Ok(pack) => Ok(tool_ok(json!(pack))),
+                Ok(pack) => {
+                    // 置顶条目的正文摘要会真实注入 AI 会话上下文，计为一次命中
+                    let hit_ids: Vec<String> = pack
+                        .pinned_rules
+                        .iter()
+                        .map(|item| item.note_id.clone())
+                        .collect();
+                    let _ = store.record_note_hits(&hit_ids);
+                    Ok(tool_ok(json!(pack)))
+                }
                 Err(err) => Ok(tool_err(err)),
             }
         }
@@ -399,7 +408,10 @@ fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value
                 Err(e) => return Ok(tool_err(e)),
             };
             match store.read_note(note_id) {
-                Ok(note) => Ok(tool_ok(json!(note))),
+                Ok(note) => {
+                    let _ = store.record_note_hits(&[note.id.clone()]);
+                    Ok(tool_ok(json!(note)))
+                }
                 Err(err) => Ok(tool_err(err)),
             }
         }

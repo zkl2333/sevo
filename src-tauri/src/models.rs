@@ -50,7 +50,6 @@ pub struct SelfCheckItem {
 pub struct SelfCheckResult {
     pub proposal_id: String,
     pub all_passed: bool,
-    pub simulated_issue: bool,
     pub items: Vec<SelfCheckItem>,
     pub checked_at: String,
 }
@@ -78,6 +77,10 @@ pub struct NoteSummary {
     pub file_path: String,
     pub version: u32,
     pub updated_at: String,
+    #[serde(default)]
+    pub hit_count: u32,
+    #[serde(default)]
+    pub last_hit_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +97,10 @@ pub struct NoteDetail {
     pub file_path: String,
     pub version: u32,
     pub updated_at: String,
+    #[serde(default)]
+    pub hit_count: u32,
+    #[serde(default)]
+    pub last_hit_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -648,4 +655,90 @@ pub struct ProjectOrganizePlan {
     pub summary: String,
     pub scanned_repo_count: usize,
     pub suggestions: Vec<ProjectOrganizeSuggestion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationSettings {
+    pub auto_scan_enabled: bool,
+    pub auto_scan_interval_mins: u32,
+    pub auto_sync_enabled: bool,
+    pub auto_sync_interval_mins: u32,
+}
+
+impl Default for AutomationSettings {
+    fn default() -> Self {
+        Self {
+            auto_scan_enabled: true,
+            auto_scan_interval_mins: 15,
+            auto_sync_enabled: true,
+            auto_sync_interval_mins: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RsiStaleAnchorItem {
+    pub note_id: String,
+    pub project: String,
+    pub title: String,
+    pub missing_anchors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RsiRecurringItem {
+    pub clue_id: String,
+    pub clue_title: String,
+    pub note_id: String,
+    pub project: String,
+    pub note_title: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RsiDormantNoteItem {
+    pub note_id: String,
+    pub project: String,
+    pub title: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RsiHealthReport {
+    pub checked_at: String,
+    pub total_notes: usize,
+    pub total_hits: u64,
+    pub global_note_count: usize,
+    pub dismissal_feedback_count: usize,
+    pub stale_anchors: Vec<RsiStaleAnchorItem>,
+    pub recurring_pitfalls: Vec<RsiRecurringItem>,
+    pub dormant_notes: Vec<RsiDormantNoteItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DismissalFeedbackItem {
+    pub id: i64,
+    pub project: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurateProgressEvent {
+    pub run_id: String,
+    pub phase: String,
+    pub engine: String,
+    pub message: String,
+    #[serde(default)]
+    pub chunk: String,
+    #[serde(default)]
+    pub total_chars: usize,
 }

@@ -131,6 +131,10 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build frontend dist
+        # lib 中 tauri::generate_context! 编译期要求 frontendDist(../dist) 已存在，必须先产出
+        run: pnpm build
+
       - name: Build sevo-mcp binary
         # 显式启用 tauri/custom-protocol，与后续 tauri build 复用同一份 Release 依赖指纹
         run: cargo build --release --bin sevo-mcp --features tauri/custom-protocol --target ${{ matrix.arch }} --manifest-path src-tauri/Cargo.toml
