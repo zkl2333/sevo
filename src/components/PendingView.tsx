@@ -9,6 +9,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Settings2,
   Share2,
   Sparkles,
   Trash2,
@@ -69,6 +70,7 @@ interface PendingViewProps {
   onUpdateHabit: (id: number, ruleText: string) => Promise<void>
   onDeleteHabit: (id: number) => Promise<void>
   onOpenProjectMapping?: () => void
+  onOpenCuratorEngines?: () => void
 }
 
 const QUICK_REASONS = ['太啰嗦', '缺源码出处', 'PC 与移动混在一起']
@@ -153,6 +155,7 @@ export function PendingView({
   onUpdateHabit,
   onDeleteHabit,
   onOpenProjectMapping,
+  onOpenCuratorEngines,
 }: PendingViewProps) {
   const [filter, setFilter] = useState<PendingTab>('pending')
   const [clueSubFilter, setClueSubFilter] = useState<ClueSubFilter>('pending')
@@ -479,33 +482,55 @@ export function PendingView({
               </button>
 
               {availableEngines.length > 0 ? (
-                <div className="relative inline-flex h-8 items-center">
-                  <select
-                    aria-label="选择总编提炼引擎"
-                    value={effectiveEngine}
-                    disabled={isAnyCurating}
-                    title={
-                      activeEngineInfo
-                        ? `${activeEngineInfo.label} · ${activeEngineInfo.note}`
-                        : '选择总编提炼引擎'
-                    }
-                    onChange={(e) => setSelectedEngine(e.target.value)}
-                    className="h-8 appearance-none rounded-lg border border-zinc-200/80 bg-zinc-50/75 pr-7 pl-2.5 text-xs leading-none font-medium text-zinc-700 transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 hover:bg-white focus:border-zinc-400 focus:bg-white focus:outline-none disabled:opacity-45"
-                  >
-                    {availableEngines.map((engine) => (
-                      <option key={engine.id} value={engine.id}>
-                        {formatEngineLabel(engine.label)}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown
-                    className="pointer-events-none absolute top-1/2 right-2 size-3.5 -translate-y-1/2 text-zinc-400"
-                    strokeWidth={1.75}
-                  />
+                <div className="inline-flex items-center gap-1">
+                  <div className="relative inline-flex h-8 items-center">
+                    <select
+                      aria-label="选择总编提炼引擎"
+                      value={effectiveEngine}
+                      disabled={isAnyCurating}
+                      title={
+                        activeEngineInfo
+                          ? `${activeEngineInfo.label} (${activeEngineInfo.protocol.toUpperCase()}) · ${activeEngineInfo.note}`
+                          : '选择总编提炼引擎'
+                      }
+                      onChange={(e) => setSelectedEngine(e.target.value)}
+                      className="h-8 appearance-none rounded-lg border border-zinc-200/80 bg-zinc-50/75 pr-7 pl-2.5 text-xs leading-none font-medium text-zinc-700 transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 hover:bg-white focus:border-zinc-400 focus:bg-white focus:outline-none disabled:opacity-45"
+                    >
+                      {availableEngines.map((engine) => (
+                        <option key={engine.id} value={engine.id}>
+                          {formatEngineLabel(engine.label)}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-2 size-3.5 -translate-y-1/2 text-zinc-400"
+                      strokeWidth={1.75}
+                    />
+                  </div>
+                  {onOpenCuratorEngines && (
+                    <button
+                      type="button"
+                      onClick={onOpenCuratorEngines}
+                      title="配置 ACP / CLI 提炼引擎与预设"
+                      aria-label="配置提炼引擎"
+                      className="inline-flex size-8 items-center justify-center rounded-lg text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800"
+                    >
+                      <Settings2 className="size-3.5 shrink-0" strokeWidth={1.75} />
+                    </button>
+                  )}
                 </div>
+              ) : onOpenCuratorEngines ? (
+                <button
+                  type="button"
+                  onClick={onOpenCuratorEngines}
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.045] px-2.5 text-xs leading-none font-medium text-zinc-600 transition-colors hover:bg-zinc-900/[0.08] hover:text-zinc-900"
+                >
+                  <Settings2 className="size-3.5 shrink-0" strokeWidth={1.75} />
+                  <span>配置 ACP / CLI 引擎</span>
+                </button>
               ) : (
                 <span className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.035] px-2.5 text-xs leading-none text-zinc-500">
-                  未检测到本机 CLI，可通过 TSpace / MCP 总编提炼
+                  未检测到本机引擎，可在「采集与接入」中配置 ACP
                 </span>
               )}
 

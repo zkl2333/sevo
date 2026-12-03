@@ -3,7 +3,9 @@ import type {
   BootstrapPack,
   Clue,
   CurateResult,
+  CuratorEngineConfigInput,
   CuratorEngineInfo,
+  CuratorEngineTestResult,
   DiscoveredRepo,
   DropClueInput,
   Habit,
@@ -246,28 +248,94 @@ const cluesDb: Clue[] = [
 
 const curatorEnginesMock: CuratorEngineInfo[] = [
   {
-    id: 'agy',
-    label: 'Antigravity CLI (agy)',
-    binaryPath: 'C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe',
+    id: 'antigravity',
+    label: 'Antigravity (agy)',
+    protocol: 'acp',
+    command: 'agy',
+    args: ['acp'],
+    env: {},
+    binaryPath: '/Users/dev/.local/bin/agy',
     available: true,
+    enabled: true,
     preferred: true,
-    note: '1.5.22 · 原生 exe，支持只读沙盒与 JSON Schema（预览模式）',
+    builtin: true,
+    customized: false,
+    note: '标准 ACP 协议（agy acp），只读沙盒执行（预览模式）',
+  },
+  {
+    id: 'kimi',
+    label: 'Kimi Code',
+    protocol: 'acp',
+    command: 'kimi',
+    args: ['acp'],
+    env: {},
+    binaryPath: '/Users/dev/.local/bin/kimi',
+    available: true,
+    enabled: true,
+    preferred: false,
+    builtin: true,
+    customized: false,
+    note: '标准 ACP 协议（kimi acp）（预览模式）',
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini CLI',
+    protocol: 'acp',
+    command: 'gemini',
+    args: ['--acp'],
+    env: {},
+    binaryPath: '',
+    available: false,
+    enabled: true,
+    preferred: false,
+    builtin: true,
+    customized: false,
+    note: '本机未检测到 `gemini` · 标准 ACP 协议（gemini --acp）',
+  },
+  {
+    id: 'opencode',
+    label: 'OpenCode',
+    protocol: 'acp',
+    command: 'opencode',
+    args: ['acp'],
+    env: {},
+    binaryPath: '',
+    available: false,
+    enabled: true,
+    preferred: false,
+    builtin: true,
+    customized: false,
+    note: '本机未检测到 `opencode` · 标准 ACP 协议（opencode acp）',
   },
   {
     id: 'codex',
-    label: 'Codex CLI (codex)',
-    binaryPath: 'C:\\Users\\dev\\.local\\bin\\codex.cmd',
+    label: 'Codex CLI',
+    protocol: 'cli_codex',
+    command: 'codex',
+    args: [],
+    env: {},
+    binaryPath: '/Users/dev/.local/bin/codex',
     available: true,
+    enabled: true,
     preferred: false,
-    note: '0.166.0 · 只读沙盒 + --ephemeral 零自污染（预览模式）',
+    builtin: true,
+    customized: false,
+    note: '原生只读沙盒（codex exec --ephemeral）（预览模式）',
   },
   {
     id: 'claude',
-    label: 'Claude Code CLI (claude)',
-    binaryPath: 'C:\\Users\\dev\\.local\\bin\\claude.exe',
+    label: 'Claude Code CLI',
+    protocol: 'cli_claude',
+    command: 'claude',
+    args: [],
+    env: {},
+    binaryPath: '',
     available: false,
+    enabled: true,
     preferred: false,
-    note: '未登录（预览模式）',
+    builtin: true,
+    customized: false,
+    note: '本机未检测到 `claude` · 原生非交互模式（claude -p）',
   },
 ]
 
@@ -1347,10 +1415,91 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       } satisfies ScanSessionsResult
     }
     case 'list_curator_engines':
-      return curatorEnginesMock.map((e) => ({ ...e }))
+      return curatorEnginesMock.map((e) => ({ ...e, args: [...e.args], env: { ...e.env } }))
+    case 'save_curator_engine': {
+      const cfg = args.config as CuratorEngineConfigInput
+      const existing = curatorEnginesMock.find((e) => e.id === cfg.id)
+      if (existing) {
+        existing.label = cfg.label
+        existing.protocol = cfg.protocol
+        existing.command = cfg.command
+        existing.args = [...cfg.args]
+        existing.env = { ...cfg.env }
+        existing.enabled = cfg.enabled
+        existing.available = cfg.enabled && Boolean(existing.binaryPath || cfg.command)
+        existing.customized = true
+        existing.note = cfg.note || existing.note
+      } else {
+        curatorEnginesMock.push({
+          id: cfg.id,
+          label: cfg.label,
+          protocol: cfg.protocol,
+          command: cfg.command,
+          args: [...cfg.args],
+          env: { ...cfg.env },
+          binaryPath: cfg.command,
+          available: cfg.enabled,
+          enabled: cfg.enabled,
+          preferred: false,
+          builtin: false,
+          customized: true,
+          note: cfg.note || '自定义 ACP 引擎（预览模式）',
+        })
+      }
+      return curatorEnginesMock.map((e) => ({ ...e, args: [...e.args], env: { ...e.env } }))
+    }
+    case 'delete_curator_engine': {
+      const targetId = String(args.engineId ?? '')
+      const idx = curatorEnginesMock.findIndex((e) => e.id === targetId)
+      if (idx >= 0) {
+        if (curatorEnginesMock[idx].builtin) {
+          curatorEnginesMock[idx].customized = false
+          curatorEnginesMock[idx].enabled = true
+        } else {
+          curatorEnginesMock.splice(idx, 1)
+        }
+      }
+      return curatorEnginesMock.map((e) => ({ ...e, args: [...e.args], env: { ...e.env } }))
+    }
+    case 'set_default_curator_engine': {
+      const targetId = String(args.engineId ?? '')
+      for (const e of curatorEnginesMock) {
+        e.preferred = e.id === targetId && e.available
+      }
+      return curatorEnginesMock.map((e) => ({ ...e, args: [...e.args], env: { ...e.env } }))
+    }
+    case 'test_curator_engine': {
+      const targetId = String(args.engineId ?? '')
+      const target = curatorEnginesMock.find((e) => e.id === targetId)
+      if (!target || !target.binaryPath) {
+        return {
+          engineId: targetId,
+          ok: false,
+          protocol: target?.protocol ?? 'acp',
+          binaryPath: '',
+          agentName: '',
+          agentVersion: '',
+          latencyMs: 12,
+          message: '预览模式：未检测到可执行文件',
+        } satisfies CuratorEngineTestResult
+      }
+      return {
+        engineId: target.id,
+        ok: true,
+        protocol: target.protocol,
+        binaryPath: target.binaryPath,
+        agentName: target.label,
+        agentVersion: '1.0.0-preview',
+        latencyMs: 142,
+        message:
+          target.protocol === 'acp'
+            ? `ACP v1 握手成功（${target.label}，142ms · 预览模式）`
+            : `CLI 探测通过（142ms · 预览模式）`,
+      } satisfies CuratorEngineTestResult
+    }
     case 'curate_clues': {
       const clueIds = Array.isArray(args.clueIds) ? (args.clueIds as string[]) : null
-      const engine = args.engine ? String(args.engine) : 'agy'
+      const engine = args.engine ? String(args.engine) : 'antigravity'
       const batch = cluesDb
         .filter((c) => c.status === 'pending' && (!clueIds || clueIds.length === 0 || clueIds.includes(c.id)))
         .slice(0, 8)

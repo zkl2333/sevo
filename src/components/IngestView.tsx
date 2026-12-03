@@ -3,24 +3,37 @@ import clsx from 'clsx'
 import {
   Check,
   Copy,
+  Cpu,
   FolderGit2,
   Loader2,
   Radar,
   RefreshCw,
   Terminal,
 } from 'lucide-react'
-import type { IngestSourceStatus, IngestState, ScanSessionsResult } from '../types'
+import type {
+  CuratorEngineConfigInput,
+  CuratorEngineInfo,
+  CuratorEngineTestResult,
+  IngestSourceStatus,
+  IngestState,
+  ScanSessionsResult,
+} from '../types'
+import { CuratorEnginePanel } from './CuratorEnginePanel'
 import { ProjectMappingPanel } from './ProjectMappingDialog'
 import { Heading, Subheading } from './catalyst/heading'
 import { Switch } from './catalyst/switch'
 
-export type IngestSubTab = 'sources' | 'projects' | 'mcp'
+export type IngestSubTab = 'sources' | 'projects' | 'engines' | 'mcp'
 type McpConfigMode = 'prompt' | 'json'
 
 interface IngestViewProps {
   activeSubTab: IngestSubTab
   onSubTabChange: (tab: IngestSubTab) => void
   ingestState: IngestState | null
+  curatorEngines: CuratorEngineInfo[]
+  refreshingEngines: boolean
+  savingEngine: boolean
+  testingEngineId: string | null
   scanningTarget: string | null
   togglingSourceId: string | null
   mcpBinaryPath: string
@@ -28,6 +41,11 @@ interface IngestViewProps {
   onScanSessions: (sources?: string[]) => Promise<ScanSessionsResult | null>
   onToggleIngestSource: (sourceId: string, enabled: boolean) => Promise<void>
   onProjectMappingChanged: () => void | Promise<void>
+  onRefreshCuratorEngines: () => Promise<void>
+  onSaveCuratorEngine: (config: CuratorEngineConfigInput) => Promise<boolean>
+  onDeleteCuratorEngine: (engineId: string) => Promise<void>
+  onSetDefaultCuratorEngine: (engineId: string) => Promise<void>
+  onTestCuratorEngine: (engineId: string) => Promise<CuratorEngineTestResult | null>
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
 }
 
@@ -55,6 +73,10 @@ export function IngestView({
   activeSubTab,
   onSubTabChange,
   ingestState,
+  curatorEngines,
+  refreshingEngines,
+  savingEngine,
+  testingEngineId,
   scanningTarget,
   togglingSourceId,
   mcpBinaryPath,
@@ -62,6 +84,11 @@ export function IngestView({
   onScanSessions,
   onToggleIngestSource,
   onProjectMappingChanged,
+  onRefreshCuratorEngines,
+  onSaveCuratorEngine,
+  onDeleteCuratorEngine,
+  onSetDefaultCuratorEngine,
+  onTestCuratorEngine,
   onNotify,
 }: IngestViewProps) {
   const [mcpMode, setMcpMode] = useState<McpConfigMode>('prompt')
@@ -97,6 +124,10 @@ export function IngestView({
   const enabledSessionCount = useMemo(
     () => sessionSources.filter((item) => item.enabled).length,
     [sessionSources]
+  )
+  const availableEngineCount = useMemo(
+    () => curatorEngines.filter((item) => item.available).length,
+    [curatorEngines]
   )
 
   const isScanningAny = scanningTarget !== null
@@ -324,6 +355,34 @@ export function IngestView({
           <button
             type="button"
             role="tab"
+            aria-selected={activeSubTab === 'engines'}
+            onClick={() => onSubTabChange('engines')}
+            className={clsx(
+              'inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+              activeSubTab === 'engines'
+                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+                : 'text-zinc-500 hover:text-zinc-800'
+            )}
+          >
+            <Cpu className="size-3.5 shrink-0" strokeWidth={1.75} />
+            <span>提炼引擎 (ACP)</span>
+            {curatorEngines.length > 0 && (
+              <span
+                className={clsx(
+                  'rounded px-1 py-0.5 text-[10.5px] leading-none tabular-nums',
+                  activeSubTab === 'engines'
+                    ? 'bg-zinc-900/[0.055] text-zinc-600'
+                    : 'bg-zinc-900/[0.045] text-zinc-400'
+                )}
+              >
+                {availableEngineCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
             aria-selected={activeSubTab === 'mcp'}
             onClick={() => onSubTabChange('mcp')}
             className={clsx(
@@ -423,7 +482,22 @@ export function IngestView({
         />
       )}
 
-      {/* 子面板 3：MCP 主动接入（纯净输入配置，不含 Skills 输出） */}
+      {/* 子面板 3：可配置提炼引擎 (ACP) */}
+      {activeSubTab === 'engines' && (
+        <CuratorEnginePanel
+          engines={curatorEngines}
+          refreshing={refreshingEngines}
+          saving={savingEngine}
+          testingEngineId={testingEngineId}
+          onRefresh={onRefreshCuratorEngines}
+          onSaveEngine={onSaveCuratorEngine}
+          onDeleteEngine={onDeleteCuratorEngine}
+          onSetDefaultEngine={onSetDefaultCuratorEngine}
+          onTestEngine={onTestCuratorEngine}
+        />
+      )}
+
+      {/* 子面板 4：MCP 主动接入（纯净输入配置，不含 Skills 输出） */}
       {activeSubTab === 'mcp' && (
         <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
           <div className="flex flex-wrap items-start justify-between gap-3">

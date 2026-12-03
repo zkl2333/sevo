@@ -12,8 +12,9 @@ import {
   FolderOpen,
   Inbox,
 } from 'lucide-react'
+import { listen } from '@tauri-apps/api/event'
 import { AnimatePresence, motion } from 'motion/react'
-import { api } from './api'
+import { api, isTauriRuntime } from './api'
 import { DeliveryView, type DeliverySubTab } from './components/DeliveryView'
 import { IngestView, type IngestSubTab } from './components/IngestView'
 import { KnowledgeView } from './components/KnowledgeView'
@@ -33,7 +34,9 @@ import { SidebarLayout } from './components/catalyst/sidebar-layout'
 import type {
   Clue,
   CurateResult,
+  CuratorEngineConfigInput,
   CuratorEngineInfo,
+  CuratorEngineTestResult,
   Habit,
   IngestState,
   Overview,
@@ -65,6 +68,9 @@ export default function App() {
   const [proposals, setProposals] = useState<Proposal[]>([])
   const [clues, setClues] = useState<Clue[]>([])
   const [curatorEngines, setCuratorEngines] = useState<CuratorEngineInfo[]>([])
+  const [refreshingEngines, setRefreshingEngines] = useState(false)
+  const [savingEngine, setSavingEngine] = useState(false)
+  const [testingEngineId, setTestingEngineId] = useState<string | null>(null)
   const [habits, setHabits] = useState<Habit[]>([])
   const [teamState, setTeamState] = useState<TeamState | null>(null)
   const [ingestState, setIngestState] = useState<IngestState | null>(null)
@@ -221,9 +227,22 @@ export default function App() {
       void refreshAll(true)
     }, 4000)
     window.addEventListener('focus', onFocus)
+
+    let unlistenTray: (() => void) | undefined
+    if (isTauriRuntime()) {
+      void listen<string>('sevo:refresh', () => {
+        void refreshAll(true)
+      })
+        .then((fn) => {
+          unlistenTray = fn
+        })
+        .catch(() => {})
+    }
+
     return () => {
       window.clearInterval(timer)
       window.removeEventListener('focus', onFocus)
+      unlistenTray?.()
     }
   }, [refreshAll])
 
@@ -774,6 +793,89 @@ export default function App() {
     setTab('ingest')
   }, [])
 
+  const handleOpenCuratorEngines = useCallback(() => {
+    setIngestSubTab('engines')
+    setTab('ingest')
+  }, [])
+
+  const handleRefreshCuratorEngines = async () => {
+    setRefreshingEngines(true)
+    try {
+      const next = await api.listCuratorEngines()
+      setCuratorEngines(next)
+      const ready = next.filter((e) => e.available).length
+      showToast(`已重新探测提炼引擎：${ready} / ${next.length} 项就绪`, 'info')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setRefreshingEngines(false)
+    }
+  }
+
+  const handleSaveCuratorEngine = async (
+    config: CuratorEngineConfigInput
+  ): Promise<boolean> => {
+    setSavingEngine(true)
+    try {
+      const next = await api.saveCuratorEngine(config)
+      setCuratorEngines(next)
+      showToast(`已保存提炼引擎「${config.label}」`, 'success')
+      return true
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return false
+    } finally {
+      setSavingEngine(false)
+    }
+  }
+
+  const handleDeleteCuratorEngine = async (engineId: string) => {
+    setSavingEngine(true)
+    try {
+      const target = curatorEngines.find((e) => e.id === engineId)
+      const next = await api.deleteCuratorEngine(engineId)
+      setCuratorEngines(next)
+      showToast(
+        target?.builtin ? `已重置「${target.label}」为默认预设` : '已删除自定义引擎',
+        'info'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSavingEngine(false)
+    }
+  }
+
+  const handleSetDefaultCuratorEngine = async (engineId: string) => {
+    setSavingEngine(true)
+    try {
+      const next = await api.setDefaultCuratorEngine(engineId)
+      setCuratorEngines(next)
+      const target = next.find((e) => e.id === engineId)
+      showToast(`已将「${target?.label ?? engineId}」设为默认提炼引擎`, 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSavingEngine(false)
+    }
+  }
+
+  const handleTestCuratorEngine = async (
+    engineId: string
+  ): Promise<CuratorEngineTestResult | null> => {
+    setTestingEngineId(engineId)
+    try {
+      const res = await api.testCuratorEngine(engineId)
+      showToast(res.message, res.ok ? 'success' : 'error')
+      return res
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return null
+    } finally {
+      setTestingEngineId(null)
+    }
+  }
+
   const pendingCount = overview?.pendingCount ?? 0
   const clueCount = overview?.clueCount ?? clues.filter((c) => c.status === 'pending').length
   const totalNoteCount = (overview?.personalNoteCount ?? 0) + (overview?.teamNoteCount ?? 0)
@@ -948,6 +1050,7 @@ export default function App() {
             onUpdateHabit={handleUpdateHabit}
             onDeleteHabit={handleDeleteHabit}
             onOpenProjectMapping={handleOpenProjectMapping}
+            onOpenCuratorEngines={handleOpenCuratorEngines}
           />
         )}
 
@@ -968,6 +1071,10 @@ export default function App() {
             activeSubTab={ingestSubTab}
             onSubTabChange={setIngestSubTab}
             ingestState={ingestState}
+            curatorEngines={curatorEngines}
+            refreshingEngines={refreshingEngines}
+            savingEngine={savingEngine}
+            testingEngineId={testingEngineId}
             scanningTarget={scanningTarget}
             togglingSourceId={togglingSourceId}
             mcpBinaryPath={mcpBinaryPath}
@@ -975,6 +1082,11 @@ export default function App() {
             onScanSessions={handleScanSessions}
             onToggleIngestSource={handleToggleIngestSource}
             onProjectMappingChanged={handleProjectMappingChanged}
+            onRefreshCuratorEngines={handleRefreshCuratorEngines}
+            onSaveCuratorEngine={handleSaveCuratorEngine}
+            onDeleteCuratorEngine={handleDeleteCuratorEngine}
+            onSetDefaultCuratorEngine={handleSetDefaultCuratorEngine}
+            onTestCuratorEngine={handleTestCuratorEngine}
             onNotify={showToast}
           />
         )}

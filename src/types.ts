@@ -179,13 +179,44 @@ export interface ScanSessionsResult {
   scannedAt: string
 }
 
-export interface CuratorEngineInfo {
-  id: 'agy' | 'codex' | 'claude' | string
+export type CuratorEngineProtocol = 'acp' | 'cli_codex' | 'cli_claude' | 'cli_agy'
+
+export interface CuratorEngineConfigInput {
+  id: string
   label: string
+  protocol: CuratorEngineProtocol
+  command: string
+  args: string[]
+  env: Record<string, string>
+  enabled: boolean
+  note: string
+}
+
+export interface CuratorEngineInfo {
+  id: string
+  label: string
+  protocol: CuratorEngineProtocol
+  command: string
+  args: string[]
+  env: Record<string, string>
   binaryPath: string
   available: boolean
+  enabled: boolean
   preferred: boolean
+  builtin: boolean
+  customized: boolean
   note: string
+}
+
+export interface CuratorEngineTestResult {
+  engineId: string
+  ok: boolean
+  protocol: CuratorEngineProtocol
+  binaryPath: string
+  agentName: string
+  agentVersion: string
+  latencyMs: number
+  message: string
 }
 
 export interface CurateResult {

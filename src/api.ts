@@ -5,7 +5,9 @@ import type {
   BootstrapPack,
   Clue,
   CurateResult,
+  CuratorEngineConfigInput,
   CuratorEngineInfo,
+  CuratorEngineTestResult,
   DiscoveredRepo,
   DropClueInput,
   Habit,
@@ -135,6 +137,14 @@ export const api = {
     callCommand<ScanSessionsResult>('scan_sessions', { sources: sources ?? null }),
   listCuratorEngines: () =>
     callCommand<CuratorEngineInfo[]>('list_curator_engines'),
+  saveCuratorEngine: (config: CuratorEngineConfigInput) =>
+    callCommand<CuratorEngineInfo[]>('save_curator_engine', { config }),
+  deleteCuratorEngine: (engineId: string) =>
+    callCommand<CuratorEngineInfo[]>('delete_curator_engine', { engineId }),
+  setDefaultCuratorEngine: (engineId: string) =>
+    callCommand<CuratorEngineInfo[]>('set_default_curator_engine', { engineId }),
+  testCuratorEngine: (engineId: string) =>
+    callCommand<CuratorEngineTestResult>('test_curator_engine', { engineId }),
   curateClues: (clueIds?: string[], engine?: string) =>
     callCommand<CurateResult>('curate_clues', {
       clueIds: clueIds ?? null,

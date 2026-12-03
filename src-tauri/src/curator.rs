@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,8 +11,12 @@ use chrono::Local;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::acp;
 use crate::collector::INTERNAL_RUN_MARKER;
-use crate::models::{Clue, CurateResult, CuratorEngineInfo, Habit, SubmitChangeInput};
+use crate::models::{
+    Clue, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo, CuratorEngineTestResult,
+    Habit, SubmitChangeInput,
+};
 use crate::store::{truncate_chars, SevoStore};
 
 #[cfg(target_os = "windows")]
@@ -23,6 +27,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const MAX_CLUES_PER_BATCH: usize = 8;
 const PROBE_TIMEOUT_SECS: u64 = 5;
+const ACP_HANDSHAKE_TIMEOUT_SECS: u64 = 12;
 const CURATE_HARD_TIMEOUT_SECS: u64 = 180;
 
 static CURATING: AtomicBool = AtomicBool::new(false);
@@ -186,6 +191,137 @@ fn run_command_with_timeout(
     Ok((exit_code, stdout, stderr))
 }
 
+struct BuiltinEnginePreset {
+    id: &'static str,
+    label: &'static str,
+    protocol: &'static str,
+    command: &'static str,
+    args: &'static [&'static str],
+    extra_home_paths: &'static [&'static str],
+    note: &'static str,
+}
+
+/// Built-in curation engine presets (ACP catalog aligned with hermeshai/hermesh + native CLI drivers).
+const BUILTIN_ENGINE_PRESETS: &[BuiltinEnginePreset] = &[
+    BuiltinEnginePreset {
+        id: "antigravity",
+        label: "Antigravity (agy)",
+        protocol: "acp",
+        command: "agy",
+        args: &["acp"],
+        extra_home_paths: &[".local/bin/agy"],
+        note: "标准 ACP 协议（agy acp），只读沙盒执行",
+    },
+    BuiltinEnginePreset {
+        id: "gemini",
+        label: "Gemini CLI",
+        protocol: "acp",
+        command: "gemini",
+        args: &["--acp"],
+        extra_home_paths: &[],
+        note: "标准 ACP 协议（gemini --acp）",
+    },
+    BuiltinEnginePreset {
+        id: "cursor",
+        label: "Cursor Agent",
+        protocol: "acp",
+        command: "cursor-agent",
+        args: &["acp"],
+        extra_home_paths: &[".local/bin/cursor-agent"],
+        note: "标准 ACP 协议（cursor-agent acp）",
+    },
+    BuiltinEnginePreset {
+        id: "opencode",
+        label: "OpenCode",
+        protocol: "acp",
+        command: "opencode",
+        args: &["acp"],
+        extra_home_paths: &[".opencode/bin/opencode"],
+        note: "标准 ACP 协议（opencode acp）",
+    },
+    BuiltinEnginePreset {
+        id: "kimi",
+        label: "Kimi Code",
+        protocol: "acp",
+        command: "kimi",
+        args: &["acp"],
+        extra_home_paths: &[".local/bin/kimi", ".kimi-code/bin/kimi"],
+        note: "标准 ACP 协议（kimi acp）",
+    },
+    BuiltinEnginePreset {
+        id: "copilot",
+        label: "GitHub Copilot CLI",
+        protocol: "acp",
+        command: "copilot",
+        args: &["--acp"],
+        extra_home_paths: &[],
+        note: "标准 ACP 协议（copilot --acp）",
+    },
+    BuiltinEnginePreset {
+        id: "qwen",
+        label: "Qwen Code",
+        protocol: "acp",
+        command: "qwen",
+        args: &["--acp"],
+        extra_home_paths: &[],
+        note: "标准 ACP 协议（qwen --acp）",
+    },
+    BuiltinEnginePreset {
+        id: "kiro",
+        label: "Kiro CLI",
+        protocol: "acp",
+        command: "kiro-cli",
+        args: &["acp"],
+        extra_home_paths: &[],
+        note: "标准 ACP 协议（kiro-cli acp）",
+    },
+    BuiltinEnginePreset {
+        id: "deepseek",
+        label: "DeepSeek (dsh)",
+        protocol: "acp",
+        command: "dsh",
+        args: &["--profile", "acp"],
+        extra_home_paths: &[],
+        note: "标准 ACP 协议（dsh --profile acp）",
+    },
+    BuiltinEnginePreset {
+        id: "codebuddy",
+        label: "CodeBuddy",
+        protocol: "acp",
+        command: "codebuddy",
+        args: &["--acp"],
+        extra_home_paths: &[],
+        note: "标准 ACP 协议（codebuddy --acp）",
+    },
+    BuiltinEnginePreset {
+        id: "goose",
+        label: "Goose",
+        protocol: "acp",
+        command: "goose",
+        args: &["acp"],
+        extra_home_paths: &[],
+        note: "标准 ACP 协议（goose acp）",
+    },
+    BuiltinEnginePreset {
+        id: "codex",
+        label: "Codex CLI",
+        protocol: "cli_codex",
+        command: "codex",
+        args: &[],
+        extra_home_paths: &[".local/bin/codex"],
+        note: "原生只读沙盒（codex exec --ephemeral），亦可切换为 ACP 适配器",
+    },
+    BuiltinEnginePreset {
+        id: "claude",
+        label: "Claude Code CLI",
+        protocol: "cli_claude",
+        command: "claude",
+        args: &[],
+        extra_home_paths: &[".local/bin/claude"],
+        note: "原生非交互模式（claude -p），亦可切换为 ACP 适配器",
+    },
+];
+
 #[cfg(not(target_os = "windows"))]
 fn unix_common_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -193,6 +329,8 @@ fn unix_common_bin_dirs() -> Vec<PathBuf> {
         let h = PathBuf::from(home);
         dirs.push(h.join(".local").join("bin"));
         dirs.push(h.join(".local").join("node").join("bin"));
+        dirs.push(h.join(".opencode").join("bin"));
+        dirs.push(h.join(".kimi-code").join("bin"));
         dirs.push(h.join(".npm-global").join("bin"));
         dirs.push(h.join(".bun").join("bin"));
         dirs.push(h.join(".nvm").join("current").join("bin"));
@@ -203,20 +341,12 @@ fn unix_common_bin_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-#[cfg(not(target_os = "windows"))]
-fn find_in_unix_common_dirs(candidates: &[&str]) -> Option<PathBuf> {
-    for dir in unix_common_bin_dirs() {
-        for name in candidates {
-            let full = dir.join(name);
-            if full.is_file() {
-                return Some(full);
-            }
-        }
-    }
-    None
+#[cfg(target_os = "windows")]
+fn unix_common_bin_dirs() -> Vec<PathBuf> {
+    Vec::new()
 }
 
-fn find_in_path(candidates: &[&str]) -> Option<PathBuf> {
+fn find_in_path(candidates: &[String]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         for name in candidates {
@@ -229,116 +359,147 @@ fn find_in_path(candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
-fn find_agy_binary() -> Option<PathBuf> {
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let p = PathBuf::from(local_app).join("agy").join("bin").join("agy.exe");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        let p = PathBuf::from(home)
-            .join("AppData")
-            .join("Local")
-            .join("agy")
-            .join("bin")
-            .join("agy.exe");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let found = find_in_path(if cfg!(windows) {
-        &["agy.exe", "agy"]
-    } else {
-        &["agy"]
-    });
-    if found.is_some() {
-        return found;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        return find_in_unix_common_dirs(&["agy"]);
-    }
-    #[cfg(target_os = "windows")]
-    None
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(PathBuf::from)
 }
 
-fn find_codex_binary() -> Option<PathBuf> {
-    // Prefer native vendor codex.exe over .cmd shim on Windows
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        let tools_dir = PathBuf::from(&home).join(".canvas-dev").join("tools");
-        if let Ok(entries) = fs::read_dir(&tools_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("node-") {
-                    let vendor_exe = entry
-                        .path()
-                        .join("node_modules")
-                        .join("@openai")
-                        .join("codex-win32-x64")
-                        .join("vendor")
-                        .join("x86_64-pc-windows-msvc")
-                        .join("bin")
-                        .join("codex.exe");
-                    if vendor_exe.is_file() {
-                        return Some(vendor_exe);
-                    }
-                    let cmd_shim = entry.path().join("codex.cmd");
-                    if cmd_shim.is_file() {
-                        return Some(cmd_shim);
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = user_home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_vendor_special_binary(command: &str) -> Option<PathBuf> {
+    let lower = command.trim().to_ascii_lowercase();
+    if lower == "agy" || lower == "agy.exe" {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local_app).join("agy").join("bin").join("agy.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Some(home) = user_home_dir() {
+            let p = home
+                .join("AppData")
+                .join("Local")
+                .join("agy")
+                .join("bin")
+                .join("agy.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if lower == "codex" || lower == "codex.exe" {
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            let tools_dir = PathBuf::from(&home).join(".canvas-dev").join("tools");
+            if let Ok(entries) = fs::read_dir(&tools_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("node-") {
+                        let vendor_exe = entry
+                            .path()
+                            .join("node_modules")
+                            .join("@openai")
+                            .join("codex-win32-x64")
+                            .join("vendor")
+                            .join("x86_64-pc-windows-msvc")
+                            .join("bin")
+                            .join("codex.exe");
+                        if vendor_exe.is_file() {
+                            return Some(vendor_exe);
+                        }
+                        let cmd_shim = entry.path().join("codex.cmd");
+                        if cmd_shim.is_file() {
+                            return Some(cmd_shim);
+                        }
                     }
                 }
             }
         }
     }
-    let found = find_in_path(if cfg!(windows) {
-        &["codex.exe", "codex.cmd", "codex"]
-    } else {
-        &["codex"]
-    });
-    if found.is_some() {
-        return found;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        return find_in_unix_common_dirs(&["codex"]);
-    }
-    #[cfg(target_os = "windows")]
     None
 }
 
-fn find_claude_binary() -> Option<PathBuf> {
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        let bin = if cfg!(windows) { "claude.exe" } else { "claude" };
-        let p = PathBuf::from(home).join(".local").join("bin").join(bin);
-        if p.is_file() {
-            return Some(p);
+fn resolve_engine_binary(command: &str, extra_home_paths: &[&str]) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Explicit path (absolute, relative with separator, or tilde path)
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.starts_with('~') {
+        let p = expand_tilde(trimmed);
+        return if p.is_file() { Some(p) } else { None };
+    }
+
+    if let Some(special) = resolve_vendor_special_binary(trimmed) {
+        return Some(special);
+    }
+
+    let candidates: Vec<String> = if cfg!(windows) {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            vec![trimmed.to_string()]
+        } else {
+            vec![
+                format!("{trimmed}.exe"),
+                format!("{trimmed}.cmd"),
+                trimmed.to_string(),
+            ]
+        }
+    } else {
+        vec![trimmed.to_string()]
+    };
+
+    if let Some(found) = find_in_path(&candidates) {
+        return Some(found);
+    }
+
+    if let Some(home) = user_home_dir() {
+        for rel in extra_home_paths {
+            let candidate = home.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            if cfg!(windows) {
+                let with_exe = home.join(format!("{rel}.exe"));
+                if with_exe.is_file() {
+                    return Some(with_exe);
+                }
+            }
         }
     }
-    let found = find_in_path(if cfg!(windows) {
-        &["claude.exe", "claude"]
-    } else {
-        &["claude"]
-    });
-    if found.is_some() {
-        return found;
-    }
+
     #[cfg(not(target_os = "windows"))]
     {
-        return find_in_unix_common_dirs(&["claude"]);
+        for dir in unix_common_bin_dirs() {
+            for name in &candidates {
+                let full = dir.join(name);
+                if full.is_file() {
+                    return Some(full);
+                }
+            }
+        }
     }
-    #[cfg(target_os = "windows")]
+
     None
 }
 
-fn probe_binary_version(path: &Path) -> Option<String> {
+fn probe_binary_version(path: &Path, extra_env: &BTreeMap<String, String>) -> Option<String> {
     let is_cmd_shim = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
         .unwrap_or(false);
 
-    let cmd = if cfg!(windows) && is_cmd_shim {
+    let mut cmd = if cfg!(windows) && is_cmd_shim {
         let mut c = Command::new("cmd.exe");
         c.arg("/C").arg(path).arg("--version");
         c
@@ -347,6 +508,11 @@ fn probe_binary_version(path: &Path) -> Option<String> {
         c.arg("--version");
         c
     };
+    for (k, v) in extra_env {
+        if !k.trim().is_empty() {
+            cmd.env(k.trim(), v);
+        }
+    }
 
     let Ok((code, stdout, stderr)) =
         run_command_with_timeout(cmd, None, Duration::from_secs(PROBE_TIMEOUT_SECS))
@@ -364,70 +530,229 @@ fn probe_binary_version(path: &Path) -> Option<String> {
     Some(out)
 }
 
-pub fn list_curator_engines() -> Vec<CuratorEngineInfo> {
-    let specs: [(&str, &str, Option<PathBuf>, &str); 3] = [
-        (
-            "agy",
-            "Antigravity CLI (agy)",
-            find_agy_binary(),
-            "原生二进制，支持只读沙盒与 JSON Schema",
-        ),
-        (
-            "codex",
-            "Codex CLI (codex)",
-            find_codex_binary(),
-            "只读沙盒 + --ephemeral 零自污染 + 结构化输出",
-        ),
-        (
-            "claude",
-            "Claude Code CLI (claude)",
-            find_claude_binary(),
-            "需已登录或配置 ANTHROPIC_API_KEY",
-        ),
-    ];
+pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>, String> {
+    let (overrides, saved_default_id) = store.get_curator_engine_overrides()?;
+    let override_map: HashMap<String, CuratorEngineConfigInput> = overrides
+        .iter()
+        .cloned()
+        .map(|cfg| (cfg.id.clone(), cfg))
+        .collect();
 
-    let mut engines = Vec::with_capacity(specs.len());
-    let mut preferred_assigned = false;
+    let mut engines: Vec<CuratorEngineInfo> = Vec::with_capacity(BUILTIN_ENGINE_PRESETS.len() + overrides.len());
+    let mut builtin_ids: HashSet<&str> = HashSet::new();
 
-    for (id, label, path_opt, default_note) in specs {
-        match path_opt {
-            Some(path) => {
-                let version_opt = probe_binary_version(&path);
-                let available = version_opt.is_some();
-                let preferred = if available && !preferred_assigned {
-                    preferred_assigned = true;
-                    true
-                } else {
-                    false
-                };
-                let note = match version_opt {
-                    Some(ver) if !ver.is_empty() => format!("{ver} · {default_note}"),
-                    Some(_) => default_note.to_string(),
-                    None => "已发现二进制但 --version 探测未通过".to_string(),
-                };
-                engines.push(CuratorEngineInfo {
-                    id: id.to_string(),
-                    label: label.to_string(),
-                    binary_path: path.to_string_lossy().to_string(),
-                    available,
-                    preferred,
-                    note,
-                });
-            }
-            None => {
-                engines.push(CuratorEngineInfo {
-                    id: id.to_string(),
-                    label: label.to_string(),
-                    binary_path: String::new(),
-                    available: false,
-                    preferred: false,
-                    note: "本机未检测到可执行文件".to_string(),
-                });
-            }
+    for preset in BUILTIN_ENGINE_PRESETS {
+        builtin_ids.insert(preset.id);
+        let custom = override_map.get(preset.id);
+        let label = custom
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| preset.label.to_string());
+        let protocol = custom
+            .map(|c| c.protocol.clone())
+            .unwrap_or_else(|| preset.protocol.to_string());
+        let command = custom
+            .map(|c| c.command.clone())
+            .unwrap_or_else(|| preset.command.to_string());
+        let args = custom
+            .map(|c| c.args.clone())
+            .unwrap_or_else(|| preset.args.iter().map(|s| s.to_string()).collect());
+        let env = custom.map(|c| c.env.clone()).unwrap_or_default();
+        let enabled = custom.map(|c| c.enabled).unwrap_or(true);
+        let base_note = custom
+            .filter(|c| !c.note.trim().is_empty())
+            .map(|c| c.note.clone())
+            .unwrap_or_else(|| preset.note.to_string());
+
+        let resolved = resolve_engine_binary(&command, preset.extra_home_paths);
+        let (binary_path, available, note) = match resolved {
+            Some(path) => (path.to_string_lossy().to_string(), enabled, base_note),
+            None => (
+                String::new(),
+                false,
+                format!("本机未检测到 `{command}` · {base_note}"),
+            ),
+        };
+
+        engines.push(CuratorEngineInfo {
+            id: preset.id.to_string(),
+            label,
+            protocol,
+            command,
+            args,
+            env,
+            binary_path,
+            available,
+            enabled,
+            preferred: false,
+            builtin: true,
+            customized: custom.is_some(),
+            note,
+        });
+    }
+
+    // Append user-defined custom engines
+    for custom in overrides {
+        if builtin_ids.contains(custom.id.as_str()) {
+            continue;
+        }
+        let resolved = resolve_engine_binary(&custom.command, &[]);
+        let base_note = if custom.note.trim().is_empty() {
+            format!("自定义引擎（{}）", custom.protocol.to_uppercase())
+        } else {
+            custom.note.clone()
+        };
+        let (binary_path, available, note) = match resolved {
+            Some(path) => (path.to_string_lossy().to_string(), custom.enabled, base_note),
+            None => (
+                String::new(),
+                false,
+                format!("本机未检测到 `{}` · {base_note}", custom.command),
+            ),
+        };
+        engines.push(CuratorEngineInfo {
+            id: custom.id,
+            label: custom.label,
+            protocol: custom.protocol,
+            command: custom.command,
+            args: custom.args,
+            env: custom.env,
+            binary_path,
+            available,
+            enabled: custom.enabled,
+            preferred: false,
+            builtin: false,
+            customized: true,
+            note,
+        });
+    }
+
+    // Resolve active preferred/default engine
+    let mut assigned = false;
+    if !saved_default_id.is_empty() {
+        if let Some(found) = engines
+            .iter_mut()
+            .find(|e| e.id.eq_ignore_ascii_case(&saved_default_id) && e.available)
+        {
+            found.preferred = true;
+            assigned = true;
+        }
+    }
+    if !assigned {
+        if let Some(first) = engines.iter_mut().find(|e| e.available) {
+            first.preferred = true;
         }
     }
 
-    engines
+    Ok(engines)
+}
+
+pub fn test_curator_engine(
+    data_dir: PathBuf,
+    engine_id: &str,
+) -> Result<CuratorEngineTestResult, String> {
+    let store = SevoStore::open(data_dir.clone())?;
+    let engines = list_curator_engines(&store)?;
+    let target = engines
+        .into_iter()
+        .find(|e| e.id.eq_ignore_ascii_case(engine_id.trim()))
+        .ok_or_else(|| format!("未找到引擎配置: {engine_id}"))?;
+
+    let start = Instant::now();
+    if target.binary_path.trim().is_empty() {
+        return Ok(CuratorEngineTestResult {
+            engine_id: target.id,
+            ok: false,
+            protocol: target.protocol,
+            binary_path: String::new(),
+            agent_name: String::new(),
+            agent_version: String::new(),
+            latency_ms: start.elapsed().as_millis() as u64,
+            message: format!("未在本机 PATH 或常见路径中找到可执行文件 `{}`", target.command),
+        });
+    }
+
+    let bin_path = PathBuf::from(&target.binary_path);
+    if target.protocol == "acp" {
+        let temp_dir = data_dir
+            .join("temp")
+            .join(format!("acp-probe-{}", Local::now().timestamp_millis()));
+        fs::create_dir_all(&temp_dir).map_err(|e| format!("创建探测目录失败: {e}"))?;
+        let _guard = TempDirGuard {
+            path: temp_dir.clone(),
+        };
+        let extra_dirs = unix_common_bin_dirs();
+        match acp::probe_acp_handshake(
+            &bin_path,
+            &target.args,
+            &target.env,
+            &temp_dir,
+            &extra_dirs,
+            Duration::from_secs(ACP_HANDSHAKE_TIMEOUT_SECS),
+        ) {
+            Ok(info) => {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                let name = if info.agent_name.is_empty() {
+                    target.label.clone()
+                } else {
+                    info.agent_name.clone()
+                };
+                let ver_text = if info.agent_version.is_empty() {
+                    String::new()
+                } else {
+                    format!(" v{}", info.agent_version)
+                };
+                Ok(CuratorEngineTestResult {
+                    engine_id: target.id,
+                    ok: true,
+                    protocol: target.protocol,
+                    binary_path: target.binary_path,
+                    agent_name: name.clone(),
+                    agent_version: info.agent_version,
+                    latency_ms,
+                    message: format!(
+                        "ACP v{} 握手成功（{name}{ver_text}，{latency_ms}ms）",
+                        info.protocol_version
+                    ),
+                })
+            }
+            Err(err) => Ok(CuratorEngineTestResult {
+                engine_id: target.id,
+                ok: false,
+                protocol: target.protocol,
+                binary_path: target.binary_path,
+                agent_name: String::new(),
+                agent_version: String::new(),
+                latency_ms: start.elapsed().as_millis() as u64,
+                message: err,
+            }),
+        }
+    } else {
+        match probe_binary_version(&bin_path, &target.env) {
+            Some(ver) => {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                Ok(CuratorEngineTestResult {
+                    engine_id: target.id,
+                    ok: true,
+                    protocol: target.protocol,
+                    binary_path: target.binary_path,
+                    agent_name: target.label,
+                    agent_version: ver.clone(),
+                    latency_ms,
+                    message: format!("CLI 探测通过（{ver}，{latency_ms}ms）"),
+                })
+            }
+            None => Ok(CuratorEngineTestResult {
+                engine_id: target.id,
+                ok: false,
+                protocol: target.protocol,
+                binary_path: target.binary_path.clone(),
+                agent_name: String::new(),
+                agent_version: String::new(),
+                latency_ms: start.elapsed().as_millis() as u64,
+                message: format!("执行 `{} --version` 未通过或超时", target.binary_path),
+            }),
+        }
+    }
 }
 
 fn build_curator_json_schema() -> Value {
@@ -643,8 +968,23 @@ fn invoke_curator_cli(
     let timeout = Duration::from_secs(CURATE_HARD_TIMEOUT_SECS);
     let bin_path = Path::new(&engine.binary_path);
 
-    match engine.id.as_str() {
-        "agy" => {
+    match engine.protocol.as_str() {
+        "acp" => {
+            let acp_prompt = format!(
+                "{prompt}\n\n## 严格输出格式（JSON Schema）\n请直接输出严格满足以下 JSON Schema 的单个纯 JSON 对象，不要调用任何工具，也不要输出额外解释或 Markdown 围栏：\n```json\n{schema_compact}\n```\n"
+            );
+            let extra_dirs = unix_common_bin_dirs();
+            acp::run_acp_prompt(
+                bin_path,
+                &engine.args,
+                &engine.env,
+                workdir,
+                &extra_dirs,
+                &acp_prompt,
+                timeout,
+            )
+        }
+        "cli_agy" => {
             let mut cmd = Command::new(bin_path);
             cmd.current_dir(workdir)
                 .arg("--print")
@@ -658,6 +998,14 @@ fn invoke_curator_cli(
                 .arg("--sandbox")
                 .arg("--print-timeout")
                 .arg("150s");
+            for arg in &engine.args {
+                cmd.arg(arg);
+            }
+            for (k, v) in &engine.env {
+                if !k.trim().is_empty() {
+                    cmd.env(k.trim(), v);
+                }
+            }
 
             let (code, stdout, stderr) =
                 run_command_with_timeout(cmd, Some(prompt.as_bytes()), timeout)?;
@@ -666,7 +1014,7 @@ fn invoke_curator_cli(
             }
             Ok((stdout, stderr))
         }
-        "codex" => {
+        "cli_codex" => {
             let out_path = workdir.join("curator_output.json");
             let is_cmd_shim = bin_path
                 .extension()
@@ -695,8 +1043,16 @@ fn invoke_curator_cli(
                 .arg("--output-schema")
                 .arg(schema_path)
                 .arg("-o")
-                .arg(&out_path)
-                .arg("-");
+                .arg(&out_path);
+            for arg in &engine.args {
+                cmd.arg(arg);
+            }
+            cmd.arg("-");
+            for (k, v) in &engine.env {
+                if !k.trim().is_empty() {
+                    cmd.env(k.trim(), v);
+                }
+            }
 
             let (code, stdout, stderr) =
                 run_command_with_timeout(cmd, Some(prompt.as_bytes()), timeout)?;
@@ -714,7 +1070,7 @@ fn invoke_curator_cli(
             }
             Ok((stdout, stderr))
         }
-        "claude" => {
+        "cli_claude" => {
             let mut cmd = Command::new(bin_path);
             cmd.current_dir(workdir)
                 .arg("-p")
@@ -728,6 +1084,14 @@ fn invoke_curator_cli(
                 .arg("--permission-mode")
                 .arg("dontAsk")
                 .arg("--disable-slash-commands");
+            for arg in &engine.args {
+                cmd.arg(arg);
+            }
+            for (k, v) in &engine.env {
+                if !k.trim().is_empty() {
+                    cmd.env(k.trim(), v);
+                }
+            }
 
             let (code, stdout, stderr) =
                 run_command_with_timeout(cmd, Some(prompt.as_bytes()), timeout)?;
@@ -739,7 +1103,7 @@ fn invoke_curator_cli(
             }
             Ok((stdout, stderr))
         }
-        other => Err(format!("不支持的总编引擎: {other}")),
+        other => Err(format!("不支持的提炼引擎协议: {other}")),
     }
 }
 
@@ -768,16 +1132,16 @@ pub fn curate_clues_with_cli(
         return Err("当前没有待提炼的线索".to_string());
     }
 
-    let engines = list_curator_engines();
+    let engines = list_curator_engines(&store)?;
     let chosen_engine = match engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(req_id) => engines
             .into_iter()
             .find(|e| e.id.eq_ignore_ascii_case(req_id) && e.available)
-            .ok_or_else(|| format!("指定的总编引擎 `{req_id}` 不可用，请检查本机 CLI 安装与登录状态"))?,
+            .ok_or_else(|| format!("指定的总编引擎 `{req_id}` 不可用，请检查配置与本机安装状态"))?,
         None => engines
             .into_iter()
             .find(|e| e.preferred && e.available)
-            .ok_or_else(|| "本机未检测到可用的强模型 CLI（agy / codex / claude）".to_string())?,
+            .ok_or_else(|| "本机未检测到可用的提炼引擎，请在「采集与接入 → 提炼引擎」中配置 ACP 或 CLI".to_string())?,
     };
 
     let habits = store.list_habits()?;
@@ -1039,13 +1403,51 @@ mod tests {
     }
 
     #[test]
-    fn test_list_curator_engines_probes_local_clis_without_panic() {
-        let engines = list_curator_engines();
-        assert_eq!(engines.len(), 3);
-        assert_eq!(engines[0].id, "agy");
-        assert_eq!(engines[1].id, "codex");
-        assert_eq!(engines[2].id, "claude");
+    fn test_list_curator_engines_presets_and_custom_override() {
+        let dir = std::env::temp_dir().join(format!("sevo-curator-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = SevoStore::open(dir.clone()).expect("open test store");
+
+        let engines = list_curator_engines(&store).expect("list presets");
+        assert!(engines.len() >= 13);
+        assert_eq!(engines[0].id, "antigravity");
+        assert_eq!(engines[0].protocol, "acp");
+        assert_eq!(engines[0].args, vec!["acp".to_string()]);
+        assert!(engines.iter().any(|e| e.id == "gemini" && e.args == vec!["--acp"]));
+        assert!(engines.iter().any(|e| e.id == "kimi" && e.args == vec!["acp"]));
+        assert!(engines.iter().any(|e| e.id == "opencode" && e.args == vec!["acp"]));
+        assert!(engines.iter().any(|e| e.id == "codex" && e.protocol == "cli_codex"));
         let preferred_count = engines.iter().filter(|e| e.preferred).count();
         assert!(preferred_count <= 1);
+
+        // Save custom ACP engine and verify persistence + reset/delete
+        store
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "my-custom-acp".to_string(),
+                label: "自研 ACP 助手".to_string(),
+                protocol: "acp".to_string(),
+                command: "my-acp-bin".to_string(),
+                args: vec!["--acp".to_string(), "--strict".to_string()],
+                env: BTreeMap::from([("ACP_MODE".to_string(), "readonly".to_string())]),
+                enabled: true,
+                note: "测试自定义 ACP".to_string(),
+            })
+            .expect("save custom engine");
+        let after_add = list_curator_engines(&store).expect("list after add");
+        let added = after_add
+            .iter()
+            .find(|e| e.id == "my-custom-acp")
+            .expect("custom engine present");
+        assert!(!added.builtin);
+        assert_eq!(added.args, vec!["--acp", "--strict"]);
+        assert_eq!(added.env.get("ACP_MODE").map(String::as_str), Some("readonly"));
+
+        store
+            .delete_curator_engine_override("my-custom-acp")
+            .expect("delete custom engine");
+        let after_del = list_curator_engines(&store).expect("list after del");
+        assert!(!after_del.iter().any(|e| e.id == "my-custom-acp"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

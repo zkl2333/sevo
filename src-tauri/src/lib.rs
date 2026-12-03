@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod collector;
 pub mod curator;
 pub mod models;
@@ -8,15 +9,19 @@ pub mod skill_sync;
 pub mod store;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::State;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, State};
 
 use crate::models::{
-    ApproveResult, BootstrapPack, Clue, CurateResult, CuratorEngineInfo, DiscoveredRepo,
-    DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
-    Overview, P2pState, PairingTicketInfo, ProjectRuleGroup, Proposal, PublishResult,
-    ScanSessionsResult, SelfCheckResult, SkillSyncState, SyncPeerResult, TeamInboxItem, TeamState,
+    ApproveResult, BootstrapPack, Clue, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
+    CuratorEngineTestResult, DiscoveredRepo, DropClueInput, Habit, ImportFileInput, IngestState,
+    NoteDetail, NoteRevision, NoteSummary, Overview, P2pState, PairingTicketInfo, ProjectRuleGroup,
+    Proposal, PublishResult, ScanSessionsResult, SelfCheckResult, SkillSyncState, SyncPeerResult,
+    TeamInboxItem, TeamState,
 };
 use crate::p2p::P2pManager;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -301,10 +306,70 @@ async fn scan_sessions(
 }
 
 #[tauri::command]
-async fn list_curator_engines() -> Result<Vec<CuratorEngineInfo>, String> {
-    tauri::async_runtime::spawn_blocking(curator::list_curator_engines)
+async fn list_curator_engines(state: State<'_, AppState>) -> Result<Vec<CuratorEngineInfo>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        curator::list_curator_engines(&store)
+    })
+    .await
+    .map_err(|e| format!("探测本机总编引擎异常: {e}"))?
+}
+
+#[tauri::command]
+async fn save_curator_engine(
+    state: State<'_, AppState>,
+    config: CuratorEngineConfigInput,
+) -> Result<Vec<CuratorEngineInfo>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.save_curator_engine_override(&config)?;
+        curator::list_curator_engines(&store)
+    })
+    .await
+    .map_err(|e| format!("保存提炼引擎配置异常: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_curator_engine(
+    state: State<'_, AppState>,
+    engine_id: String,
+) -> Result<Vec<CuratorEngineInfo>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.delete_curator_engine_override(&engine_id)?;
+        curator::list_curator_engines(&store)
+    })
+    .await
+    .map_err(|e| format!("删除或重置提炼引擎异常: {e}"))?
+}
+
+#[tauri::command]
+async fn set_default_curator_engine(
+    state: State<'_, AppState>,
+    engine_id: String,
+) -> Result<Vec<CuratorEngineInfo>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.set_default_curator_engine(&engine_id)?;
+        curator::list_curator_engines(&store)
+    })
+    .await
+    .map_err(|e| format!("设置默认提炼引擎异常: {e}"))?
+}
+
+#[tauri::command]
+async fn test_curator_engine(
+    state: State<'_, AppState>,
+    engine_id: String,
+) -> Result<CuratorEngineTestResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || curator::test_curator_engine(data_dir, &engine_id))
         .await
-        .map_err(|e| format!("探测本机总编引擎异常: {e}"))
+        .map_err(|e| format!("测试提炼引擎连通性异常: {e}"))?
 }
 
 #[tauri::command]
@@ -499,6 +564,14 @@ async fn remove_trusted_peer(
     state.p2p.remove_trusted_peer(endpoint_id).await
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = resolve_data_dir();
@@ -507,18 +580,102 @@ pub fn run() {
     ));
     let p2p = Arc::new(P2pManager::new(store.clone()));
     let p2p_boot = p2p.clone();
+    let p2p_tray = p2p.clone();
+    let data_dir_tray = data_dir.clone();
+    let quitting = Arc::new(AtomicBool::new(false));
+    let quitting_window = quitting.clone();
+    let quitting_tray = quitting.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(AppState {
             data_dir,
             store,
             p2p,
         })
-        .setup(move |_app| {
+        .setup(move |app| {
+            let p2p_start = p2p_boot.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = p2p_boot.start_if_enabled().await;
+                let _ = p2p_start.start_if_enabled().await;
             });
+
+            let open_item = MenuItem::with_id(app, "tray_open", "打开 Sevo", true, None::<&str>)?;
+            let scan_item =
+                MenuItem::with_id(app, "tray_scan", "立即采集线索", true, None::<&str>)?;
+            let sync_item =
+                MenuItem::with_id(app, "tray_sync", "同步全部设备", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "tray_quit", "退出 Sevo", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+
+            let menu = Menu::with_items(
+                app,
+                &[&open_item, &sep1, &scan_item, &sync_item, &sep2, &quit_item],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("sevo-tray")
+                .tooltip("Sevo · 本地知识工作台（后台运行中）")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                })
+                .on_menu_event(move |app_handle, event| match event.id().as_ref() {
+                    "tray_open" => {
+                        show_main_window(app_handle);
+                    }
+                    "tray_scan" => {
+                        let scan_dir = data_dir_tray.clone();
+                        let app_emit = app_handle.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _ = collector::scan_sessions(&scan_dir, None);
+                            let _ = app_emit.emit("sevo:refresh", "tray_scan");
+                        });
+                    }
+                    "tray_sync" => {
+                        let p2p_bg = p2p_tray.clone();
+                        let app_emit = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = p2p_bg.sync_all_peers().await;
+                            let _ = app_emit.emit("sevo:refresh", "tray_sync");
+                        });
+                    }
+                    "tray_quit" => {
+                        quitting_tray.store(true, Ordering::SeqCst);
+                        let p2p_stop = p2p_tray.clone();
+                        let app_exit = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            p2p_stop.stop_runtime().await;
+                            app_exit.exit(0);
+                        });
+                    }
+                    _ => {}
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                tray_builder = tray_builder.icon_as_template(false);
+            }
+
+            let _tray = tray_builder.build(app)?;
             Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !quitting_window.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_overview,
@@ -562,6 +719,10 @@ pub fn run() {
             toggle_ingest_source,
             scan_sessions,
             list_curator_engines,
+            save_curator_engine,
+            delete_curator_engine,
+            set_default_curator_engine,
+            test_curator_engine,
             curate_clues,
             list_project_mappings,
             add_project_path,
@@ -577,6 +738,13 @@ pub fn run() {
             sync_all_peers,
             remove_trusted_peer,
         ])
-        .run(tauri::generate_context!())
-        .expect("运行 Sevo 桌面应用失败");
+        .build(tauri::generate_context!())
+        .expect("构建 Sevo 桌面应用失败");
+
+    app.run(|_app_handle, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = _event {
+            show_main_window(_app_handle);
+        }
+    });
 }

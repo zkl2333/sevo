@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,13 +288,50 @@ pub struct ScanSessionsResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CuratorEngineConfigInput {
+    pub id: String,
+    pub label: String,
+    /// Protocol driver: `"acp"` | `"cli_codex"` | `"cli_claude"` | `"cli_agy"`
+    pub protocol: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CuratorEngineInfo {
     pub id: String,
     pub label: String,
+    pub protocol: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub binary_path: String,
     pub available: bool,
+    pub enabled: bool,
     pub preferred: bool,
+    pub builtin: bool,
+    pub customized: bool,
     pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CuratorEngineTestResult {
+    pub engine_id: String,
+    pub ok: bool,
+    pub protocol: String,
+    pub binary_path: String,
+    pub agent_name: String,
+    pub agent_version: String,
+    pub latency_ms: u64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

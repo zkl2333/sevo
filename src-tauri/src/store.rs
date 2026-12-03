@@ -10,14 +10,14 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::collector::{self, CollectorRoots};
 use crate::models::{
-    ApproveResult, BootstrapIndexItem, BootstrapPack, BootstrapPinnedItem, Clue, DiscoveredRepo,
-    DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
-    Overview, P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncHabit, PersonalSyncNote,
-    PersonalSyncSnapshot, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath,
-    ProjectMappingRecord, ProjectRuleGroup, Proposal, PublishResult, RejectedProposalHint,
-    ResubmitRejectedResult, SelfCheckItem, SelfCheckResult, SkillSyncState, SourceCursor,
-    SubmitChangeInput, SubmitChangeResult, TeamInboxItem, TeamState, TeamSyncApplyReport,
-    TeamSyncNote, TrustedPeer,
+    ApproveResult, BootstrapIndexItem, BootstrapPack, BootstrapPinnedItem, Clue,
+    CuratorEngineConfigInput, DiscoveredRepo, DropClueInput, Habit, ImportFileInput, IngestState,
+    NoteDetail, NoteRevision, NoteSummary, Overview, P2pStoredConfig, PersonalSyncApplyReport,
+    PersonalSyncHabit, PersonalSyncNote, PersonalSyncSnapshot, PrepareChangeNote,
+    PrepareChangeResult, ProjectBoundPath, ProjectMappingRecord, ProjectRuleGroup, Proposal,
+    PublishResult, RejectedProposalHint, ResubmitRejectedResult, SelfCheckItem, SelfCheckResult,
+    SkillSyncState, SourceCursor, SubmitChangeInput, SubmitChangeResult, TeamInboxItem, TeamState,
+    TeamSyncApplyReport, TeamSyncNote, TrustedPeer,
 };
 #[cfg(test)]
 use crate::seed::{seed_habits, seed_notes, seed_proposals};
@@ -5903,6 +5903,95 @@ impl SevoStore {
             updated += affected;
         }
         Ok(updated)
+    }
+
+    pub fn get_curator_engine_overrides(
+        &self,
+    ) -> Result<(Vec<CuratorEngineConfigInput>, String), String> {
+        let raw = self.get_setting("curator_engines_json", "[]")?;
+        let overrides: Vec<CuratorEngineConfigInput> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        let default_id = self.get_setting("curator_default_engine", "")?;
+        Ok((overrides, default_id.trim().to_string()))
+    }
+
+    pub fn save_curator_engine_override(
+        &self,
+        input: &CuratorEngineConfigInput,
+    ) -> Result<(), String> {
+        let id = input.id.trim().to_string();
+        if id.is_empty() {
+            return Err("引擎 ID 不能为空".to_string());
+        }
+        let label = input.label.trim().to_string();
+        if label.is_empty() {
+            return Err("引擎名称不能为空".to_string());
+        }
+        let command = input.command.trim().to_string();
+        if command.is_empty() {
+            return Err("启动命令不能为空".to_string());
+        }
+        let protocol = match input.protocol.trim() {
+            "acp" | "cli_codex" | "cli_claude" | "cli_agy" => input.protocol.trim().to_string(),
+            other => return Err(format!("不支持的协议类型: {other}")),
+        };
+
+        let clean = CuratorEngineConfigInput {
+            id: id.clone(),
+            label,
+            protocol,
+            command,
+            args: input
+                .args
+                .iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect(),
+            env: input
+                .env
+                .iter()
+                .filter_map(|(k, v)| {
+                    let key = k.trim();
+                    if key.is_empty() {
+                        None
+                    } else {
+                        Some((key.to_string(), v.clone()))
+                    }
+                })
+                .collect(),
+            enabled: input.enabled,
+            note: input.note.trim().to_string(),
+        };
+
+        let (mut list, _) = self.get_curator_engine_overrides()?;
+        if let Some(existing) = list.iter_mut().find(|item| item.id == id) {
+            *existing = clean;
+        } else {
+            list.push(clean);
+        }
+        let encoded =
+            serde_json::to_string(&list).map_err(|e| format!("序列化引擎配置失败: {e}"))?;
+        self.set_setting("curator_engines_json", &encoded)
+    }
+
+    pub fn delete_curator_engine_override(&self, engine_id: &str) -> Result<(), String> {
+        let target = engine_id.trim();
+        if target.is_empty() {
+            return Err("引擎 ID 不能为空".to_string());
+        }
+        let (mut list, default_id) = self.get_curator_engine_overrides()?;
+        list.retain(|item| item.id != target);
+        let encoded =
+            serde_json::to_string(&list).map_err(|e| format!("序列化引擎配置失败: {e}"))?;
+        self.set_setting("curator_engines_json", &encoded)?;
+        if default_id == target {
+            let _ = self.set_setting("curator_default_engine", "");
+        }
+        Ok(())
+    }
+
+    pub fn set_default_curator_engine(&self, engine_id: &str) -> Result<(), String> {
+        self.set_setting("curator_default_engine", engine_id.trim())
     }
 }
 
