@@ -145,7 +145,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sevo_submit_change",
-            "description": "提交知识库变更提案（修正/新增/清理）。入库前会执行硬自检（篇幅与整理习惯、原文命中校验、平台边界检查）；自检不通过将直接拦截并返回具体原因，需修正后再提交。",
+            "description": "提交知识库变更提案（修正/新增/清理）。入库前会执行硬自检（篇幅与整理习惯、原文命中校验）；自检不通过将直接拦截并返回具体原因，需修正后再提交。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

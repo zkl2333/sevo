@@ -803,12 +803,6 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         allPassed: true,
         checkedAt: '刚刚',
         items: [
-          {
-            key: 'isolation',
-            label: '端隔离串词检查',
-            passed: true,
-            detail: '未检出跨端混写标记',
-          },
           { key: 'length', label: '篇幅检查', passed: true, detail: '符合简洁标准' },
           { key: 'regression', label: '回归检查', passed: true, detail: `通过 ${habitsDb.length} 条整理习惯校验` },
         ],

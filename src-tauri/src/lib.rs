@@ -5,6 +5,7 @@ pub mod models;
 pub mod p2p;
 pub mod rsi;
 #[cfg(test)]
+#[cfg(test)]
 mod seed;
 pub mod skill_sync;
 pub mod store;

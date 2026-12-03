@@ -23,6 +23,7 @@ use crate::models::{
 };
 use crate::rsi;
 #[cfg(test)]
+#[cfg(test)]
 use crate::seed::{seed_habits, seed_notes, seed_proposals};
 use crate::skill_sync::{
     inspect_synced_skills, sync_skills_to_dir, SkillNoteEntry, SkillProjectInput,
@@ -1346,6 +1347,7 @@ impl SevoStore {
     }
 
     #[cfg(test)]
+    #[cfg(test)]
     pub fn seed_demo_data(&self) -> Result<(), String> {
         let count: i64 = self
             .conn
@@ -1655,7 +1657,6 @@ impl SevoStore {
     fn evaluate_self_check(
         &self,
         proposal_id: &str,
-        project: &str,
         kind: &str,
         target_note_id: &str,
         before_text: &str,
@@ -1670,70 +1671,7 @@ impl SevoStore {
 
         let checked_text = after_text.to_string();
 
-        // 1. 通用端隔离串词检查（仅使用通用平台标记，具体业务边界由用户习惯驱动）
-        const DESKTOP_MARKERS: &[&str] = &[
-            "HKEY_LOCAL_MACHINE",
-            "HKEY_CURRENT_USER",
-            ".exe",
-            "注册表",
-        ];
-        const MOBILE_MARKERS: &[&str] = &[
-            "AndroidManifest",
-            "Info.plist",
-            "AppDelegate",
-            "Podfile",
-        ];
-        let mut isolation_hits: Vec<String> = Vec::new();
-        let project_lower = project.to_ascii_lowercase();
-        let mentions_mobile = project.contains("移动")
-            || project_lower.contains("mobile")
-            || project_lower.contains("ios")
-            || project_lower.contains("android")
-            || project_lower.contains("flutter");
-        let mentions_desktop = project_lower.contains("pc")
-            || project.contains("桌面")
-            || project_lower.contains("desktop")
-            || project_lower.contains("electron");
-        let is_mobile_project = mentions_mobile && !mentions_desktop;
-        let is_desktop_project = mentions_desktop && !mentions_mobile;
-        let has_isolation_habit = habits.iter().any(|h| {
-            h.rule_text.contains("分端")
-                || h.rule_text.contains("隔离")
-                || h.rule_text.contains("混写")
-        });
-
-        let desktop_hits: Vec<&str> = DESKTOP_MARKERS
-            .iter()
-            .copied()
-            .filter(|term| checked_text.contains(term))
-            .collect();
-        let mobile_hits: Vec<&str> = MOBILE_MARKERS
-            .iter()
-            .copied()
-            .filter(|term| checked_text.contains(term))
-            .collect();
-
-        if is_mobile_project {
-            isolation_hits.extend(desktop_hits.iter().map(|s| s.to_string()));
-        } else if is_desktop_project {
-            isolation_hits.extend(mobile_hits.iter().map(|s| s.to_string()));
-        } else if has_isolation_habit && !desktop_hits.is_empty() && !mobile_hits.is_empty() {
-            isolation_hits.push("桌面端与移动端专属路径混写".to_string());
-        }
-
-        let isolation_ok = isolation_hits.is_empty();
-        let isolation_item = SelfCheckItem {
-            key: "isolation".to_string(),
-            label: "端隔离串词检查".to_string(),
-            passed: isolation_ok,
-            detail: if isolation_ok {
-                "平台与项目边界清晰，无跨端串词".to_string()
-            } else {
-                format!("发现跨端混写风险：{}", isolation_hits.join("、"))
-            },
-        };
-
-        // 2. 篇幅检查
+        // 1. 篇幅检查
         let char_count = checked_text.chars().count();
         let line_count = if checked_text.is_empty() {
             0
@@ -1752,7 +1690,7 @@ impl SevoStore {
             },
         };
 
-        // 3. 回归检查（核对原文件可命中 + 已记住的整理习惯）
+        // 2. 回归检查（核对原文件可命中 + 已记住的整理习惯）
         let mut reg_issues: Vec<String> = Vec::new();
         if let Some(note) = &target_note {
             if note.scope != "personal" {
@@ -1803,7 +1741,7 @@ impl SevoStore {
             },
         };
 
-        let items = vec![isolation_item, length_item, regression_item];
+        let items = vec![length_item, regression_item];
         let all_passed = items.iter().all(|item| item.passed);
 
         Ok(SelfCheckResult {
@@ -1818,7 +1756,6 @@ impl SevoStore {
         let (proposal, _, _) = self.get_proposal_raw(proposal_id)?;
         self.evaluate_self_check(
             &proposal.id,
-            &proposal.project,
             &proposal.kind,
             &proposal.target_note_id,
             &proposal.before_text,
@@ -2525,7 +2462,6 @@ impl SevoStore {
 
         let self_check = self.evaluate_self_check(
             &proposal_id,
-            project,
             kind,
             note_id,
             before_text,
@@ -2618,7 +2554,6 @@ impl SevoStore {
 
         let self_check = self.evaluate_self_check(
             &proposal.id,
-            &proposal.project,
             &proposal.kind,
             &proposal.target_note_id,
             &proposal.before_text,
@@ -7168,7 +7103,7 @@ mod tests {
     }
 
     #[test]
-    fn test_self_check_clean_passes_and_cross_platform_markers_blocked() {
+    fn test_self_check_clean_passes() {
         let tmp = TempDirGuard::new("selfcheck");
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
         store.seed_demo_data().expect("seed demo data");
@@ -7177,10 +7112,10 @@ mod tests {
             .run_self_check("prop-client-identity")
             .expect("clean self check");
         assert!(clean.all_passed, "expected clean check to pass: {:?}", clean.items);
-        assert_eq!(clean.items.len(), 3);
+        assert_eq!(clean.items.len(), 2);
 
-        // 移动端项目混入桌面端通用标记（注册表 / .exe）必须被拦下
-        let err = store
+        // 端隔离硬编码检查已移除：跨平台标记不再被自检拦截
+        let submitted = store
             .submit_change(SubmitChangeInput {
                 project: "移动端 App".to_string(),
                 kind: "新增".to_string(),
@@ -7194,8 +7129,8 @@ mod tests {
                 force_draft: Some(false),
                 source_clue_ids: None,
             })
-            .expect_err("cross-platform markers must be blocked");
-        assert!(err.contains("端隔离串词检查"));
+            .expect("platform markers no longer blocked");
+        assert_eq!(submitted.proposal.status, "pending");
     }
 
     #[test]
@@ -7468,31 +7403,12 @@ mod tests {
     }
 
     #[test]
-    fn test_submit_change_allows_config_examples_and_blocks_cross_platform_mixing() {
+    fn test_submit_change_allows_config_examples() {
         let tmp = TempDirGuard::new("mcp-block");
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
         let before_count = store.list_proposals().unwrap().len();
 
-        // 1. Cross-platform mixing interception (mobile note mentioning .exe / pc_client_id)
-        let err_mix = store
-            .submit_change(SubmitChangeInput {
-                project: "移动端 App".to_string(),
-                kind: "新增".to_string(),
-                title: "移动端设备标识排查".to_string(),
-                scene: "排查移动端上报缺失".to_string(),
-                note_id: None,
-                target_slug: Some("mobile-id-check".to_string()),
-                before_text: None,
-                after_text: "- 先检查 pc_client_id 与 DesktopClient.exe 注册表项".to_string(),
-                trigger_hint: None,
-                force_draft: Some(false),
-                source_clue_ids: None,
-            })
-            .expect_err("cross-platform mixing must be blocked");
-        assert!(err_mix.contains("端隔离串词检查"));
-        assert_eq!(store.list_proposals().unwrap().len(), before_count);
-
-        // 2. Config examples (Bearer / secret= / 11-digit order no.) are no longer falsely blocked
+        // Config examples (Bearer / secret= / 11-digit order no.) are no longer falsely blocked
         let submitted = store
             .submit_change(SubmitChangeInput {
                 project: "云端控制台".to_string(),
@@ -7509,7 +7425,7 @@ mod tests {
             })
             .expect("config example should not be blocked by redaction rules");
         assert!(submitted.self_check.all_passed);
-        assert_eq!(submitted.self_check.items.len(), 3);
+        assert_eq!(submitted.self_check.items.len(), 2);
         assert_eq!(store.list_proposals().unwrap().len(), before_count + 1);
     }
 
