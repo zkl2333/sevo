@@ -15,8 +15,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::models::{
-    P2pState, PairingTicketInfo, PersonalSyncSnapshot, SyncPeerResult, TeamInboxItem,
-    TeamSyncNote, TrustedPeer, TrustedPeerView,
+    P2pState, PairingTicketInfo, PersonalSyncSnapshot, SyncPeerResult, SyncProjectIdentity,
+    TeamInboxItem, TeamSyncNote, TrustedPeer, TrustedPeerView,
 };
 use crate::store::{decode_hex_32, encode_hex, SevoStore};
 
@@ -108,6 +108,8 @@ struct TeamSyncRequest {
     peer_mode_projects: Vec<String>,
     team_notes: Vec<TeamSyncNote>,
     queued_inbox: Vec<TeamInboxItem>,
+    #[serde(default)]
+    project_identities: Vec<SyncProjectIdentity>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -123,6 +125,8 @@ struct TeamSyncResponse {
     team_notes: Vec<TeamSyncNote>,
     accepted_inbox_ids: Vec<String>,
     remote_queued_inbox: Vec<TeamInboxItem>,
+    #[serde(default)]
+    project_identities: Vec<SyncProjectIdentity>,
 }
 
 struct ActiveRuntime {
@@ -812,6 +816,7 @@ impl P2pManager {
             local_peer_mode_projects,
             local_team_notes,
             local_queued_inbox,
+            local_project_identities,
         ) = {
             let store = self.lock_store()?;
             let device_name = store.get_p2p_config()?.device_name;
@@ -833,6 +838,9 @@ impl P2pManager {
                 .cloned()
                 .collect();
             let queued_inbox = store.list_queued_team_inbox_for_projects(&submit_projects)?;
+            let project_identities = store
+                .list_project_identities_for_projects(&allowed)
+                .unwrap_or_default();
             (
                 device_name,
                 allowed,
@@ -840,6 +848,7 @@ impl P2pManager {
                 peer_mode_projects,
                 team_notes,
                 queued_inbox,
+                project_identities,
             )
         };
 
@@ -855,6 +864,7 @@ impl P2pManager {
             peer_mode_projects: local_peer_mode_projects.clone(),
             team_notes: local_team_notes,
             queued_inbox: local_queued_inbox,
+            project_identities: local_project_identities,
         })
         .map_err(|e| format!("编码项目协作同步请求失败: {e}"))?;
 
@@ -893,6 +903,12 @@ impl P2pManager {
 
         let (pulled_notes, conflict_proposals, delivered_inbox_items) = {
             let store = self.lock_store()?;
+            if !resp.project_identities.is_empty() {
+                let _ = store.apply_synced_project_identities(
+                    &resp.project_identities,
+                    Some(&effective_projects),
+                );
+            }
             let apply_report = store.apply_team_notes_for_projects(
                 &resp.team_notes,
                 Some(&effective_projects),
@@ -1284,6 +1300,16 @@ async fn handle_team_connection(conn: Connection, store: Arc<StdMutex<SevoStore>
             return;
         };
 
+        if !req.project_identities.is_empty() {
+            let _ = guard.apply_synced_project_identities(
+                &req.project_identities,
+                Some(&effective_projects),
+            );
+        }
+        let server_project_identities = guard
+            .list_project_identities_for_projects(&effective_projects)
+            .unwrap_or_default();
+
         let apply_report = guard
             .apply_team_notes_for_projects(
                 &req.team_notes,
@@ -1348,6 +1374,7 @@ async fn handle_team_connection(conn: Connection, store: Arc<StdMutex<SevoStore>
             team_notes: server_team_notes,
             accepted_inbox_ids,
             remote_queued_inbox,
+            project_identities: server_project_identities,
         }
     };
 

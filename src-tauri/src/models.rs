@@ -401,6 +401,8 @@ pub struct ProjectBoundPath {
 pub struct ProjectRuleGroup {
     pub project: String,
     pub paths: Vec<ProjectBoundPath>,
+    #[serde(default)]
+    pub identities: Vec<String>,
     pub note_count: usize,
     pub clue_count: usize,
 }
@@ -411,6 +413,20 @@ pub struct DiscoveredRepo {
     pub dir_path: String,
     pub repo_name: String,
     pub mapped_project: Option<String>,
+    #[serde(default)]
+    pub remote_identity: Option<String>,
+    #[serde(default)]
+    pub matched_by_remote: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProjectIdentity {
+    pub repo_identity: String,
+    pub project: String,
+    #[serde(default)]
+    pub manual: bool,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -610,6 +626,8 @@ pub struct PersonalSyncSnapshot {
     pub device_name: String,
     pub notes: Vec<PersonalSyncNote>,
     pub habits: Vec<PersonalSyncHabit>,
+    #[serde(default)]
+    pub project_identities: Vec<SyncProjectIdentity>,
 }
 
 #[derive(Debug, Clone, Default)]

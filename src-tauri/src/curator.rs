@@ -2324,11 +2324,15 @@ mod tests {
                 dir_path: "/work/danmaku-catcher".to_string(),
                 repo_name: "danmaku-catcher".to_string(),
                 mapped_project: None,
+                remote_identity: None,
+                matched_by_remote: false,
             },
             DiscoveredRepo {
                 dir_path: "/work/danmaku-catcher-mobile".to_string(),
                 repo_name: "danmaku-catcher-mobile".to_string(),
                 mapped_project: None,
+                remote_identity: None,
+                matched_by_remote: false,
             },
         ];
         let existing: HashSet<String> = ["danmaku-catcher", "danmaku-catcher-mobile"]

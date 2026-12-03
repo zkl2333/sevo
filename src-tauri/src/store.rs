@@ -18,8 +18,8 @@ use crate::models::{
     ProjectMappingRecord, ProjectRuleGroup, ProjectSpaceView, Proposal, PublishResult,
     RejectedProposalHint, ResubmitRejectedResult, RsiDormantNoteItem, RsiHealthReport,
     RsiRecurringItem, RsiStaleAnchorItem, SanitizeCluesResult, SelfCheckItem, SelfCheckResult,
-    SkillSyncState, SourceCursor, SubmitChangeInput, SubmitChangeResult, TeamInboxItem, TeamState,
-    TeamSyncApplyReport, TeamSyncNote, TrustedPeer,
+    SkillSyncState, SourceCursor, SubmitChangeInput, SubmitChangeResult, SyncProjectIdentity,
+    TeamInboxItem, TeamState, TeamSyncApplyReport, TeamSyncNote, TrustedPeer,
 };
 use crate::rsi;
 #[cfg(test)]
@@ -358,6 +358,176 @@ pub fn find_git_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Normalize a Git remote URL into a canonical cross-machine fingerprint such as `github.com/org/repo`.
+/// Supports SSH SCP (`git@github.com:org/repo.git`), `ssh://`, `https://`, `http://`, and `git://`.
+/// Rejects pure local filesystem paths (`file://`, `/path`, `C:\path`, `./path`).
+pub fn normalize_git_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '\'' | '"'));
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("~/")
+    {
+        return None;
+    }
+    let lower_init = trimmed.to_ascii_lowercase();
+    if lower_init.starts_with("file://") {
+        return None;
+    }
+    // Reject Windows drive-letter local paths like `C:\repo` or `E:/repo`
+    if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes().get(2), Some(b'\\') | Some(b'/'))
+    {
+        return None;
+    }
+
+    let (host_raw, path_raw) = if let Some(pos) = trimmed.find("://") {
+        let scheme = &lower_init[..pos];
+        if !matches!(scheme, "https" | "http" | "ssh" | "git") {
+            return None;
+        }
+        let rest = &trimmed[pos + 3..];
+        let slash = rest.find('/')?;
+        let authority = &rest[..slash];
+        let path = &rest[slash + 1..];
+        // Strip optional `user:pass@` from authority
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        // Strip optional `:port` (skip IPv6 bracketed hosts)
+        let host = if let Some(bracket_end) = host_port.find(']') {
+            &host_port[..=bracket_end]
+        } else if let Some(colon) = host_port.rfind(':') {
+            let port = &host_port[colon + 1..];
+            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                &host_port[..colon]
+            } else {
+                host_port
+            }
+        } else {
+            host_port
+        };
+        (host, path)
+    } else if let Some(colon) = trimmed.find(':') {
+        // SCP-style SSH URL: `[user@]host:org/repo.git`
+        let before = &trimmed[..colon];
+        let after = &trimmed[colon + 1..];
+        if before.is_empty() || before.contains('/') || before.contains('\\') || after.is_empty() {
+            return None;
+        }
+        let host = before.rsplit('@').next().unwrap_or(before);
+        (host, after)
+    } else {
+        return None;
+    };
+
+    let host = host_raw.trim().to_ascii_lowercase();
+    if host.is_empty() || host.chars().any(char::is_whitespace) || host.contains('/') {
+        return None;
+    }
+
+    let mut path = path_raw.trim().replace('\\', "/").to_ascii_lowercase();
+    // Strip query / fragment if any
+    if let Some(q) = path.find('?') {
+        path.truncate(q);
+    }
+    if let Some(h) = path.find('#') {
+        path.truncate(h);
+    }
+    let clean_segs: Vec<&str> = path
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if clean_segs.is_empty() || clean_segs.contains(&"..") {
+        return None;
+    }
+    let mut norm_path = clean_segs.join("/");
+    if let Some(stripped) = norm_path.strip_suffix(".git") {
+        norm_path = stripped.trim_end_matches('/').to_string();
+    }
+    if norm_path.is_empty() || norm_path.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    Some(format!("{host}/{norm_path}"))
+}
+
+/// Read the canonical Git remote identity (preferring `origin`, falling back to the first remote)
+/// directly from `.git/config` without spawning any subprocess. Supports Git worktrees.
+pub fn read_git_remote_identity(git_root: &Path) -> Option<String> {
+    let dot_git = git_root.join(".git");
+    let config_path = if dot_git.is_dir() {
+        dot_git.join("config")
+    } else if dot_git.is_file() {
+        let main_repo = resolve_git_worktree_main_repo(&dot_git)?;
+        main_repo.join(".git").join("config")
+    } else {
+        return None;
+    };
+
+    let raw = fs::read_to_string(&config_path).ok()?;
+    let mut current_remote: Option<String> = None;
+    let mut fallback: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let inner = trimmed[1..trimmed.len() - 1].trim();
+            let lower = inner.to_ascii_lowercase();
+            if lower.starts_with("remote ") {
+                if let (Some(q1), Some(q2)) = (inner.find('"'), inner.rfind('"')) {
+                    if q2 > q1 {
+                        current_remote = Some(inner[q1 + 1..q2].trim().to_string());
+                        continue;
+                    }
+                }
+            }
+            current_remote = None;
+            continue;
+        }
+        if let Some(ref remote_name) = current_remote {
+            if let Some(eq) = trimmed.find('=') {
+                let key = trimmed[..eq].trim();
+                if key.eq_ignore_ascii_case("url") {
+                    let val = trimmed[eq + 1..].trim();
+                    if let Some(identity) = normalize_git_remote_url(val) {
+                        if remote_name.eq_ignore_ascii_case("origin") {
+                            return Some(identity);
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(identity);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fallback
+}
+
+/// Match a Git repository root against synced/stored `project_identities` by its normalized remote URL.
+pub fn match_git_remote_identity(
+    identities: &[SyncProjectIdentity],
+    git_root: &Path,
+) -> Option<String> {
+    if identities.is_empty() {
+        return None;
+    }
+    let remote_id = read_git_remote_identity(git_root)?;
+    identities
+        .iter()
+        .find(|item| item.repo_identity.eq_ignore_ascii_case(&remote_id))
+        .map(|item| item.project.clone())
+}
+
 /// Match `path` against explicit `project_mappings` using longest path-boundary prefix match.
 /// Falls back to canonicalized paths when direct lexical matching misses (e.g. macOS `/var` -> `/private/var` symlinks).
 pub fn match_longest_mapping(mappings: &[ProjectMappingRecord], path: &str) -> Option<String> {
@@ -587,13 +757,15 @@ pub fn extract_existing_anchor_paths(anchors: &[String], base_dir: Option<&str>)
     out
 }
 
-/// Three-tier universal project resolver.
+/// Three-tier universal project resolver with cross-machine Git remote identity support.
 /// Candidate paths should be ordered with real existing anchor file paths first, and session `cwd` last.
-/// 1. Explicit `project_mappings` longest path-boundary prefix match
-/// 2. Git auto-discovery upward (`.git` dir or worktree `.git` file -> main repo -> check mappings -> repo dir name)
+/// 1. Explicit local `project_mappings` longest path-boundary prefix match
+/// 2. Git auto-discovery upward (`.git` dir or worktree `.git` file -> main repo -> check mappings -> check synced Git remote identity -> repo dir name)
+/// 2.5. Deleted `<repo>.worktrees/<branch>` path recovery
 /// 3. Non-Git fallback (inspect from `cwd` backward for non-generic leaf directory name, else `"通用"`)
-pub fn resolve_project_for_paths(
+pub fn resolve_project_for_paths_with_identities(
     mappings: &[ProjectMappingRecord],
+    identities: &[SyncProjectIdentity],
     candidate_paths: &[String],
 ) -> String {
     let clean_candidates: Vec<String> = candidate_paths
@@ -613,7 +785,7 @@ pub fn resolve_project_for_paths(
         }
     }
 
-    // Tier 2: Git auto-discovery + Worktree main-repo resolution
+    // Tier 2: Git auto-discovery + Worktree main-repo resolution + Git remote identity lookup
     for cand in &clean_candidates {
         if let Some(git_root) = find_git_root(Path::new(cand)) {
             let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
@@ -622,6 +794,9 @@ pub fn resolve_project_for_paths(
             }
             if let Some(mapped) = match_longest_mapping(mappings, &git_root_str) {
                 return mapped;
+            }
+            if let Some(by_remote) = match_git_remote_identity(identities, &git_root) {
+                return by_remote;
             }
             if let Some(repo_name) = git_root
                 .file_name()
@@ -649,6 +824,13 @@ pub fn resolve_project_for_paths(
     }
 
     "通用".to_string()
+}
+
+pub fn resolve_project_for_paths(
+    mappings: &[ProjectMappingRecord],
+    candidate_paths: &[String],
+) -> String {
+    resolve_project_for_paths_with_identities(mappings, &[], candidate_paths)
 }
 
 fn slugify(input: &str) -> String {
@@ -1251,6 +1433,13 @@ impl SevoStore {
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS project_identities (
+                    repo_identity TEXT PRIMARY KEY,
+                    project TEXT NOT NULL,
+                    manual INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS trusted_peers (
                     endpoint_id TEXT PRIMARY KEY,
                     device_name TEXT NOT NULL,
@@ -1282,12 +1471,25 @@ impl SevoStore {
                 CREATE INDEX IF NOT EXISTS idx_dismissal_feedback_created ON dismissal_feedback(created_at);
                 CREATE INDEX IF NOT EXISTS idx_clues_thread ON clues(canonical_thread_id);
                 CREATE INDEX IF NOT EXISTS idx_project_mappings_project ON project_mappings(project);
+                CREATE INDEX IF NOT EXISTS idx_project_identities_project ON project_identities(project);
                 ",
             )
             .map_err(|e| format!("初始化表结构失败: {e}"))?;
         self.ensure_note_columns()?;
         self.ensure_proposal_columns()?;
-        self.ensure_trusted_peer_columns()
+        self.ensure_trusted_peer_columns()?;
+        self.backfill_project_identities_from_mappings();
+        Ok(())
+    }
+
+    fn backfill_project_identities_from_mappings(&self) {
+        if let Ok(records) = self.list_project_mapping_records() {
+            for rec in records {
+                if Path::new(&rec.dir_path).exists() {
+                    self.record_git_identity_for_path(&rec.project, &rec.dir_path, true);
+                }
+            }
+        }
     }
 
     fn ensure_note_columns(&self) -> Result<(), String> {
@@ -3414,6 +3616,25 @@ impl SevoStore {
         {
             let mut stmt = self
                 .conn
+                .prepare(
+                    "SELECT DISTINCT project FROM project_identities WHERE TRIM(project) != ''",
+                )
+                .map_err(|e| format!("查询仓库指纹项目列表失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("映射仓库指纹项目名称失败: {e}"))?;
+            for item in rows {
+                let proj = item.map_err(|e| format!("读取仓库指纹项目名称失败: {e}"))?;
+                let trimmed = proj.trim();
+                if !trimmed.is_empty() {
+                    mapped_projects.insert(trimmed.to_string());
+                    all_projects.insert(trimmed.to_string());
+                }
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
                 .prepare("SELECT DISTINCT project FROM clues WHERE TRIM(project) != ''")
                 .map_err(|e| format!("查询线索项目列表失败: {e}"))?;
             let rows = stmt
@@ -4073,6 +4294,12 @@ impl SevoStore {
             )
             .map_err(|e| format!("写入采集线索失败: {e}"))?;
 
+        if clean_project != "通用" {
+            if let Some(pp) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+                self.record_git_identity_for_path(clean_project, pp, false);
+            }
+        }
+
         Ok(Some(self.get_clue(&id)?))
     }
 
@@ -4138,6 +4365,12 @@ impl SevoStore {
                 ],
             )
             .map_err(|e| format!("写入记忆采集线索失败: {e}"))?;
+
+        if clean_project != "通用" {
+            if let Some(pp) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+                self.record_git_identity_for_path(clean_project, pp, false);
+            }
+        }
 
         Ok(Some(self.get_clue(&id)?))
     }
@@ -4429,9 +4662,10 @@ impl SevoStore {
         self.set_setting("automation_settings", &raw)
     }
 
-    /// 规范清洗存量待处理线索中的脏锚点（Markdown 链接/目录/正则噪音）与伪项目名（UUID/BotID/已删 Worktree）
+    /// 规范清洗存量待处理线索中的脏锚点（Markdown 链接/目录/正则噪音）与伪项目名（UUID/BotID/已删 Worktree/已同步仓库指纹）
     pub fn sanitize_existing_clues(&self) -> Result<SanitizeCluesResult, String> {
         let mappings = self.list_project_mapping_records().unwrap_or_default();
+        let identities = self.list_project_identities().unwrap_or_default();
         let pending = self.list_clues(Some("pending"))?;
         let scanned_count = pending.len();
         let mut cleaned_anchors_count = 0usize;
@@ -4442,10 +4676,19 @@ impl SevoStore {
             let anchors_changed = cleaned_anchors != clue.anchors;
 
             let raw_project_path = clue.project_path.as_deref().unwrap_or("");
-            let need_reclassify = clue_project_needs_reclassify(&clue);
+            let remote_aligned = if !raw_project_path.trim().is_empty() {
+                find_git_root(Path::new(raw_project_path))
+                    .and_then(|root| match_git_remote_identity(&identities, &root))
+                    .filter(|proj| !proj.eq_ignore_ascii_case(&clue.project))
+            } else {
+                None
+            };
+            let need_reclassify = clue_project_needs_reclassify(&clue) || remote_aligned.is_some();
 
             let mut next_project = clue.project.clone();
-            if need_reclassify {
+            if let Some(by_remote) = remote_aligned {
+                next_project = by_remote;
+            } else if need_reclassify {
                 if let Some(repo) = rsi::extract_repo_from_worktree_path(raw_project_path) {
                     next_project = repo;
                 } else if let Some(repo) = clue
@@ -4455,8 +4698,9 @@ impl SevoStore {
                 {
                     next_project = repo;
                 } else {
-                    next_project = collector::classify_project_with_mappings(
+                    next_project = collector::classify_project_with_context(
                         &mappings,
+                        &identities,
                         &clue.anchors,
                         if raw_project_path.trim().is_empty() {
                             None
@@ -4847,8 +5091,177 @@ impl SevoStore {
         Ok(map)
     }
 
+    // ==================== Cross-Machine Git Remote Identities ====================
+
+    pub fn list_project_identities(&self) -> Result<Vec<SyncProjectIdentity>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT repo_identity, project, manual, updated_at
+                 FROM project_identities
+                 ORDER BY project ASC, repo_identity ASC",
+            )
+            .map_err(|e| format!("查询跨设备项目仓库指纹失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(SyncProjectIdentity {
+                    repo_identity: row.get(0)?,
+                    project: row.get(1)?,
+                    manual: row.get::<_, i64>(2)? != 0,
+                    updated_at: row.get(3)?,
+                })
+            })
+            .map_err(|e| format!("映射项目仓库指纹失败: {e}"))?;
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("读取项目仓库指纹失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn list_project_identities_for_projects(
+        &self,
+        allowed_projects: &[String],
+    ) -> Result<Vec<SyncProjectIdentity>, String> {
+        if allowed_projects.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = self.list_project_identities()?;
+        Ok(all
+            .into_iter()
+            .filter(|id| allowed_projects.iter().any(|p| p == &id.project))
+            .collect())
+    }
+
+    /// Upsert a Git remote identity with deterministic precedence:
+    /// - Explicit (`manual = true`) always overrides auto-inferred (`manual = false`).
+    /// - Equal `manual` priority resolves via Last-Write-Wins on `updated_at`.
+    pub fn upsert_project_identity(
+        &self,
+        repo_identity: &str,
+        project: &str,
+        manual: bool,
+        updated_at: Option<&str>,
+    ) -> Result<bool, String> {
+        let norm_id = repo_identity.trim().to_ascii_lowercase();
+        let clean_project = project.trim();
+        if norm_id.is_empty()
+            || clean_project.is_empty()
+            || clean_project == "通用"
+            || rsi::is_ephemeral_or_bogus_project_name(clean_project)
+        {
+            return Ok(false);
+        }
+        let ts = updated_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(now_str);
+
+        let existing: Option<(String, bool, String)> = self
+            .conn
+            .query_row(
+                "SELECT project, manual, updated_at FROM project_identities WHERE repo_identity = ?1",
+                params![norm_id],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| format!("查询已有仓库指纹失败: {e}"))?;
+
+        match existing {
+            None => {
+                self.conn
+                    .execute(
+                        "INSERT INTO project_identities (repo_identity, project, manual, updated_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![norm_id, clean_project, if manual { 1i64 } else { 0i64 }, ts],
+                    )
+                    .map_err(|e| format!("写入项目仓库指纹失败: {e}"))?;
+                Ok(true)
+            }
+            Some((old_proj, old_manual, old_ts)) => {
+                let incoming_wins = match (manual, old_manual) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => ts >= old_ts,
+                };
+                if !incoming_wins {
+                    return Ok(false);
+                }
+                if old_proj == clean_project && old_manual == manual && old_ts >= ts {
+                    return Ok(false);
+                }
+                self.conn
+                    .execute(
+                        "UPDATE project_identities
+                         SET project = ?1, manual = ?2, updated_at = ?3
+                         WHERE repo_identity = ?4",
+                        params![clean_project, if manual { 1i64 } else { 0i64 }, ts, norm_id],
+                    )
+                    .map_err(|e| format!("更新项目仓库指纹失败: {e}"))?;
+                Ok(true)
+            }
+        }
+    }
+
+    pub fn record_git_identity_for_path(&self, project: &str, path: &str, manual: bool) {
+        let clean_project = project.trim();
+        if clean_project.is_empty()
+            || clean_project == "通用"
+            || rsi::is_ephemeral_or_bogus_project_name(clean_project)
+        {
+            return;
+        }
+        let norm = normalize_dir_path(path);
+        if norm.is_empty() || is_system_non_project_path(&norm) {
+            return;
+        }
+        let Some(git_root) = find_git_root(Path::new(&norm)) else {
+            return;
+        };
+        let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
+        if is_system_non_project_path(&git_root_str) {
+            return;
+        }
+        let Some(identity) = read_git_remote_identity(&git_root) else {
+            return;
+        };
+        let _ = self.upsert_project_identity(&identity, clean_project, manual, None);
+    }
+
+    pub fn apply_synced_project_identities(
+        &self,
+        items: &[SyncProjectIdentity],
+        allowed_projects: Option<&[String]>,
+    ) -> Result<usize, String> {
+        let mut applied = 0usize;
+        for item in items {
+            let proj = item.project.trim();
+            if let Some(allowed) = allowed_projects {
+                if !allowed.iter().any(|p| p == proj) {
+                    continue;
+                }
+            }
+            if self.upsert_project_identity(
+                &item.repo_identity,
+                proj,
+                item.manual,
+                Some(&item.updated_at),
+            )? {
+                applied += 1;
+            }
+        }
+        Ok(applied)
+    }
+
     fn build_project_rule_group(&self, project: &str) -> Result<ProjectRuleGroup, String> {
         let records = self.list_project_mapping_records()?;
+        let identities: Vec<String> = self
+            .list_project_identities()?
+            .into_iter()
+            .filter(|id| id.project == project)
+            .map(|id| id.repo_identity)
+            .collect();
         let note_counts = self.count_by_project("notes")?;
         let clue_counts = self.count_by_project("clues")?;
         let mut paths = Vec::new();
@@ -4873,6 +5286,7 @@ impl SevoStore {
         Ok(ProjectRuleGroup {
             project: project.to_string(),
             paths,
+            identities,
             note_count: note_counts.get(project).copied().unwrap_or(0),
             clue_count: clue_counts.get(project).copied().unwrap_or(0),
         })
@@ -4880,10 +5294,12 @@ impl SevoStore {
 
     pub fn list_project_mappings(&self) -> Result<Vec<ProjectRuleGroup>, String> {
         let records = self.list_project_mapping_records()?;
+        let identity_records = self.list_project_identities()?;
         let note_counts = self.count_by_project("notes")?;
         let clue_counts = self.count_by_project("clues")?;
 
         let mut grouped: BTreeMap<String, Vec<ProjectBoundPath>> = BTreeMap::new();
+        let mut identities_by_project: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for rec in records {
             let p = Path::new(&rec.dir_path);
             let exists = p.exists();
@@ -4903,14 +5319,25 @@ impl SevoStore {
                     created_at: rec.created_at,
                 });
         }
+        for id in identity_records {
+            grouped.entry(id.project.clone()).or_default();
+            identities_by_project
+                .entry(id.project)
+                .or_default()
+                .push(id.repo_identity);
+        }
 
         let mut groups: Vec<ProjectRuleGroup> = grouped
             .into_iter()
-            .map(|(project, paths)| ProjectRuleGroup {
-                note_count: note_counts.get(&project).copied().unwrap_or(0),
-                clue_count: clue_counts.get(&project).copied().unwrap_or(0),
-                project,
-                paths,
+            .map(|(project, paths)| {
+                let identities = identities_by_project.remove(&project).unwrap_or_default();
+                ProjectRuleGroup {
+                    note_count: note_counts.get(&project).copied().unwrap_or(0),
+                    clue_count: clue_counts.get(&project).copied().unwrap_or(0),
+                    project,
+                    paths,
+                    identities,
+                }
             })
             .collect();
 
@@ -4918,6 +5345,7 @@ impl SevoStore {
             b.note_count
                 .cmp(&a.note_count)
                 .then_with(|| b.paths.len().cmp(&a.paths.len()))
+                .then_with(|| b.identities.len().cmp(&a.identities.len()))
                 .then_with(|| a.project.cmp(&b.project))
         });
 
@@ -4970,6 +5398,9 @@ impl SevoStore {
                 .map_err(|e| format!("保存项目路径绑定失败: {e}"))?;
         }
 
+        // Record canonical Git remote fingerprint so other devices recognize this project even under a different folder name
+        self.record_git_identity_for_path(clean_project, &norm_path, true);
+
         self.maybe_auto_sync_skills();
         self.build_project_rule_group(clean_project)
     }
@@ -4996,13 +5427,19 @@ impl SevoStore {
             return Ok(());
         }
 
-        // 1. Update project_mappings
+        // 1. Update project_mappings & project_identities
         self.conn
             .execute(
                 "UPDATE project_mappings SET project = ?1 WHERE project = ?2",
                 params![new_clean, old_clean],
             )
             .map_err(|e| format!("更新项目路径映射名称失败: {e}"))?;
+        self.conn
+            .execute(
+                "UPDATE project_identities SET project = ?1, manual = 1, updated_at = ?2 WHERE project = ?3",
+                params![new_clean, now_str(), old_clean],
+            )
+            .map_err(|e| format!("更新项目仓库指纹名称失败: {e}"))?;
 
         // 2. Move all notes (personal & team) on disk, update DB & rebuild FTS
         let notes_to_move: Vec<(String, String, String, String, String, String)> = {
@@ -5180,9 +5617,10 @@ impl SevoStore {
         }
 
         let mappings = self.list_project_mapping_records().unwrap_or_default();
+        let identities = self.list_project_identities().unwrap_or_default();
 
         // If any candidate (or its resolved Git main repo) explicitly matches a user-configured mapping,
-        // always align to that canonical mapped project name.
+        // or a synced cross-machine Git remote identity, always align to that canonical project name.
         for cand in &candidates {
             if let Some(mapped) = match_longest_mapping(&mappings, cand) {
                 return mapped;
@@ -5194,6 +5632,9 @@ impl SevoStore {
                 if let Some(mapped) = match_longest_mapping(&mappings, &git_root_str) {
                     return mapped;
                 }
+                if let Some(by_remote) = match_git_remote_identity(&identities, &git_root) {
+                    return by_remote;
+                }
             }
         }
 
@@ -5201,7 +5642,7 @@ impl SevoStore {
         if let Some(proj) = explicit_clean {
             return proj;
         }
-        resolve_project_for_paths(&mappings, &candidates)
+        resolve_project_for_paths_with_identities(&mappings, &identities, &candidates)
     }
 
     fn infer_default_scan_roots(&self) -> Vec<PathBuf> {
@@ -5279,6 +5720,7 @@ impl SevoStore {
     ) -> Result<Vec<DiscoveredRepo>, String> {
         let depth_limit = if max_depth == 0 { 3 } else { max_depth.min(6) };
         let mappings = self.list_project_mapping_records().unwrap_or_default();
+        let identities = self.list_project_identities().unwrap_or_default();
 
         let scan_roots: Vec<PathBuf> = match root_dir.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
@@ -5304,6 +5746,7 @@ impl SevoStore {
             depth: usize,
             max_depth: usize,
             mappings: &[ProjectMappingRecord],
+            identities: &[SyncProjectIdentity],
             results: &mut Vec<DiscoveredRepo>,
             seen_repos: &mut HashSet<String>,
         ) {
@@ -5326,11 +5769,28 @@ impl SevoStore {
                         .filter(|s| !s.is_empty())
                         .unwrap_or(&norm)
                         .to_string();
-                    let mapped_project = match_longest_mapping(mappings, &norm);
+                    let remote_identity = read_git_remote_identity(dir);
+                    let direct_mapped = match_longest_mapping(mappings, &norm);
+                    let (mapped_project, matched_by_remote) = if direct_mapped.is_some() {
+                        (direct_mapped, false)
+                    } else if let Some(ref rid) = remote_identity {
+                        if let Some(found) = identities
+                            .iter()
+                            .find(|id| id.repo_identity.eq_ignore_ascii_case(rid))
+                        {
+                            (Some(found.project.clone()), true)
+                        } else {
+                            (None, false)
+                        }
+                    } else {
+                        (None, false)
+                    };
                     results.push(DiscoveredRepo {
                         dir_path: norm,
                         repo_name,
                         mapped_project,
+                        remote_identity,
+                        matched_by_remote,
                     });
                 }
                 // Stop descending once a git repo root is found
@@ -5362,6 +5822,7 @@ impl SevoStore {
                     depth + 1,
                     max_depth,
                     mappings,
+                    identities,
                     results,
                     seen_repos,
                 );
@@ -5374,6 +5835,7 @@ impl SevoStore {
                 0,
                 depth_limit,
                 &mappings,
+                &identities,
                 &mut results,
                 &mut seen_repos,
             );
@@ -5420,17 +5882,21 @@ impl SevoStore {
 
         if let Some(pp) = norm_path {
             let mappings = self.list_project_mapping_records().unwrap_or_default();
+            let identities = self.list_project_identities().unwrap_or_default();
 
             // 1. Direct longest-prefix match against explicit project_mappings
             if let Some(mapped) = match_longest_mapping(&mappings, &pp) {
                 return (align_case(mapped), "mapped_path".to_string());
             }
 
-            // 2. Git auto-discovery upward (including worktree -> main repo)
+            // 2. Git auto-discovery upward (including worktree -> main repo) + synced Git remote identity
             if let Some(git_root) = find_git_root(Path::new(&pp)) {
                 let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
                 if let Some(mapped) = match_longest_mapping(&mappings, &git_root_str) {
                     return (align_case(mapped), "mapped_path".to_string());
+                }
+                if let Some(by_remote) = match_git_remote_identity(&identities, &git_root) {
+                    return (align_case(by_remote), "git_remote".to_string());
                 }
                 if let Some(exp) = explicit_clean {
                     return (align_case(exp), "explicit_project".to_string());
@@ -5476,6 +5942,11 @@ impl SevoStore {
 
         let (resolved_project, mut matched_by) =
             self.resolve_project_for_bootstrap(project, project_path, &all_projects);
+        if !resolved_project.is_empty() && resolved_project != "通用" {
+            if let Some(pp) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+                self.record_git_identity_for_path(&resolved_project, pp, false);
+            }
+        }
 
         let mut pinned_rules: Vec<BootstrapPinnedItem> = Vec::new();
         let mut note_map: Vec<BootstrapIndexItem> = Vec::new();
@@ -6210,10 +6681,13 @@ impl SevoStore {
             })
             .collect();
 
+        let project_identities = self.list_project_identities().unwrap_or_default();
+
         Ok(PersonalSyncSnapshot {
             device_name: cfg.device_name,
             notes,
             habits,
+            project_identities,
         })
     }
 
@@ -6239,6 +6713,11 @@ impl SevoStore {
             peer_name.trim()
         };
         let now = now_str();
+
+        // 0. Merge cross-machine Git remote project identities (manual beats auto; LWW within same tier)
+        if !snapshot.project_identities.is_empty() {
+            let _ = self.apply_synced_project_identities(&snapshot.project_identities, None)?;
+        }
 
         // 1. Merge personal habits (idempotent by UNIQUE rule_text)
         for habit in &snapshot.habits {
@@ -9237,5 +9716,203 @@ mod tests {
 
         let r3 = store.get_rsi_health_report().expect("rsi report 3");
         assert_eq!(r3.dirty_clue_count, 0);
+    }
+
+    #[test]
+    fn test_normalize_git_remote_url_and_worktree_config() {
+        assert_eq!(
+            normalize_git_remote_url("git@github.com:zkl2333/sevo.git"),
+            Some("github.com/zkl2333/sevo".to_string())
+        );
+        assert_eq!(
+            normalize_git_remote_url("https://github.com/ZKL2333/Sevo.git/"),
+            Some("github.com/zkl2333/sevo".to_string())
+        );
+        assert_eq!(
+            normalize_git_remote_url("https://x-access-token:ghp_secret@github.com/zkl2333/sevo"),
+            Some("github.com/zkl2333/sevo".to_string())
+        );
+        assert_eq!(
+            normalize_git_remote_url("ssh://git@gitlab.corp.com:2222/team/sub/KnowHub.git"),
+            Some("gitlab.corp.com/team/sub/knowhub".to_string())
+        );
+        assert_eq!(
+            normalize_git_remote_url("git://github.com/org/repo.git"),
+            Some("github.com/org/repo".to_string())
+        );
+        // Pure local paths must be rejected
+        assert_eq!(normalize_git_remote_url("/Users/zkl2333/workspace/sevo"), None);
+        assert_eq!(normalize_git_remote_url("E:\\workspace\\work\\knowhub"), None);
+        assert_eq!(normalize_git_remote_url("file:///Users/zkl2333/workspace/sevo"), None);
+
+        // Regular .git/config prefers origin over upstream, and worktree resolves main repo config
+        let tmp = std::env::temp_dir().join(format!(
+            "sevo-git-remote-test-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let main_repo = tmp.join("sevo");
+        let wt_repo = tmp.join("sevo.worktrees").join("feat-x");
+        fs::create_dir_all(main_repo.join(".git/worktrees/feat-x")).unwrap();
+        fs::create_dir_all(&wt_repo).unwrap();
+        fs::write(
+            main_repo.join(".git/config"),
+            "[remote \"upstream\"]\n\turl = https://github.com/other/sevo.git\n[remote \"origin\"]\n\turl = git@github.com:zkl2333/sevo.git\n",
+        )
+        .unwrap();
+        fs::write(
+            wt_repo.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                normalize_dir_path(&main_repo.join(".git/worktrees/feat-x").to_string_lossy())
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_git_remote_identity(&main_repo),
+            Some("github.com/zkl2333/sevo".to_string())
+        );
+        assert_eq!(
+            read_git_remote_identity(&wt_repo),
+            Some("github.com/zkl2333/sevo".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cross_machine_git_remote_identity_sync_and_resolution() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-cross-machine-id-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mac_data = base.join("mac-data");
+        let win_data = base.join("win-data");
+        let mac_sevo = base.join("mac-ws/sevo");
+        let mac_danmaku = base.join("mac-ws/danmaku-web");
+        let win_knowhub = base.join("win-ws/knowhub");
+        let win_danmaku = base.join("win-ws/dmbushou-fe");
+
+        for (dir, remote) in [
+            (&mac_sevo, "git@github.com:zkl2333/sevo.git"),
+            (&mac_danmaku, "https://gitlab.example.com/live/danmaku-web.git"),
+            (&win_knowhub, "https://github.com/ZKL2333/Sevo.git"),
+            (&win_danmaku, "git@gitlab.example.com:live/danmaku-web.git"),
+        ] {
+            fs::create_dir_all(dir.join(".git")).unwrap();
+            fs::write(
+                dir.join(".git/config"),
+                format!("[remote \"origin\"]\n\turl = {remote}\n"),
+            )
+            .unwrap();
+        }
+
+        let mac_store = SevoStore::open(mac_data).expect("open mac store");
+        let win_store = SevoStore::open(win_data).expect("open win store");
+
+        // Mac binds both repos (one matching folder name `sevo`, one custom Chinese name `弹幕捕手`)
+        mac_store
+            .add_project_path("sevo", &mac_sevo.to_string_lossy())
+            .expect("bind mac sevo");
+        mac_store
+            .add_project_path("弹幕捕手", &mac_danmaku.to_string_lossy())
+            .expect("bind mac danmaku");
+        mac_store
+            .create_note("sevo", "Sevo 跨端规范", "# Sevo 跨端规范\n\n统一使用 E2EE 文案。")
+            .expect("create mac note");
+
+        // Suppose Windows previously auto-inferred `knowhub` (manual = false) and collected a pending clue under `knowhub`
+        win_store
+            .insert_collected_clue(
+                "codex",
+                Some("th-win-1"),
+                Some(&win_knowhub.to_string_lossy()),
+                "knowhub",
+                "踩坑排障",
+                "Windows 端构建排查",
+                "之前在 knowhub 目录下采集的线索",
+                &["src/App.tsx".to_string()],
+                "",
+            )
+            .expect("insert win clue");
+        let win_ids_before = win_store.list_project_identities().unwrap();
+        assert_eq!(win_ids_before.len(), 1);
+        assert_eq!(win_ids_before[0].project, "knowhub");
+        assert!(!win_ids_before[0].manual);
+
+        // Personal sync from Mac -> Windows: local paths must NOT leak, but Git remote identities MUST sync & override auto `knowhub`!
+        let snapshot = mac_store.export_personal_sync_snapshot().expect("export mac snapshot");
+        assert_eq!(snapshot.project_identities.len(), 2);
+        win_store
+            .apply_personal_sync_snapshot("MacBook Pro", &snapshot)
+            .expect("apply snapshot on win");
+        assert!(
+            win_store.list_project_mapping_records().unwrap().is_empty(),
+            "local project_mappings must never sync across machines"
+        );
+
+        // 1. Bootstrap on Windows using `win-ws/knowhub` -> resolves to `sevo` via `git_remote`!
+        let pack = win_store
+            .bootstrap_project(None, Some(&win_knowhub.to_string_lossy()))
+            .expect("win bootstrap");
+        assert_eq!(pack.resolved_project, "sevo");
+        assert_eq!(pack.matched_by, "git_remote");
+        assert!(pack.note_map.iter().any(|n| n.title == "Sevo 跨端规范"));
+
+        // 2. MCP context & collector classification on Windows resolve renamed folders to canonical projects!
+        assert_eq!(
+            win_store.resolve_project_with_optional_path(
+                None,
+                Some(&win_knowhub.to_string_lossy()),
+                &[]
+            ),
+            "sevo"
+        );
+        let win_identities = win_store.list_project_identities().unwrap();
+        assert_eq!(
+            collector::classify_project_with_context(
+                &[],
+                &win_identities,
+                &[],
+                Some(&win_danmaku.to_string_lossy())
+            ),
+            "弹幕捕手"
+        );
+
+        // 3. discover_git_repos on Windows marks `knowhub` & `dmbushou-fe` as auto-matched via remote identity!
+        let discovered = win_store
+            .discover_git_repos(Some(&base.join("win-ws").to_string_lossy()), 2)
+            .expect("discover win repos");
+        let disc_knowhub = discovered.iter().find(|r| r.repo_name == "knowhub").unwrap();
+        assert_eq!(disc_knowhub.mapped_project.as_deref(), Some("sevo"));
+        assert!(disc_knowhub.matched_by_remote);
+        assert_eq!(
+            disc_knowhub.remote_identity.as_deref(),
+            Some("github.com/zkl2333/sevo")
+        );
+
+        // 4. sanitize_existing_clues rescues earlier `knowhub` pending clue into `sevo`!
+        let san = win_store.sanitize_existing_clues().expect("sanitize win clues");
+        assert_eq!(san.reclassified_projects_count, 1);
+        let win_clues = win_store.list_clues(Some("pending")).unwrap();
+        assert_eq!(win_clues[0].project, "sevo");
+
+        // 5. Project-sharing scoping: exporting/applying identities for ["sevo"] must NEVER leak "弹幕捕手"!
+        let scoped_export = mac_store
+            .list_project_identities_for_projects(&["sevo".to_string()])
+            .unwrap();
+        assert_eq!(scoped_export.len(), 1);
+        assert_eq!(scoped_export[0].project, "sevo");
+
+        let peer_store = SevoStore::open(base.join("peer-data")).expect("open peer store");
+        let applied = peer_store
+            .apply_synced_project_identities(&snapshot.project_identities, Some(&["sevo".to_string()]))
+            .unwrap();
+        assert_eq!(applied, 1);
+        let peer_ids = peer_store.list_project_identities().unwrap();
+        assert_eq!(peer_ids.len(), 1);
+        assert_eq!(peer_ids[0].project, "sevo");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

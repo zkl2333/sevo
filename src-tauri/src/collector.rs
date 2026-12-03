@@ -11,11 +11,11 @@ use serde_json::{json, Value};
 
 use crate::models::{
     IngestSourceStatus, IngestState, ProjectMappingRecord, ScanSessionsResult, ScanSourceStat,
-    SourceCursor,
+    SourceCursor, SyncProjectIdentity,
 };
 use crate::store::{
     extract_existing_anchor_paths, normalize_dir_path, normalize_path_for_compare,
-    resolve_project_for_paths, truncate_chars, SevoStore,
+    resolve_project_for_paths_with_identities, truncate_chars, SevoStore,
 };
 
 pub const INTERNAL_RUN_MARKER: &str = "SEVO_EDITOR_INTERNAL_RUN";
@@ -510,8 +510,9 @@ pub fn scan_sessions_with_roots(
 
 // ==================== Public Helpers ====================
 
-pub fn classify_project_with_mappings(
+pub fn classify_project_with_context(
     mappings: &[ProjectMappingRecord],
+    identities: &[SyncProjectIdentity],
     anchor_paths: &[String],
     project_path: Option<&str>,
 ) -> String {
@@ -519,7 +520,25 @@ pub fn classify_project_with_mappings(
     if let Some(raw) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
         candidates.push(raw.to_string());
     }
-    resolve_project_for_paths(mappings, &candidates)
+    resolve_project_for_paths_with_identities(mappings, identities, &candidates)
+}
+
+pub fn classify_project_with_mappings(
+    mappings: &[ProjectMappingRecord],
+    anchor_paths: &[String],
+    project_path: Option<&str>,
+) -> String {
+    classify_project_with_context(mappings, &[], anchor_paths, project_path)
+}
+
+fn classify_project_for_store(
+    store: &SevoStore,
+    mappings: &[ProjectMappingRecord],
+    anchor_paths: &[String],
+    project_path: Option<&str>,
+) -> String {
+    let identities = store.list_project_identities().unwrap_or_default();
+    classify_project_with_context(mappings, &identities, anchor_paths, project_path)
 }
 
 pub fn classify_project(project_path: Option<&str>) -> String {
@@ -1006,7 +1025,7 @@ fn persist_signals(
         if *remaining_budget == 0 {
             break;
         }
-        let project = classify_project_with_mappings(mappings, &sig.anchors, project_path);
+        let project = classify_project_for_store(store, mappings, &sig.anchors, project_path);
         let anchors = if sig.anchors.is_empty() {
             vec![format!("source:{source}")]
         } else {
@@ -3488,7 +3507,8 @@ fn scan_codex_memory(
                                                 anchors.push(tok);
                                             }
                                         }
-                                        let project = classify_project_with_mappings(
+                                        let project = classify_project_for_store(
+                                            store,
                                             mappings,
                                             &anchors,
                                             g.group_cwd.as_deref(),
@@ -3802,7 +3822,7 @@ fn scan_tspace_memory(
                     }
                 }
                 let project =
-                    classify_project_with_mappings(mappings, &anchors, bot_cwd.as_deref());
+                    classify_project_for_store(store, mappings, &anchors, bot_cwd.as_deref());
                 let heading_display = format!("{bot_name} · {}", sec.heading);
                 let short_h = truncate_chars(&heading_display, 42);
                 candidates.push(MemoryItemCandidate {
@@ -3837,7 +3857,7 @@ fn scan_tspace_memory(
                     }
                 }
                 let project =
-                    classify_project_with_mappings(mappings, &anchors, bot_cwd.as_deref());
+                    classify_project_for_store(store, mappings, &anchors, bot_cwd.as_deref());
                 let heading_display = format!("{bot_name} · {page_title} / {}", sec.heading);
                 let short_h = truncate_chars(&heading_display, 42);
                 candidates.push(MemoryItemCandidate {
@@ -4522,7 +4542,8 @@ fn scan_cursor_and_repo_rules(
                         .to_string()
                 });
             let canonical_str = normalize_dir_path(&canonical.to_string_lossy());
-            let resolved_project = classify_project_with_mappings(
+            let resolved_project = classify_project_for_store(
+                store,
                 mappings,
                 &[canonical_str.clone()],
                 Some(&canonical_str),

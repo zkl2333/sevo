@@ -7,6 +7,7 @@ import {
   FolderOpen,
   FolderPlus,
   GitBranch,
+  Link2,
   Loader2,
   Pencil,
   Plus,
@@ -134,13 +135,14 @@ export function ProjectMappingPanel({
         .map((project) => ({
           project,
           paths: [],
+          identities: [],
           noteCount: noteCountMap.get(project) ?? 0,
           clueCount: clueCountMap.get(project) ?? 0,
         }))
 
       const merged = [...mappingGroups, ...autoGroups].sort((a, b) => {
-        const aMapped = a.paths.length > 0 ? 1 : 0
-        const bMapped = b.paths.length > 0 ? 1 : 0
+        const aMapped = a.paths.length > 0 || (a.identities?.length ?? 0) > 0 ? 1 : 0
+        const bMapped = b.paths.length > 0 || (b.identities?.length ?? 0) > 0 ? 1 : 0
         if (bMapped !== aMapped) return bMapped - aMapped
         if (b.noteCount !== a.noteCount) return b.noteCount - a.noteCount
         if (b.paths.length !== a.paths.length) return b.paths.length - a.paths.length
@@ -193,6 +195,7 @@ export function ProjectMappingPanel({
       return (
         repo.repoName.toLowerCase().includes(q) ||
         repo.dirPath.toLowerCase().includes(q) ||
+        (repo.remoteIdentity?.toLowerCase().includes(q) ?? false) ||
         (repo.mappedProject?.toLowerCase().includes(q) ?? false)
       )
     })
@@ -483,7 +486,7 @@ export function ProjectMappingPanel({
       {/* 顶部清晰说明与直觉动作 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="min-w-0 flex-1 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
-          默认按 Git 仓库名归类；多仓库合并或普通目录可在此绑定，也可用 AI 一键整理。
+          自动按 Git 仓库地址与目录名识别，换设备改目录名也能归入同一项目；多仓库合并或普通目录可在此绑定。
         </p>
 
         <div className="flex flex-wrap shrink-0 items-center gap-1.5">
@@ -939,7 +942,11 @@ export function ProjectMappingPanel({
                           {repo.repoName}
                         </span>
                         {repo.mappedProject ? (
-                          <Badge tone="zinc">已归属：{repo.mappedProject}</Badge>
+                          repo.matchedByRemote ? (
+                            <Badge tone="emerald">跨设备识别：{repo.mappedProject}</Badge>
+                          ) : (
+                            <Badge tone="zinc">已归属：{repo.mappedProject}</Badge>
+                          )
                         ) : (
                           <Badge tone="sky">未绑定</Badge>
                         )}
@@ -950,6 +957,12 @@ export function ProjectMappingPanel({
                       >
                         {repo.dirPath}
                       </div>
+                      {repo.remoteIdentity && (
+                        <div className="mt-0.5 flex items-center gap-1 truncate font-mono text-[11px] leading-4 text-zinc-400/90 dark:text-zinc-500">
+                          <Link2 className="size-3 shrink-0" strokeWidth={1.7} />
+                          <span className="truncate">{repo.remoteIdentity}</span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
@@ -1076,9 +1089,15 @@ export function ProjectMappingPanel({
                           {group.noteCount} 篇笔记 · {group.clueCount} 条线索
                         </span>
                         {group.paths.length === 0 && (
-                          <span className="rounded-md bg-zinc-900/[0.045] dark:bg-white/[0.04] px-1.5 py-0.5 text-[11px] leading-none text-zinc-500 dark:text-zinc-400">
-                            按名称自动归类
-                          </span>
+                          (group.identities?.length ?? 0) > 0 ? (
+                            <span className="rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[11px] leading-none text-emerald-700 dark:text-emerald-400">
+                              跨设备已关联
+                            </span>
+                          ) : (
+                            <span className="rounded-md bg-zinc-900/[0.045] dark:bg-white/[0.04] px-1.5 py-0.5 text-[11px] leading-none text-zinc-500 dark:text-zinc-400">
+                              按名称自动归类
+                            </span>
+                          )
                         )}
                       </div>
 
@@ -1144,6 +1163,22 @@ export function ProjectMappingPanel({
                     >
                       取消
                     </button>
+                  </div>
+                )}
+
+                {/* 已关联的跨设备 Git 仓库地址 */}
+                {(group.identities?.length ?? 0) > 0 && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {group.identities!.map((identity) => (
+                      <span
+                        key={identity}
+                        title="已同步仓库标识，换设备或改目录名仍自动识别为同一项目"
+                        className="inline-flex max-w-full items-center gap-1 rounded-md border border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/80 dark:bg-zinc-800/60 px-2 py-0.5 font-mono text-[11px] text-zinc-500 dark:text-zinc-400"
+                      >
+                        <Link2 className="size-3 shrink-0 text-emerald-600/75 dark:text-emerald-400/75" strokeWidth={1.75} />
+                        <span className="truncate">{identity}</span>
+                      </span>
+                    ))}
                   </div>
                 )}
 
@@ -1229,7 +1264,7 @@ export function ProjectMappingDialog({
     >
       <DialogTitle>项目与本地目录</DialogTitle>
       <DialogDescription>
-        指定哪些本地文件夹属于同一个项目；未手动绑定时默认按 Git 仓库名自动归类。
+        指定哪些本地文件夹属于同一个项目；Git 仓库会自动同步仓库地址，换设备改目录名也能归入同一项目。
       </DialogDescription>
 
       <DialogBody className="mt-4!">

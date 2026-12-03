@@ -737,6 +737,7 @@ function buildRuleGroups(): ProjectRuleGroup[] {
     .map(([project, paths]) => ({
       project,
       paths,
+      identities: paths.filter((p) => p.isGit).map((p) => `github.com/demo/${p.dirPath.split('/').pop() || project}`),
       noteCount: notesDb.filter((n) => n.project === project).length,
       clueCount: cluesDb.filter((c) => c.project === project).length,
     }))
@@ -985,7 +986,13 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         const mapped =
           projectMappingsDb.find((m) => m.dirPath.toLowerCase() === dirPath.toLowerCase())
             ?.project ?? null
-        return { dirPath, repoName, mappedProject: mapped }
+        return {
+          dirPath,
+          repoName,
+          mappedProject: mapped,
+          remoteIdentity: `github.com/demo/${repoName}`,
+          matchedByRemote: false,
+        }
       })
     }
     case 'suggest_project_organization': {

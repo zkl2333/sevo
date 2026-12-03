@@ -337,6 +337,7 @@ export interface ProjectBoundPath {
 export interface ProjectRuleGroup {
   project: string
   paths: ProjectBoundPath[]
+  identities?: string[]
   noteCount: number
   clueCount: number
 }
@@ -345,6 +346,8 @@ export interface DiscoveredRepo {
   dirPath: string
   repoName: string
   mappedProject: string | null
+  remoteIdentity?: string | null
+  matchedByRemote?: boolean
 }
 
 export interface ProjectOrganizeSuggestion {
