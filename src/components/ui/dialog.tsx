@@ -27,7 +27,7 @@ export function Dialog({ open, onClose, size = 'lg', className, children }: Dial
         <BaseDialog.Viewport className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto p-4 sm:p-6">
           <BaseDialog.Popup
             className={cn(
-              'w-full rounded-2xl bg-white p-6 shadow-[0_12px_36px_-8px_rgba(15,23,42,0.18),0_2px_8px_rgba(15,23,42,0.06)] ring-1 ring-zinc-950/[0.08] transition-[opacity,transform] duration-150 ease-out outline-none data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0',
+              'w-full rounded-2xl bg-white dark:bg-zinc-900 p-6 shadow-[0_12px_36px_-8px_rgba(15,23,42,0.18),0_2px_8px_rgba(15,23,42,0.06)] ring-1 ring-zinc-950/[0.08] transition-[opacity,transform] duration-150 ease-out outline-none data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0',
               sizeMap[size],
               className
             )}
@@ -46,7 +46,7 @@ export function DialogTitle({
 }: React.ComponentPropsWithoutRef<typeof BaseDialog.Title>) {
   return (
     <BaseDialog.Title
-      className={cn('text-[16px] leading-6 font-semibold text-balance text-zinc-950', className)}
+      className={cn('text-[16px] leading-6 font-semibold text-balance text-zinc-950 dark:text-zinc-50', className)}
       {...props}
     />
   )
@@ -58,7 +58,7 @@ export function DialogDescription({
 }: React.ComponentPropsWithoutRef<typeof BaseDialog.Description>) {
   return (
     <BaseDialog.Description
-      className={cn('mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500', className)}
+      className={cn('mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400', className)}
       {...props}
     />
   )

@@ -482,7 +482,7 @@ export function ProjectMappingPanel({
     <div className="space-y-4">
       {/* 顶部清晰说明与直觉动作 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="min-w-0 flex-1 text-[13px] leading-5 text-pretty text-zinc-500">
+        <p className="min-w-0 flex-1 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
           默认按 Git 仓库名归类；多仓库合并或普通目录可在此绑定，也可用 AI 一键整理。
         </p>
 
@@ -491,12 +491,12 @@ export function ProjectMappingPanel({
             type="button"
             disabled={organizingAi || applyingAiPlan}
             onClick={() => void handleRunAiOrganize()}
-            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/85 bg-white px-2.5 text-xs leading-none font-medium text-zinc-700 transition-colors duration-150 hover:border-zinc-300 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2.5 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 transition-colors duration-150 hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {organizingAi ? (
-              <Loader2 className="size-3.5 shrink-0 animate-spin text-zinc-500" strokeWidth={1.8} />
+              <Loader2 className="size-3.5 shrink-0 animate-spin text-zinc-500 dark:text-zinc-400" strokeWidth={1.8} />
             ) : (
-              <Sparkles className="size-3.5 shrink-0 text-amber-500" strokeWidth={1.8} />
+              <Sparkles className="size-3.5 shrink-0 text-amber-500 dark:text-amber-400" strokeWidth={1.8} />
             )}
             <span>{organizingAi ? 'AI 分析中…' : 'AI 一键整理'}</span>
           </button>
@@ -507,11 +507,11 @@ export function ProjectMappingPanel({
             className={clsx(
               'inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs leading-none font-medium transition-colors duration-150',
               showDiscover
-                ? 'border-zinc-300 bg-zinc-100 text-zinc-900'
-                : 'border-zinc-200/85 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50'
+                ? 'border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100'
+                : 'border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800'
             )}
           >
-            <Search className="size-3.5 shrink-0 text-zinc-500" strokeWidth={1.75} />
+            <Search className="size-3.5 shrink-0 text-zinc-500 dark:text-zinc-400" strokeWidth={1.75} />
             <span>扫描本地 Git 仓库</span>
           </button>
 
@@ -528,31 +528,31 @@ export function ProjectMappingPanel({
 
       {/* 展开区 0：AI 一键整理建议与确认清单 */}
       {organizingAi && !aiPlan && (
-        <section className="flex items-center gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/75 px-4 py-3.5 text-xs text-zinc-600">
-          <Loader2 className="size-4 shrink-0 animate-spin text-zinc-500" strokeWidth={1.8} />
+        <section className="flex items-center gap-2.5 rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/75 dark:bg-zinc-800/75 px-4 py-3.5 text-xs text-zinc-600 dark:text-zinc-400">
+          <Loader2 className="size-4 shrink-0 animate-spin text-zinc-500 dark:text-zinc-400" strokeWidth={1.8} />
           <span>正在调用本机 AI 引擎分析现有项目与本地 Git 仓库…</span>
         </section>
       )}
 
       {aiPlan && (
-        <section className="rounded-xl border border-zinc-200/85 bg-zinc-50/80 p-4 space-y-3">
+        <section className="rounded-xl border border-zinc-200/85 dark:border-zinc-800/85 bg-zinc-50/80 dark:bg-zinc-800/80 p-4 space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <Sparkles className="size-3.5 shrink-0 text-amber-500" strokeWidth={1.9} />
-                <span className="text-xs font-medium text-zinc-900">AI 整理建议</span>
+                <Sparkles className="size-3.5 shrink-0 text-amber-500 dark:text-amber-400" strokeWidth={1.9} />
+                <span className="text-xs font-medium text-zinc-900 dark:text-zinc-100">AI 整理建议</span>
                 {aiPlan.engineUsed && (
                   <Badge color="zinc" className="font-mono text-[10.5px]">
                     {aiPlan.engineUsed}
                   </Badge>
                 )}
                 {aiPlan.scannedRepoCount > 0 && (
-                  <span className="text-[11px] tabular-nums text-zinc-400">
+                  <span className="text-[11px] tabular-nums text-zinc-400 dark:text-zinc-500">
                     已分析 {aiPlan.scannedRepoCount} 个本地仓库
                   </span>
                 )}
               </div>
-              <p className="text-xs leading-5 text-zinc-500">{aiPlan.summary}</p>
+              <p className="text-xs leading-5 text-zinc-500 dark:text-zinc-400">{aiPlan.summary}</p>
             </div>
 
             <button
@@ -562,7 +562,7 @@ export function ProjectMappingPanel({
                 setAiPlan(null)
                 setSelectedSuggestionIdx([])
               }}
-              className="inline-flex size-6 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700 disabled:opacity-45"
+              className="inline-flex size-6 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60 hover:text-zinc-700 dark:hover:text-zinc-300 disabled:opacity-45"
               aria-label="关闭 AI 整理建议"
             >
               <X className="size-3.5" strokeWidth={1.8} />
@@ -570,35 +570,35 @@ export function ProjectMappingPanel({
           </div>
 
           {aiPlan.suggestions.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-zinc-200 bg-white px-4 py-4 text-center text-xs text-zinc-500">
+            <div className="rounded-lg border border-dashed border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-4 text-center text-xs text-zinc-500 dark:text-zinc-400">
               当前项目与本地仓库归类已较整洁，无需额外合并。
             </div>
           ) : (
             <>
-              <ul className="divide-y divide-zinc-200/60 overflow-hidden rounded-lg border border-zinc-200/80 bg-white">
+              <ul className="divide-y divide-zinc-200/60 dark:divide-zinc-800/60 overflow-hidden rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900">
                 {aiPlan.suggestions.map((item, idx) => {
                   const checked = selectedSuggestionIdx.includes(idx)
                   const isBind = item.action === 'bind_repos'
                   return (
                     <li key={`${item.action}-${item.targetProject}-${idx}`}>
-                      <label className="flex cursor-pointer items-start gap-3 px-3.5 py-3 transition-colors hover:bg-zinc-50/80">
+                      <label className="flex cursor-pointer items-start gap-3 px-3.5 py-3 transition-colors hover:bg-zinc-50/80 dark:hover:bg-zinc-800/80">
                         <input
                           type="checkbox"
                           checked={checked}
                           disabled={applyingAiPlan}
                           onChange={() => toggleSuggestionIndex(idx)}
-                          className="mt-0.5 size-3.5 shrink-0 rounded border-zinc-300 text-zinc-900 accent-zinc-900"
+                          className="mt-0.5 size-3.5 shrink-0 rounded border-zinc-300 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 accent-zinc-900"
                         />
                         <div className="min-w-0 flex-1 space-y-1.5">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Badge color={isBind ? 'emerald' : 'amber'}>
                               {isBind ? '合并仓库' : '归并项目'}
                             </Badge>
-                            <span className="text-[13px] font-medium text-zinc-900">
+                            <span className="text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
                               归入「{item.targetProject}」
                             </span>
                             {item.reason && (
-                              <span className="text-xs text-zinc-500">· {item.reason}</span>
+                              <span className="text-xs text-zinc-500 dark:text-zinc-400">· {item.reason}</span>
                             )}
                           </div>
 
@@ -608,10 +608,10 @@ export function ProjectMappingPanel({
                                 <span
                                   key={dirPath}
                                   title={dirPath}
-                                  className="inline-flex max-w-full items-center gap-1 rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-zinc-700"
+                                  className="inline-flex max-w-full items-center gap-1 rounded-md bg-zinc-100 dark:bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-700 dark:text-zinc-300"
                                 >
                                   <GitBranch
-                                    className="size-3 shrink-0 text-emerald-600/80"
+                                    className="size-3 shrink-0 text-emerald-600/80 dark:text-emerald-400/80"
                                     strokeWidth={1.8}
                                   />
                                   <span className="truncate">{basenameFromPath(dirPath) || dirPath}</span>
@@ -619,17 +619,17 @@ export function ProjectMappingPanel({
                               ))}
                             </div>
                           ) : (
-                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-600">
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-400">
                               {item.sourceProjects.map((src) => (
                                 <span
                                   key={src}
-                                  className="rounded-md bg-amber-50 px-2 py-0.5 font-medium text-amber-800 ring-1 ring-amber-200/70"
+                                  className="rounded-md bg-amber-50 dark:bg-amber-950/50 px-2 py-0.5 font-medium text-amber-800 dark:text-amber-400 ring-1 ring-amber-200/70"
                                 >
                                   {src}
                                 </span>
                               ))}
-                              <span className="text-zinc-400">→</span>
-                              <span className="font-medium text-zinc-900">
+                              <span className="text-zinc-400 dark:text-zinc-500">→</span>
+                              <span className="font-medium text-zinc-900 dark:text-zinc-100">
                                 {item.targetProject}
                               </span>
                             </div>
@@ -642,7 +642,7 @@ export function ProjectMappingPanel({
               </ul>
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                <span className="text-xs tabular-nums text-zinc-500">
+                <span className="text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
                   已选 {selectedSuggestionIdx.length} / {aiPlan.suggestions.length} 项建议
                 </span>
                 <div className="flex items-center gap-1.5">
@@ -684,16 +684,16 @@ export function ProjectMappingPanel({
       {showNewForm && (
         <form
           onSubmit={(e) => void handleSubmitNewBinding(e)}
-          className="rounded-xl border border-zinc-200/80 bg-zinc-50/75 p-4 space-y-3"
+          className="rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/75 dark:bg-zinc-800/75 p-4 space-y-3"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-800">
+            <span className="text-xs font-medium text-zinc-800 dark:text-zinc-200">
               选择一个本地文件夹，指定它归属的项目名
             </span>
             <button
               type="button"
               onClick={() => setShowNewForm(false)}
-              className="inline-flex size-6 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700"
+              className="inline-flex size-6 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60 hover:text-zinc-700 dark:hover:text-zinc-300"
               aria-label="收起绑定表单"
             >
               <X className="size-3.5" strokeWidth={1.8} />
@@ -706,9 +706,9 @@ export function ProjectMappingPanel({
                 type="button"
                 disabled={addingPath}
                 onClick={() => void handlePickForNewForm()}
-                className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white px-2.5 text-xs leading-none font-medium text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.02)] hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-45"
+                className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/90 dark:border-zinc-800/90 bg-white dark:bg-zinc-900 px-2.5 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-45"
               >
-                <FolderOpen className="size-3.5 shrink-0 text-zinc-500" strokeWidth={1.75} />
+                <FolderOpen className="size-3.5 shrink-0 text-zinc-500 dark:text-zinc-400" strokeWidth={1.75} />
                 <span>选择文件夹</span>
               </button>
               <Input
@@ -762,15 +762,15 @@ export function ProjectMappingPanel({
 
       {/* 展开区 B：扫描本机 Git 仓库（支持实时关键词筛选 + 单行归类 + 筛选结果一键合并） */}
       {showDiscover && (
-        <section className="rounded-xl border border-zinc-200/80 bg-zinc-50/75 p-4 space-y-3">
+        <section className="rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/75 dark:bg-zinc-800/75 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-medium text-zinc-800">
+              <span className="text-xs font-medium text-zinc-800 dark:text-zinc-200">
                 本地 Git 仓库发现
               </span>
               <span
                 title={scanRootDir || '默认自动推断工作区目录'}
-                className="max-w-[260px] truncate rounded-md bg-white px-2 py-0.5 font-mono text-[11px] text-zinc-500 ring-1 ring-zinc-200/75"
+                className="max-w-[260px] truncate rounded-md bg-white dark:bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-500 dark:text-zinc-400 ring-1 ring-zinc-200/75"
               >
                 范围：{scanRootDir || '默认工作区'}
               </span>
@@ -781,9 +781,9 @@ export function ProjectMappingPanel({
                 type="button"
                 disabled={scanningRepos || batchBinding}
                 onClick={() => void handlePickScanRoot()}
-                className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2 text-[11.5px] font-medium text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-45"
+                className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2 text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
               >
-                <FolderOpen className="size-3 shrink-0 text-zinc-400" strokeWidth={1.75} />
+                <FolderOpen className="size-3 shrink-0 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
                 <span>更换目录</span>
               </button>
               {scanRootDir && (
@@ -794,7 +794,7 @@ export function ProjectMappingPanel({
                     setScanRootDir('')
                     void handleScanRepos('')
                   }}
-                  className="inline-flex h-7 items-center justify-center rounded-md px-2 text-[11.5px] text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-800 disabled:opacity-45"
+                  className="inline-flex h-7 items-center justify-center rounded-md px-2 text-[11.5px] text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60 hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-45"
                 >
                   恢复默认
                 </button>
@@ -803,10 +803,10 @@ export function ProjectMappingPanel({
                 type="button"
                 disabled={scanningRepos || batchBinding}
                 onClick={() => void handleScanRepos()}
-                className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2 text-[11.5px] font-medium text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-45"
+                className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2 text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
               >
                 <RefreshCw
-                  className={clsx('size-3 shrink-0 text-zinc-400', scanningRepos && 'animate-spin')}
+                  className={clsx('size-3 shrink-0 text-zinc-400 dark:text-zinc-500', scanningRepos && 'animate-spin')}
                   strokeWidth={1.8}
                 />
                 <span>{scanningRepos ? '扫描中…' : '重新扫描'}</span>
@@ -814,7 +814,7 @@ export function ProjectMappingPanel({
               <button
                 type="button"
                 onClick={() => setShowDiscover(false)}
-                className="inline-flex size-7 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700"
+                className="inline-flex size-7 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60 hover:text-zinc-700 dark:hover:text-zinc-300"
                 aria-label="收起扫描面板"
               >
                 <X className="size-3.5" strokeWidth={1.8} />
@@ -826,7 +826,7 @@ export function ProjectMappingPanel({
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative min-w-[200px] flex-1">
               <Search
-                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-zinc-400"
+                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-zinc-400 dark:text-zinc-500"
                 strokeWidth={1.8}
               />
               <Input
@@ -841,7 +841,7 @@ export function ProjectMappingPanel({
                   type="button"
                   onClick={() => setRepoFilter('')}
                   aria-label="清空筛选"
-                  className="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+                  className="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded text-zinc-400 dark:text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-300"
                 >
                   <X className="size-3" strokeWidth={2} />
                 </button>
@@ -855,23 +855,23 @@ export function ProjectMappingPanel({
                 'inline-flex h-8.5 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors',
                 onlyUnmapped
                   ? 'border-zinc-800 bg-zinc-800 text-white'
-                  : 'border-zinc-200/85 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900'
+                  : 'border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100'
               )}
             >
               <span>只看未绑定</span>
               <span className="tabular-nums opacity-75">({unmappedTotalCount})</span>
             </button>
 
-            <span className="text-xs tabular-nums text-zinc-400">
+            <span className="text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
               显示 {filteredRepos.length} / {discoveredRepos.length}
             </span>
           </div>
 
           {/* 当筛选出多个相关仓库时，提供一键批量归入同一项目 */}
           {repoFilter.trim() && filteredRepos.length >= 2 && (
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200/80 bg-white px-3 py-2">
-              <span className="text-xs text-zinc-600">
-                将筛选出的 <strong className="font-semibold text-zinc-900">{filteredRepos.length}</strong> 个仓库合并到同一项目：
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 py-2">
+              <span className="text-xs text-zinc-600 dark:text-zinc-400">
+                将筛选出的 <strong className="font-semibold text-zinc-900 dark:text-zinc-100">{filteredRepos.length}</strong> 个仓库合并到同一项目：
               </span>
               <Input
                 aria-label="合并目标项目名"
@@ -908,20 +908,20 @@ export function ProjectMappingPanel({
           )}
 
           {scanningRepos && discoveredRepos.length === 0 ? (
-            <div className="flex items-center justify-center gap-2 rounded-lg bg-white py-7 text-xs text-zinc-500">
+            <div className="flex items-center justify-center gap-2 rounded-lg bg-white dark:bg-zinc-900 py-7 text-xs text-zinc-500 dark:text-zinc-400">
               <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
               <span>正在扫描目录下的 Git 仓库…</span>
             </div>
           ) : discoveredRepos.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-zinc-200 bg-white px-4 py-6 text-center text-xs text-zinc-500">
+            <div className="rounded-lg border border-dashed border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
               未发现 Git 仓库，可点击右上角「更换目录」指定你的代码工作区后重新扫描。
             </div>
           ) : filteredRepos.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-zinc-200 bg-white px-4 py-6 text-center text-xs text-zinc-500">
+            <div className="rounded-lg border border-dashed border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-4 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
               没有匹配「{repoFilter}」的仓库，可清空关键词或点击右上角「更换目录」扩大扫描范围。
             </div>
           ) : (
-            <ul className="max-h-72 divide-y divide-zinc-200/55 overflow-y-auto rounded-lg border border-zinc-200/75 bg-white">
+            <ul className="max-h-72 divide-y divide-zinc-200/55 dark:divide-zinc-800/55 overflow-y-auto rounded-lg border border-zinc-200/75 dark:border-zinc-800/75 bg-white dark:bg-zinc-900">
               {filteredRepos.map((repo) => {
                 const busyThis = bindingRepoPath === repo.dirPath
                 return (
@@ -932,10 +932,10 @@ export function ProjectMappingPanel({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <GitBranch
-                          className="size-3.5 shrink-0 text-emerald-600/80"
+                          className="size-3.5 shrink-0 text-emerald-600/80 dark:text-emerald-400/80"
                           strokeWidth={1.75}
                         />
-                        <span className="text-[13px] font-medium text-zinc-900">
+                        <span className="text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
                           {repo.repoName}
                         </span>
                         {repo.mappedProject ? (
@@ -946,7 +946,7 @@ export function ProjectMappingPanel({
                       </div>
                       <div
                         title={repo.dirPath}
-                        className="mt-0.5 truncate font-mono text-[11.5px] leading-4 text-zinc-400"
+                        className="mt-0.5 truncate font-mono text-[11.5px] leading-4 text-zinc-400 dark:text-zinc-500"
                       >
                         {repo.dirPath}
                       </div>
@@ -958,7 +958,7 @@ export function ProjectMappingPanel({
                           type="button"
                           disabled={busyThis || bindingRepoPath !== null || batchBinding}
                           onClick={() => void handleAssignRepoToProject(repo, repo.repoName)}
-                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-zinc-200/85 bg-zinc-50/75 px-2 text-[11.5px] font-medium text-zinc-700 hover:border-zinc-300 hover:bg-white hover:text-zinc-900 disabled:opacity-45"
+                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-zinc-200/85 dark:border-zinc-800/85 bg-zinc-50/75 dark:bg-zinc-800/75 px-2 text-[11.5px] font-medium text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-white dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
                         >
                           {busyThis ? (
                             <Loader2 className="size-3 animate-spin" strokeWidth={1.8} />
@@ -998,14 +998,14 @@ export function ProjectMappingPanel({
 
       {/* 主列表：每个项目一张清晰自洽的卡片 */}
       {loadingGroups && groups.length === 0 ? (
-        <div className="flex items-center justify-center gap-2 rounded-xl border border-zinc-200/60 bg-zinc-50/50 py-10 text-xs text-zinc-500">
+        <div className="flex items-center justify-center gap-2 rounded-xl border border-zinc-200/60 dark:border-zinc-800/60 bg-zinc-50/50 dark:bg-zinc-800/50 py-10 text-xs text-zinc-500 dark:text-zinc-400">
           <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
           <span>正在加载项目…</span>
         </div>
       ) : groups.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-zinc-200/90 bg-zinc-50/50 px-5 py-10 text-center">
-          <div className="text-[13px] font-medium text-zinc-700">还没有项目记录</div>
-          <p className="mt-1 text-xs text-zinc-500">
+        <div className="rounded-xl border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-zinc-50/50 dark:bg-zinc-800/50 px-5 py-10 text-center">
+          <div className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">还没有项目记录</div>
+          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
             你可以直接点击右上角「绑定新目录」或「扫描本地 Git 仓库」；也可以不绑定，采集线索时会自动按 Git 仓库名建立项目。
           </p>
         </div>
@@ -1019,7 +1019,7 @@ export function ProjectMappingPanel({
             return (
               <section
                 key={group.project}
-                className="rounded-xl border border-zinc-200/65 bg-white px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.025)]"
+                className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.025)]"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   {isRenaming ? (
@@ -1060,7 +1060,7 @@ export function ProjectMappingPanel({
                           type="button"
                           disabled={renamingBusy}
                           onClick={cancelRename}
-                          className="inline-flex h-8 items-center justify-center rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 hover:bg-zinc-900/[0.045] hover:text-zinc-800"
+                          className="inline-flex h-8 items-center justify-center rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
                         >
                           取消
                         </button>
@@ -1069,14 +1069,14 @@ export function ProjectMappingPanel({
                   ) : (
                     <>
                       <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <span className="text-[14px] leading-snug font-semibold text-zinc-900">
+                        <span className="text-[14px] leading-snug font-semibold text-zinc-900 dark:text-zinc-100">
                           {group.project}
                         </span>
-                        <span className="text-xs tabular-nums text-zinc-400">
+                        <span className="text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
                           {group.noteCount} 篇笔记 · {group.clueCount} 条线索
                         </span>
                         {group.paths.length === 0 && (
-                          <span className="rounded-md bg-zinc-900/[0.045] px-1.5 py-0.5 text-[11px] leading-none text-zinc-500">
+                          <span className="rounded-md bg-zinc-900/[0.045] dark:bg-white/[0.04] px-1.5 py-0.5 text-[11px] leading-none text-zinc-500 dark:text-zinc-400">
                             按名称自动归类
                           </span>
                         )}
@@ -1087,12 +1087,12 @@ export function ProjectMappingPanel({
                           type="button"
                           disabled={isAddingThis}
                           onClick={() => void handleAddDirToExistingProject(group.project)}
-                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 transition-colors hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:opacity-45"
+                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
                         >
                           {isAddingThis ? (
                             <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
                           ) : (
-                            <FolderPlus className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
+                            <FolderPlus className="size-3.5 shrink-0 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
                           )}
                           <span>添加目录</span>
                         </button>
@@ -1100,7 +1100,7 @@ export function ProjectMappingPanel({
                         <button
                           type="button"
                           onClick={() => startRename(group.project)}
-                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 transition-colors hover:bg-zinc-900/[0.05] hover:text-zinc-900"
+                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100"
                         >
                           <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
                           <span>重命名</span>
@@ -1112,7 +1112,7 @@ export function ProjectMappingPanel({
 
                 {/* 浏览器预览模式下的行内添加目录输入条 */}
                 {isInlineOpen && (
-                  <div className="mt-2.5 flex items-center gap-1.5 rounded-lg bg-zinc-50 p-2">
+                  <div className="mt-2.5 flex items-center gap-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 p-2">
                     <Input
                       autoFocus
                       aria-label={`为 ${group.project} 输入本地目录路径`}
@@ -1140,7 +1140,7 @@ export function ProjectMappingPanel({
                     <button
                       type="button"
                       onClick={() => setInlineAddProject(null)}
-                      className="inline-flex h-8 items-center rounded-lg px-2 text-xs text-zinc-500 hover:bg-zinc-200/60"
+                      className="inline-flex h-8 items-center rounded-lg px-2 text-xs text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60"
                     >
                       取消
                     </button>
@@ -1149,7 +1149,7 @@ export function ProjectMappingPanel({
 
                 {/* 已绑定的本地文件夹列表 */}
                 {group.paths.length > 0 && (
-                  <ul className="mt-2.5 divide-y divide-zinc-200/50 rounded-lg bg-zinc-900/[0.025]">
+                  <ul className="mt-2.5 divide-y divide-zinc-200/50 dark:divide-zinc-800/50 rounded-lg bg-zinc-900/[0.025] dark:bg-white/[0.04]">
                     {group.paths.map((item) => {
                       const removing = removingPathId === item.id
                       return (
@@ -1160,23 +1160,23 @@ export function ProjectMappingPanel({
                           <div className="flex min-w-0 flex-1 items-center gap-2">
                             {item.isGit ? (
                               <GitBranch
-                                className="size-3.5 shrink-0 text-emerald-600/80"
+                                className="size-3.5 shrink-0 text-emerald-600/80 dark:text-emerald-400/80"
                                 strokeWidth={1.75}
                               />
                             ) : (
                               <Folder
-                                className="size-3.5 shrink-0 text-zinc-400"
+                                className="size-3.5 shrink-0 text-zinc-400 dark:text-zinc-500"
                                 strokeWidth={1.75}
                               />
                             )}
                             <span
                               title={item.dirPath}
-                              className="min-w-0 truncate font-mono text-[12px] leading-none text-zinc-700"
+                              className="min-w-0 truncate font-mono text-[12px] leading-none text-zinc-700 dark:text-zinc-300"
                             >
                               {item.dirPath}
                             </span>
                             {!item.exists && (
-                              <span className="inline-flex shrink-0 items-center justify-center gap-1 rounded-md bg-amber-400/20 px-1.5 py-[3px] text-[11px] leading-none font-medium text-amber-700">
+                              <span className="inline-flex shrink-0 items-center justify-center gap-1 rounded-md bg-amber-400/20 px-1.5 py-[3px] text-[11px] leading-none font-medium text-amber-700 dark:text-amber-400">
                                 <AlertCircle className="size-3 shrink-0" strokeWidth={1.85} />
                                 <span>路径不存在</span>
                               </span>
@@ -1189,7 +1189,7 @@ export function ProjectMappingPanel({
                             onClick={() => void handleRemovePath(group.project, item.id)}
                             title="解绑此目录"
                             aria-label={`解绑 ${item.dirPath}`}
-                            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
+                            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-colors hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40"
                           >
                             {removing ? (
                               <Loader2 className="size-3.5 animate-spin" strokeWidth={1.8} />

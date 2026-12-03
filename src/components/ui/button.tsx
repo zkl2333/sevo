@@ -10,10 +10,10 @@ const buttonVariants = cva(
         default:
           'bg-zinc-900 text-white shadow-[0_1px_2px_rgba(15,23,42,0.12)] hover:bg-zinc-800 active:bg-zinc-900',
         secondary:
-          'bg-zinc-900/[0.05] text-zinc-700 hover:bg-zinc-900/[0.085] hover:text-zinc-900',
+          'bg-zinc-900/[0.05] dark:bg-white/[0.04] text-zinc-700 dark:text-zinc-300 hover:bg-zinc-900/[0.085] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100',
         outline:
-          'border border-zinc-200/85 bg-white text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.02)] hover:border-zinc-300/90 hover:bg-zinc-50 hover:text-zinc-900',
-        ghost: 'text-zinc-600 hover:bg-zinc-900/[0.05] hover:text-zinc-900',
+          'border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] hover:border-zinc-300/90 dark:hover:border-zinc-700/90 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100',
+        ghost: 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100',
         destructive:
           'bg-red-600 text-white shadow-[0_1px_2px_rgba(220,38,38,0.18)] hover:bg-red-500 active:bg-red-700',
       },

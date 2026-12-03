@@ -220,15 +220,15 @@ export function DashboardView({
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 space-y-0.5">
           <Heading>总览</Heading>
-          <p className="text-[13px] leading-5 text-pretty text-zinc-500">{summaryLine}</p>
+          <p className="text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">{summaryLine}</p>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
           <Button variant="outline" disabled={scanningSessions} onClick={onScanSessions}>
             {scanningSessions ? (
-              <Loader2 className="size-3.5 animate-spin text-zinc-500" strokeWidth={1.8} />
+              <Loader2 className="size-3.5 animate-spin text-zinc-500 dark:text-zinc-400" strokeWidth={1.8} />
             ) : (
-              <Sparkles className="size-3.5 text-zinc-500" strokeWidth={1.75} />
+              <Sparkles className="size-3.5 text-zinc-500 dark:text-zinc-400" strokeWidth={1.75} />
             )}
             <span>{scanningSessions ? '扫描中…' : '扫描本机线索'}</span>
           </Button>
@@ -254,100 +254,100 @@ export function DashboardView({
         <button
           type="button"
           onClick={() => onOpenKnowledge()}
-          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 bg-white p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
+          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 dark:hover:border-zinc-700/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-500">知识沉淀</span>
+            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">知识沉淀</span>
             <BookOpen
-              className="size-3.5 text-zinc-400 transition-colors group-hover:text-zinc-700"
+              className="size-3.5 text-zinc-400 dark:text-zinc-500 transition-colors group-hover:text-zinc-700 dark:group-hover:text-zinc-300"
               strokeWidth={1.75}
             />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900">
+            <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900 dark:text-zinc-100">
               {totalNotes}
             </span>
-            <span className="text-xs text-zinc-400">篇</span>
+            <span className="text-xs text-zinc-400 dark:text-zinc-500">篇</span>
           </div>
-          <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500">
+          <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500 dark:text-zinc-400">
             <span className="tabular-nums">
               个人 {personalNotes} · 共享 {sharedNotes}
             </span>
-            <ArrowRight className="size-3 text-zinc-300 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600" />
+            <ArrowRight className="size-3 text-zinc-300 dark:text-zinc-600 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600 dark:group-hover:text-zinc-400" />
           </div>
         </button>
 
         <button
           type="button"
           onClick={onOpenPending}
-          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 bg-white p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
+          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 dark:hover:border-zinc-700/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-500">待审与线索</span>
+            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">待审与线索</span>
             <Inbox
-              className="size-3.5 text-zinc-400 transition-colors group-hover:text-zinc-700"
+              className="size-3.5 text-zinc-400 dark:text-zinc-500 transition-colors group-hover:text-zinc-700 dark:group-hover:text-zinc-300"
               strokeWidth={1.75}
             />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900">
+            <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900 dark:text-zinc-100">
               {pendingProposals.length}
             </span>
-            <span className="text-xs text-zinc-400">条待确认</span>
+            <span className="text-xs text-zinc-400 dark:text-zinc-500">条待确认</span>
           </div>
-          <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500">
+          <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500 dark:text-zinc-400">
             <span className="tabular-nums">待提炼线索 {pendingClues.length} 条</span>
-            <ArrowRight className="size-3 text-zinc-300 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600" />
+            <ArrowRight className="size-3 text-zinc-300 dark:text-zinc-600 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600 dark:group-hover:text-zinc-400" />
           </div>
         </button>
 
         <button
           type="button"
           onClick={onOpenProjectSpaces}
-          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 bg-white p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
+          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 dark:hover:border-zinc-700/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-500">项目协作与设备</span>
+            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">项目协作与设备</span>
             <Users
-              className="size-3.5 text-zinc-400 transition-colors group-hover:text-zinc-700"
+              className="size-3.5 text-zinc-400 dark:text-zinc-500 transition-colors group-hover:text-zinc-700 dark:group-hover:text-zinc-300"
               strokeWidth={1.75}
             />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900">
+            <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900 dark:text-zinc-100">
               {spaces.length}
             </span>
-            <span className="text-xs text-zinc-400">个协作项目</span>
+            <span className="text-xs text-zinc-400 dark:text-zinc-500">个协作项目</span>
           </div>
-          <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500">
+          <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500 dark:text-zinc-400">
             <span className="tabular-nums">
               已信设备 {peers.length} 台{onlinePeerCount > 0 ? ` · ${onlinePeerCount} 在线` : ''}
             </span>
-            <ArrowRight className="size-3 text-zinc-300 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600" />
+            <ArrowRight className="size-3 text-zinc-300 dark:text-zinc-600 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600 dark:group-hover:text-zinc-400" />
           </div>
         </button>
 
         <button
           type="button"
           onClick={onOpenSkills}
-          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 bg-white p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
+          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 dark:hover:border-zinc-700/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-500">全局 Skills 分发</span>
+            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">全局 Skills 分发</span>
             <Layers
-              className="size-3.5 text-zinc-400 transition-colors group-hover:text-zinc-700"
+              className="size-3.5 text-zinc-400 dark:text-zinc-500 transition-colors group-hover:text-zinc-700 dark:group-hover:text-zinc-300"
               strokeWidth={1.75}
             />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900">
+            <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900 dark:text-zinc-100">
               {skillSyncState?.syncedCount ?? overview?.syncedSkillCount ?? 0}
             </span>
-            <span className="text-xs text-zinc-400">项已同步</span>
+            <span className="text-xs text-zinc-400 dark:text-zinc-500">项已同步</span>
           </div>
-          <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500">
+          <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500 dark:text-zinc-400">
             <span>{skillSyncState?.enabled === false ? '自动同步已暂停' : '自动同步已开启'}</span>
-            <ArrowRight className="size-3 text-zinc-300 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600" />
+            <ArrowRight className="size-3 text-zinc-300 dark:text-zinc-600 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600 dark:group-hover:text-zinc-400" />
           </div>
         </button>
       </div>
@@ -375,13 +375,13 @@ export function DashboardView({
                 <CardDescription>点击任意项目直达知识库筛选，或管理本地目录绑定。</CardDescription>
               </div>
               <Button variant="ghost" size="xs" onClick={onOpenProjectMapping}>
-                <FolderGit2 className="size-3.5 text-zinc-400" strokeWidth={1.75} />
+                <FolderGit2 className="size-3.5 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
                 <span>管理目录</span>
               </Button>
             </CardHeader>
             <CardContent>
               {projectRows.length === 0 ? (
-                <div className="rounded-lg border border-dashed border-zinc-200/90 bg-zinc-50/50 px-4 py-7 text-center text-xs text-zinc-500">
+                <div className="rounded-lg border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-zinc-50/50 dark:bg-zinc-800/50 px-4 py-7 text-center text-xs text-zinc-500 dark:text-zinc-400">
                   还没有项目知识沉淀，扫描本机线索或绑定代码仓库后会自动汇总在这里。
                 </div>
               ) : (
@@ -393,11 +393,11 @@ export function DashboardView({
                         <button
                           type="button"
                           onClick={() => onOpenKnowledge(row.project)}
-                          className="group w-full rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-zinc-900/[0.03]"
+                          className="group w-full rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-zinc-900/[0.03] dark:bg-white/[0.04]"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1.5">
-                              <span className="truncate text-[13px] font-medium text-zinc-900">
+                              <span className="truncate text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
                                 {row.project}
                               </span>
                               {row.sharedMode && (
@@ -406,17 +406,17 @@ export function DashboardView({
                                 </Badge>
                               )}
                               {row.pathCount > 0 && (
-                                <span className="text-[11px] tabular-nums text-zinc-400">
+                                <span className="text-[11px] tabular-nums text-zinc-400 dark:text-zinc-500">
                                   {row.pathCount} 目录
                                 </span>
                               )}
                             </div>
-                            <span className="shrink-0 text-xs tabular-nums text-zinc-500">
+                            <span className="shrink-0 text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
                               {row.noteCount} 篇
                               {row.clueCount > 0 ? ` · ${row.clueCount} 线索` : ''}
                             </span>
                           </div>
-                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
+                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
                             <div
                               className="h-full rounded-full bg-zinc-800/80 transition-all duration-300 group-hover:bg-zinc-900"
                               style={{ width: `${row.noteCount > 0 ? widthPct : 0}%` }}
@@ -444,8 +444,8 @@ export function DashboardView({
             </CardHeader>
             <CardContent>
               {pendingProposals.length === 0 && queuedInbox.length === 0 ? (
-                <div className="flex items-center gap-2.5 rounded-lg bg-zinc-900/[0.025] px-4 py-4 text-xs text-zinc-500">
-                  <CheckCircle2 className="size-4 shrink-0 text-emerald-600" strokeWidth={1.8} />
+                <div className="flex items-center gap-2.5 rounded-lg bg-zinc-900/[0.025] dark:bg-white/[0.04] px-4 py-4 text-xs text-zinc-500 dark:text-zinc-400">
+                  <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.8} />
                   <span>
                     当前没有积压的提案或项目投稿
                     {pendingClues.length > 0
@@ -454,25 +454,25 @@ export function DashboardView({
                   </span>
                 </div>
               ) : (
-                <ul className="divide-y divide-zinc-200/50 rounded-lg bg-zinc-900/[0.025]">
+                <ul className="divide-y divide-zinc-200/50 dark:divide-zinc-800/50 rounded-lg bg-zinc-900/[0.025] dark:bg-white/[0.04]">
                   {pendingProposals.slice(0, 3).map((proposal) => (
                     <li key={proposal.id}>
                       <button
                         type="button"
                         onClick={onOpenPending}
-                        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-zinc-900/[0.03]"
+                        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-zinc-900/[0.03] dark:bg-white/[0.04]"
                       >
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Badge tone="amber">{proposal.kind}</Badge>
                             <Badge tone="zinc">{proposal.project}</Badge>
-                            <span className="truncate text-[13px] font-medium text-zinc-900">
+                            <span className="truncate text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
                               {proposal.title}
                             </span>
                           </div>
-                          <p className="truncate text-xs text-zinc-500">{proposal.sourceContext}</p>
+                          <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">{proposal.sourceContext}</p>
                         </div>
-                        <ArrowRight className="size-3.5 shrink-0 text-zinc-300" />
+                        <ArrowRight className="size-3.5 shrink-0 text-zinc-300 dark:text-zinc-600" />
                       </button>
                     </li>
                   ))}
@@ -481,21 +481,21 @@ export function DashboardView({
                       <button
                         type="button"
                         onClick={onOpenProjectSpaces}
-                        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-zinc-900/[0.03]"
+                        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-zinc-900/[0.03] dark:bg-white/[0.04]"
                       >
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Badge tone="sky">项目投稿</Badge>
                             <Badge tone="zinc">{item.project}</Badge>
-                            <span className="truncate text-[13px] font-medium text-zinc-900">
+                            <span className="truncate text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
                               {item.title}
                             </span>
                           </div>
-                          <p className="truncate text-xs text-zinc-500">
+                          <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
                             {item.author} · {item.summary}
                           </p>
                         </div>
-                        <ArrowRight className="size-3.5 shrink-0 text-zinc-300" />
+                        <ArrowRight className="size-3.5 shrink-0 text-zinc-300 dark:text-zinc-600" />
                       </button>
                     </li>
                   ))}
@@ -514,20 +514,20 @@ export function DashboardView({
                 <CardDescription>默认总编模型与本机数据源状态。</CardDescription>
               </div>
               <Button variant="ghost" size="xs" onClick={onOpenCuratorEngines}>
-                <Cpu className="size-3.5 text-zinc-400" strokeWidth={1.75} />
+                <Cpu className="size-3.5 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
                 <span>配置引擎</span>
               </Button>
             </CardHeader>
             <CardContent className="space-y-3">
-              <div className="rounded-lg bg-zinc-900/[0.028] px-3.5 py-3">
+              <div className="rounded-lg bg-zinc-900/[0.028] dark:bg-white/[0.04] px-3.5 py-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11.5px] font-medium text-zinc-500">当前默认总编</span>
+                  <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">当前默认总编</span>
                   <Badge tone={preferredEngine ? 'emerald' : 'amber'}>
                     {preferredEngine ? `已就绪 (${readyEngineCount})` : '未检测到'}
                   </Badge>
                 </div>
                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                  <span className="text-[13.5px] font-medium text-zinc-900">
+                  <span className="text-[13.5px] font-medium text-zinc-900 dark:text-zinc-100">
                     {preferredEngine ? preferredEngine.label : '尚未就绪任何 ACP / CLI 引擎'}
                   </span>
                   {preferredEngine?.model && (
@@ -541,17 +541,17 @@ export function DashboardView({
               <button
                 type="button"
                 onClick={onOpenIngestSources}
-                className="flex w-full items-center justify-between gap-3 rounded-lg border border-zinc-200/70 px-3.5 py-2.5 text-left transition-colors hover:border-zinc-300 hover:bg-zinc-50/80"
+                className="flex w-full items-center justify-between gap-3 rounded-lg border border-zinc-200/70 dark:border-zinc-800/70 px-3.5 py-2.5 text-left transition-colors hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/80 dark:hover:bg-zinc-800/80"
               >
                 <div className="space-y-0.5">
-                  <div className="text-xs font-medium text-zinc-800">
+                  <div className="text-xs font-medium text-zinc-800 dark:text-zinc-200">
                     已启用 {enabledIngestSources} / {totalIngestSources} 个采集来源
                   </div>
-                  <div className="text-[11.5px] tabular-nums text-zinc-400">
+                  <div className="text-[11.5px] tabular-nums text-zinc-400 dark:text-zinc-500">
                     上次扫描：{ingestState?.lastScannedAt || '尚未扫描'}
                   </div>
                 </div>
-                <ArrowRight className="size-3.5 text-zinc-400" />
+                <ArrowRight className="size-3.5 text-zinc-400 dark:text-zinc-500" />
               </button>
             </CardContent>
           </Card>
@@ -567,17 +567,17 @@ export function DashboardView({
                 </CardDescription>
               </div>
               <Button variant="ghost" size="xs" onClick={onOpenP2p}>
-                <ShieldCheck className="size-3.5 text-zinc-400" strokeWidth={1.75} />
+                <ShieldCheck className="size-3.5 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
                 <span>管理设备</span>
               </Button>
             </CardHeader>
             <CardContent>
               {peers.length === 0 ? (
-                <div className="rounded-lg border border-dashed border-zinc-200/90 bg-zinc-50/50 px-4 py-6 text-center text-xs text-zinc-500">
+                <div className="rounded-lg border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-zinc-50/50 dark:bg-zinc-800/50 px-4 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
                   暂未配对其他设备，前往「分发与同步」即可用一次性配对码连接多台设备或项目协作成员。
                 </div>
               ) : (
-                <ul className="divide-y divide-zinc-200/50 rounded-lg bg-zinc-900/[0.025]">
+                <ul className="divide-y divide-zinc-200/50 dark:divide-zinc-800/50 rounded-lg bg-zinc-900/[0.025] dark:bg-white/[0.04]">
                   {peers.slice(0, 5).map((peer) => {
                     const isSyncing = syncingPeerId === peer.endpointId || syncingAllPeers
                     return (
@@ -589,10 +589,10 @@ export function DashboardView({
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span
                               className={`size-1.5 shrink-0 rounded-full ${
-                                peer.lanOnline ? 'bg-emerald-500' : 'bg-zinc-300'
+                                peer.lanOnline ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
                               }`}
                             />
-                            <span className="truncate text-[13px] font-medium text-zinc-900">
+                            <span className="truncate text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
                               {peer.deviceName}
                             </span>
                             <Badge tone={peer.role === 'personal' ? 'sky' : 'zinc'}>
@@ -603,7 +603,7 @@ export function DashboardView({
                                   : '协作成员'}
                             </Badge>
                           </div>
-                          <div className="truncate text-[11px] tabular-nums text-zinc-400">
+                          <div className="truncate text-[11px] tabular-nums text-zinc-400 dark:text-zinc-500">
                             {peer.lastSyncStatus || `上次同步：${peer.lastSyncedAt}`}
                           </div>
                         </div>
@@ -617,7 +617,7 @@ export function DashboardView({
                           aria-label={`立即同步 ${peer.deviceName}`}
                         >
                           <RefreshCw
-                            className={`size-3.5 text-zinc-500 ${isSyncing ? 'animate-spin' : ''}`}
+                            className={`size-3.5 text-zinc-500 dark:text-zinc-400 ${isSyncing ? 'animate-spin' : ''}`}
                             strokeWidth={1.75}
                           />
                         </Button>

@@ -383,7 +383,7 @@ export function PendingView({
               </Badge>
             )}
           </div>
-          <p className="text-[13px] leading-5 text-pretty text-zinc-500">
+          <p className="text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
             {filter === 'clues'
               ? '自动捕获的排障与纠偏线索，经总编核实真实源码后提炼为局部改动提案。'
               : '日常排障后沉淀的笔记改动建议，确认后写入本地文件并更新搜索索引。'}
@@ -398,7 +398,7 @@ export function PendingView({
               size="sm"
               value={effectiveProjectFilter}
               onValueChange={(val) => setProjectFilter(val)}
-              className="h-8 min-w-[128px] bg-white"
+              className="h-8 min-w-[128px] bg-white dark:bg-zinc-900"
               options={[
                 { value: '', label: '全部项目' },
                 ...projectOptions,
@@ -409,7 +409,7 @@ export function PendingView({
           <div
             role="tablist"
             aria-label="待处理队列状态筛选"
-            className="inline-flex items-center rounded-lg bg-zinc-900/[0.045] p-0.5"
+            className="inline-flex items-center rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] p-0.5"
           >
             {(
               [
@@ -429,8 +429,8 @@ export function PendingView({
                   onClick={() => setFilter(item.key)}
                   className={
                     active
-                      ? 'inline-flex items-center justify-center gap-1.5 rounded-md bg-white px-2.5 py-1.5 text-xs leading-none font-medium tabular-nums text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)] transition-[background-color,color,box-shadow] duration-150'
-                      : 'inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs leading-none font-medium tabular-nums text-zinc-500 transition-colors duration-150 hover:text-zinc-800'
+                      ? 'inline-flex items-center justify-center gap-1.5 rounded-md bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs leading-none font-medium tabular-nums text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)] transition-[background-color,color,box-shadow] duration-150'
+                      : 'inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:text-zinc-800 dark:hover:text-zinc-200'
                   }
                 >
                   <span>{item.label}</span>
@@ -467,12 +467,12 @@ export function PendingView({
       {filter === 'clues' ? (
         <div className="space-y-3.5">
           {/* 线索池顶部紧凑操作栏 */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-zinc-200/65 bg-white px-3.5 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.025)]">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 px-3.5 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.025)]">
             <div className="flex flex-wrap items-center gap-2">
               <div
                 role="tablist"
                 aria-label="线索处理状态"
-                className="inline-flex h-8 items-center rounded-lg bg-zinc-900/[0.04] p-0.5"
+                className="inline-flex h-8 items-center rounded-lg bg-zinc-900/[0.04] dark:bg-white/[0.04] p-0.5"
               >
                 {(
                   [
@@ -490,8 +490,8 @@ export function PendingView({
                       onClick={() => setClueSubFilter(item.key)}
                       className={
                         active
-                          ? 'inline-flex h-7 items-center justify-center gap-1.5 rounded-md bg-white px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)] transition-[background-color,color,box-shadow] duration-150'
-                          : 'inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 transition-colors duration-150 hover:text-zinc-800'
+                          ? 'inline-flex h-7 items-center justify-center gap-1.5 rounded-md bg-white dark:bg-zinc-900 px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)] transition-[background-color,color,box-shadow] duration-150'
+                          : 'inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:text-zinc-800 dark:hover:text-zinc-200'
                       }
                     >
                       {item.label}
@@ -505,7 +505,7 @@ export function PendingView({
                   type="button"
                   disabled={clearingProcessedClues}
                   onClick={() => void onClearProcessedClues()}
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800 disabled:opacity-45"
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-45"
                 >
                   <Trash2 className="size-3.5 shrink-0" strokeWidth={1.75} />
                   <span>{clearingProcessedClues ? '清理中…' : '清理已处理'}</span>
@@ -518,10 +518,10 @@ export function PendingView({
                 type="button"
                 disabled={scanningSessions || isAnyCurating}
                 onClick={() => void onScanSessions()}
-                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-3 text-xs leading-none font-medium text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 hover:bg-zinc-50/90 hover:text-zinc-900 disabled:opacity-45"
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50/90 dark:hover:bg-zinc-800/90 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
               >
                 <RefreshCw
-                  className={`size-3.5 shrink-0 text-zinc-500 ${scanningSessions ? 'animate-spin' : ''}`}
+                  className={`size-3.5 shrink-0 text-zinc-500 dark:text-zinc-400 ${scanningSessions ? 'animate-spin' : ''}`}
                   strokeWidth={1.75}
                 />
                 <span>{scanningSessions ? '扫描中…' : '扫描已启用源'}</span>
@@ -534,7 +534,7 @@ export function PendingView({
                     size="sm"
                     value={effectiveEngine}
                     disabled={isAnyCurating}
-                    className="h-8 bg-zinc-50/75"
+                    className="h-8 bg-zinc-50/75 dark:bg-zinc-800/75"
                     title={
                       activeEngineInfo
                         ? `${activeEngineInfo.label} (${activeEngineInfo.protocol.toUpperCase()})${activeEngineInfo.model ? ` · 模型: ${activeEngineInfo.model}` : ' · 默认模型'} · ${activeEngineInfo.note}`
@@ -557,7 +557,7 @@ export function PendingView({
                       onClick={onOpenCuratorEngines}
                       title="配置 ACP / CLI 提炼引擎与预设"
                       aria-label="配置提炼引擎"
-                      className="inline-flex size-8 items-center justify-center rounded-lg text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800"
+                      className="inline-flex size-8 items-center justify-center rounded-lg text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
                     >
                       <Settings2 className="size-3.5 shrink-0" strokeWidth={1.75} />
                     </button>
@@ -567,13 +567,13 @@ export function PendingView({
                 <button
                   type="button"
                   onClick={onOpenCuratorEngines}
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.045] px-2.5 text-xs leading-none font-medium text-zinc-600 transition-colors hover:bg-zinc-900/[0.08] hover:text-zinc-900"
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] px-2.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors hover:bg-zinc-900/[0.08] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100"
                 >
                   <Settings2 className="size-3.5 shrink-0" strokeWidth={1.75} />
                   <span>配置 ACP / CLI 引擎</span>
                 </button>
               ) : (
-                <span className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.035] px-2.5 text-xs leading-none text-zinc-500">
+                <span className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.035] dark:bg-white/[0.04] px-2.5 text-xs leading-none text-zinc-500 dark:text-zinc-400">
                   未检测到本机引擎，可在「采集与接入」中配置 ACP
                 </span>
               )}
@@ -602,11 +602,11 @@ export function PendingView({
 
           {/* 线索列表 */}
           {visibleClues.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-zinc-300/80 bg-white/75 px-6 py-10 text-center">
+            <div className="rounded-xl border border-dashed border-zinc-300/80 dark:border-zinc-700/80 bg-white/75 dark:bg-zinc-900/75 px-6 py-10 text-center">
               {clueSubFilter === 'pending' ? (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700">当前没有待提炼的线索</div>
-                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前没有待提炼的线索</div>
+                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                     点击「扫描已启用源」或前往左侧「采集与接入」管理本机会话与跨工具长期记忆源，也可由 AI 通过 MCP 主动上报线索。
                   </p>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -614,10 +614,10 @@ export function PendingView({
                       type="button"
                       disabled={scanningSessions || isAnyCurating}
                       onClick={() => void onScanSessions()}
-                      className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-3 text-xs leading-none font-medium text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-45"
+                      className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
                     >
                       <RefreshCw
-                        className={`size-3.5 shrink-0 text-zinc-500 ${scanningSessions ? 'animate-spin' : ''}`}
+                        className={`size-3.5 shrink-0 text-zinc-500 dark:text-zinc-400 ${scanningSessions ? 'animate-spin' : ''}`}
                         strokeWidth={1.75}
                       />
                       <span>{scanningSessions ? '扫描中…' : '扫描已启用源'}</span>
@@ -626,7 +626,7 @@ export function PendingView({
                       <button
                         type="button"
                         onClick={() => setClueSubFilter('processed')}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800"
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
                       >
                         查看已处理 ({processedClueCount})
                       </button>
@@ -635,8 +635,8 @@ export function PendingView({
                 </>
               ) : (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700">暂无已处理线索</div>
-                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">暂无已处理线索</div>
+                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                     提炼转为提案或忽略的线索会归档在这里，可随时清理。
                   </p>
                   {pendingClueCount > 0 && (
@@ -644,7 +644,7 @@ export function PendingView({
                       <button
                         type="button"
                         onClick={() => setClueSubFilter('pending')}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-3 text-xs leading-none font-medium tabular-nums text-zinc-700 transition-[background-color,border-color] duration-150 hover:border-zinc-300/80 hover:bg-zinc-50"
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium tabular-nums text-zinc-700 dark:text-zinc-300 transition-[background-color,border-color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50 dark:hover:bg-zinc-800"
                       >
                         查看待提炼 ({pendingClueCount})
                       </button>
@@ -665,24 +665,24 @@ export function PendingView({
                 return (
                   <article
                     key={clue.id}
-                    className="min-w-0 overflow-hidden rounded-xl border border-zinc-200/65 bg-white px-5 py-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+                    className="min-w-0 overflow-hidden rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 px-5 py-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
                   >
                     {/* 顶栏：左侧徽标组 + 右侧时间与轻量 Ghost 操作 */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="inline-flex items-center justify-center gap-1 rounded-md bg-zinc-900/[0.06] px-1.5 py-[3.5px] text-[11.5px] leading-none font-medium text-zinc-700">
+                        <span className="inline-flex items-center justify-center gap-1 rounded-md bg-zinc-900/[0.06] dark:bg-white/[0.04] px-1.5 py-[3.5px] text-[11.5px] leading-none font-medium text-zinc-700 dark:text-zinc-300">
                           {clueSourceLabel(clue.source)}
                         </span>
                         <Badge color={clueSignalBadgeColor(clue.signalKind)}>
                           {clue.signalKind}
                         </Badge>
-                        <span className="inline-flex items-center justify-center gap-1 rounded-md bg-zinc-900/[0.035] px-1.5 py-[3.5px] text-[11.5px] leading-none font-medium text-zinc-500">
+                        <span className="inline-flex items-center justify-center gap-1 rounded-md bg-zinc-900/[0.035] dark:bg-white/[0.04] px-1.5 py-[3.5px] text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400">
                           {clue.project}
                         </span>
                       </div>
 
                       <div className="flex items-center gap-1">
-                        <span className="mr-1.5 text-[11.5px] leading-none tabular-nums text-zinc-400">
+                        <span className="mr-1.5 text-[11.5px] leading-none tabular-nums text-zinc-400 dark:text-zinc-500">
                           {clue.createdAt}
                         </span>
 
@@ -702,12 +702,12 @@ export function PendingView({
                                   : '核实源码并将此条线索提炼为提案'
                               }
                               onClick={() => void handleCurateAction([clue.id])}
-                              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45"
+                              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               {isThisCurating ? (
                                 <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
                               ) : (
-                                <Sparkles className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
+                                <Sparkles className="size-3.5 shrink-0 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
                               )}
                               <span>{isThisCurating ? '提炼中…' : '提炼此条'}</span>
                             </button>
@@ -716,7 +716,7 @@ export function PendingView({
                               type="button"
                               disabled={isAnyCurating || isThisDismissing}
                               onClick={() => void onDismissClue(clue.id)}
-                              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 transition-[background-color,color] duration-150 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-45"
+                              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               <X className="size-3.5 shrink-0" strokeWidth={1.75} />
                               <span>{isThisDismissing ? '忽略中…' : '忽略'}</span>
@@ -731,10 +731,10 @@ export function PendingView({
                     </div>
 
                     {/* 主体：14px 标题 + 13px 摘要 */}
-                    <h3 className="mt-2.5 break-words text-[14px] leading-snug font-semibold text-zinc-900">
+                    <h3 className="mt-2.5 break-words text-[14px] leading-snug font-semibold text-zinc-900 dark:text-zinc-100">
                       {clue.title}
                     </h3>
-                    <p className="mt-1 break-words text-[13px] leading-5 text-pretty text-zinc-600">
+                    <p className="mt-1 break-words text-[13px] leading-5 text-pretty text-zinc-600 dark:text-zinc-400">
                       {clue.summary}
                     </p>
 
@@ -745,7 +745,7 @@ export function PendingView({
                           <span
                             key={`${clue.id}-anchor-${idx}`}
                             title={anchor}
-                            className="inline-flex min-w-0 max-w-full items-center justify-center rounded-md bg-zinc-900/[0.04] px-2 py-1 font-mono text-[11.5px] leading-none text-zinc-600"
+                            className="inline-flex min-w-0 max-w-full items-center justify-center rounded-md bg-zinc-900/[0.04] dark:bg-white/[0.04] px-2 py-1 font-mono text-[11.5px] leading-none text-zinc-600 dark:text-zinc-400"
                           >
                             <span className="truncate">{anchor}</span>
                           </span>
@@ -760,7 +760,7 @@ export function PendingView({
                           type="button"
                           onClick={() => toggleSnippet(clue.id)}
                           aria-expanded={expanded}
-                          className="-ml-1.5 inline-flex items-center justify-center gap-1.5 rounded-md px-1.5 py-1 text-xs leading-none font-medium text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-700"
+                          className="-ml-1.5 inline-flex items-center justify-center gap-1.5 rounded-md px-1.5 py-1 text-xs leading-none font-medium text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-700 dark:hover:text-zinc-300"
                         >
                           <ChevronDown
                             className={`size-3.5 shrink-0 transition-transform duration-150 ${expanded ? 'rotate-180' : ''}`}
@@ -770,7 +770,7 @@ export function PendingView({
                         </button>
 
                         {expanded && (
-                          <div className="mt-2 max-h-52 overflow-y-auto rounded-lg bg-zinc-900/[0.03] px-3.5 py-2.5 font-mono text-[11.5px] leading-5 text-zinc-600">
+                          <div className="mt-2 max-h-52 overflow-y-auto rounded-lg bg-zinc-900/[0.03] dark:bg-white/[0.04] px-3.5 py-2.5 font-mono text-[11.5px] leading-5 text-zinc-600 dark:text-zinc-400">
                             <pre className="whitespace-pre-wrap break-words font-mono">
                               {clue.snippet}
                             </pre>
@@ -787,18 +787,18 @@ export function PendingView({
       ) : (
         <div className="space-y-4">
           {scopedProposals.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-zinc-300/80 bg-white/75 px-6 py-11 text-center">
+            <div className="rounded-xl border border-dashed border-zinc-300/80 dark:border-zinc-700/80 bg-white/75 dark:bg-zinc-900/75 px-6 py-11 text-center">
               {pendingClueCount > 0 ? (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700">当前没有待确认提案</div>
-                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
-                    线索池中有 <span className="font-medium tabular-nums text-zinc-700">{pendingClueCount}</span> 条新采集的踩坑线索待提炼，核实源码后即可生成精准改动提案。
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前没有待确认提案</div>
+                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
+                    线索池中有 <span className="font-medium tabular-nums text-zinc-700 dark:text-zinc-300">{pendingClueCount}</span> 条新采集的踩坑线索待提炼，核实源码后即可生成精准改动提案。
                   </p>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
                       onClick={() => setFilter('clues')}
-                      className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-3 text-xs leading-none font-medium tabular-nums text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 hover:bg-zinc-50 hover:text-zinc-900"
+                      className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium tabular-nums text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
                     >
                       <span>查看线索池 ({pendingClueCount})</span>
                     </button>
@@ -827,10 +827,10 @@ export function PendingView({
                 </>
               ) : (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700">
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">
                     {effectiveProjectFilter ? `「${effectiveProjectFilter}」暂无待处理改动` : '暂无待处理改动'}
                   </div>
-                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
+                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                     {effectiveProjectFilter
                       ? '可切换其他项目或查看全部项目记录。'
                       : '前往左侧「采集与接入」扫描本机会话/记忆或复制 MCP 接入配置，日常排障沉淀的笔记改动建议会出现在这里等待你的确认。'}
@@ -846,19 +846,19 @@ export function PendingView({
               )}
             </div>
           ) : filteredProposals.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-zinc-300/80 bg-white/75 px-6 py-10 text-center">
+            <div className="rounded-xl border border-dashed border-zinc-300/80 dark:border-zinc-700/80 bg-white/75 dark:bg-zinc-900/75 px-6 py-10 text-center">
               {filter === 'pending' && pendingClueCount > 0 ? (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700">当前没有待确认提案</div>
-                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
-                    线索池中有 <span className="font-medium tabular-nums text-zinc-700">{pendingClueCount}</span> 条新采集的踩坑线索待提炼
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前没有待确认提案</div>
+                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
+                    线索池中有 <span className="font-medium tabular-nums text-zinc-700 dark:text-zinc-300">{pendingClueCount}</span> 条新采集的踩坑线索待提炼
                     {approvedCount > 0 ? `，另有 ${approvedCount} 条已采纳记录可查看或分享到项目协作。` : '。'}
                   </p>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
                       onClick={() => setFilter('clues')}
-                      className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-3 text-xs leading-none font-medium tabular-nums text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 hover:bg-zinc-50 hover:text-zinc-900"
+                      className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium tabular-nums text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
                     >
                       <span>查看线索池 ({pendingClueCount})</span>
                     </button>
@@ -887,7 +887,7 @@ export function PendingView({
                       <button
                         type="button"
                         onClick={() => setFilter('approved')}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800"
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
                       >
                         查看已采纳 ({approvedCount})
                       </button>
@@ -896,8 +896,8 @@ export function PendingView({
                 </>
               ) : filter === 'pending' && approvedCount > 0 ? (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700">当前没有待确认建议</div>
-                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前没有待确认建议</div>
+                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                     所有建议均已处理完成，当前还有{' '}
                     <span className="tabular-nums">{approvedCount}</span> 条已采纳记录可查看或分享到项目协作。
                   </p>
@@ -909,8 +909,8 @@ export function PendingView({
                 </>
               ) : filter === 'approved' ? (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700">暂无已采纳记录</div>
-                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">暂无已采纳记录</div>
+                  <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                     采纳待确认建议后，会在这里保留落盘记录并支持分享到项目协作。
                   </p>
                   {pendingCount > 0 && (
@@ -923,7 +923,7 @@ export function PendingView({
                 </>
               ) : (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700">当前筛选下暂无记录</div>
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前筛选下暂无记录</div>
                   <div className="mt-4">
                     <Button outline onClick={() => setFilter('all')}>
                       查看全部
@@ -943,7 +943,7 @@ export function PendingView({
               return (
                 <section
                   key={proposal.id}
-                  className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+                  className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
                 >
                   {/* 标题与元信息 */}
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -953,18 +953,18 @@ export function PendingView({
                         <Badge color="zinc">{proposal.project}</Badge>
                         {isApproved && <Badge color="green">已采纳落盘</Badge>}
                       </div>
-                      <Subheading className="text-[15px]/6 text-zinc-900">
+                      <Subheading className="text-[15px]/6 text-zinc-900 dark:text-zinc-100">
                         {proposal.title}
                       </Subheading>
                       {proposal.triggerHint?.trim() && (
-                        <p className="text-xs leading-5 text-pretty text-zinc-500">
-                          <span className="text-zinc-400">适用场景：</span>
+                        <p className="text-xs leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
+                          <span className="text-zinc-400 dark:text-zinc-500">适用场景：</span>
                           {proposal.triggerHint.trim()}
                         </p>
                       )}
                     </div>
                     <span
-                      className="max-w-full truncate rounded-md bg-zinc-900/[0.035] px-2 py-1 font-mono text-[11.5px] leading-none text-zinc-500"
+                      className="max-w-full truncate rounded-md bg-zinc-900/[0.035] dark:bg-white/[0.04] px-2 py-1 font-mono text-[11.5px] leading-none text-zinc-500 dark:text-zinc-400"
                       title={proposal.targetFilePath}
                     >
                       {proposal.targetFilePath}
@@ -973,26 +973,26 @@ export function PendingView({
 
                   <div className="mt-3.5 space-y-3">
                     {/* 1. 来源现场 — 浅底色差替代套框 */}
-                    <div className="rounded-lg bg-zinc-900/[0.028] px-3.5 py-2.5">
-                      <div className="text-[11px] font-medium text-zinc-400">来源现场</div>
-                      <p className="mt-1 text-[13px] leading-5 text-pretty text-zinc-700">
+                    <div className="rounded-lg bg-zinc-900/[0.028] dark:bg-white/[0.04] px-3.5 py-2.5">
+                      <div className="text-[11px] font-medium text-zinc-400 dark:text-zinc-500">来源现场</div>
+                      <p className="mt-1 text-[13px] leading-5 text-pretty text-zinc-700 dark:text-zinc-300">
                         {proposal.sourceContext}
                       </p>
                     </div>
 
                     {/* 2. 改动对比 — 轻描边 + 柔润色块 */}
-                    <div className="overflow-hidden rounded-lg border border-zinc-200/60 bg-white">
-                      <div className="flex items-center justify-between gap-3 border-b border-zinc-200/50 bg-zinc-50/75 px-3.5 py-1.5 text-xs">
-                        <span className="text-[11.5px] font-medium text-zinc-500">改动对比</span>
+                    <div className="overflow-hidden rounded-lg border border-zinc-200/60 dark:border-zinc-800/60 bg-white dark:bg-zinc-900">
+                      <div className="flex items-center justify-between gap-3 border-b border-zinc-200/50 dark:border-zinc-800/50 bg-zinc-50/75 dark:bg-zinc-800/75 px-3.5 py-1.5 text-xs">
+                        <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">改动对比</span>
                         <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                          <span className="text-red-600/85">-{removedLines} 行</span>
-                          <span className="text-zinc-300">/</span>
-                          <span className="text-emerald-700/90">+{addedLines} 行</span>
+                          <span className="text-red-600/85 dark:text-red-400/85">-{removedLines} 行</span>
+                          <span className="text-zinc-300 dark:text-zinc-600">/</span>
+                          <span className="text-emerald-700/90 dark:text-emerald-400/90">+{addedLines} 行</span>
                         </span>
                       </div>
-                      <div className="max-h-96 divide-y divide-zinc-200/50 overflow-y-auto font-mono text-xs/5">
+                      <div className="max-h-96 divide-y divide-zinc-200/50 dark:divide-zinc-800/50 overflow-y-auto font-mono text-xs/5">
                         {proposal.beforeText.trim() ? (
-                          <div className="bg-red-50/50 px-3.5 py-2 text-red-900/90">
+                          <div className="bg-red-50/50 dark:bg-red-950/50/50 px-3.5 py-2 text-red-900/90 dark:text-red-400/90">
                             {proposal.beforeText.split('\n').map((line, idx) => (
                               <div key={idx} className="whitespace-pre-wrap break-words">
                                 - {line}
@@ -1000,11 +1000,11 @@ export function PendingView({
                             ))}
                           </div>
                         ) : (
-                          <div className="bg-zinc-50/50 px-3.5 py-2 text-zinc-500 italic">
+                          <div className="bg-zinc-50/50 dark:bg-zinc-800/50 px-3.5 py-2 text-zinc-500 dark:text-zinc-400 italic">
                             （新建个人笔记，无旧内容替换）
                           </div>
                         )}
-                        <div className="bg-emerald-50/50 px-3.5 py-2 text-emerald-950/90">
+                        <div className="bg-emerald-50/50 dark:bg-emerald-950/50/50 px-3.5 py-2 text-emerald-950/90 dark:text-emerald-300/90">
                           {proposal.afterText.trim() ? (
                             proposal.afterText.split('\n').map((line, idx) => (
                               <div key={idx} className="whitespace-pre-wrap break-words">
@@ -1012,7 +1012,7 @@ export function PendingView({
                               </div>
                             ))
                           ) : (
-                            <div className="italic text-emerald-800">+ （直接删除该条失效说明）</div>
+                            <div className="italic text-emerald-800 dark:text-emerald-400">+ （直接删除该条失效说明）</div>
                           )}
                         </div>
                       </div>
@@ -1020,8 +1020,8 @@ export function PendingView({
                   </div>
 
                   {/* 操作栏 */}
-                  <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/55 pt-3.5">
-                    <div className="text-xs text-zinc-500">
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/55 dark:border-zinc-800/55 pt-3.5">
+                    <div className="text-xs text-zinc-500 dark:text-zinc-400">
                       采纳后立即改写本地 Markdown 文件并保存版本快照。
                     </div>
 
@@ -1065,7 +1065,7 @@ export function PendingView({
       <Divider soft />
 
       {/* 底部紧凑整理习惯卡片 */}
-      <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+      <section className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <Subheading>整理习惯</Subheading>
@@ -1073,7 +1073,7 @@ export function PendingView({
               {habits.length} 条
             </Badge>
           </div>
-          <p className="text-[13px] leading-5 text-pretty text-zinc-500">
+          <p className="text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
             提炼线索和生成建议时，AI 总编会自动遵循你在这里维护的写作与沉淀偏好。
           </p>
         </div>
@@ -1093,11 +1093,11 @@ export function PendingView({
         </form>
 
         {habits.length === 0 ? (
-          <div className="mt-3.5 rounded-lg border border-dashed border-zinc-200/80 bg-zinc-50/60 px-4 py-5 text-center text-xs text-zinc-500">
+          <div className="mt-3.5 rounded-lg border border-dashed border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/60 dark:bg-zinc-800/60 px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
             暂无整理习惯，可在上方直接添加你的写作风格或沉淀偏好。
           </div>
         ) : (
-          <ul className="mt-3.5 divide-y divide-zinc-200/55 rounded-lg bg-zinc-900/[0.028]">
+          <ul className="mt-3.5 divide-y divide-zinc-200/55 dark:divide-zinc-800/55 rounded-lg bg-zinc-900/[0.028] dark:bg-white/[0.04]">
             {habits.map((habit) => {
               const isEditing = editingHabitId === habit.id
               return (
@@ -1145,14 +1145,14 @@ export function PendingView({
                   ) : (
                     <>
                       <div className="min-w-0">
-                        <span className="font-medium text-zinc-800">{habit.ruleText}</span>
-                        <span className="ml-2 text-xs text-zinc-400">（{habit.sourceReason}）</span>
+                        <span className="font-medium text-zinc-800 dark:text-zinc-200">{habit.ruleText}</span>
+                        <span className="ml-2 text-xs text-zinc-400 dark:text-zinc-500">（{habit.sourceReason}）</span>
                       </div>
                       <div className="flex shrink-0 items-center gap-0.5">
                         <button
                           type="button"
                           onClick={() => startEditHabit(habit)}
-                          className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-[background-color,color] duration-150 after:absolute after:inset-[-4px] hover:bg-zinc-900/[0.05] hover:text-zinc-700"
+                          className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 after:absolute after:inset-[-4px] hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-700 dark:hover:text-zinc-300"
                           title="编辑习惯"
                           aria-label="编辑习惯"
                         >
@@ -1161,7 +1161,7 @@ export function PendingView({
                         <button
                           type="button"
                           onClick={() => void handleDeleteHabitClick(habit.id)}
-                          className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-[background-color,color] duration-150 after:absolute after:inset-[-4px] hover:bg-red-50 hover:text-red-600"
+                          className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 after:absolute after:inset-[-4px] hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400"
                           title="删除习惯"
                           aria-label="删除习惯"
                         >
@@ -1191,9 +1191,9 @@ export function PendingView({
         </DialogDescription>
         {dismissTarget && (
           <DialogBody>
-            <div className="rounded-lg border border-zinc-200/80 bg-zinc-50 px-3 py-2.5 text-xs">
-              <div className="font-medium text-zinc-900">{dismissTarget.title}</div>
-              <div className="mt-1 truncate font-mono text-[11px] text-zinc-500">
+            <div className="rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50 dark:bg-zinc-800 px-3 py-2.5 text-xs">
+              <div className="font-medium text-zinc-900 dark:text-zinc-100">{dismissTarget.title}</div>
+              <div className="mt-1 truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                 {dismissTarget.targetFilePath}
               </div>
             </div>

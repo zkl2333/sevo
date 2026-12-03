@@ -71,7 +71,7 @@ export function WindowTitleBar() {
   }
 
   return (
-    <header className="flex h-9 shrink-0 select-none items-center justify-between border-b border-zinc-950/[0.08] bg-zinc-100/90">
+    <header className="flex h-9 shrink-0 select-none items-center justify-between border-b border-zinc-950/[0.08] bg-zinc-100/90 dark:bg-zinc-800/90">
       <div
         data-tauri-drag-region
         className={`flex h-full min-w-0 flex-1 items-center gap-2 pr-4 ${
@@ -85,11 +85,11 @@ export function WindowTitleBar() {
           draggable={false}
           className="pointer-events-none size-5 shrink-0 select-none object-contain drop-shadow-[0_1px_1.5px_rgba(24,24,27,0.12)]"
         />
-        <span className="pointer-events-none truncate text-xs font-semibold tracking-tight text-zinc-800">
+        <span className="pointer-events-none truncate text-xs font-semibold tracking-tight text-zinc-800 dark:text-zinc-200">
           Sevo
         </span>
         {!inTauri && (
-          <span className="pointer-events-none rounded bg-zinc-200/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600">
+          <span className="pointer-events-none rounded bg-zinc-200/80 dark:bg-zinc-800/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-400">
             预览
           </span>
         )}
@@ -102,7 +102,7 @@ export function WindowTitleBar() {
             onClick={handleMinimize}
             aria-label="最小化"
             title="最小化"
-            className="inline-flex h-9 w-11 items-center justify-center text-zinc-600 transition-[background-color,color] duration-150 hover:bg-zinc-200/80 hover:text-zinc-950 active:bg-zinc-300/70"
+            className="inline-flex h-9 w-11 items-center justify-center text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-200/80 dark:hover:bg-zinc-800/80 hover:text-zinc-950 dark:hover:text-zinc-50 active:bg-zinc-300/70 dark:active:bg-zinc-700/70"
           >
             <svg className="size-3.5" viewBox="0 0 12 12" fill="none" aria-hidden="true">
               <path d="M2 6h8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
@@ -114,7 +114,7 @@ export function WindowTitleBar() {
             onClick={handleToggleMaximize}
             aria-label={maximized ? '还原' : '最大化'}
             title={maximized ? '还原' : '最大化'}
-            className="inline-flex h-9 w-11 items-center justify-center text-zinc-600 transition-[background-color,color] duration-150 hover:bg-zinc-200/80 hover:text-zinc-950 active:bg-zinc-300/70"
+            className="inline-flex h-9 w-11 items-center justify-center text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-200/80 dark:hover:bg-zinc-800/80 hover:text-zinc-950 dark:hover:text-zinc-50 active:bg-zinc-300/70 dark:active:bg-zinc-700/70"
           >
             {maximized ? (
               <svg className="size-3.5" viewBox="0 0 12 12" fill="none" aria-hidden="true">
@@ -154,7 +154,7 @@ export function WindowTitleBar() {
             onClick={handleClose}
             aria-label="关闭"
             title="关闭"
-            className="inline-flex h-9 w-11 items-center justify-center text-zinc-600 transition-[background-color,color] duration-150 hover:bg-red-500 hover:text-white active:bg-red-600"
+            className="inline-flex h-9 w-11 items-center justify-center text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-red-500 hover:text-white active:bg-red-600"
           >
             <svg className="size-3.5" viewBox="0 0 12 12" fill="none" aria-hidden="true">
               <path

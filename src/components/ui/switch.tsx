@@ -29,14 +29,14 @@ export const Switch = React.forwardRef<HTMLButtonElement, SwitchProps>(
             ? color === 'emerald'
               ? 'bg-emerald-600'
               : 'bg-zinc-900'
-            : 'bg-zinc-200/95 hover:bg-zinc-300/90',
+            : 'bg-zinc-200/95 dark:bg-zinc-800/95 hover:bg-zinc-300/90 dark:hover:bg-zinc-700/90',
           className
         )}
         {...props}
       >
         <BaseSwitch.Thumb
           className={cn(
-            'pointer-events-none block size-4 rounded-full bg-white shadow-[0_1px_2px_rgba(15,23,42,0.18)] transition-transform duration-150 ease-out',
+            'pointer-events-none block size-4 rounded-full bg-white dark:bg-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.18)] transition-transform duration-150 ease-out',
             checked ? 'translate-x-4' : 'translate-x-0'
           )}
         />

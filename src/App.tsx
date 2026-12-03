@@ -13,7 +13,10 @@ import {
   FolderOpen,
   Inbox,
   LayoutDashboard,
+  Monitor,
+  Moon,
   RefreshCw,
+  Sun,
   X,
 } from 'lucide-react'
 import { Badge } from './components/ui/badge'
@@ -38,6 +41,7 @@ import { WindowTitleBar } from './components/WindowTitleBar'
 import { useSevoWorkspace } from './hooks/useSevoWorkspace'
 import { useToast } from './hooks/useToast'
 import { useUpdater } from './hooks/useUpdater'
+import { useTheme } from './hooks/useTheme'
 
 export type { ToastTone } from './hooks/useToast'
 
@@ -52,6 +56,7 @@ export default function App() {
   const { toast, showToast, dismissToast } = useToast()
   const updater = useUpdater(showToast)
   const ws = useSevoWorkspace(showToast)
+  const { theme, cycleTheme } = useTheme()
 
   const handleOpenProjectMapping = useCallback(() => {
     setIngestSubTab('projects')
@@ -122,13 +127,36 @@ export default function App() {
               <NavbarSection>
                 <NavbarItem current>Sevo</NavbarItem>
               </NavbarSection>
+              <NavbarSection className="ml-auto">
+                <button
+                  type="button"
+                  onClick={cycleTheme}
+                  title={
+                    theme === 'light'
+                      ? '当前：浅色，点击切换深色'
+                      : theme === 'dark'
+                        ? '当前：深色，点击跟随系统'
+                        : '当前：跟随系统，点击切换浅色'
+                  }
+                  aria-label="切换外观"
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-white/[0.04] dark:hover:text-zinc-200"
+                >
+                  {theme === 'light' ? (
+                    <Sun className="size-4" strokeWidth={1.75} />
+                  ) : theme === 'dark' ? (
+                    <Moon className="size-4" strokeWidth={1.75} />
+                  ) : (
+                    <Monitor className="size-4" strokeWidth={1.75} />
+                  )}
+                </button>
+              </NavbarSection>
             </Navbar>
           }
           sidebar={
             <Sidebar>
               <SidebarBody className="pt-3!">
                 <div className="space-y-1">
-                  <div className="px-2.5 text-[11px] font-medium tracking-wide text-zinc-400">
+                  <div className="px-2.5 text-[11px] font-medium tracking-wide text-zinc-400 dark:text-zinc-500">
                     工作台
                   </div>
                   <SidebarSection>
@@ -167,7 +195,7 @@ export default function App() {
                       <BookOpen data-slot="icon" strokeWidth={1.75} />
                       <SidebarLabel className="text-[13px]">知识库</SidebarLabel>
                       {totalNoteCount > 0 && (
-                        <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400">
+                        <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
                           {totalNoteCount}
                         </span>
                       )}
@@ -176,7 +204,7 @@ export default function App() {
                 </div>
 
                 <div className="mt-5 space-y-1">
-                  <div className="px-2.5 text-[11px] font-medium tracking-wide text-zinc-400">
+                  <div className="px-2.5 text-[11px] font-medium tracking-wide text-zinc-400 dark:text-zinc-500">
                     流转与连接
                   </div>
                   <SidebarSection>
@@ -184,7 +212,7 @@ export default function App() {
                       <ArrowDownToLine data-slot="icon" strokeWidth={1.75} />
                       <SidebarLabel className="text-[13px]">采集与接入</SidebarLabel>
                       {totalIngestCount > 0 && (
-                        <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400">
+                        <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
                           {enabledIngestCount}/{totalIngestCount}
                         </span>
                       )}
@@ -203,7 +231,7 @@ export default function App() {
                       ) : deliveryBadgeCount > 0 ? (
                         <span
                           title={`全局 Skills ${skillSyncEnabled ? syncedSkillCount : 0} 项 · 已配对设备 ${trustedPeerCount} 台`}
-                          className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400"
+                          className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500"
                         >
                           {deliveryBadgeCount}
                         </span>
@@ -215,14 +243,14 @@ export default function App() {
 
               <SidebarFooter className="space-y-1 border-t-zinc-950/[0.045]! px-3.5! py-2.5!">
                 <div className="flex items-center justify-between gap-2 px-2 py-0.5">
-                  <span className="font-mono text-[10.5px] leading-none text-zinc-400">
+                  <span className="font-mono text-[10.5px] leading-none text-zinc-400 dark:text-zinc-500">
                     v{updater.appVersion}
                   </span>
                   {updater.availableUpdate ? (
                     <button
                       type="button"
                       onClick={() => updater.setUpdateModalOpen(true)}
-                      className="inline-flex items-center gap-1 rounded-md bg-emerald-500/[0.11] px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 transition-colors hover:bg-emerald-500/[0.18]"
+                      className="inline-flex items-center gap-1 rounded-md bg-emerald-500/[0.11] px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 dark:text-emerald-400 transition-colors hover:bg-emerald-500/[0.18]"
                     >
                       <Download className="size-3 shrink-0" strokeWidth={1.9} />
                       <span>更新 v{updater.availableUpdate.version}</span>
@@ -232,7 +260,7 @@ export default function App() {
                       type="button"
                       disabled={updater.checkingUpdate}
                       onClick={() => void updater.checkForUpdates(false)}
-                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] leading-none font-medium text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.04] hover:text-zinc-600 disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] leading-none font-medium text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.04] dark:bg-white/[0.04] hover:text-zinc-600 dark:hover:text-zinc-400 disabled:opacity-50"
                     >
                       <RefreshCw
                         className={`size-2.5 shrink-0 ${updater.checkingUpdate ? 'animate-spin' : ''}`}
@@ -248,10 +276,10 @@ export default function App() {
                     type="button"
                     onClick={() => void ws.handleRevealDataDir()}
                     title={`在资源管理器中打开：${ws.overview.dataDir}`}
-                    className="group flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[11px] leading-none text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.04] hover:text-zinc-600"
+                    className="group flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[11px] leading-none text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.04] dark:bg-white/[0.04] hover:text-zinc-600 dark:hover:text-zinc-400"
                   >
                     <FolderOpen
-                      className="size-3.5 shrink-0 text-zinc-400/85 transition-colors duration-150 group-hover:text-zinc-600"
+                      className="size-3.5 shrink-0 text-zinc-400/85 dark:text-zinc-500/85 transition-colors duration-150 group-hover:text-zinc-600 dark:group-hover:text-zinc-400"
                       strokeWidth={1.75}
                     />
                     <span className="min-w-0 flex-1 truncate font-mono text-[10.5px]">
@@ -264,15 +292,15 @@ export default function App() {
           }
         >
           {ws.loadError && (
-            <div className="mb-4 flex items-start justify-between gap-4 rounded-xl border border-red-200/80 bg-red-50/90 px-4 py-3 text-[13px] text-red-800 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+            <div className="mb-4 flex items-start justify-between gap-4 rounded-xl border border-red-200/80 dark:border-red-900/80 bg-red-50/90 dark:bg-red-950/50/90 px-4 py-3 text-[13px] text-red-800 dark:text-red-400 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
               <div className="min-w-0">
                 <div className="font-semibold">初始化数据加载失败</div>
-                <div className="mt-0.5 break-all text-xs text-red-700">{ws.loadError}</div>
+                <div className="mt-0.5 break-all text-xs text-red-700 dark:text-red-400">{ws.loadError}</div>
               </div>
               <button
                 type="button"
                 onClick={() => void ws.refreshAll()}
-                className="shrink-0 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
+                className="shrink-0 rounded-lg border border-red-300 bg-white dark:bg-zinc-900 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
               >
                 重试加载
               </button>
@@ -448,21 +476,21 @@ export default function App() {
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 6, scale: 0.98 }}
                 transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-                className="pointer-events-auto flex items-center gap-2.5 rounded-xl bg-white/95 py-2.5 pr-2.5 pl-3.5 text-[13px] leading-5 font-medium tabular-nums text-zinc-800 shadow-[0_4px_12px_rgba(15,23,42,0.08),0_12px_28px_-6px_rgba(15,23,42,0.12)] ring-1 ring-zinc-950/[0.08] backdrop-blur-md"
+                className="pointer-events-auto flex items-center gap-2.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 py-2.5 pr-2.5 pl-3.5 text-[13px] leading-5 font-medium tabular-nums text-zinc-800 dark:text-zinc-200 shadow-[0_4px_12px_rgba(15,23,42,0.08),0_12px_28px_-6px_rgba(15,23,42,0.12)] ring-1 ring-zinc-950/[0.08] backdrop-blur-md"
               >
                 {toast.tone === 'error' ? (
-                  <ExclamationCircleIcon className="size-4 shrink-0 text-red-500" />
+                  <ExclamationCircleIcon className="size-4 shrink-0 text-red-500 dark:text-red-400" />
                 ) : toast.tone === 'info' ? (
-                  <InformationCircleIcon className="size-4 shrink-0 text-amber-500" />
+                  <InformationCircleIcon className="size-4 shrink-0 text-amber-500 dark:text-amber-400" />
                 ) : (
-                  <CheckCircleIcon className="size-4 shrink-0 text-emerald-600" />
+                  <CheckCircleIcon className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 )}
                 <span className="min-w-0 flex-1 break-words">{toast.message}</span>
                 <button
                   type="button"
                   onClick={dismissToast}
                   aria-label="关闭通知"
-                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-900/[0.06] hover:text-zinc-700"
+                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-colors hover:bg-zinc-900/[0.06] dark:bg-white/[0.04] hover:text-zinc-700 dark:hover:text-zinc-300"
                 >
                   <X className="size-3.5" strokeWidth={1.8} />
                 </button>

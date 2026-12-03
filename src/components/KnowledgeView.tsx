@@ -678,7 +678,7 @@ export function KnowledgeView({
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 space-y-0.5">
           <Heading>知识库</Heading>
-          <p className="text-[13px] leading-5 text-pretty text-zinc-500">
+          <p className="text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
             本地 Markdown 只读查阅、分类整理与版本回滚；内容撰写与修订由 AI 助手提交审批。
           </p>
         </div>
@@ -690,15 +690,15 @@ export function KnowledgeView({
 
       {/* 筛选、排序与全文搜索 */}
       <div className="flex flex-wrap items-center gap-2.5">
-        <div className="inline-flex h-[34px] items-center rounded-lg bg-zinc-900/[0.045] p-0.5">
+        <div className="inline-flex h-[34px] items-center rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] p-0.5">
           <button
             type="button"
             onClick={() => setScope('personal')}
             className={clsx(
               'inline-flex h-full items-center rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
               scope === 'personal'
-                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                : 'text-zinc-500 hover:text-zinc-800'
+                ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
             )}
           >
             个人
@@ -709,8 +709,8 @@ export function KnowledgeView({
             className={clsx(
               'inline-flex h-full items-center rounded-md px-2.5 text-xs leading-none font-medium tabular-nums transition-[background-color,color,box-shadow] duration-150',
               scope === 'team'
-                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                : 'text-zinc-500 hover:text-zinc-800'
+                ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
             )}
           >
             协作 · 已同步 · {lastSyncedAt}
@@ -731,9 +731,9 @@ export function KnowledgeView({
               type="button"
               onClick={onOpenProjectMapping}
               title="管理项目划分与目录映射"
-              className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 bg-white px-2.5 text-xs leading-none font-medium text-zinc-600 shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/85 hover:bg-zinc-50/90 hover:text-zinc-900"
+              className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-2.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/85 dark:hover:border-zinc-700/85 hover:bg-zinc-50/90 dark:hover:bg-zinc-800/90 hover:text-zinc-900 dark:hover:text-zinc-100"
             >
-              <FolderGit2 className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
+              <FolderGit2 className="size-3.5 shrink-0 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
               <span>项目映射</span>
             </button>
           )}
@@ -753,7 +753,7 @@ export function KnowledgeView({
         <div
           role="group"
           aria-label="列表排序方式"
-          className="inline-flex h-[34px] shrink-0 items-center rounded-lg bg-zinc-900/[0.045] p-0.5"
+          className="inline-flex h-[34px] shrink-0 items-center rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] p-0.5"
         >
           <button
             type="button"
@@ -761,8 +761,8 @@ export function KnowledgeView({
             className={clsx(
               'inline-flex h-full items-center rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
               sortBy === 'updated'
-                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                : 'text-zinc-500 hover:text-zinc-800'
+                ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
             )}
           >
             最近更新
@@ -773,8 +773,8 @@ export function KnowledgeView({
             className={clsx(
               'inline-flex h-full items-center rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
               sortBy === 'title'
-                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                : 'text-zinc-500 hover:text-zinc-800'
+                ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
             )}
           >
             按标题
@@ -786,13 +786,13 @@ export function KnowledgeView({
       <div className="grid gap-4 lg:h-[calc(100vh-13.5rem)] lg:min-h-[26rem] lg:grid-cols-12 lg:overflow-hidden">
         {/* 左侧笔记目录 */}
         <div className="flex flex-col lg:col-span-4 lg:h-full lg:min-h-0">
-          <div className="mb-2 flex items-center justify-between pr-2 pl-[15px] text-xs text-zinc-400">
+          <div className="mb-2 flex items-center justify-between pr-2 pl-[15px] text-xs text-zinc-400 dark:text-zinc-500">
             <span className="tabular-nums">共 {sortedNotes.length} 篇笔记</span>
             {project !== ALL_PROJECT && (
               <button
                 type="button"
                 onClick={() => setProject(ALL_PROJECT)}
-                className="text-zinc-500 underline decoration-zinc-300 underline-offset-2 transition-colors hover:text-zinc-900"
+                className="text-zinc-500 dark:text-zinc-400 underline decoration-zinc-300 underline-offset-2 transition-colors hover:text-zinc-900 dark:hover:text-zinc-100"
               >
                 清除项目筛选
               </button>
@@ -801,7 +801,7 @@ export function KnowledgeView({
 
           <div className="space-y-2 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:pr-1">
             {sortedNotes.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-zinc-200/90 bg-white/70 p-6 text-center text-[13px] text-zinc-500">
+              <div className="rounded-xl border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-white/70 dark:bg-zinc-900/70 p-6 text-center text-[13px] text-zinc-500 dark:text-zinc-400">
                 {query.trim() === '' && project === ALL_PROJECT
                   ? scope === 'personal'
                     ? '还没有个人笔记，可点击右上角「导入 Markdown」或接入 AI 自动沉淀'
@@ -819,50 +819,50 @@ export function KnowledgeView({
                     className={clsx(
                       'w-full rounded-xl border px-3.5 py-3 text-left transition-[border-color,background-color,box-shadow] duration-150',
                       active
-                        ? 'border-zinc-300/70 bg-[#F2F3F5] shadow-[0_1px_2px_rgba(15,23,42,0.03)]'
-                        : 'border-zinc-200/60 bg-white/80 shadow-[0_1px_2px_rgba(15,23,42,0.015)] hover:border-zinc-200/95 hover:bg-white'
+                        ? 'border-zinc-300/70 dark:border-zinc-700/70 bg-[#F2F3F5] shadow-[0_1px_2px_rgba(15,23,42,0.03)]'
+                        : 'border-zinc-200/60 dark:border-zinc-800/60 bg-white/80 dark:bg-zinc-900/80 shadow-[0_1px_2px_rgba(15,23,42,0.015)] hover:border-zinc-200/95 dark:hover:border-zinc-800/95 hover:bg-white dark:hover:bg-zinc-900'
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <Badge
                           color="zinc"
-                          className={clsx(active && 'bg-white/85! text-zinc-600')}
+                          className={clsx(active && 'bg-white/85 dark:bg-zinc-900/85! text-zinc-600 dark:text-zinc-400')}
                         >
                           {item.project}
                         </Badge>
                         {item.pinned && (
-                          <span className="inline-flex shrink-0 items-center justify-center gap-1 rounded-md bg-amber-500/[0.1] px-1.5 py-[3px] text-[11px] leading-none font-medium text-amber-800/90">
+                          <span className="inline-flex shrink-0 items-center justify-center gap-1 rounded-md bg-amber-500/[0.1] px-1.5 py-[3px] text-[11px] leading-none font-medium text-amber-800/90 dark:text-amber-400/90">
                             <Pin
-                              className="size-2.5 shrink-0 fill-amber-600/25 text-amber-700/85"
+                              className="size-2.5 shrink-0 fill-amber-600/25 text-amber-700/85 dark:text-amber-400/85"
                               strokeWidth={2}
                             />
                             <span>置顶</span>
                           </span>
                         )}
                       </div>
-                      <span className="shrink-0 text-[11px] leading-none tabular-nums text-zinc-400">
+                      <span className="shrink-0 text-[11px] leading-none tabular-nums text-zinc-400 dark:text-zinc-500">
                         {item.scope === 'team' ? '只读共享' : `v${item.version}`}
                       </span>
                     </div>
                     <div
                       className={clsx(
                         'mt-2 text-[13.5px]/5 font-medium text-balance',
-                        active ? 'text-zinc-900' : 'text-zinc-800'
+                        active ? 'text-zinc-900 dark:text-zinc-100' : 'text-zinc-800 dark:text-zinc-200'
                       )}
                     >
                       {item.title}
                     </div>
                     {(item.triggerHint || item.excerpt) && (
-                      <div className="mt-1 line-clamp-2 text-xs/5 text-pretty text-zinc-500">
+                      <div className="mt-1 line-clamp-2 text-xs/5 text-pretty text-zinc-500 dark:text-zinc-400">
                         {item.triggerHint || item.excerpt}
                       </div>
                     )}
-                    <div className="mt-2 flex items-center gap-1.5 text-[11px] leading-none tabular-nums text-zinc-400">
-                      <Clock className="size-3 shrink-0 text-zinc-400/75" strokeWidth={1.75} />
+                    <div className="mt-2 flex items-center gap-1.5 text-[11px] leading-none tabular-nums text-zinc-400 dark:text-zinc-500">
+                      <Clock className="size-3 shrink-0 text-zinc-400/75 dark:text-zinc-500/75" strokeWidth={1.75} />
                       <span>{item.updatedAt}</span>
                       {item.hitCount > 0 && (
-                        <span className="ml-1 rounded bg-emerald-50 px-1 py-0.5 text-[10px] leading-none text-emerald-700">
+                        <span className="ml-1 rounded bg-emerald-50 dark:bg-emerald-950/50 px-1 py-0.5 text-[10px] leading-none text-emerald-700 dark:text-emerald-400">
                           命中 {item.hitCount}
                         </span>
                       )}
@@ -877,9 +877,9 @@ export function KnowledgeView({
         {/* 右侧只读阅读与整理面板 */}
         <div className="flex flex-col lg:col-span-8 lg:h-full lg:min-h-0">
           {detail ? (
-            <div className="flex flex-col rounded-xl border border-zinc-200/65 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:h-full lg:min-h-0 lg:overflow-hidden">
+            <div className="flex flex-col rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:h-full lg:min-h-0 lg:overflow-hidden">
               {/* 固定头部：标签与轻量工具栏、标题与更新时间、无框路径元信息、阅读切换 */}
-              <div className="shrink-0 border-b border-zinc-200/60 px-5 pt-4 pb-3">
+              <div className="shrink-0 border-b border-zinc-200/60 dark:border-zinc-800/60 px-5 pt-4 pb-3">
                 {/* 顶行：标签 + 无框轻量 Ghost 工具栏 */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -903,14 +903,14 @@ export function KnowledgeView({
                       className={clsx(
                         'inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium transition-colors duration-150 disabled:opacity-50',
                         detail.pinned
-                          ? 'bg-amber-500/[0.1] text-amber-800 hover:bg-amber-500/[0.16]'
-                          : 'text-zinc-600 hover:bg-zinc-900/[0.045] hover:text-zinc-900'
+                          ? 'bg-amber-500/[0.1] text-amber-800 dark:text-amber-400 hover:bg-amber-500/[0.16]'
+                          : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100'
                       )}
                     >
                       <Pin
                         className={clsx(
                           'size-3.5 shrink-0',
-                          detail.pinned ? 'fill-amber-600/25 text-amber-700' : ''
+                          detail.pinned ? 'fill-amber-600/25 text-amber-700 dark:text-amber-400' : ''
                         )}
                         strokeWidth={1.75}
                       />
@@ -923,8 +923,8 @@ export function KnowledgeView({
                       className={clsx(
                         'inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium transition-colors duration-150',
                         showHistory
-                          ? 'bg-zinc-900/[0.06] text-zinc-900'
-                          : 'text-zinc-600 hover:bg-zinc-900/[0.045] hover:text-zinc-900'
+                          ? 'bg-zinc-900/[0.06] dark:bg-white/[0.04] text-zinc-900 dark:text-zinc-100'
+                          : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100'
                       )}
                     >
                       <History className="size-3.5 shrink-0" strokeWidth={1.75} />
@@ -936,7 +936,7 @@ export function KnowledgeView({
                         <button
                           type="button"
                           onClick={openMoveDialog}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-600 transition-colors duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-900"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100"
                         >
                           <FolderInput className="size-3.5 shrink-0" strokeWidth={1.75} />
                           <span>移动分类</span>
@@ -945,7 +945,7 @@ export function KnowledgeView({
                           type="button"
                           disabled={Boolean(pushedNoteIds[detail.id])}
                           onClick={() => onPromoteToTeam(detail.id, detail.title)}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-600 transition-colors duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-900 disabled:pointer-events-none disabled:opacity-45"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:pointer-events-none disabled:opacity-45"
                         >
                           <Share2 className="size-3.5 shrink-0" strokeWidth={1.75} />
                           <span>{pushedNoteIds[detail.id] ? '已分享到项目协作' : '分享到项目协作'}</span>
@@ -953,7 +953,7 @@ export function KnowledgeView({
                         <button
                           type="button"
                           onClick={openDeleteDialog}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-500 transition-colors duration-150 hover:bg-red-50 hover:text-red-600"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400"
                         >
                           <Trash2 className="size-3.5 shrink-0" strokeWidth={1.75} />
                           <span>删除</span>
@@ -965,7 +965,7 @@ export function KnowledgeView({
                       <button
                         type="button"
                         onClick={openDeleteDialog}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-500 transition-colors duration-150 hover:bg-red-50 hover:text-red-600"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400"
                       >
                         <Trash2 className="size-3.5 shrink-0" strokeWidth={1.75} />
                         <span>移除本地副本</span>
@@ -976,13 +976,13 @@ export function KnowledgeView({
 
                 {/* 标题与更新时间 */}
                 <div className="mt-2.5 flex flex-wrap items-baseline justify-between gap-3">
-                  <Subheading className="text-[16px]/6 font-semibold tracking-[-0.015em] text-zinc-900">
+                  <Subheading className="text-[16px]/6 font-semibold tracking-[-0.015em] text-zinc-900 dark:text-zinc-100">
                     {detail.title}
                   </Subheading>
-                  <span className="shrink-0 text-xs tabular-nums text-zinc-400">
+                  <span className="shrink-0 text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
                     更新于 {detail.updatedAt}
                     {detail.hitCount > 0 && (
-                      <span className="ml-1.5 rounded bg-emerald-50 px-1 py-0.5 text-[10.5px] leading-none text-emerald-700">
+                      <span className="ml-1.5 rounded bg-emerald-50 dark:bg-emerald-950/50 px-1 py-0.5 text-[10.5px] leading-none text-emerald-700 dark:text-emerald-400">
                         AI 命中 {detail.hitCount} 次
                       </span>
                     )}
@@ -990,10 +990,10 @@ export function KnowledgeView({
                 </div>
 
                 {/* 适用场景无框轻量元信息行 */}
-                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[12px] leading-5 text-zinc-500">
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[12px] leading-5 text-zinc-500 dark:text-zinc-400">
                   {editingTrigger ? (
                     <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <span className="shrink-0 text-[11.5px] leading-none text-zinc-400">
+                      <span className="shrink-0 text-[11.5px] leading-none text-zinc-400 dark:text-zinc-500">
                         适用场景：
                       </span>
                       <input
@@ -1013,7 +1013,7 @@ export function KnowledgeView({
                           }
                         }}
                         placeholder="一句话说明在什么场景下查阅此笔记（留空自动生成）"
-                        className="h-7 min-w-0 flex-1 rounded-md border border-zinc-300/80 bg-zinc-50/70 px-2 text-xs text-zinc-800 placeholder:text-zinc-400 focus:border-zinc-500 focus:bg-white focus:outline-none"
+                        className="h-7 min-w-0 flex-1 rounded-md border border-zinc-300/80 dark:border-zinc-700/80 bg-zinc-50/70 dark:bg-zinc-800/70 px-2 text-xs text-zinc-800 dark:text-zinc-200 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:border-zinc-500 focus:bg-white dark:focus:bg-zinc-900 focus:outline-none"
                       />
                       <button
                         type="button"
@@ -1027,7 +1027,7 @@ export function KnowledgeView({
                         type="button"
                         disabled={savingTrigger}
                         onClick={cancelEditTrigger}
-                        className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] leading-none font-medium text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800 disabled:opacity-45"
+                        className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-45"
                       >
                         <span>取消</span>
                       </button>
@@ -1035,8 +1035,8 @@ export function KnowledgeView({
                   ) : (
                     <>
                       <div className="min-w-0 flex-1 truncate" title={detail.triggerHint || undefined}>
-                        <span className="text-[11.5px] text-zinc-400">适用场景：</span>
-                        <span className="text-[12px] text-zinc-600">
+                        <span className="text-[11.5px] text-zinc-400 dark:text-zinc-500">适用场景：</span>
+                        <span className="text-[12px] text-zinc-600 dark:text-zinc-400">
                           {detail.triggerHint || '未填写'}
                         </span>
                       </div>
@@ -1044,7 +1044,7 @@ export function KnowledgeView({
                         <button
                           type="button"
                           onClick={startEditTrigger}
-                          className="-mr-2 inline-flex shrink-0 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800"
+                          className="-mr-2 inline-flex shrink-0 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
                         >
                           <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
                           <span>修改</span>
@@ -1055,16 +1055,16 @@ export function KnowledgeView({
                 </div>
 
                 {/* 磁盘路径无框轻量元信息行 */}
-                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] leading-none text-zinc-400">
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] leading-none text-zinc-400 dark:text-zinc-500">
                   <div className="min-w-0 flex-1 truncate" title={detail.filePath}>
                     <span>磁盘路径：</span>
-                    <span className="font-mono text-zinc-500">{detail.filePath}</span>
+                    <span className="font-mono text-zinc-500 dark:text-zinc-400">{detail.filePath}</span>
                   </div>
                   <div className="-mr-2 flex shrink-0 items-center gap-0.5">
                     <button
                       type="button"
                       onClick={() => void handleRevealInExplorer(detail.filePath)}
-                      className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800"
+                      className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
                     >
                       <FolderOpen className="size-3 shrink-0" strokeWidth={1.75} />
                       <span>定位文件</span>
@@ -1075,13 +1075,13 @@ export function KnowledgeView({
                       className={clsx(
                         'inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium transition-colors duration-150',
                         copiedPath
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'text-zinc-500 hover:bg-zinc-900/[0.045] hover:text-zinc-800'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200'
                       )}
                     >
                       {copiedPath ? (
                         <>
-                          <Check className="size-3 shrink-0 text-emerald-600" strokeWidth={2} />
+                          <Check className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
                           <span>已复制</span>
                         </>
                       ) : (
@@ -1095,11 +1095,11 @@ export function KnowledgeView({
                 </div>
 
                 {/* 阅读 / 源码分段切换与复制正文 */}
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/50 pt-2.5">
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/50 dark:border-zinc-800/50 pt-2.5">
                   <div
                     role="tablist"
                     aria-label="正文视图切换"
-                    className="inline-flex rounded-lg bg-zinc-900/[0.045] p-0.5"
+                    className="inline-flex rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] p-0.5"
                   >
                     <button
                       type="button"
@@ -1109,8 +1109,8 @@ export function KnowledgeView({
                       className={clsx(
                         'inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
                         viewMode === 'read'
-                          ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                          : 'text-zinc-500 hover:text-zinc-800'
+                          ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
                       )}
                     >
                       <BookOpen className="size-3.5 shrink-0" strokeWidth={1.75} />
@@ -1124,8 +1124,8 @@ export function KnowledgeView({
                       className={clsx(
                         'inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
                         viewMode === 'source'
-                          ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                          : 'text-zinc-500 hover:text-zinc-800'
+                          ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
                       )}
                     >
                       <Code2 className="size-3.5 shrink-0" strokeWidth={1.75} />
@@ -1139,13 +1139,13 @@ export function KnowledgeView({
                     className={clsx(
                       '-mr-2.5 inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium transition-colors duration-150',
                       copiedContent
-                        ? 'bg-emerald-50 text-emerald-700'
-                        : 'text-zinc-600 hover:bg-zinc-900/[0.045] hover:text-zinc-900'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400'
+                        : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100'
                     )}
                   >
                     {copiedContent ? (
                       <>
-                        <Check className="size-3.5 shrink-0 text-emerald-600" strokeWidth={2} />
+                        <Check className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
                         <span>已复制正文</span>
                       </>
                     ) : (
@@ -1163,7 +1163,7 @@ export function KnowledgeView({
                 {viewMode === 'read' ? (
                   <MarkdownViewer content={detail.content} />
                 ) : (
-                  <pre className="overflow-x-auto rounded-xl bg-zinc-900/[0.028] p-4 font-mono text-[12.5px]/6 whitespace-pre-wrap break-words text-zinc-700">
+                  <pre className="overflow-x-auto rounded-xl bg-zinc-900/[0.028] dark:bg-white/[0.04] p-4 font-mono text-[12.5px]/6 whitespace-pre-wrap break-words text-zinc-700 dark:text-zinc-300">
                     {detail.content}
                   </pre>
                 )}
@@ -1171,22 +1171,22 @@ export function KnowledgeView({
                 {showHistory && (
                   <div
                     ref={historySectionRef}
-                    className="mt-6 border-t border-zinc-200/60 pt-5"
+                    className="mt-6 border-t border-zinc-200/60 dark:border-zinc-800/60 pt-5"
                   >
                     <div className="mb-2.5 flex items-center justify-between">
-                      <span className="text-xs font-medium text-zinc-600">
+                      <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
                         历史快照（共 {revisions.length} 个版本）
                       </span>
                       <button
                         type="button"
                         onClick={() => setShowHistory(false)}
-                        className="text-xs text-zinc-400 transition-colors hover:text-zinc-700"
+                        className="text-xs text-zinc-400 dark:text-zinc-500 transition-colors hover:text-zinc-700 dark:hover:text-zinc-300"
                       >
                         收起
                       </button>
                     </div>
                     {revisions.length === 0 ? (
-                      <div className="rounded-lg border border-dashed border-zinc-200/80 bg-zinc-50/60 px-3.5 py-4 text-center text-xs text-zinc-400">
+                      <div className="rounded-lg border border-dashed border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/60 dark:bg-zinc-800/60 px-3.5 py-4 text-center text-xs text-zinc-400 dark:text-zinc-500">
                         暂无历史版本记录
                       </div>
                     ) : (
@@ -1194,14 +1194,14 @@ export function KnowledgeView({
                         {revisions.map((rev) => (
                           <div
                             key={rev.id}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-900/[0.028] px-3.5 py-2.5 text-xs"
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-900/[0.028] dark:bg-white/[0.04] px-3.5 py-2.5 text-xs"
                           >
                             <div className="flex flex-wrap items-center gap-2">
                               <Badge color="zinc">v{rev.version}</Badge>
-                              <span className="font-medium text-zinc-800">{rev.summary}</span>
-                              <span className="tabular-nums text-zinc-400">{rev.createdAt}</span>
+                              <span className="font-medium text-zinc-800 dark:text-zinc-200">{rev.summary}</span>
+                              <span className="tabular-nums text-zinc-400 dark:text-zinc-500">{rev.createdAt}</span>
                               {rev.version === detail.version && (
-                                <span className="rounded bg-zinc-900/[0.06] px-1.5 py-0.5 text-[10px] leading-none font-medium text-zinc-600">
+                                <span className="rounded bg-zinc-900/[0.06] dark:bg-white/[0.04] px-1.5 py-0.5 text-[10px] leading-none font-medium text-zinc-600 dark:text-zinc-400">
                                   当前版本
                                 </span>
                               )}
@@ -1225,7 +1225,7 @@ export function KnowledgeView({
               </div>
             </div>
           ) : (
-            <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-zinc-200/90 bg-white/70 p-10 text-center text-sm text-zinc-500">
+            <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-white/70 dark:bg-zinc-900/70 p-10 text-center text-sm text-zinc-500 dark:text-zinc-400">
               {sortedNotes.length === 0
                 ? scope === 'personal'
                   ? '暂无个人笔记，点击右上角「导入 Markdown」或接入 AI 自动沉淀知识'
@@ -1269,7 +1269,7 @@ export function KnowledgeView({
                         'rounded-md border px-2.5 py-1 text-xs leading-none font-medium transition-colors',
                         selected
                           ? 'border-zinc-800 bg-zinc-800 text-white'
-                          : 'border-zinc-200/75 bg-zinc-50/80 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100'
+                          : 'border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/80 dark:bg-zinc-800/80 text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                       )}
                     >
                       {p}
@@ -1306,18 +1306,18 @@ export function KnowledgeView({
               className={clsx(
                 'flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-7 text-center transition-colors duration-150',
                 isDragging
-                  ? 'border-zinc-700 bg-zinc-100/90'
-                  : 'border-zinc-200/90 bg-zinc-50/60 hover:border-zinc-300 hover:bg-zinc-50'
+                  ? 'border-zinc-700 bg-zinc-100/90 dark:bg-zinc-800/90'
+                  : 'border-zinc-200/90 dark:border-zinc-800/90 bg-zinc-50/60 dark:bg-zinc-800/60 hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800'
               )}
             >
               <Upload
-                className={clsx('size-5', isDragging ? 'text-zinc-800' : 'text-zinc-400')}
+                className={clsx('size-5', isDragging ? 'text-zinc-800 dark:text-zinc-200' : 'text-zinc-400 dark:text-zinc-500')}
                 strokeWidth={1.75}
               />
-              <div className="mt-2 text-sm font-medium text-zinc-800">
+              <div className="mt-2 text-sm font-medium text-zinc-800 dark:text-zinc-200">
                 拖拽文件到此处，或点击选择本地文件
               </div>
-              <div className="mt-1 text-xs text-zinc-500">
+              <div className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
                 支持 .md、.markdown、.txt 格式，可批量多选导入
               </div>
             </div>
@@ -1325,14 +1325,14 @@ export function KnowledgeView({
 
           {importFiles.length > 0 && (
             <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs text-zinc-500">
-                <span className="font-medium tabular-nums text-zinc-700">
+              <div className="flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
+                <span className="font-medium tabular-nums text-zinc-700 dark:text-zinc-300">
                   待导入文件（{importFiles.length} 个）
                 </span>
                 <button
                   type="button"
                   onClick={() => setImportFiles([])}
-                  className="text-zinc-500 transition-colors hover:text-zinc-900"
+                  className="text-zinc-500 dark:text-zinc-400 transition-colors hover:text-zinc-900 dark:hover:text-zinc-100"
                 >
                   清空列表
                 </button>
@@ -1341,14 +1341,14 @@ export function KnowledgeView({
                 {importFiles.map((file, idx) => (
                   <div
                     key={`${file.name}-${file.size}-${file.lastModified}`}
-                    className="flex items-center justify-between gap-3 rounded-lg border border-zinc-200/65 bg-white px-3 py-2 text-xs"
+                    className="flex items-center justify-between gap-3 rounded-lg border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
                   >
                     <div className="flex min-w-0 items-center gap-2">
-                      <FileText className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
-                      <span className="truncate font-medium text-zinc-800" title={file.name}>
+                      <FileText className="size-3.5 shrink-0 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
+                      <span className="truncate font-medium text-zinc-800 dark:text-zinc-200" title={file.name}>
                         {file.name}
                       </span>
-                      <span className="shrink-0 tabular-nums text-zinc-400">
+                      <span className="shrink-0 tabular-nums text-zinc-400 dark:text-zinc-500">
                         {formatFileSize(file.size)}
                       </span>
                     </div>
@@ -1356,7 +1356,7 @@ export function KnowledgeView({
                       type="button"
                       onClick={() => handleRemoveImportFile(idx)}
                       aria-label={`移除 ${file.name}`}
-                      className="rounded p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700"
+                      className="rounded p-1 text-zinc-400 dark:text-zinc-500 transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-300"
                     >
                       <X className="size-3.5" strokeWidth={1.75} />
                     </button>
@@ -1367,7 +1367,7 @@ export function KnowledgeView({
           )}
 
           {importError && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3 py-2 text-xs text-red-700 dark:text-red-400">
               {importError}
             </div>
           )}
@@ -1400,7 +1400,7 @@ export function KnowledgeView({
         </DialogDescription>
         <DialogBody className="space-y-4">
           {detail && (
-            <div className="flex items-center gap-2 text-xs text-zinc-500">
+            <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
               <span>当前所属项目：</span>
               <Badge color="zinc">{detail.project}</Badge>
             </div>
@@ -1432,7 +1432,7 @@ export function KnowledgeView({
                         'rounded-md border px-2.5 py-1 text-xs leading-none font-medium transition-colors',
                         isSelected
                           ? 'border-zinc-800 bg-zinc-800 text-white'
-                          : 'border-zinc-200/75 bg-zinc-50/80 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100'
+                          : 'border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/80 dark:bg-zinc-800/80 text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                       )}
                     >
                       {p}
@@ -1445,7 +1445,7 @@ export function KnowledgeView({
           </Field>
 
           {moveError && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3 py-2 text-xs text-red-700 dark:text-red-400">
               {moveError}
             </div>
           )}
@@ -1482,18 +1482,18 @@ export function KnowledgeView({
         </DialogDescription>
         <DialogBody className="space-y-3">
           {detail && (
-            <div className="rounded-xl bg-zinc-900/[0.03] p-3.5 text-xs">
+            <div className="rounded-xl bg-zinc-900/[0.03] dark:bg-white/[0.04] p-3.5 text-xs">
               <div className="flex items-center gap-2">
                 <Badge color="zinc">{detail.project}</Badge>
-                <span className="font-medium text-zinc-900">{detail.title}</span>
+                <span className="font-medium text-zinc-900 dark:text-zinc-100">{detail.title}</span>
               </div>
-              <div className="mt-2 truncate font-mono text-[11px] text-zinc-500" title={detail.filePath}>
+              <div className="mt-2 truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400" title={detail.filePath}>
                 {detail.filePath}
               </div>
             </div>
           )}
           {deleteError && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3 py-2 text-xs text-red-700 dark:text-red-400">
               {deleteError}
             </div>
           )}

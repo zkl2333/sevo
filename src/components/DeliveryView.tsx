@@ -455,27 +455,27 @@ export function DeliveryView({
     return (
       <li
         key={peer.endpointId}
-        className="px-4 py-3 transition-colors duration-150 hover:bg-zinc-900/[0.015]"
+        className="px-4 py-3 transition-colors duration-150 hover:bg-zinc-900/[0.015] dark:bg-white/[0.04]"
       >
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="truncate text-[13.5px] leading-snug font-medium text-zinc-900">
+              <span className="truncate text-[13.5px] leading-snug font-medium text-zinc-900 dark:text-zinc-100">
                 {peer.deviceName}
               </span>
 
               {isPersonal ? (
-                <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-sky-500/[0.11] px-2 py-[3.5px] text-[11px] leading-none font-medium text-sky-700">
+                <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-sky-500/[0.11] px-2 py-[3.5px] text-[11px] leading-none font-medium text-sky-700 dark:text-sky-400">
                   <span>我的设备</span>
                 </span>
               ) : (
-                <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-zinc-900/[0.055] px-2 py-[3.5px] text-[11px] leading-none font-medium text-zinc-600">
+                <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-zinc-900/[0.055] dark:bg-white/[0.04] px-2 py-[3.5px] text-[11px] leading-none font-medium text-zinc-600 dark:text-zinc-400">
                   <span>项目协作成员</span>
                 </span>
               )}
 
               {peer.lanOnline && (
-                <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/[0.1] px-2 py-[3.5px] text-[11px] leading-none font-medium text-emerald-700">
+                <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/[0.1] px-2 py-[3.5px] text-[11px] leading-none font-medium text-emerald-700 dark:text-emerald-400">
                   <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
                   <span>局域网在线</span>
                 </span>
@@ -484,29 +484,29 @@ export function DeliveryView({
 
             {!isPersonal && (
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                <span className="text-[11px] text-zinc-400">授权项目：</span>
+                <span className="text-[11px] text-zinc-400 dark:text-zinc-500">授权项目：</span>
                 {peer.sharedProjects.length > 0 ? (
                   peer.sharedProjects.map((proj) => (
                     <span
                       key={proj}
-                      className="inline-flex items-center rounded-md bg-zinc-900/[0.05] px-1.5 py-0.5 text-[11px] leading-none font-medium text-zinc-700"
+                      className="inline-flex items-center rounded-md bg-zinc-900/[0.05] dark:bg-white/[0.04] px-1.5 py-0.5 text-[11px] leading-none font-medium text-zinc-700 dark:text-zinc-300"
                     >
                       {proj}
                     </span>
                   ))
                 ) : (
-                  <span className="text-[11px] text-amber-600">尚未勾选授权项目</span>
+                  <span className="text-[11px] text-amber-600 dark:text-amber-400">尚未勾选授权项目</span>
                 )}
               </div>
             )}
 
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] leading-4 text-zinc-400">
-              <span className="font-mono text-zinc-500" title={peer.endpointId}>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] leading-4 text-zinc-400 dark:text-zinc-500">
+              <span className="font-mono text-zinc-500 dark:text-zinc-400" title={peer.endpointId}>
                 ID {peer.shortId}
               </span>
               <span className="tabular-nums">上次同步：{peer.lastSyncedAt || '尚未同步'}</span>
               {peer.lastSyncStatus && (
-                <span className="truncate text-zinc-500">{peer.lastSyncStatus}</span>
+                <span className="truncate text-zinc-500 dark:text-zinc-400">{peer.lastSyncStatus}</span>
               )}
             </div>
           </div>
@@ -523,7 +523,7 @@ export function DeliveryView({
                     setEditingPeerProjects([...peer.sharedProjects])
                   }
                 }}
-                className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900"
+                className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100"
               >
                 <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
                 <span>授权项目</span>
@@ -534,12 +534,12 @@ export function DeliveryView({
               type="button"
               disabled={!p2pEnabled || anyPeerSyncing || isRemovingThis}
               onClick={() => void onSyncPeer(peer.endpointId)}
-              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium text-zinc-600 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
             >
               <RefreshCw
                 className={clsx(
                   'size-3.5 shrink-0',
-                  isSyncingThis ? 'animate-spin text-zinc-700' : 'text-zinc-400'
+                  isSyncingThis ? 'animate-spin text-zinc-700 dark:text-zinc-300' : 'text-zinc-400 dark:text-zinc-500'
                 )}
                 strokeWidth={1.75}
               />
@@ -550,7 +550,7 @@ export function DeliveryView({
               type="button"
               disabled={isRemovingThis || isSyncingThis}
               onClick={() => void onRemovePeer(peer.endpointId)}
-              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-400 transition-[background-color,color] duration-150 hover:bg-red-500/[0.08] hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-red-500/[0.08] hover:text-red-600 dark:hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-40"
             >
               {isRemovingThis ? (
                 <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
@@ -563,13 +563,13 @@ export function DeliveryView({
         </div>
 
         {isEditingProjects && !isPersonal && (
-          <div className="mt-3 rounded-lg border border-zinc-200/80 bg-white p-3 space-y-2.5">
-            <div className="text-xs font-medium text-zinc-700">
+          <div className="mt-3 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 p-3 space-y-2.5">
+            <div className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
               选择与「{peer.deviceName}」共享的项目
             </div>
             <div className="flex flex-wrap gap-1.5">
               {allProjectChoices.length === 0 ? (
-                <span className="text-xs text-zinc-400">暂无可选项目</span>
+                <span className="text-xs text-zinc-400 dark:text-zinc-500">暂无可选项目</span>
               ) : (
                 allProjectChoices.map((proj) => {
                   const active = editingPeerProjects.includes(proj)
@@ -582,7 +582,7 @@ export function DeliveryView({
                         'inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors',
                         active
                           ? 'border-zinc-800 bg-zinc-800 text-white'
-                          : 'border-zinc-200 bg-zinc-50 text-zinc-600 hover:border-zinc-300 hover:text-zinc-900'
+                          : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100'
                       )}
                     >
                       {active && <Check className="size-3" strokeWidth={2.2} />}
@@ -596,7 +596,7 @@ export function DeliveryView({
               <button
                 type="button"
                 onClick={() => setEditingPeerId(null)}
-                className="inline-flex h-7 items-center rounded-md px-2.5 text-xs text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800"
+                className="inline-flex h-7 items-center rounded-md px-2.5 text-xs text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-800 dark:hover:text-zinc-200"
               >
                 取消
               </button>
@@ -619,7 +619,7 @@ export function DeliveryView({
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 space-y-0.5">
           <Heading>分发与同步</Heading>
-          <p className="text-[13px] leading-5 text-pretty text-zinc-500">
+          <p className="text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
             将沉淀的项目知识同步至本机全局 Skills、个人多设备或项目协作共享副本。
           </p>
         </div>
@@ -645,7 +645,7 @@ export function DeliveryView({
         <div
           role="tablist"
           aria-label="分发与同步子面板"
-          className="inline-flex items-center rounded-lg bg-zinc-900/[0.045] p-0.5"
+          className="inline-flex items-center rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] p-0.5"
         >
           <button
             type="button"
@@ -655,8 +655,8 @@ export function DeliveryView({
             className={clsx(
               'inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
               activeSubTab === 'skills'
-                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                : 'text-zinc-500 hover:text-zinc-800'
+                ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
             )}
           >
             <Layers className="size-3.5 shrink-0" strokeWidth={1.75} />
@@ -666,8 +666,8 @@ export function DeliveryView({
                 className={clsx(
                   'inline-flex items-center justify-center rounded px-1 py-0.5 text-[10.5px] leading-none tabular-nums',
                   activeSubTab === 'skills'
-                    ? 'bg-zinc-900/[0.055] text-zinc-600'
-                    : 'bg-zinc-900/[0.045] text-zinc-400'
+                    ? 'bg-zinc-900/[0.055] dark:bg-white/[0.04] text-zinc-600 dark:text-zinc-400'
+                    : 'bg-zinc-900/[0.045] dark:bg-white/[0.04] text-zinc-400 dark:text-zinc-500'
                 )}
               >
                 {syncedSkillCount}
@@ -683,8 +683,8 @@ export function DeliveryView({
             className={clsx(
               'inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
               activeSubTab === 'p2p'
-                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                : 'text-zinc-500 hover:text-zinc-800'
+                ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
             )}
           >
             <ShieldCheck className="size-3.5 shrink-0" strokeWidth={1.75} />
@@ -694,8 +694,8 @@ export function DeliveryView({
                 className={clsx(
                   'inline-flex items-center justify-center rounded px-1 py-0.5 text-[10.5px] leading-none tabular-nums',
                   activeSubTab === 'p2p'
-                    ? 'bg-zinc-900/[0.055] text-zinc-600'
-                    : 'bg-zinc-900/[0.045] text-zinc-400'
+                    ? 'bg-zinc-900/[0.055] dark:bg-white/[0.04] text-zinc-600 dark:text-zinc-400'
+                    : 'bg-zinc-900/[0.045] dark:bg-white/[0.04] text-zinc-400 dark:text-zinc-500'
                 )}
               >
                 {peers.length}
@@ -711,14 +711,14 @@ export function DeliveryView({
             className={clsx(
               'inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
               activeSubTab === 'team'
-                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
-                : 'text-zinc-500 hover:text-zinc-800'
+                ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)]'
+                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
             )}
           >
             <Users className="size-3.5 shrink-0" strokeWidth={1.75} />
             <span>项目协作</span>
             {queuedItems.length > 0 ? (
-              <span className="inline-flex items-center justify-center rounded bg-amber-400/25 px-1 py-0.5 text-[10.5px] leading-none font-medium tabular-nums text-amber-800">
+              <span className="inline-flex items-center justify-center rounded bg-amber-400/25 px-1 py-0.5 text-[10.5px] leading-none font-medium tabular-nums text-amber-800 dark:text-amber-400">
                 {queuedItems.length}
               </span>
             ) : spaces.length > 0 ? (
@@ -726,8 +726,8 @@ export function DeliveryView({
                 className={clsx(
                   'inline-flex items-center justify-center rounded px-1 py-0.5 text-[10.5px] leading-none tabular-nums',
                   activeSubTab === 'team'
-                    ? 'bg-zinc-900/[0.055] text-zinc-600'
-                    : 'bg-zinc-900/[0.045] text-zinc-400'
+                    ? 'bg-zinc-900/[0.055] dark:bg-white/[0.04] text-zinc-600 dark:text-zinc-400'
+                    : 'bg-zinc-900/[0.045] dark:bg-white/[0.04] text-zinc-400 dark:text-zinc-500'
                 )}
               >
                 {spaces.length}
@@ -737,7 +737,7 @@ export function DeliveryView({
         </div>
 
         {activeSubTab === 'skills' && skillSyncState?.lastSyncedAt && (
-          <span className="text-xs leading-none tabular-nums text-zinc-400">
+          <span className="text-xs leading-none tabular-nums text-zinc-400 dark:text-zinc-500">
             上次同步：{skillSyncState.lastSyncedAt}
           </span>
         )}
@@ -745,13 +745,13 @@ export function DeliveryView({
 
       {/* 子面板 1：本机全局 Skills */}
       {activeSubTab === 'skills' && (
-        <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+        <section className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap items-center gap-2">
-                <Subheading className="text-[14.5px]! text-zinc-900">本机全局 Skills</Subheading>
+                <Subheading className="text-[14.5px]! text-zinc-900 dark:text-zinc-100">本机全局 Skills</Subheading>
                 {skillsEnabled ? (
-                  <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/[0.1] px-2 py-[3.5px] text-[11.5px] leading-none font-medium tabular-nums text-emerald-700">
+                  <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/[0.1] px-2 py-[3.5px] text-[11.5px] leading-none font-medium tabular-nums text-emerald-700 dark:text-emerald-400">
                     <span
                       className="size-1.5 shrink-0 rounded-full bg-emerald-500"
                       aria-hidden="true"
@@ -763,15 +763,15 @@ export function DeliveryView({
                 )}
               </div>
 
-              <p className="text-[13px] leading-5 text-pretty text-zinc-500">
+              <p className="text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                 为每个有笔记的项目自动生成标准{' '}
-                <code className="font-mono text-[12px] text-zinc-700">SKILL.md</code> 到{' '}
-                <code className="font-mono text-[12px] text-zinc-700">~/.agents/skills/</code>
+                <code className="font-mono text-[12px] text-zinc-700 dark:text-zinc-300">SKILL.md</code> 到{' '}
+                <code className="font-mono text-[12px] text-zinc-700 dark:text-zinc-300">~/.agents/skills/</code>
                 ，各 AI 编程工具进入对应仓库时可自动识别加载，不污染业务代码仓。
               </p>
 
               {(skillSyncState?.skillsDir || skillSyncState?.lastSyncedAt) && (
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5 text-[11.5px] leading-4 text-zinc-400">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5 text-[11.5px] leading-4 text-zinc-400 dark:text-zinc-500">
                   {skillSyncState?.skillsDir && (
                     <span className="truncate font-mono" title={skillSyncState.skillsDir}>
                       输出目录：{skillSyncState.skillsDir}
@@ -791,11 +791,11 @@ export function DeliveryView({
                 type="button"
                 disabled={skillSyncBusy}
                 onClick={onSyncAllSkills}
-                className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-700 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <RefreshCw
                   className={clsx(
-                    'size-3.5 shrink-0 text-zinc-500',
+                    'size-3.5 shrink-0 text-zinc-500 dark:text-zinc-400',
                     skillSyncBusy && 'animate-spin'
                   )}
                   strokeWidth={1.75}
@@ -807,16 +807,16 @@ export function DeliveryView({
                 type="button"
                 disabled={!skillSyncState?.skillsDir}
                 onClick={() => void handleOpenSkillsDir()}
-                className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-600 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {copiedSkillsDir ? (
                   <>
-                    <Check className="size-3.5 shrink-0 text-emerald-600" strokeWidth={2} />
+                    <Check className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
                     <span>已复制路径</span>
                   </>
                 ) : (
                   <>
-                    <FolderOpen className="size-3.5 shrink-0 text-zinc-500" strokeWidth={1.75} />
+                    <FolderOpen className="size-3.5 shrink-0 text-zinc-500 dark:text-zinc-400" strokeWidth={1.75} />
                     <span>打开目录</span>
                   </>
                 )}
@@ -836,22 +836,22 @@ export function DeliveryView({
 
           <div className="mt-4">
             {skillItems.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-zinc-200/90 bg-zinc-50/60 px-4 py-7 text-center text-xs text-zinc-500">
+              <div className="rounded-xl border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-zinc-50/60 dark:bg-zinc-800/60 px-4 py-7 text-center text-xs text-zinc-500 dark:text-zinc-400">
                 暂无已生成的本机全局 Skills，新增或导入项目笔记后将自动生成对应目录。
               </div>
             ) : (
-              <ul className="divide-y divide-zinc-200/50 rounded-xl bg-zinc-900/[0.025]">
+              <ul className="divide-y divide-zinc-200/50 dark:divide-zinc-800/50 rounded-xl bg-zinc-900/[0.025] dark:bg-white/[0.04]">
                 {skillItems.map((item) => (
                   <li
                     key={`${item.project}-${item.skillName}`}
                     className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
                   >
                     <div className="min-w-0">
-                      <div className="truncate text-[13px] leading-5 font-medium text-zinc-800">
+                      <div className="truncate text-[13px] leading-5 font-medium text-zinc-800 dark:text-zinc-200">
                         {item.project}
                       </div>
                       <div
-                        className="truncate font-mono text-[11px] leading-4 text-zinc-400"
+                        className="truncate font-mono text-[11px] leading-4 text-zinc-400 dark:text-zinc-500"
                         title={item.skillFilePath}
                       >
                         {item.skillName}
@@ -860,15 +860,15 @@ export function DeliveryView({
 
                     <div className="flex shrink-0 items-center gap-2.5">
                       {item.pinnedCount > 0 && (
-                        <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-amber-500/[0.1] px-1.5 py-[3px] text-[11px] leading-none font-medium tabular-nums text-amber-800/90">
+                        <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-amber-500/[0.1] px-1.5 py-[3px] text-[11px] leading-none font-medium tabular-nums text-amber-800/90 dark:text-amber-400/90">
                           <Pin
-                            className="size-2.5 shrink-0 fill-amber-600/25 text-amber-700/85"
+                            className="size-2.5 shrink-0 fill-amber-600/25 text-amber-700/85 dark:text-amber-400/85"
                             strokeWidth={2}
                           />
                           <span>{item.pinnedCount} 置顶</span>
                         </span>
                       )}
-                      <span className="text-xs leading-none tabular-nums text-zinc-500">
+                      <span className="text-xs leading-none tabular-nums text-zinc-500 dark:text-zinc-400">
                         {item.noteCount} 篇笔记
                       </span>
                     </div>
@@ -884,14 +884,14 @@ export function DeliveryView({
       {activeSubTab === 'p2p' && (
         <div className="space-y-4">
           {!p2pState ? (
-            <div className="flex items-center justify-center gap-2 rounded-xl border border-zinc-200/65 bg-white py-12 text-xs text-zinc-500 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+            <div className="flex items-center justify-center gap-2 rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 py-12 text-xs text-zinc-500 dark:text-zinc-400 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
               <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} />
               <span>正在读取本机加密直连状态…</span>
             </div>
           ) : (
             <>
               {/* 卡片 A：本机端到端加密节点状态 */}
-              <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+              <section className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
@@ -913,7 +913,7 @@ export function DeliveryView({
                               }
                             }}
                             aria-label="本机设备名称"
-                            className="h-7 w-48 rounded-lg border border-zinc-300/85 bg-white px-2.5 text-[13px] font-medium text-zinc-900 focus:border-zinc-500 focus:outline-none"
+                            className="h-7 w-48 rounded-lg border border-zinc-300/85 dark:border-zinc-700/85 bg-white dark:bg-zinc-900 px-2.5 text-[13px] font-medium text-zinc-900 dark:text-zinc-100 focus:border-zinc-500 focus:outline-none"
                           />
                           <button
                             type="button"
@@ -928,7 +928,7 @@ export function DeliveryView({
                             type="button"
                             disabled={p2pSettingsBusy}
                             onClick={handleCancelRename}
-                            className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg px-2 text-xs leading-none font-medium text-zinc-500 transition-colors hover:bg-zinc-900/[0.05] hover:text-zinc-800"
+                            className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
                           >
                             <X className="size-3 shrink-0" strokeWidth={2} />
                             <span>取消</span>
@@ -936,14 +936,14 @@ export function DeliveryView({
                         </div>
                       ) : (
                         <>
-                          <Subheading className="text-[14.5px]! text-zinc-900">
+                          <Subheading className="text-[14.5px]! text-zinc-900 dark:text-zinc-100">
                             {p2pState.deviceName}
                           </Subheading>
                           <button
                             type="button"
                             disabled={p2pSettingsBusy}
                             onClick={handleStartRename}
-                            className="inline-flex h-6 items-center justify-center gap-1.5 rounded-md px-1.5 text-[11.5px] leading-none font-medium text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-700 disabled:opacity-45"
+                            className="inline-flex h-6 items-center justify-center gap-1.5 rounded-md px-1.5 text-[11.5px] leading-none font-medium text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-700 dark:hover:text-zinc-300 disabled:opacity-45"
                           >
                             <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
                             <span>改名</span>
@@ -957,7 +957,7 @@ export function DeliveryView({
                             type="button"
                             onClick={() => void handleCopyEndpointId()}
                             title={`点击复制完整公钥指纹：${p2pState.endpointId}`}
-                            className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/[0.1] px-2 py-[3.5px] text-[11.5px] leading-none font-medium text-emerald-700 transition-colors duration-150 hover:bg-emerald-500/[0.16]"
+                            className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/[0.1] px-2 py-[3.5px] text-[11.5px] leading-none font-medium text-emerald-700 dark:text-emerald-400 transition-colors duration-150 hover:bg-emerald-500/[0.16]"
                           >
                             <span
                               className="size-1.5 shrink-0 rounded-full bg-emerald-500"
@@ -968,7 +968,7 @@ export function DeliveryView({
                               <span className="font-mono">{p2pState.shortId}</span>
                             </span>
                             {copiedEndpointId ? (
-                              <Check className="size-3 shrink-0 text-emerald-600" strokeWidth={2} />
+                              <Check className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
                             ) : (
                               <Copy className="size-3 shrink-0 opacity-65" strokeWidth={1.75} />
                             )}
@@ -976,16 +976,16 @@ export function DeliveryView({
 
                           <span
                             title="所有同步内容均在设备间通过端到端加密（E2EE）传输，身份私钥仅保存在本机"
-                            className="inline-flex items-center justify-center gap-1 rounded-md bg-zinc-900/[0.045] px-2 py-[3.5px] text-[11px] leading-none font-medium text-zinc-600"
+                            className="inline-flex items-center justify-center gap-1 rounded-md bg-zinc-900/[0.045] dark:bg-white/[0.04] px-2 py-[3.5px] text-[11px] leading-none font-medium text-zinc-600 dark:text-zinc-400"
                           >
-                            <ShieldCheck className="size-3 shrink-0 text-emerald-600/90" strokeWidth={1.9} />
+                            <ShieldCheck className="size-3 shrink-0 text-emerald-600/90 dark:text-emerald-400/90" strokeWidth={1.9} />
                             <span>E2EE · 私钥仅存本机</span>
                           </span>
                         </>
                       ) : (
-                        <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-zinc-900/[0.05] px-2 py-[3.5px] text-[11.5px] leading-none font-medium text-zinc-500">
+                        <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-zinc-900/[0.05] dark:bg-white/[0.04] px-2 py-[3.5px] text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400">
                           <span
-                            className="size-1.5 shrink-0 rounded-full bg-zinc-300"
+                            className="size-1.5 shrink-0 rounded-full bg-zinc-300 dark:bg-zinc-700"
                             aria-hidden="true"
                           />
                           <span>已关闭</span>
@@ -993,7 +993,7 @@ export function DeliveryView({
                       )}
                     </div>
 
-                    <p className="text-[12.5px] leading-5 text-pretty text-zinc-500">
+                    <p className="text-[12.5px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                       {!p2pState.enabled
                         ? '端到端加密直连已关闭；开启后可在可信设备间直接加密同步笔记与整理习惯，不经过第三方云存储。'
                         : p2pState.lanOnly
@@ -1023,14 +1023,14 @@ export function DeliveryView({
                       className={clsx(
                         'inline-flex h-7 items-center justify-center gap-1.5 rounded-full px-2.5 text-xs leading-none font-medium transition-[background-color,color] duration-150 disabled:cursor-not-allowed disabled:opacity-40',
                         p2pState.lanOnly
-                          ? 'bg-zinc-900/[0.08] text-zinc-900 hover:bg-zinc-900/[0.12]'
-                          : 'bg-zinc-900/[0.035] text-zinc-500 hover:bg-zinc-900/[0.06] hover:text-zinc-800'
+                          ? 'bg-zinc-900/[0.08] dark:bg-white/[0.04] text-zinc-900 dark:text-zinc-100 hover:bg-zinc-900/[0.12] dark:bg-white/[0.04]'
+                          : 'bg-zinc-900/[0.035] dark:bg-white/[0.04] text-zinc-500 dark:text-zinc-400 hover:bg-zinc-900/[0.06] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200'
                       )}
                     >
                       {p2pState.lanOnly ? (
-                        <Wifi className="size-3.5 shrink-0 text-emerald-600" strokeWidth={1.8} />
+                        <Wifi className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.8} />
                       ) : (
-                        <Globe className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
+                        <Globe className="size-3.5 shrink-0 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
                       )}
                       <span>仅限局域网</span>
                     </button>
@@ -1055,23 +1055,23 @@ export function DeliveryView({
               </section>
 
               {/* 卡片 B：配对新设备（左右分栏，无弹窗套弹窗） */}
-              <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+              <section className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
                 <div className="space-y-0.5">
-                  <Subheading className="text-[14px]! text-zinc-900">配对新设备</Subheading>
-                  <p className="text-xs leading-5 text-pretty text-zinc-500">
+                  <Subheading className="text-[14px]! text-zinc-900 dark:text-zinc-100">配对新设备</Subheading>
+                  <p className="text-xs leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                     通过一次性配对码建立端到端加密连接。
                   </p>
                 </div>
 
                 <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
                   {/* 左栏：邀请其他设备连接本机 */}
-                  <div className="flex flex-col justify-between gap-3.5 rounded-xl bg-zinc-900/[0.025] p-4">
+                  <div className="flex flex-col justify-between gap-3.5 rounded-xl bg-zinc-900/[0.025] dark:bg-white/[0.04] p-4">
                     <div className="space-y-3">
                       <div className="space-y-0.5">
-                        <div className="text-[13px] leading-snug font-medium text-zinc-900">
+                        <div className="text-[13px] leading-snug font-medium text-zinc-900 dark:text-zinc-100">
                           邀请其他设备连接本机
                         </div>
-                        <p className="text-xs leading-5 text-zinc-500">
+                        <p className="text-xs leading-5 text-zinc-500 dark:text-zinc-400">
                           {inviteRole === 'personal'
                             ? '同步全部个人笔记与整理习惯。'
                             : '仅同步下方勾选项目的共享笔记。'}
@@ -1082,7 +1082,7 @@ export function DeliveryView({
                         <div
                           role="radiogroup"
                           aria-label="配对授权角色"
-                          className="inline-flex items-center rounded-lg bg-zinc-900/[0.05] p-0.5"
+                          className="inline-flex items-center rounded-lg bg-zinc-900/[0.05] dark:bg-white/[0.04] p-0.5"
                         >
                           <button
                             type="button"
@@ -1092,8 +1092,8 @@ export function DeliveryView({
                             className={clsx(
                               'inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
                               inviteRole === 'personal'
-                                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                                : 'text-zinc-500 hover:text-zinc-800'
+                                ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
                             )}
                           >
                             <span>我的设备</span>
@@ -1106,8 +1106,8 @@ export function DeliveryView({
                             className={clsx(
                               'inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
                               inviteRole === 'team'
-                                ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                                : 'text-zinc-500 hover:text-zinc-800'
+                                ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                                : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
                             )}
                           >
                             <span>项目协作成员</span>
@@ -1118,13 +1118,13 @@ export function DeliveryView({
                           type="button"
                           disabled={!p2pState.enabled || pairingBusy}
                           onClick={() => void handleGenerateTicket()}
-                          className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg bg-white px-2.5 text-xs leading-none font-medium text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.06)] transition-[background-color,color] duration-150 hover:bg-zinc-50 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45"
+                          className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg bg-white dark:bg-zinc-900 px-2.5 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.06)] transition-[background-color,color] duration-150 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           {pairingBusy ? (
                             <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
                           ) : (
                             <KeyRound
-                              className="size-3.5 shrink-0 text-zinc-500"
+                              className="size-3.5 shrink-0 text-zinc-500 dark:text-zinc-400"
                               strokeWidth={1.75}
                             />
                           )}
@@ -1139,9 +1139,9 @@ export function DeliveryView({
                       </div>
 
                       {inviteRole === 'team' && (
-                        <div className="space-y-2.5 rounded-lg border border-zinc-200/75 bg-white/80 p-3">
+                        <div className="space-y-2.5 rounded-lg border border-zinc-200/75 dark:border-zinc-800/75 bg-white/80 dark:bg-zinc-900/80 p-3">
                           <div className="space-y-1.5">
-                            <span className="block text-[11.5px] font-medium text-zinc-600">
+                            <span className="block text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400">
                               选择要共享给对方的项目（支持多选）
                             </span>
                             <div className="flex flex-wrap gap-1.5">
@@ -1156,7 +1156,7 @@ export function DeliveryView({
                                       'inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors',
                                       selected
                                         ? 'border-zinc-800 bg-zinc-800 text-white'
-                                        : 'border-zinc-200 bg-zinc-50 text-zinc-600 hover:border-zinc-300 hover:text-zinc-900'
+                                        : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100'
                                     )}
                                   >
                                     {selected && <Check className="size-3" strokeWidth={2.2} />}
@@ -1177,13 +1177,13 @@ export function DeliveryView({
                                   }
                                 }}
                                 placeholder="或输入新项目名后回车添加…"
-                                className="h-7 min-w-0 flex-1 rounded-md border border-zinc-200/85 bg-white px-2 text-xs text-zinc-800 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
+                                className="h-7 min-w-0 flex-1 rounded-md border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2 text-xs text-zinc-800 dark:text-zinc-200 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:border-zinc-400 dark:focus:border-zinc-600 focus:outline-none"
                               />
                               {inviteCustomProject.trim() && (
                                 <button
                                   type="button"
                                   onClick={addCustomInviteProject}
-                                  className="inline-flex h-7 items-center rounded-md bg-zinc-100 px-2 text-xs font-medium text-zinc-700 hover:bg-zinc-200"
+                                  className="inline-flex h-7 items-center rounded-md bg-zinc-100 dark:bg-zinc-800 px-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800"
                                 >
                                   添加
                                 </button>
@@ -1192,7 +1192,7 @@ export function DeliveryView({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-3 pt-0.5 text-xs">
-                            <div className="inline-flex items-center gap-1.5 text-zinc-600">
+                            <div className="inline-flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400">
                               <span>模式</span>
                               <UiSelect
                                 ariaLabel="配对项目协作模式"
@@ -1209,7 +1209,7 @@ export function DeliveryView({
                             </div>
 
                             {inviteSpaceMode === 'review' && (
-                              <div className="inline-flex items-center gap-1.5 text-zinc-600">
+                              <div className="inline-flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400">
                                 <span>对方角色</span>
                                 <UiSelect
                                   ariaLabel="对方协作角色"
@@ -1234,13 +1234,13 @@ export function DeliveryView({
                       <div className="space-y-2 pt-0.5">
                         <div
                           title={pairingTicket.ticket}
-                          className="truncate rounded-lg bg-white px-3 py-2 font-mono text-[11.5px] leading-5 text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.04)] select-all"
+                          className="truncate rounded-lg bg-white dark:bg-zinc-900 px-3 py-2 font-mono text-[11.5px] leading-5 text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.04)] select-all"
                         >
                           {pairingTicket.ticket}
                         </div>
 
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[11px] leading-none tabular-nums text-zinc-400">
+                          <span className="text-[11px] leading-none tabular-nums text-zinc-400 dark:text-zinc-500">
                             {pairingTicket.role === 'personal'
                               ? '我的设备'
                               : `项目协作：${pairingTicket.projects.join('、')}`}{' '}
@@ -1267,7 +1267,7 @@ export function DeliveryView({
                         </div>
                       </div>
                     ) : (
-                      <div className="text-[11.5px] leading-4 text-zinc-400">
+                      <div className="text-[11.5px] leading-4 text-zinc-400 dark:text-zinc-500">
                         {p2pState.enabled
                           ? '配对码 15 分钟内单次有效，使用后自动作废。'
                           : '请先在上方开启本机加密直连节点。'}
@@ -1276,13 +1276,13 @@ export function DeliveryView({
                   </div>
 
                   {/* 右栏：连接其他设备 */}
-                  <div className="flex flex-col justify-between gap-3.5 rounded-xl bg-zinc-900/[0.025] p-4">
+                  <div className="flex flex-col justify-between gap-3.5 rounded-xl bg-zinc-900/[0.025] dark:bg-white/[0.04] p-4">
                     <div className="space-y-3">
                       <div className="space-y-0.5">
-                        <div className="text-[13px] leading-snug font-medium text-zinc-900">
+                        <div className="text-[13px] leading-snug font-medium text-zinc-900 dark:text-zinc-100">
                           连接其他设备
                         </div>
-                        <p className="text-xs leading-5 text-zinc-500">
+                        <p className="text-xs leading-5 text-zinc-500 dark:text-zinc-400">
                           粘贴对方的一次性配对码，自动校验公钥并建立端到端加密通道。
                         </p>
                       </div>
@@ -1301,7 +1301,7 @@ export function DeliveryView({
                           }}
                           placeholder="粘贴对方生成的 sevo-peer:// 加密配对码…"
                           aria-label="粘贴对方生成的配对码"
-                          className="h-8 min-w-0 flex-1 rounded-lg border border-zinc-200/80 bg-white px-3 font-mono text-xs text-zinc-800 shadow-[0_1px_2px_rgba(15,23,42,0.02)] placeholder:font-sans placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none disabled:cursor-not-allowed disabled:bg-zinc-100/70 disabled:opacity-60"
+                          className="h-8 min-w-0 flex-1 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 font-mono text-xs text-zinc-800 dark:text-zinc-200 shadow-[0_1px_2px_rgba(15,23,42,0.02)] placeholder:font-sans placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:border-zinc-400 dark:focus:border-zinc-600 focus:outline-none disabled:cursor-not-allowed disabled:bg-zinc-100/70 dark:disabled:bg-zinc-800/70 disabled:opacity-60"
                         />
 
                         <button
@@ -1322,7 +1322,7 @@ export function DeliveryView({
                       </div>
                     </div>
 
-                    <div className="text-[11.5px] leading-4 text-zinc-400">
+                    <div className="text-[11.5px] leading-4 text-zinc-400 dark:text-zinc-500">
                       若同篇笔记在两台设备并发修改，将自动生成待审合并提案，不会直接覆盖正文。
                     </div>
                   </div>
@@ -1330,17 +1330,17 @@ export function DeliveryView({
               </section>
 
               {/* 卡片 C：已信任设备列表 */}
-              <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+              <section className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Subheading className="text-[14px]! text-zinc-900">已信任设备</Subheading>
-                    <span className="inline-flex items-center justify-center rounded-md bg-zinc-900/[0.05] px-1.5 py-[3px] text-[11px] leading-none font-medium tabular-nums text-zinc-500">
+                    <Subheading className="text-[14px]! text-zinc-900 dark:text-zinc-100">已信任设备</Subheading>
+                    <span className="inline-flex items-center justify-center rounded-md bg-zinc-900/[0.05] dark:bg-white/[0.04] px-1.5 py-[3px] text-[11px] leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400">
                       {peers.length} 台
                     </span>
                   </div>
 
                   {peers.length > 0 && (
-                    <span className="text-xs leading-none text-zinc-400">
+                    <span className="text-xs leading-none text-zinc-400 dark:text-zinc-500">
                       {peers.filter((p) => p.lanOnline).length > 0
                         ? `${peers.filter((p) => p.lanOnline).length} 台局域网在线`
                         : '点击单台设备可按需立即同步'}
@@ -1350,11 +1350,11 @@ export function DeliveryView({
 
                 <div className="mt-3.5">
                   {peers.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-zinc-200/90 bg-zinc-50/60 px-5 py-8 text-center text-xs leading-5 text-zinc-500">
+                    <div className="rounded-xl border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-zinc-50/60 dark:bg-zinc-800/60 px-5 py-8 text-center text-xs leading-5 text-zinc-500 dark:text-zinc-400">
                       尚未绑定可信设备，在上方生成或粘贴一次性加密配对码即可建立端到端互信。
                     </div>
                   ) : (
-                    <ul className="divide-y divide-zinc-200/50 rounded-xl bg-zinc-900/[0.025]">
+                    <ul className="divide-y divide-zinc-200/50 dark:divide-zinc-800/50 rounded-xl bg-zinc-900/[0.025] dark:bg-white/[0.04]">
                       {peers.map(renderPeerRow)}
                     </ul>
                   )}
@@ -1368,11 +1368,11 @@ export function DeliveryView({
       {/* 子面板 3：按项目隔离的协作共享 */}
       {activeSubTab === 'team' && teamState && (
         <div className="space-y-4">
-          <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          <section className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Subheading className="text-[14.5px]! text-zinc-900">
+                  <Subheading className="text-[14.5px]! text-zinc-900 dark:text-zinc-100">
                     项目协作
                   </Subheading>
                   <Badge color="sky" className="tabular-nums">
@@ -1382,7 +1382,7 @@ export function DeliveryView({
                     协作项目 {spaces.length} 个 · 共享笔记 {teamState.teamNoteCount} 篇
                   </Badge>
                 </div>
-                <p className="text-[13px] leading-5 text-pretty text-zinc-500">
+                <p className="text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                   选择项目开启共享，并邀请对应成员参与协作。
                 </p>
               </div>
@@ -1391,11 +1391,11 @@ export function DeliveryView({
                 type="button"
                 disabled={teamBusy || anyPeerSyncing}
                 onClick={onCheckTeamSync}
-                className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-700 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <RefreshCw
                   className={clsx(
-                    'size-3.5 shrink-0 text-zinc-500',
+                    'size-3.5 shrink-0 text-zinc-500 dark:text-zinc-400',
                     (teamBusy || anyPeerSyncing) && 'animate-spin'
                   )}
                   strokeWidth={1.75}
@@ -1405,7 +1405,7 @@ export function DeliveryView({
             </div>
 
             {/* 开启新项目协作 */}
-            <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl bg-zinc-900/[0.028] p-3">
+            <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl bg-zinc-900/[0.028] dark:bg-white/[0.04] p-3">
               <input
                 type="text"
                 list="sevo-project-space-choices"
@@ -1418,7 +1418,7 @@ export function DeliveryView({
                   }
                 }}
                 placeholder="选择或输入项目名以开启协作…"
-                className="h-8 min-w-[180px] flex-1 rounded-lg border border-zinc-200/85 bg-white px-2.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none"
+                className="h-8 min-w-[180px] flex-1 rounded-lg border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2.5 text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:border-zinc-400 dark:focus:border-zinc-600 focus:outline-none"
               />
               <datalist id="sevo-project-space-choices">
                 {allProjectChoices
@@ -1465,7 +1465,7 @@ export function DeliveryView({
           </section>
 
           {spaces.length === 0 ? (
-            <section className="rounded-xl border border-dashed border-zinc-200/90 bg-white px-6 py-10 text-center text-xs leading-6 text-zinc-500">
+            <section className="rounded-xl border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-white dark:bg-zinc-900 px-6 py-10 text-center text-xs leading-6 text-zinc-500 dark:text-zinc-400">
               还没有开启协作的项目，在上方选择一个项目即可开始。
             </section>
           ) : (
@@ -1481,12 +1481,12 @@ export function DeliveryView({
                 return (
                   <section
                     key={space.project}
-                    className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-3.5"
+                    className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-3.5"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <Subheading className="text-[14.5px]! text-zinc-900">
+                          <Subheading className="text-[14.5px]! text-zinc-900 dark:text-zinc-100">
                             {space.project}
                           </Subheading>
                           <Badge color={space.mode === 'peer' ? 'emerald' : 'sky'}>
@@ -1497,11 +1497,11 @@ export function DeliveryView({
                               {space.localRole === 'maintainer' ? '本机：维护者' : '本机：协作者'}
                             </Badge>
                           )}
-                          <span className="text-xs tabular-nums text-zinc-400">
+                          <span className="text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
                             {space.sharedNoteCount} 篇共享 · {spaceMembers.length} 位协作成员
                           </span>
                         </div>
-                        <p className="text-xs leading-5 text-zinc-500">
+                        <p className="text-xs leading-5 text-zinc-500 dark:text-zinc-400">
                           {space.mode === 'peer'
                             ? '成员间直接双向同步，冲突时生成待审合并提案。'
                             : space.localRole === 'maintainer'
@@ -1515,7 +1515,7 @@ export function DeliveryView({
                           ariaLabel={`${space.project} 协作模式`}
                           disabled={teamBusy}
                           size="xs"
-                          className="bg-zinc-50/70"
+                          className="bg-zinc-50/70 dark:bg-zinc-800/70"
                           value={space.mode}
                           onValueChange={(val) => {
                             const nextMode = val as ProjectSpaceMode
@@ -1536,7 +1536,7 @@ export function DeliveryView({
                             ariaLabel={`${space.project} 本机角色`}
                             disabled={teamBusy}
                             size="xs"
-                            className="bg-zinc-50/70"
+                            className="bg-zinc-50/70 dark:bg-zinc-800/70"
                             value={space.localRole}
                             onValueChange={(val) =>
                               onUpsertProjectSpace(
@@ -1566,9 +1566,9 @@ export function DeliveryView({
                               ? `生成仅限「${space.project}」的加密协作邀请码`
                               : '请先在「加密直连 (E2EE)」开启互联开关'
                           }
-                          className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-45"
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-45"
                         >
-                          <KeyRound className="size-3.5 text-zinc-500" strokeWidth={1.75} />
+                          <KeyRound className="size-3.5 text-zinc-500 dark:text-zinc-400" strokeWidth={1.75} />
                           <span>邀请成员</span>
                         </button>
 
@@ -1577,7 +1577,7 @@ export function DeliveryView({
                           disabled={teamBusy}
                           onClick={() => onRemoveProjectSpace(space.project)}
                           title="退出该项目协作配置（保留本地已同步笔记）"
-                          className="inline-flex h-7 items-center justify-center rounded-md px-1.5 text-zinc-400 hover:bg-red-500/[0.08] hover:text-red-600 disabled:opacity-40"
+                          className="inline-flex h-7 items-center justify-center rounded-md px-1.5 text-zinc-400 dark:text-zinc-500 hover:bg-red-500/[0.08] hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40"
                         >
                           <Trash2 className="size-3.5" strokeWidth={1.75} />
                         </button>
@@ -1586,16 +1586,16 @@ export function DeliveryView({
 
                     {/* 已关联的本项目协作成员 */}
                     <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                      <span className="text-zinc-400">协作成员：</span>
+                      <span className="text-zinc-400 dark:text-zinc-500">协作成员：</span>
                       {spaceMembers.length === 0 ? (
-                        <span className="text-zinc-400">
+                        <span className="text-zinc-400 dark:text-zinc-500">
                           暂无成员，点击右侧「邀请成员」生成邀请码
                         </span>
                       ) : (
                         spaceMembers.map((member) => (
                           <span
                             key={member.endpointId}
-                            className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900/[0.045] px-2 py-0.5 text-[11.5px] font-medium text-zinc-700"
+                            className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900/[0.045] dark:bg-white/[0.04] px-2 py-0.5 text-[11.5px] font-medium text-zinc-700 dark:text-zinc-300"
                           >
                             {member.lanOnline && (
                               <span className="size-1.5 rounded-full bg-emerald-500" />
@@ -1608,9 +1608,9 @@ export function DeliveryView({
 
                     {/* 原地生成的本项目专属邀请码 */}
                     {ticketInfo && (
-                      <div className="rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-3 space-y-2">
+                      <div className="rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/80 dark:bg-zinc-800/80 p-3 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[11.5px] font-medium text-zinc-700">
+                          <span className="text-[11.5px] font-medium text-zinc-700 dark:text-zinc-300">
                             「{space.project}」邀请码（有效期至 {ticketInfo.expiresAt}）
                           </span>
                           <div className="flex items-center gap-1.5">
@@ -1642,7 +1642,7 @@ export function DeliveryView({
                                   return next
                                 })
                               }
-                              className="inline-flex h-6 items-center rounded-md px-1 text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700"
+                              className="inline-flex h-6 items-center rounded-md px-1 text-zinc-400 dark:text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60 hover:text-zinc-700 dark:hover:text-zinc-300"
                               aria-label="关闭邀请码"
                             >
                               <X className="size-3.5" strokeWidth={1.8} />
@@ -1651,7 +1651,7 @@ export function DeliveryView({
                         </div>
                         <div
                           title={ticketInfo.ticket}
-                          className="truncate rounded-md bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-700 select-all"
+                          className="truncate rounded-md bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px] text-zinc-700 dark:text-zinc-300 select-all"
                         >
                           {ticketInfo.ticket}
                         </div>
@@ -1660,10 +1660,10 @@ export function DeliveryView({
 
                     {/* 本项目待审投稿队列 */}
                     {spaceInbox.length > 0 && (
-                      <div className="space-y-2.5 border-t border-zinc-200/55 pt-3.5">
+                      <div className="space-y-2.5 border-t border-zinc-200/55 dark:border-zinc-800/55 pt-3.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
-                            <span className="text-xs font-medium text-zinc-800">
+                            <span className="text-xs font-medium text-zinc-800 dark:text-zinc-200">
                               待审投稿
                             </span>
                             <Badge color="amber" className="tabular-nums">
@@ -1682,13 +1682,13 @@ export function DeliveryView({
                               <span>全部通过发布 ({spaceInbox.length})</span>
                             </button>
                           ) : (
-                            <span className="text-[11.5px] text-zinc-400">
+                            <span className="text-[11.5px] text-zinc-400 dark:text-zinc-500">
                               同步后将自动递交给项目维护者审阅
                             </span>
                           )}
                         </div>
 
-                        <ul className="divide-y divide-zinc-200/50 rounded-xl bg-zinc-900/[0.025]">
+                        <ul className="divide-y divide-zinc-200/50 dark:divide-zinc-800/50 rounded-xl bg-zinc-900/[0.025] dark:bg-white/[0.04]">
                           {spaceInbox.map((item) => {
                             const isUpdate =
                               item.existingContent !== null && item.existingContent !== undefined
@@ -1711,19 +1711,19 @@ export function DeliveryView({
                                     <button
                                       type="button"
                                       onClick={() => openReviewItem(item)}
-                                      className="truncate text-left text-[13px] font-medium text-zinc-900 hover:underline"
+                                      className="truncate text-left text-[13px] font-medium text-zinc-900 dark:text-zinc-100 hover:underline"
                                     >
                                       {item.title}
                                     </button>
-                                    <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                                    <span className="font-mono text-[11px] tabular-nums text-zinc-400 dark:text-zinc-500">
                                       {isUpdate && diffStat ? (
                                         diffStat.hasChanges ? (
                                           <>
-                                            <span className="text-red-600/80">
+                                            <span className="text-red-600/80 dark:text-red-400/80">
                                               -{diffStat.removedCount}
                                             </span>
-                                            <span className="mx-0.5 text-zinc-300">/</span>
-                                            <span className="text-emerald-700/85">
+                                            <span className="mx-0.5 text-zinc-300 dark:text-zinc-600">/</span>
+                                            <span className="text-emerald-700/85 dark:text-emerald-400/85">
                                               +{diffStat.addedCount} 行
                                             </span>
                                           </>
@@ -1731,7 +1731,7 @@ export function DeliveryView({
                                           '内容一致'
                                         )
                                       ) : (
-                                        <span className="text-emerald-700/85">
+                                        <span className="text-emerald-700/85 dark:text-emerald-400/85">
                                           +{lineCount} 行
                                         </span>
                                       )}
@@ -1739,18 +1739,18 @@ export function DeliveryView({
                                   </div>
 
                                   <div className="flex shrink-0 items-center gap-1">
-                                    <span className="mr-1.5 text-[11.5px] leading-none tabular-nums text-zinc-400">
+                                    <span className="mr-1.5 text-[11.5px] leading-none tabular-nums text-zinc-400 dark:text-zinc-500">
                                       {item.author} · {item.createdAt}
                                     </span>
                                     <button
                                       type="button"
                                       onClick={() => openReviewItem(item)}
-                                      className="inline-flex h-6 items-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2 text-[11.5px] font-medium text-zinc-700 hover:border-zinc-300 hover:text-zinc-900"
+                                      className="inline-flex h-6 items-center gap-1 rounded-md border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2 text-[11.5px] font-medium text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100"
                                     >
                                       {isUpdate ? (
-                                        <FileDiff className="size-3 text-zinc-500" strokeWidth={1.8} />
+                                        <FileDiff className="size-3 text-zinc-500 dark:text-zinc-400" strokeWidth={1.8} />
                                       ) : (
-                                        <Eye className="size-3 text-zinc-500" strokeWidth={1.8} />
+                                        <Eye className="size-3 text-zinc-500 dark:text-zinc-400" strokeWidth={1.8} />
                                       )}
                                       <span>审阅</span>
                                     </button>
@@ -1769,21 +1769,21 @@ export function DeliveryView({
                                       type="button"
                                       disabled={teamBusy}
                                       onClick={() => onDismissInboxItem(item.id)}
-                                      className="inline-flex h-6 items-center rounded-md px-1.5 text-[11.5px] text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700 disabled:opacity-45"
+                                      className="inline-flex h-6 items-center rounded-md px-1.5 text-[11.5px] text-zinc-400 dark:text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60 hover:text-zinc-700 dark:hover:text-zinc-300 disabled:opacity-45"
                                     >
                                       忽略
                                     </button>
                                   </div>
                                 </div>
                                 {item.summary && (
-                                  <p className="text-xs leading-5 text-pretty text-zinc-600">
+                                  <p className="text-xs leading-5 text-pretty text-zinc-600 dark:text-zinc-400">
                                     {item.summary}
                                   </p>
                                 )}
                                 {preview && (
                                   <div
                                     onClick={() => openReviewItem(item)}
-                                    className="cursor-pointer rounded-lg bg-white/85 px-3 py-1.5 text-[11.5px] leading-5 text-zinc-500 line-clamp-2 transition-colors hover:bg-white hover:text-zinc-700"
+                                    className="cursor-pointer rounded-lg bg-white/85 dark:bg-zinc-900/85 px-3 py-1.5 text-[11.5px] leading-5 text-zinc-500 dark:text-zinc-400 line-clamp-2 transition-colors hover:bg-white dark:hover:bg-zinc-900 hover:text-zinc-700 dark:hover:text-zinc-300"
                                   >
                                     {preview}
                                   </div>
@@ -1819,7 +1819,7 @@ export function DeliveryView({
                       ? `更新现有笔记 (v${reviewingItem.existingVersion ?? 1})`
                       : '新增共享笔记'}
                   </Badge>
-                  <span className="text-xs tabular-nums text-zinc-400">
+                  <span className="text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
                     {reviewingItem.author} · {reviewingItem.createdAt}
                   </span>
                 </div>
@@ -1829,7 +1829,7 @@ export function DeliveryView({
                 {reviewingHasExisting &&
                   reviewingItem.existingTitle &&
                   reviewingItem.existingTitle !== reviewingItem.title && (
-                    <div className="text-xs text-zinc-500">
+                    <div className="text-xs text-zinc-500 dark:text-zinc-400">
                       原标题：<span className="line-through">{reviewingItem.existingTitle}</span>
                     </div>
                   )}
@@ -1840,7 +1840,7 @@ export function DeliveryView({
                   <div
                     role="tablist"
                     aria-label="审阅视图模式"
-                    className="inline-flex items-center rounded-lg bg-zinc-900/[0.05] p-0.5"
+                    className="inline-flex items-center rounded-lg bg-zinc-900/[0.05] dark:bg-white/[0.04] p-0.5"
                   >
                     <button
                       type="button"
@@ -1850,8 +1850,8 @@ export function DeliveryView({
                       className={clsx(
                         'inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors',
                         reviewViewMode === 'diff'
-                          ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                          : 'text-zinc-500 hover:text-zinc-800'
+                          ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
                       )}
                     >
                       <FileDiff className="size-3.5" strokeWidth={1.75} />
@@ -1865,8 +1865,8 @@ export function DeliveryView({
                       className={clsx(
                         'inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors',
                         reviewViewMode === 'preview'
-                          ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                          : 'text-zinc-500 hover:text-zinc-800'
+                          ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
                       )}
                     >
                       <FileText className="size-3.5" strokeWidth={1.75} />
@@ -1878,7 +1878,7 @@ export function DeliveryView({
                 <button
                   type="button"
                   onClick={() => setReviewingInboxId(null)}
-                  className="inline-flex size-7 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+                  className="inline-flex size-7 items-center justify-center rounded-lg text-zinc-400 dark:text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700 dark:hover:text-zinc-300"
                   aria-label="关闭审阅窗口"
                 >
                   <X className="size-4" strokeWidth={1.8} />
@@ -1888,33 +1888,33 @@ export function DeliveryView({
 
             <DialogBody className="mt-4 space-y-3">
               {reviewingItem.summary && (
-                <div className="rounded-lg bg-zinc-900/[0.03] px-3.5 py-2.5 text-xs leading-5 text-zinc-600">
-                  <span className="font-medium text-zinc-700">投稿说明：</span>
+                <div className="rounded-lg bg-zinc-900/[0.03] dark:bg-white/[0.04] px-3.5 py-2.5 text-xs leading-5 text-zinc-600 dark:text-zinc-400">
+                  <span className="font-medium text-zinc-700 dark:text-zinc-300">投稿说明：</span>
                   {reviewingItem.summary}
                 </div>
               )}
 
               {reviewingHasExisting && reviewViewMode === 'diff' && reviewingDiff ? (
-                <div className="overflow-hidden rounded-xl border border-zinc-200/75 bg-white">
-                  <div className="flex items-center justify-between gap-2 border-b border-zinc-200/60 bg-zinc-50/80 px-3.5 py-2 text-xs">
-                    <span className="font-medium text-zinc-600">
+                <div className="overflow-hidden rounded-xl border border-zinc-200/75 dark:border-zinc-800/75 bg-white dark:bg-zinc-900">
+                  <div className="flex items-center justify-between gap-2 border-b border-zinc-200/60 dark:border-zinc-800/60 bg-zinc-50/80 dark:bg-zinc-800/80 px-3.5 py-2 text-xs">
+                    <span className="font-medium text-zinc-600 dark:text-zinc-400">
                       与当前共享版本（v{reviewingItem.existingVersion ?? 1}）逐行对比
                     </span>
                     <span className="font-mono text-[11.5px] tabular-nums">
                       {reviewingDiff.hasChanges ? (
                         <>
-                          <span className="text-red-600">-{reviewingDiff.removedCount} 行</span>
-                          <span className="mx-1.5 text-zinc-300">/</span>
-                          <span className="text-emerald-700">+{reviewingDiff.addedCount} 行</span>
+                          <span className="text-red-600 dark:text-red-400">-{reviewingDiff.removedCount} 行</span>
+                          <span className="mx-1.5 text-zinc-300 dark:text-zinc-600">/</span>
+                          <span className="text-emerald-700 dark:text-emerald-400">+{reviewingDiff.addedCount} 行</span>
                         </>
                       ) : (
-                        <span className="text-zinc-400">正文内容完全一致</span>
+                        <span className="text-zinc-400 dark:text-zinc-500">正文内容完全一致</span>
                       )}
                     </span>
                   </div>
 
                   {!reviewingDiff.hasChanges ? (
-                    <div className="px-4 py-8 text-center text-xs text-zinc-500">
+                    <div className="px-4 py-8 text-center text-xs text-zinc-500 dark:text-zinc-400">
                       本次投稿正文与当前共享笔记一致，可切换「全文预览」核对。
                     </div>
                   ) : (
@@ -1924,7 +1924,7 @@ export function DeliveryView({
                           return (
                             <div
                               key={idx}
-                              className="border-y border-zinc-200/60 bg-zinc-50 px-3.5 py-1 text-center text-[11px] text-zinc-400"
+                              className="border-y border-zinc-200/60 dark:border-zinc-800/60 bg-zinc-50 dark:bg-zinc-800 px-3.5 py-1 text-center text-[11px] text-zinc-400 dark:text-zinc-500"
                             >
                               {line.text}
                             </div>
@@ -1935,15 +1935,15 @@ export function DeliveryView({
                             key={idx}
                             className={clsx(
                               'flex items-start px-3 py-0.5',
-                              line.kind === 'add' && 'bg-emerald-50/65 text-emerald-950',
-                              line.kind === 'remove' && 'bg-red-50/65 text-red-900',
-                              line.kind === 'context' && 'text-zinc-600'
+                              line.kind === 'add' && 'bg-emerald-50/65 dark:bg-emerald-950/50/65 text-emerald-950 dark:text-emerald-300',
+                              line.kind === 'remove' && 'bg-red-50/65 dark:bg-red-950/50/65 text-red-900 dark:text-red-400',
+                              line.kind === 'context' && 'text-zinc-600 dark:text-zinc-400'
                             )}
                           >
-                            <span className="w-8 shrink-0 select-none pr-2 text-right text-[10.5px] tabular-nums text-zinc-400">
+                            <span className="w-8 shrink-0 select-none pr-2 text-right text-[10.5px] tabular-nums text-zinc-400 dark:text-zinc-500">
                               {line.oldLine ?? ''}
                             </span>
-                            <span className="w-8 shrink-0 select-none pr-2 text-right text-[10.5px] tabular-nums text-zinc-400">
+                            <span className="w-8 shrink-0 select-none pr-2 text-right text-[10.5px] tabular-nums text-zinc-400 dark:text-zinc-500">
                               {line.newLine ?? ''}
                             </span>
                             <span className="w-4 shrink-0 select-none font-semibold opacity-70">
@@ -1959,7 +1959,7 @@ export function DeliveryView({
                   )}
                 </div>
               ) : (
-                <div className="max-h-[56vh] overflow-y-auto rounded-xl border border-zinc-200/75 bg-white px-5 py-4">
+                <div className="max-h-[56vh] overflow-y-auto rounded-xl border border-zinc-200/75 dark:border-zinc-800/75 bg-white dark:bg-zinc-900 px-5 py-4">
                   <MarkdownViewer content={reviewingItem.content} />
                 </div>
               )}
@@ -1973,12 +1973,12 @@ export function DeliveryView({
                       type="button"
                       disabled={reviewingIndex <= 0}
                       onClick={() => openReviewItem(reviewingProjectQueue[reviewingIndex - 1])}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2 text-xs text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-40"
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2 text-xs text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-40"
                     >
                       <ChevronLeft className="size-3.5" strokeWidth={1.8} />
                       <span>上一条</span>
                     </button>
-                    <span className="px-1 text-xs tabular-nums text-zinc-400">
+                    <span className="px-1 text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
                       {reviewingIndex + 1} / {reviewingProjectQueue.length}
                     </span>
                     <button
@@ -1987,7 +1987,7 @@ export function DeliveryView({
                         reviewingIndex < 0 || reviewingIndex >= reviewingProjectQueue.length - 1
                       }
                       onClick={() => openReviewItem(reviewingProjectQueue[reviewingIndex + 1])}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2 text-xs text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-40"
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2 text-xs text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-40"
                     >
                       <span>下一条</span>
                       <ChevronRight className="size-3.5" strokeWidth={1.8} />
@@ -2007,7 +2007,7 @@ export function DeliveryView({
                         advanceAfterReviewAction(target)
                         onDismissInboxItem(target.id)
                       }}
-                      className="inline-flex h-8 items-center rounded-lg border border-zinc-200/85 bg-white px-3 text-xs font-medium text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-45"
+                      className="inline-flex h-8 items-center rounded-lg border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-3 text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
                     >
                       忽略此条
                     </button>
@@ -2029,7 +2029,7 @@ export function DeliveryView({
                   <button
                     type="button"
                     onClick={() => setReviewingInboxId(null)}
-                    className="inline-flex h-8 items-center rounded-lg border border-zinc-200/85 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+                    className="inline-flex h-8 items-center rounded-lg border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-3 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800"
                   >
                     关闭
                   </button>

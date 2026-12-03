@@ -55,7 +55,7 @@ export function UpdateModal({
 
       <DialogBody className="space-y-4">
         {update?.body?.trim() && (
-          <div className="max-h-64 overflow-y-auto rounded-xl border border-zinc-200/60 bg-zinc-900/[0.025] px-4 py-3">
+          <div className="max-h-64 overflow-y-auto rounded-xl border border-zinc-200/60 dark:border-zinc-800/60 bg-zinc-900/[0.025] dark:bg-white/[0.04] px-4 py-3">
             <MarkdownViewer
               content={update.body.trim()}
               className="text-[12.5px] [&_h3]:mt-0 [&_h3]:mb-2 [&_h3]:text-[13.5px] [&_p]:my-2 [&_ul]:my-2 [&_blockquote]:my-2.5 [&_pre]:py-2.5"
@@ -65,18 +65,18 @@ export function UpdateModal({
 
         {installing && (
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs text-zinc-600">
+            <div className="flex items-center justify-between text-xs text-zinc-600 dark:text-zinc-400">
               <span className="inline-flex items-center gap-1.5">
-                <Loader2 className="size-3.5 animate-spin text-zinc-500" strokeWidth={1.8} />
+                <Loader2 className="size-3.5 animate-spin text-zinc-500 dark:text-zinc-400" strokeWidth={1.8} />
                 <span>正在下载并校验更新包…</span>
               </span>
-              <span className="tabular-nums font-mono text-[11px] text-zinc-500">
+              <span className="tabular-nums font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                 {percent !== null
                   ? `${percent}% (${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes ?? 0)})`
                   : formatBytes(downloadedBytes)}
               </span>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200/80">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200/80 dark:bg-zinc-800/80">
               <div
                 className="h-full rounded-full bg-zinc-800 transition-[width] duration-200"
                 style={{ width: `${percent ?? 35}%` }}
