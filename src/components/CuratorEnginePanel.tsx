@@ -21,7 +21,8 @@ import type {
   CuratorEngineTestResult,
 } from '../types'
 import { Subheading } from './catalyst/heading'
-import { Switch } from './catalyst/switch'
+import { UiSelect } from './ui/select'
+import { Switch } from './ui/switch'
 
 interface CuratorEnginePanelProps {
   engines: CuratorEngineInfo[]
@@ -246,21 +247,24 @@ export function CuratorEnginePanel({
           />
         </label>
 
-        <label className="space-y-1">
+        <div className="space-y-1">
           <span className="block text-[11.5px] font-medium text-zinc-600">协议模式</span>
-          <select
+          <UiSelect
+            ariaLabel="协议模式"
+            size="default"
             value={current.protocol}
-            onChange={(e) =>
-              setDraft({ ...current, protocol: e.target.value as CuratorEngineProtocol })
+            onValueChange={(val) =>
+              setDraft({ ...current, protocol: val as CuratorEngineProtocol })
             }
-            className="h-8 w-full rounded-lg border border-zinc-200/85 bg-white px-2.5 text-xs text-zinc-900 focus:border-zinc-400 focus:outline-none"
-          >
-            <option value="acp">标准 ACP (JSON-RPC stdio)</option>
-            <option value="cli_codex">Codex 原生 CLI (codex exec)</option>
-            <option value="cli_claude">Claude 原生 CLI (claude -p)</option>
-            <option value="cli_agy">Antigravity 原生 CLI (agy --print)</option>
-          </select>
-        </label>
+            className="w-full"
+            options={[
+              { value: 'acp', label: '标准 ACP (JSON-RPC stdio)', description: '通用 Agent 协议，自动探测模型' },
+              { value: 'cli_codex', label: 'Codex 原生 CLI (codex exec)' },
+              { value: 'cli_claude', label: 'Claude 原生 CLI (claude -p)' },
+              { value: 'cli_agy', label: 'Antigravity 原生 CLI (agy --print)' },
+            ]}
+          />
+        </div>
 
         <label className="space-y-1">
           <span className="block text-[11.5px] font-medium text-zinc-600">
@@ -444,36 +448,32 @@ export function CuratorEnginePanel({
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <span className="text-[11.5px] font-medium text-zinc-500">模型</span>
                 {engine.availableModels.length > 0 ? (
-                  <div className="relative inline-flex items-center">
-                    <select
-                      aria-label={`选择 ${engine.label} 模型`}
-                      disabled={saving}
-                      value={
-                        engine.model &&
-                        !engine.availableModels.some((m) => m.id === engine.model)
-                          ? '__custom__'
-                          : engine.model || ''
-                      }
-                      onChange={(e) => void handleQuickModelChange(engine, e.target.value)}
-                      className="h-7 max-w-[260px] appearance-none rounded-md border border-zinc-200/85 bg-zinc-50/75 pr-6 pl-2 font-mono text-[11.5px] text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-white focus:border-zinc-400 focus:bg-white focus:outline-none disabled:opacity-45"
-                    >
-                      <option value="">跟随引擎默认</option>
-                      {engine.availableModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label !== m.id ? `${m.label} (${m.id})` : m.id}
-                        </option>
-                      ))}
-                      {engine.model &&
-                        !engine.availableModels.some((m) => m.id === engine.model) && (
-                          <option value="__custom__">{engine.model}（自定义）</option>
-                        )}
-                      <option value="__custom__">自定义模型 ID…</option>
-                    </select>
-                    <ChevronDown
-                      className="pointer-events-none absolute top-1/2 right-1.5 size-3 -translate-y-1/2 text-zinc-400"
-                      strokeWidth={1.8}
-                    />
-                  </div>
+                  <UiSelect
+                    ariaLabel={`选择 ${engine.label} 模型`}
+                    disabled={saving}
+                    size="xs"
+                    className="max-w-[260px] bg-zinc-50/75 font-mono"
+                    value={
+                      engine.model &&
+                      !engine.availableModels.some((m) => m.id === engine.model)
+                        ? '__custom__'
+                        : engine.model || ''
+                    }
+                    onValueChange={(val) => void handleQuickModelChange(engine, val)}
+                    options={[
+                      { value: '', label: '跟随引擎默认' },
+                      ...engine.availableModels.map((m) => ({
+                        value: m.id,
+                        label: m.label !== m.id ? `${m.label}` : m.id,
+                        description: m.label !== m.id ? m.id : m.description || undefined,
+                      })),
+                      ...(engine.model &&
+                      !engine.availableModels.some((m) => m.id === engine.model)
+                        ? [{ value: '__custom__', label: `${engine.model}（自定义）` }]
+                        : []),
+                      { value: '__custom__', label: '自定义模型 ID…' },
+                    ]}
+                  />
                 ) : (
                   <button
                     type="button"

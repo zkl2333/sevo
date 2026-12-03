@@ -21,7 +21,7 @@ import type {
 import { CuratorEnginePanel } from './CuratorEnginePanel'
 import { ProjectMappingPanel } from './ProjectMappingDialog'
 import { Heading, Subheading } from './catalyst/heading'
-import { Switch } from './catalyst/switch'
+import { Switch } from './ui/switch'
 
 export type IngestSubTab = 'sources' | 'projects' | 'engines' | 'mcp'
 type McpConfigMode = 'prompt' | 'json'

@@ -1,12 +1,13 @@
 import { Download, Loader2, RefreshCw } from 'lucide-react'
-import { Button } from './catalyst/button'
+import { Button } from './ui/button'
 import {
   Dialog,
   DialogActions,
   DialogBody,
   DialogDescription,
   DialogTitle,
-} from './catalyst/dialog'
+} from './ui/dialog'
+import { MarkdownViewer } from './MarkdownViewer'
 
 export interface AvailableUpdateView {
   version: string
@@ -54,8 +55,11 @@ export function UpdateModal({
 
       <DialogBody className="space-y-4">
         {update?.body?.trim() && (
-          <div className="max-h-56 overflow-y-auto rounded-xl bg-zinc-900/[0.03] px-3.5 py-3 text-xs leading-5 text-zinc-700">
-            <pre className="whitespace-pre-wrap break-words font-sans">{update.body.trim()}</pre>
+          <div className="max-h-64 overflow-y-auto rounded-xl border border-zinc-200/60 bg-zinc-900/[0.025] px-4 py-3">
+            <MarkdownViewer
+              content={update.body.trim()}
+              className="text-[12.5px] [&_h3]:mt-0 [&_h3]:mb-2 [&_h3]:text-[13.5px] [&_p]:my-2 [&_ul]:my-2 [&_blockquote]:my-2.5 [&_pre]:py-2.5"
+            />
           </div>
         )}
 
@@ -83,14 +87,14 @@ export function UpdateModal({
       </DialogBody>
 
       <DialogActions>
-        <Button plain disabled={installing} onClick={onClose}>
+        <Button variant="ghost" disabled={installing} onClick={onClose}>
           稍后再说
         </Button>
-        <Button color="dark/zinc" disabled={installing} onClick={onInstall}>
+        <Button variant="default" disabled={installing} onClick={onInstall}>
           {installing ? (
-            <RefreshCw data-slot="icon" className="animate-spin" strokeWidth={1.8} />
+            <RefreshCw className="size-3.5 animate-spin" strokeWidth={1.8} />
           ) : (
-            <Download data-slot="icon" strokeWidth={1.8} />
+            <Download className="size-3.5" strokeWidth={1.8} />
           )}
           <span>{installing ? '安装中…' : '立即下载并重启'}</span>
         </Button>

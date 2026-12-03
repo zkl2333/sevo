@@ -1,0 +1,936 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { listen } from '@tauri-apps/api/event'
+import { api, isTauriRuntime } from '../api'
+import type {
+  Clue,
+  CurateResult,
+  CuratorEngineConfigInput,
+  CuratorEngineInfo,
+  CuratorEngineTestResult,
+  Habit,
+  IngestState,
+  Overview,
+  P2pState,
+  PairingTicketInfo,
+  PeerRole,
+  ProjectRuleGroup,
+  ProjectSpaceMode,
+  ProjectSpaceRole,
+  Proposal,
+  ScanSessionsResult,
+  SelfCheckResult,
+  SkillSyncState,
+  SyncPeerResult,
+  TeamState,
+} from '../types'
+import type { ToastTone } from './useToast'
+
+function formatPeerSyncMessage(
+  res: SyncPeerResult,
+  paired = false
+): { message: string; tone: ToastTone } {
+  if (!res.ok) {
+    return {
+      message: `${paired ? '配对后同步' : '与'}「${res.deviceName}」${paired ? '未完成' : '同步失败'}：${res.message || '请稍后重试'}`,
+      tone: 'error',
+    }
+  }
+  const prefix = paired ? `已配对并同步「${res.deviceName}」` : `已与「${res.deviceName}」同步`
+  const hasDelta =
+    res.pulledNotes > 0 ||
+    res.pushedNotes > 0 ||
+    res.syncedHabits > 0 ||
+    res.deliveredInboxItems > 0
+  const detail = hasDelta
+    ? `拉取 ${res.pulledNotes} 篇、推送 ${res.pushedNotes} 篇`
+    : res.message || '已是最新'
+  const conflictSuffix =
+    res.conflictProposals > 0
+      ? `；发现 ${res.conflictProposals} 处并发修改，已生成待审合并提案`
+      : ''
+  return {
+    message: `${prefix}：${detail}${conflictSuffix}`,
+    tone: res.conflictProposals > 0 ? 'info' : 'success',
+  }
+}
+
+export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) => void) {
+  const [overview, setOverview] = useState<Overview | null>(null)
+  const [proposals, setProposals] = useState<Proposal[]>([])
+  const [clues, setClues] = useState<Clue[]>([])
+  const [curatorEngines, setCuratorEngines] = useState<CuratorEngineInfo[]>([])
+  const [refreshingEngines, setRefreshingEngines] = useState(false)
+  const [savingEngine, setSavingEngine] = useState(false)
+  const [testingEngineId, setTestingEngineId] = useState<string | null>(null)
+  const [habits, setHabits] = useState<Habit[]>([])
+  const [teamState, setTeamState] = useState<TeamState | null>(null)
+  const [projects, setProjects] = useState<string[]>([])
+  const [projectMappings, setProjectMappings] = useState<ProjectRuleGroup[]>([])
+  const [ingestState, setIngestState] = useState<IngestState | null>(null)
+  const [skillSyncState, setSkillSyncState] = useState<SkillSyncState | null>(null)
+  const [p2pState, setP2pState] = useState<P2pState | null>(null)
+  const [checkResults, setCheckResults] = useState<Record<string, SelfCheckResult>>({})
+  const [pushedNoteIds, setPushedNoteIds] = useState<Record<string, boolean>>({})
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const [clearingApproved, setClearingApproved] = useState(false)
+  const [scanningTarget, setScanningTarget] = useState<string | null>(null)
+  const [togglingSourceId, setTogglingSourceId] = useState<string | null>(null)
+  const [curatingTarget, setCuratingTarget] = useState<string | null>(null)
+  const [dismissingClueId, setDismissingClueId] = useState<string | null>(null)
+  const [clearingProcessedClues, setClearingProcessedClues] = useState(false)
+  const [teamBusy, setTeamBusy] = useState(false)
+  const [skillSyncBusy, setSkillSyncBusy] = useState(false)
+  const [p2pSettingsBusy, setP2pSettingsBusy] = useState(false)
+  const [pairingBusy, setPairingBusy] = useState(false)
+  const [acceptingTicket, setAcceptingTicket] = useState(false)
+  const [syncingPeerId, setSyncingPeerId] = useState<string | null>(null)
+  const [syncingAllPeers, setSyncingAllPeers] = useState(false)
+  const [removingPeerId, setRemovingPeerId] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [projectVersion, setProjectVersion] = useState(0)
+
+  const refreshingRef = useRef(false)
+
+  const applySnapshot = useCallback(
+    (ov: Overview, props: Proposal[], habs: Habit[], team: TeamState, clueList: Clue[]) => {
+      setOverview((prev) => (JSON.stringify(prev) === JSON.stringify(ov) ? prev : ov))
+      setProposals((prev) => {
+        if (JSON.stringify(prev) === JSON.stringify(props)) return prev
+        const prevMap = new Map(prev.map((item) => [item.id, item]))
+        const changedIds = props
+          .filter((item) => {
+            const old = prevMap.get(item.id)
+            return !old || old.afterText !== item.afterText || old.status !== item.status
+          })
+          .map((item) => item.id)
+        if (changedIds.length > 0) {
+          setCheckResults((curr) => {
+            const copy = { ...curr }
+            for (const id of changedIds) {
+              delete copy[id]
+            }
+            return copy
+          })
+        }
+        return props
+      })
+      setClues((prev) => (JSON.stringify(prev) === JSON.stringify(clueList) ? prev : clueList))
+      setHabits((prev) => (JSON.stringify(prev) === JSON.stringify(habs) ? prev : habs))
+      setTeamState((prev) => (JSON.stringify(prev) === JSON.stringify(team) ? prev : team))
+
+      const queuedMap: Record<string, boolean> = {}
+      for (const item of team.inbox) {
+        if (item.status === 'queued') {
+          queuedMap[item.noteId] = true
+        }
+      }
+      setPushedNoteIds((prev) =>
+        JSON.stringify(prev) === JSON.stringify(queuedMap) ? prev : queuedMap
+      )
+    },
+    []
+  )
+
+  const refreshAll = useCallback(
+    async (silent = false) => {
+      if (refreshingRef.current) return
+      refreshingRef.current = true
+      try {
+        if (!silent) {
+          setLoadError(null)
+        }
+        const [
+          ov,
+          props,
+          habs,
+          team,
+          clueList,
+          skillState,
+          nextIngest,
+          nextP2p,
+          nextProjects,
+          nextMappings,
+        ] = await Promise.all([
+          api.getOverview(),
+          api.listProposals(),
+          api.listHabits(),
+          api.getTeamState(),
+          api.listClues(),
+          api.getSkillSyncState().catch(() => null),
+          api.getIngestState().catch(() => null),
+          api.getP2pState().catch(() => null),
+          api.listProjects().catch(() => []),
+          api.listProjectMappings().catch(() => []),
+        ])
+        setLoadError(null)
+        applySnapshot(ov, props, habs, team, clueList)
+        setProjects((prev) =>
+          JSON.stringify(prev) === JSON.stringify(nextProjects) ? prev : nextProjects
+        )
+        setProjectMappings((prev) =>
+          JSON.stringify(prev) === JSON.stringify(nextMappings) ? prev : nextMappings
+        )
+        if (skillState) {
+          setSkillSyncState((prev) =>
+            JSON.stringify(prev) === JSON.stringify(skillState) ? prev : skillState
+          )
+        }
+        if (nextIngest) {
+          setIngestState((prev) =>
+            JSON.stringify(prev) === JSON.stringify(nextIngest) ? prev : nextIngest
+          )
+        }
+        if (nextP2p) {
+          setP2pState((prev) =>
+            JSON.stringify(prev) === JSON.stringify(nextP2p) ? prev : nextP2p
+          )
+        }
+      } catch (err) {
+        if (!silent) {
+          const msg = err instanceof Error ? err.message : String(err)
+          setLoadError(msg || '初始化加载数据失败，请检查本地存储状态')
+        }
+      } finally {
+        refreshingRef.current = false
+      }
+    },
+    [applySnapshot]
+  )
+
+  useEffect(() => {
+    void refreshAll(false)
+    void api
+      .listCuratorEngines()
+      .then((engines) => setCuratorEngines(engines))
+      .catch(() => {})
+  }, [refreshAll])
+
+  useEffect(() => {
+    const onFocus = () => {
+      void refreshAll(true)
+    }
+    const timer = window.setInterval(() => {
+      void refreshAll(true)
+    }, 4000)
+    window.addEventListener('focus', onFocus)
+
+    let unlistenTray: (() => void) | undefined
+    if (isTauriRuntime()) {
+      void listen<string>('sevo:refresh', () => {
+        void refreshAll(true)
+      })
+        .then((fn) => {
+          unlistenTray = fn
+        })
+        .catch(() => {})
+    }
+
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', onFocus)
+      unlistenTray?.()
+    }
+  }, [refreshAll])
+
+  const handleRunSelfCheck = async (proposalId: string) => {
+    setBusyId(proposalId)
+    try {
+      const res = await api.runSelfCheck(proposalId, false)
+      setCheckResults((prev) => ({ ...prev, [proposalId]: res }))
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleApprove = async (proposalId: string) => {
+    setBusyId(proposalId)
+    try {
+      const res = await api.approveProposal(proposalId)
+      showToast(`已采纳并写入《${res.updatedNote.title}》`, 'success')
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleDismissProposal = async (proposalId: string) => {
+    setBusyId(proposalId)
+    try {
+      await api.dismissProposal(proposalId)
+      setCheckResults((prev) => {
+        const copy = { ...prev }
+        delete copy[proposalId]
+        return copy
+      })
+      showToast('已忽略该改动建议', 'info')
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      throw err
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleClearApproved = async () => {
+    setClearingApproved(true)
+    try {
+      const removed = await api.clearApprovedProposals()
+      showToast(
+        removed > 0 ? `已清理 ${removed} 条已采纳记录` : '暂无可清理的已采纳记录',
+        removed > 0 ? 'success' : 'info'
+      )
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      throw err
+    } finally {
+      setClearingApproved(false)
+    }
+  }
+
+  const handleToggleIngestSource = async (sourceId: string, enabled: boolean) => {
+    if (togglingSourceId !== null) return
+    setTogglingSourceId(sourceId)
+    try {
+      const next = await api.toggleIngestSource(sourceId, enabled)
+      setIngestState(next)
+      const label = next.sources.find((s) => s.id === sourceId)?.label ?? sourceId
+      showToast(enabled ? `已启用「${label}」` : `已暂停「${label}」`, enabled ? 'success' : 'info')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setTogglingSourceId(null)
+    }
+  }
+
+  const handleScanSessions = async (sources?: string[]): Promise<ScanSessionsResult | null> => {
+    if (scanningTarget !== null) return null
+    const targetKey = sources && sources.length === 1 ? sources[0] : '__all__'
+    setScanningTarget(targetKey)
+    try {
+      const res = await api.scanSessions(sources)
+      if (sources && sources.length === 1) {
+        const label = ingestState?.sources.find((s) => s.id === sources[0])?.label ?? sources[0]
+        showToast(
+          `已扫描「${label}」，新增 ${res.totalAdded} 条线索`,
+          res.totalAdded > 0 ? 'success' : 'info'
+        )
+      } else {
+        showToast(
+          `已扫描 ${res.sources.length} 个已启用源，新增 ${res.totalAdded} 条线索`,
+          res.totalAdded > 0 ? 'success' : 'info'
+        )
+      }
+      await refreshAll()
+      return res
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return null
+    } finally {
+      setScanningTarget(null)
+    }
+  }
+
+  const handleCurateClues = async (
+    clueIds?: string[],
+    engine?: string
+  ): Promise<CurateResult | null> => {
+    if (curatingTarget !== null) return null
+    const targetKey = clueIds && clueIds.length === 1 ? clueIds[0] : '__all__'
+    setCuratingTarget(targetKey)
+    try {
+      const res = await api.curateClues(clueIds, engine)
+      if (res.createdProposalCount > 0) {
+        const noisePart = res.dismissedCount > 0 ? `，过滤 ${res.dismissedCount} 条噪音` : ''
+        showToast(`总编已生成 ${res.createdProposalCount} 条提案${noisePart}`, 'success')
+      } else {
+        const warningSuffix = res.warnings.length > 0 ? `（${res.warnings[0]}）` : ''
+        showToast(
+          `已核实 ${res.processedCount} 条线索，过滤 ${res.dismissedCount} 条噪音，未生成新提案${warningSuffix}`,
+          'info'
+        )
+      }
+      await refreshAll()
+      return res
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return null
+    } finally {
+      setCuratingTarget(null)
+    }
+  }
+
+  const handleDismissClue = async (clueId: string) => {
+    if (dismissingClueId !== null) return
+    setDismissingClueId(clueId)
+    try {
+      await api.dismissClue(clueId)
+      showToast('已忽略该条线索', 'info')
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setDismissingClueId(null)
+    }
+  }
+
+  const handleClearProcessedClues = async () => {
+    if (clearingProcessedClues) return
+    setClearingProcessedClues(true)
+    try {
+      const removed = await api.clearProcessedClues()
+      showToast(
+        removed > 0 ? `已清理 ${removed} 条已处理线索` : '暂无可清理的已处理线索',
+        removed > 0 ? 'success' : 'info'
+      )
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setClearingProcessedClues(false)
+    }
+  }
+
+  const handlePromoteToTeam = async (noteId: string, title: string) => {
+    try {
+      const item = await api.promoteToTeam(noteId, `分享《${title}》到项目协作`)
+      if (item.status === 'published') {
+        showToast(`《${title}》已直接发布到项目「${item.project}」共享库`, 'success')
+      } else {
+        showToast(`《${title}》已投递到项目「${item.project}」待审队列`, 'success')
+      }
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleAddHabit = async (ruleText: string) => {
+    try {
+      await api.addHabit(ruleText)
+      showToast('已添加整理习惯', 'success')
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      throw err
+    }
+  }
+
+  const handleUpdateHabit = async (id: number, ruleText: string) => {
+    try {
+      await api.updateHabit(id, ruleText)
+      showToast('已更新整理习惯', 'success')
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      throw err
+    }
+  }
+
+  const handleDeleteHabit = async (id: number) => {
+    try {
+      await api.deleteHabit(id)
+      showToast('已删除整理习惯', 'info')
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleUpsertProjectSpace = async (
+    project: string,
+    mode: ProjectSpaceMode,
+    localRole: ProjectSpaceRole
+  ) => {
+    setTeamBusy(true)
+    try {
+      const next = await api.upsertProjectSpace(project, mode, localRole)
+      setTeamState(next)
+      setOverview(await api.getOverview())
+      showToast(
+        `已更新项目「${project}」协作配置（${mode === 'peer' ? '平等互信' : localRole === 'maintainer' ? '审稿 · 维护者' : '审稿 · 协作者'}）`,
+        'success'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setTeamBusy(false)
+    }
+  }
+
+  const handleRemoveProjectSpace = async (project: string) => {
+    setTeamBusy(true)
+    try {
+      const next = await api.removeProjectSpace(project)
+      setTeamState(next)
+      await refreshAll(true)
+      showToast(`已退出项目「${project}」的共享协作（本地已拉取的共享笔记仍保留）`, 'info')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setTeamBusy(false)
+    }
+  }
+
+  const handleDismissTeamInboxItem = async (inboxId: string) => {
+    setTeamBusy(true)
+    try {
+      const next = await api.dismissTeamInboxItem(inboxId)
+      setTeamState(next)
+      showToast('已忽略该条待审投稿', 'info')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setTeamBusy(false)
+    }
+  }
+
+  const handleUpdateP2pSettings = async (
+    enabled: boolean,
+    lanOnly: boolean,
+    deviceName: string
+  ) => {
+    if (p2pSettingsBusy) return
+    const prev = p2pState
+    setP2pSettingsBusy(true)
+    try {
+      const next = await api.updateP2pSettings(enabled, lanOnly, deviceName)
+      setP2pState(next)
+      if (prev && prev.enabled !== next.enabled) {
+        showToast(
+          next.enabled ? '已开启本机端到端加密直连' : '已关闭本机加密直连',
+          next.enabled ? 'success' : 'info'
+        )
+      } else if (prev && prev.lanOnly !== next.lanOnly) {
+        showToast(
+          next.lanOnly
+            ? '已切换为仅限局域网模式（E2EE · 零公网外联）'
+            : '已恢复默认端到端加密直连模式',
+          'info'
+        )
+      } else if (prev && prev.deviceName !== next.deviceName) {
+        showToast(`本机设备名称已更新为「${next.deviceName}」`, 'success')
+      } else {
+        showToast('已更新加密直连设置', 'success')
+      }
+      await refreshAll(true)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setP2pSettingsBusy(false)
+    }
+  }
+
+  const handleCreatePairingTicket = async (
+    role: PeerRole,
+    options?: {
+      projects?: string[]
+      spaceMode?: ProjectSpaceMode
+      inviteeRole?: ProjectSpaceRole
+    }
+  ): Promise<PairingTicketInfo | null> => {
+    if (pairingBusy) return null
+    setPairingBusy(true)
+    try {
+      const info = await api.createPairingTicket(role, options)
+      if (role === 'personal') {
+        showToast('已生成「我的设备」一次性配对码', 'success')
+      } else {
+        showToast(`已生成「${info.projects.join('、')}」项目协作配对码`, 'success')
+        await refreshAll(true)
+      }
+      return info
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return null
+    } finally {
+      setPairingBusy(false)
+    }
+  }
+
+  const handleUpdatePeerProjects = async (endpointId: string, sharedProjects: string[]) => {
+    try {
+      const next = await api.updatePeerSharedProjects(endpointId, sharedProjects)
+      setP2pState(next)
+      await refreshAll(true)
+      showToast('已更新该协作设备的共享项目范围', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleAcceptPairingTicket = async (ticket: string): Promise<SyncPeerResult | null> => {
+    if (acceptingTicket) return null
+    setAcceptingTicket(true)
+    try {
+      const res = await api.acceptPairingTicket(ticket)
+      const feedback = formatPeerSyncMessage(res, true)
+      showToast(feedback.message, feedback.tone)
+      await refreshAll()
+      return res
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return null
+    } finally {
+      setAcceptingTicket(false)
+    }
+  }
+
+  const handleSyncPeer = async (endpointId: string) => {
+    if (syncingPeerId !== null || syncingAllPeers) return
+    setSyncingPeerId(endpointId)
+    try {
+      const res = await api.syncPeer(endpointId)
+      const feedback = formatPeerSyncMessage(res, false)
+      showToast(feedback.message, feedback.tone)
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSyncingPeerId(null)
+    }
+  }
+
+  const handleSyncAllPeers = async () => {
+    if (syncingAllPeers || syncingPeerId !== null) return
+    setSyncingAllPeers(true)
+    try {
+      const results = await api.syncAllPeers()
+      if (results.length === 0) {
+        showToast('暂无已配对设备可同步', 'info')
+      } else {
+        const okCount = results.filter((r) => r.ok).length
+        const pulled = results.reduce((sum, r) => sum + r.pulledNotes, 0)
+        const pushed = results.reduce((sum, r) => sum + r.pushedNotes, 0)
+        const conflicts = results.reduce((sum, r) => sum + r.conflictProposals, 0)
+        const conflictSuffix =
+          conflicts > 0 ? `；发现 ${conflicts} 处并发冲突，已生成待审合并提案` : ''
+        if (okCount === 0) {
+          showToast('全部设备暂不可达，请确认对方 Sevo 已开启', 'error')
+        } else if (pulled > 0 || pushed > 0) {
+          showToast(
+            `已同步 ${okCount}/${results.length} 台设备（拉取 ${pulled} / 推送 ${pushed}）${conflictSuffix}`,
+            conflicts > 0 ? 'info' : 'success'
+          )
+        } else {
+          showToast(
+            `已同步 ${okCount}/${results.length} 台设备，均已是最新${conflictSuffix}`,
+            conflicts > 0 ? 'info' : 'success'
+          )
+        }
+      }
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSyncingAllPeers(false)
+    }
+  }
+
+  const handleRemovePeer = async (endpointId: string) => {
+    if (removingPeerId !== null) return
+    setRemovingPeerId(endpointId)
+    try {
+      const target = p2pState?.peers.find((p) => p.endpointId === endpointId)
+      const next = await api.removeTrustedPeer(endpointId)
+      setP2pState(next)
+      showToast(`已解除与「${target?.deviceName ?? '该设备'}」的信任绑定`, 'info')
+      await refreshAll(true)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setRemovingPeerId(null)
+    }
+  }
+
+  const handleCheckTeamSync = async () => {
+    setTeamBusy(true)
+    try {
+      let syncResults: SyncPeerResult[] = []
+      if (p2pState?.enabled && p2pState.peers.length > 0) {
+        const teamPeers = p2pState.peers.filter((p) => p.role === 'team')
+        if (teamPeers.length > 0) {
+          syncResults = await Promise.all(
+            teamPeers.map((peer) =>
+              api.syncPeer(peer.endpointId).catch(
+                (err): SyncPeerResult => ({
+                  endpointId: peer.endpointId,
+                  deviceName: peer.deviceName,
+                  role: peer.role,
+                  ok: false,
+                  message: err instanceof Error ? err.message : String(err),
+                  pulledNotes: 0,
+                  pushedNotes: 0,
+                  conflictProposals: 0,
+                  syncedHabits: 0,
+                  deliveredInboxItems: 0,
+                  syncedAt: '',
+                })
+              )
+            )
+          )
+        } else {
+          syncResults = await api.syncAllPeers().catch(() => [])
+        }
+      }
+
+      const next = await api.checkTeamSync()
+      setTeamState(next)
+      await refreshAll()
+
+      if (syncResults.length > 0) {
+        const okCount = syncResults.filter((r) => r.ok).length
+        const pulled = syncResults.reduce((sum, r) => sum + r.pulledNotes, 0)
+        const conflicts = syncResults.reduce((sum, r) => sum + r.conflictProposals, 0)
+        const conflictSuffix =
+          conflicts > 0 ? `；发现 ${conflicts} 处并发修改，已生成待审合并提案` : ''
+        if (okCount === 0) {
+          showToast(`协作节点暂不可达，已刷新本地副本 · ${next.lastSyncedAt}`, 'info')
+        } else if (pulled > 0) {
+          showToast(
+            `已从 ${okCount} 台节点拉取 ${pulled} 篇共享笔记 · ${next.lastSyncedAt}${conflictSuffix}`,
+            conflicts > 0 ? 'info' : 'success'
+          )
+        } else {
+          showToast(
+            `已检查 ${okCount} 台节点同步，共享副本已是最新 · ${next.lastSyncedAt}${conflictSuffix}`,
+            conflicts > 0 ? 'info' : 'success'
+          )
+        }
+      } else {
+        showToast(`项目同步已更新 · ${next.lastSyncedAt}`, 'success')
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setTeamBusy(false)
+    }
+  }
+
+  const handlePublishRelease = async (project?: string) => {
+    setTeamBusy(true)
+    try {
+      const res = await api.publishTeamRelease(project)
+      setTeamState(res.teamState)
+      setOverview(await api.getOverview())
+      await refreshAll(true)
+      showToast(
+        project
+          ? `已发布项目「${project}」更新（${res.releasedCount} 项） · ${res.teamState.lastSyncedAt}`
+          : `已合并并发布共享更新（${res.releasedCount} 项） · ${res.teamState.lastSyncedAt}`,
+        'success'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setTeamBusy(false)
+    }
+  }
+
+  const handleToggleSkillSync = async (enabled: boolean) => {
+    if (skillSyncBusy) return
+    setSkillSyncBusy(true)
+    try {
+      const next = await api.toggleSkillSync(enabled)
+      setSkillSyncState(next)
+      await refreshAll(true)
+      showToast(
+        enabled
+          ? `已开启全局 Skills 自动同步（共 ${next.syncedCount} 项）`
+          : '已暂停全局 Skills 自动同步',
+        enabled ? 'success' : 'info'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSkillSyncBusy(false)
+    }
+  }
+
+  const handleSyncAllSkills = async () => {
+    if (skillSyncBusy) return
+    setSkillSyncBusy(true)
+    try {
+      const next = await api.syncAllSkills()
+      setSkillSyncState(next)
+      await refreshAll(true)
+      showToast(`已同步 ${next.syncedCount} 个项目的全局 Skills`, 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSkillSyncBusy(false)
+    }
+  }
+
+  const handleRevealDataDir = async () => {
+    if (!overview?.dataDir) return
+    try {
+      await api.revealInExplorer(overview.dataDir)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '无法打开本地数据目录', 'error')
+    }
+  }
+
+  const handleProjectMappingChanged = useCallback(async () => {
+    setProjectVersion((v) => v + 1)
+    await refreshAll()
+  }, [refreshAll])
+
+  const handleRefreshCuratorEngines = async () => {
+    setRefreshingEngines(true)
+    try {
+      const next = await api.listCuratorEngines()
+      setCuratorEngines(next)
+      const ready = next.filter((e) => e.available).length
+      showToast(`已重新探测提炼引擎：${ready} / ${next.length} 项就绪`, 'info')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setRefreshingEngines(false)
+    }
+  }
+
+  const handleSaveCuratorEngine = async (config: CuratorEngineConfigInput): Promise<boolean> => {
+    setSavingEngine(true)
+    try {
+      const next = await api.saveCuratorEngine(config)
+      setCuratorEngines(next)
+      showToast(`已保存提炼引擎「${config.label}」`, 'success')
+      return true
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return false
+    } finally {
+      setSavingEngine(false)
+    }
+  }
+
+  const handleDeleteCuratorEngine = async (engineId: string) => {
+    setSavingEngine(true)
+    try {
+      const target = curatorEngines.find((e) => e.id === engineId)
+      const next = await api.deleteCuratorEngine(engineId)
+      setCuratorEngines(next)
+      showToast(
+        target?.builtin ? `已重置「${target.label}」为默认预设` : '已删除自定义引擎',
+        'info'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSavingEngine(false)
+    }
+  }
+
+  const handleSetDefaultCuratorEngine = async (engineId: string) => {
+    setSavingEngine(true)
+    try {
+      const next = await api.setDefaultCuratorEngine(engineId)
+      setCuratorEngines(next)
+      const target = next.find((e) => e.id === engineId)
+      showToast(`已将「${target?.label ?? engineId}」设为默认提炼引擎`, 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSavingEngine(false)
+    }
+  }
+
+  const handleTestCuratorEngine = async (
+    engineId: string
+  ): Promise<CuratorEngineTestResult | null> => {
+    setTestingEngineId(engineId)
+    try {
+      const res = await api.testCuratorEngine(engineId)
+      showToast(res.message, res.ok ? 'success' : 'error')
+      if (res.ok && res.availableModels.length > 0) {
+        const refreshed = await api.listCuratorEngines().catch(() => null)
+        if (refreshed) {
+          setCuratorEngines(refreshed)
+        }
+      }
+      return res
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+      return null
+    } finally {
+      setTestingEngineId(null)
+    }
+  }
+
+  return {
+    overview,
+    proposals,
+    clues,
+    curatorEngines,
+    refreshingEngines,
+    savingEngine,
+    testingEngineId,
+    habits,
+    teamState,
+    projects,
+    projectMappings,
+    ingestState,
+    skillSyncState,
+    p2pState,
+    checkResults,
+    pushedNoteIds,
+    busyId,
+    clearingApproved,
+    scanningTarget,
+    togglingSourceId,
+    curatingTarget,
+    dismissingClueId,
+    clearingProcessedClues,
+    teamBusy,
+    skillSyncBusy,
+    p2pSettingsBusy,
+    pairingBusy,
+    acceptingTicket,
+    syncingPeerId,
+    syncingAllPeers,
+    removingPeerId,
+    loadError,
+    projectVersion,
+    refreshAll,
+    handleRunSelfCheck,
+    handleApprove,
+    handleDismissProposal,
+    handleClearApproved,
+    handleToggleIngestSource,
+    handleScanSessions,
+    handleCurateClues,
+    handleDismissClue,
+    handleClearProcessedClues,
+    handlePromoteToTeam,
+    handleAddHabit,
+    handleUpdateHabit,
+    handleDeleteHabit,
+    handleUpsertProjectSpace,
+    handleRemoveProjectSpace,
+    handleDismissTeamInboxItem,
+    handleUpdateP2pSettings,
+    handleCreatePairingTicket,
+    handleUpdatePeerProjects,
+    handleAcceptPairingTicket,
+    handleSyncPeer,
+    handleSyncAllPeers,
+    handleRemovePeer,
+    handleCheckTeamSync,
+    handlePublishRelease,
+    handleToggleSkillSync,
+    handleSyncAllSkills,
+    handleRevealDataDir,
+    handleProjectMappingChanged,
+    handleRefreshCuratorEngines,
+    handleSaveCuratorEngine,
+    handleDeleteCuratorEngine,
+    handleSetDefaultCuratorEngine,
+    handleTestCuratorEngine,
+  }
+}

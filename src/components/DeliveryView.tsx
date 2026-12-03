@@ -35,7 +35,8 @@ import type {
 } from '../types'
 import { Badge } from './catalyst/badge'
 import { Heading, Subheading } from './catalyst/heading'
-import { Switch } from './catalyst/switch'
+import { UiSelect } from './ui/select'
+import { Switch } from './ui/switch'
 
 export type DeliverySubTab = 'skills' | 'p2p' | 'team'
 
@@ -1142,34 +1143,38 @@ export function DeliveryView({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-3 pt-0.5 text-xs">
-                            <label className="inline-flex items-center gap-1.5 text-zinc-600">
+                            <div className="inline-flex items-center gap-1.5 text-zinc-600">
                               <span>模式</span>
-                              <select
+                              <UiSelect
+                                ariaLabel="配对项目协作模式"
+                                size="xs"
                                 value={inviteSpaceMode}
-                                onChange={(e) =>
-                                  setInviteSpaceMode(e.target.value as ProjectSpaceMode)
+                                onValueChange={(val) =>
+                                  setInviteSpaceMode(val as ProjectSpaceMode)
                                 }
-                                className="h-6 rounded-md border border-zinc-200 bg-white px-1.5 text-[11.5px] text-zinc-800 focus:border-zinc-400 focus:outline-none"
-                              >
-                                <option value="review">审稿发布（维护者合入）</option>
-                                <option value="peer">平等互信（小团队免主节点）</option>
-                              </select>
-                            </label>
+                                options={[
+                                  { value: 'review', label: '审稿发布（维护者合入）' },
+                                  { value: 'peer', label: '平等互信（小团队免主节点）' },
+                                ]}
+                              />
+                            </div>
 
                             {inviteSpaceMode === 'review' && (
-                              <label className="inline-flex items-center gap-1.5 text-zinc-600">
+                              <div className="inline-flex items-center gap-1.5 text-zinc-600">
                                 <span>对方角色</span>
-                                <select
+                                <UiSelect
+                                  ariaLabel="对方协作角色"
+                                  size="xs"
                                   value={inviteeRole}
-                                  onChange={(e) =>
-                                    setInviteeRole(e.target.value as ProjectSpaceRole)
+                                  onValueChange={(val) =>
+                                    setInviteeRole(val as ProjectSpaceRole)
                                   }
-                                  className="h-6 rounded-md border border-zinc-200 bg-white px-1.5 text-[11.5px] text-zinc-800 focus:border-zinc-400 focus:outline-none"
-                                >
-                                  <option value="member">协作者（拉取 + 投稿）</option>
-                                  <option value="maintainer">共同维护者（可审稿发布）</option>
-                                </select>
-                              </label>
+                                  options={[
+                                    { value: 'member', label: '协作者（拉取 + 投稿）' },
+                                    { value: 'maintainer', label: '共同维护者（可审稿发布）' },
+                                  ]}
+                                />
+                              </div>
                             )}
                           </div>
                         </div>
@@ -1374,26 +1379,28 @@ export function DeliveryView({
                   ))}
               </datalist>
 
-              <select
-                aria-label="项目协作模式"
+              <UiSelect
+                ariaLabel="项目协作模式"
+                size="default"
                 value={newSpaceMode}
-                onChange={(e) => setNewSpaceMode(e.target.value as ProjectSpaceMode)}
-                className="h-8 rounded-lg border border-zinc-200/85 bg-white px-2 text-xs text-zinc-700 focus:border-zinc-400 focus:outline-none"
-              >
-                <option value="review">审稿发布（维护者合入）</option>
-                <option value="peer">平等互信（免主节点）</option>
-              </select>
+                onValueChange={(val) => setNewSpaceMode(val as ProjectSpaceMode)}
+                options={[
+                  { value: 'review', label: '审稿发布（维护者合入）' },
+                  { value: 'peer', label: '平等互信（免主节点）' },
+                ]}
+              />
 
               {newSpaceMode === 'review' && (
-                <select
-                  aria-label="本机项目角色"
+                <UiSelect
+                  ariaLabel="本机项目角色"
+                  size="default"
                   value={newSpaceRole}
-                  onChange={(e) => setNewSpaceRole(e.target.value as ProjectSpaceRole)}
-                  className="h-8 rounded-lg border border-zinc-200/85 bg-white px-2 text-xs text-zinc-700 focus:border-zinc-400 focus:outline-none"
-                >
-                  <option value="maintainer">本机：维护者</option>
-                  <option value="member">本机：协作者</option>
-                </select>
+                  onValueChange={(val) => setNewSpaceRole(val as ProjectSpaceRole)}
+                  options={[
+                    { value: 'maintainer', label: '本机：维护者' },
+                    { value: 'member', label: '本机：协作者' },
+                  ]}
+                />
               )}
 
               <button
@@ -1455,41 +1462,45 @@ export function DeliveryView({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <select
-                          aria-label={`${space.project} 协作模式`}
+                        <UiSelect
+                          ariaLabel={`${space.project} 协作模式`}
                           disabled={teamBusy}
+                          size="xs"
+                          className="bg-zinc-50/70"
                           value={space.mode}
-                          onChange={(e) => {
-                            const nextMode = e.target.value as ProjectSpaceMode
+                          onValueChange={(val) => {
+                            const nextMode = val as ProjectSpaceMode
                             onUpsertProjectSpace(
                               space.project,
                               nextMode,
                               nextMode === 'peer' ? 'maintainer' : space.localRole
                             )
                           }}
-                          className="h-7 rounded-md border border-zinc-200/85 bg-zinc-50/70 px-2 text-xs text-zinc-700 focus:border-zinc-400 focus:bg-white focus:outline-none"
-                        >
-                          <option value="review">审稿发布</option>
-                          <option value="peer">平等互信</option>
-                        </select>
+                          options={[
+                            { value: 'review', label: '审稿发布' },
+                            { value: 'peer', label: '平等互信' },
+                          ]}
+                        />
 
                         {space.mode === 'review' && (
-                          <select
-                            aria-label={`${space.project} 本机角色`}
+                          <UiSelect
+                            ariaLabel={`${space.project} 本机角色`}
                             disabled={teamBusy}
+                            size="xs"
+                            className="bg-zinc-50/70"
                             value={space.localRole}
-                            onChange={(e) =>
+                            onValueChange={(val) =>
                               onUpsertProjectSpace(
                                 space.project,
                                 space.mode,
-                                e.target.value as ProjectSpaceRole
+                                val as ProjectSpaceRole
                               )
                             }
-                            className="h-7 rounded-md border border-zinc-200/85 bg-zinc-50/70 px-2 text-xs text-zinc-700 focus:border-zinc-400 focus:bg-white focus:outline-none"
-                          >
-                            <option value="maintainer">维护者</option>
-                            <option value="member">协作者</option>
-                          </select>
+                            options={[
+                              { value: 'maintainer', label: '维护者' },
+                              { value: 'member', label: '协作者' },
+                            ]}
+                          />
                         )}
 
                         <button

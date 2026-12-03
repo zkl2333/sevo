@@ -39,11 +39,11 @@ import {
   DialogBody,
   DialogDescription,
   DialogTitle,
-} from './catalyst/dialog'
+} from './ui/dialog'
 import { Field, Label } from './catalyst/fieldset'
 import { Heading, Subheading } from './catalyst/heading'
 import { Input, InputGroup } from './catalyst/input'
-import { Select } from './catalyst/select'
+import { UiSelect } from './ui/select'
 
 interface KnowledgeViewProps {
   lastSyncedAt: string
@@ -53,6 +53,8 @@ interface KnowledgeViewProps {
   onOpenProjectMapping?: () => void
   projectVersion?: number
   pushedNoteIds: Record<string, boolean>
+  initialProject?: string | null
+  onInitialProjectConsumed?: () => void
 }
 
 type SortBy = 'updated' | 'title'
@@ -139,10 +141,19 @@ export function KnowledgeView({
   onOpenProjectMapping,
   projectVersion = 0,
   pushedNoteIds,
+  initialProject = null,
+  onInitialProjectConsumed,
 }: KnowledgeViewProps) {
   const [scope, setScope] = useState<'personal' | 'team'>('personal')
   const [projects, setProjects] = useState<string[]>([])
   const [project, setProject] = useState(ALL_PROJECT)
+
+  useEffect(() => {
+    if (initialProject && initialProject.trim()) {
+      setProject(initialProject.trim())
+      onInitialProjectConsumed?.()
+    }
+  }, [initialProject, onInitialProjectConsumed])
   const [query, setQuery] = useState('')
   const [sortBy, setSortBy] = useState<SortBy>('updated')
 
@@ -702,19 +713,14 @@ export function KnowledgeView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <div className="w-36">
-            <Select
-              aria-label="按项目筛选"
-              value={project}
-              onChange={(e) => setProject(e.target.value)}
-            >
-              {projectOptions.map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
-            </Select>
-          </div>
+          <UiSelect
+            ariaLabel="按项目筛选"
+            size="default"
+            className="w-36"
+            value={project}
+            onValueChange={(val) => setProject(val)}
+            options={projectOptions.map((p) => ({ value: p, label: p }))}
+          />
           {onOpenProjectMapping && (
             <button
               type="button"

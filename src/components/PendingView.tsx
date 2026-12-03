@@ -23,7 +23,8 @@ import {
   DialogBody,
   DialogDescription,
   DialogTitle,
-} from './catalyst/dialog'
+} from './ui/dialog'
+import { UiSelect } from './ui/select'
 import { Divider } from './catalyst/divider'
 import { Heading, Subheading } from './catalyst/heading'
 import { Input } from './catalyst/input'
@@ -461,32 +462,28 @@ export function PendingView({
 
               {availableEngines.length > 0 ? (
                 <div className="inline-flex items-center gap-1">
-                  <div className="relative inline-flex h-8 items-center">
-                    <select
-                      aria-label="选择总编提炼引擎"
-                      value={effectiveEngine}
-                      disabled={isAnyCurating}
-                      title={
-                        activeEngineInfo
-                          ? `${activeEngineInfo.label} (${activeEngineInfo.protocol.toUpperCase()})${activeEngineInfo.model ? ` · 模型: ${activeEngineInfo.model}` : ' · 默认模型'} · ${activeEngineInfo.note}`
-                          : '选择总编提炼引擎'
-                      }
-                      onChange={(e) => setSelectedEngine(e.target.value)}
-                      className="h-8 appearance-none rounded-lg border border-zinc-200/80 bg-zinc-50/75 pr-7 pl-2.5 text-xs leading-none font-medium text-zinc-700 transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 hover:bg-white focus:border-zinc-400 focus:bg-white focus:outline-none disabled:opacity-45"
-                    >
-                      {availableEngines.map((engine) => (
-                        <option key={engine.id} value={engine.id}>
-                          {engine.model
-                            ? `${formatEngineLabel(engine.label)} · ${engine.model.split('/').pop()}`
-                            : formatEngineLabel(engine.label)}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown
-                      className="pointer-events-none absolute top-1/2 right-2 size-3.5 -translate-y-1/2 text-zinc-400"
-                      strokeWidth={1.75}
-                    />
-                  </div>
+                  <UiSelect
+                    ariaLabel="选择总编提炼引擎"
+                    size="sm"
+                    value={effectiveEngine}
+                    disabled={isAnyCurating}
+                    className="h-8 bg-zinc-50/75"
+                    title={
+                      activeEngineInfo
+                        ? `${activeEngineInfo.label} (${activeEngineInfo.protocol.toUpperCase()})${activeEngineInfo.model ? ` · 模型: ${activeEngineInfo.model}` : ' · 默认模型'} · ${activeEngineInfo.note}`
+                        : '选择总编提炼引擎'
+                    }
+                    onValueChange={(val) => setSelectedEngine(val)}
+                    options={availableEngines.map((engine) => ({
+                      value: engine.id,
+                      label: engine.model
+                        ? `${formatEngineLabel(engine.label)} · ${engine.model.split('/').pop()}`
+                        : formatEngineLabel(engine.label),
+                      description: engine.model
+                        ? `${engine.protocol.toUpperCase()} · ${engine.model}`
+                        : `${engine.protocol.toUpperCase()} · 默认模型`,
+                    }))}
+                  />
                   {onOpenCuratorEngines && (
                     <button
                       type="button"
@@ -595,7 +592,7 @@ export function PendingView({
                 return (
                   <article
                     key={clue.id}
-                    className="rounded-xl border border-zinc-200/65 bg-white px-5 py-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+                    className="min-w-0 overflow-hidden rounded-xl border border-zinc-200/65 bg-white px-5 py-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
                   >
                     {/* 顶栏：左侧徽标组 + 右侧时间与轻量 Ghost 操作 */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -661,21 +658,21 @@ export function PendingView({
                     </div>
 
                     {/* 主体：14px 标题 + 13px 摘要 */}
-                    <h3 className="mt-2.5 text-[14px] leading-snug font-semibold text-zinc-900">
+                    <h3 className="mt-2.5 break-words text-[14px] leading-snug font-semibold text-zinc-900">
                       {clue.title}
                     </h3>
-                    <p className="mt-1 text-[13px] leading-5 text-pretty text-zinc-600">
+                    <p className="mt-1 break-words text-[13px] leading-5 text-pretty text-zinc-600">
                       {clue.summary}
                     </p>
 
                     {/* 证据锚点行 */}
                     {clue.anchors.length > 0 && (
-                      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                      <div className="mt-3 flex min-w-0 flex-wrap items-center gap-1.5">
                         {clue.anchors.map((anchor, idx) => (
                           <span
                             key={`${clue.id}-anchor-${idx}`}
                             title={anchor}
-                            className="inline-flex max-w-full items-center justify-center rounded-md bg-zinc-900/[0.04] px-2 py-1 font-mono text-[11.5px] leading-none text-zinc-600"
+                            className="inline-flex min-w-0 max-w-full items-center justify-center rounded-md bg-zinc-900/[0.04] px-2 py-1 font-mono text-[11.5px] leading-none text-zinc-600"
                           >
                             <span className="truncate">{anchor}</span>
                           </span>

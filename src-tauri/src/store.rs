@@ -4788,7 +4788,12 @@ impl SevoStore {
             if is_git_repo_dir(dir) {
                 let norm = normalize_dir_path(&dir.to_string_lossy());
                 let cmp = normalize_path_for_compare(&norm);
-                if !cmp.is_empty() && seen_repos.insert(cmp) {
+                let canon_cmp = fs::canonicalize(dir)
+                    .ok()
+                    .map(|p| normalize_path_for_compare(&p.to_string_lossy()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| cmp.clone());
+                if !canon_cmp.is_empty() && seen_repos.insert(canon_cmp) {
                     let repo_name = dir
                         .file_name()
                         .and_then(|n| n.to_str())

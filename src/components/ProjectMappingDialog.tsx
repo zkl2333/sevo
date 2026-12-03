@@ -17,16 +17,17 @@ import {
 } from 'lucide-react'
 import { api, isTauriRuntime } from '../api'
 import type { DiscoveredRepo, ProjectRuleGroup } from '../types'
-import { Badge } from './catalyst/badge'
-import { Button } from './catalyst/button'
+import { Badge } from './ui/badge'
+import { Button } from './ui/button'
 import {
   Dialog,
   DialogActions,
   DialogBody,
   DialogDescription,
   DialogTitle,
-} from './catalyst/dialog'
-import { Input } from './catalyst/input'
+} from './ui/dialog'
+import { Input } from './ui/input'
+import { UiSelect } from './ui/select'
 
 interface ProjectMappingPanelProps {
   active?: boolean
@@ -83,6 +84,10 @@ export function ProjectMappingPanel({
   // 轻量 Git 仓库扫描发现面板
   const [showDiscover, setShowDiscover] = useState(false)
   const [scanRootDir, setScanRootDir] = useState('')
+  const [repoFilter, setRepoFilter] = useState('')
+  const [onlyUnmapped, setOnlyUnmapped] = useState(false)
+  const [batchProjectName, setBatchProjectName] = useState('')
+  const [batchBinding, setBatchBinding] = useState(false)
   const [discoveredRepos, setDiscoveredRepos] = useState<DiscoveredRepo[]>([])
   const [scanningRepos, setScanningRepos] = useState(false)
   const [hasScannedRepos, setHasScannedRepos] = useState(false)
@@ -168,6 +173,28 @@ export function ProjectMappingPanel({
   }, [active, loadGroups])
 
   const existingProjectNames = useMemo(() => groups.map((g) => g.project), [groups])
+
+  const filteredRepos = useMemo(() => {
+    const q = repoFilter.trim().toLowerCase()
+    const seen = new Set<string>()
+    return discoveredRepos.filter((repo) => {
+      const key = repo.dirPath.trim().toLowerCase()
+      if (seen.has(key)) return false
+      seen.add(key)
+      if (onlyUnmapped && repo.mappedProject) return false
+      if (!q) return true
+      return (
+        repo.repoName.toLowerCase().includes(q) ||
+        repo.dirPath.toLowerCase().includes(q) ||
+        (repo.mappedProject?.toLowerCase().includes(q) ?? false)
+      )
+    })
+  }, [discoveredRepos, repoFilter, onlyUnmapped])
+
+  const unmappedTotalCount = useMemo(
+    () => discoveredRepos.filter((r) => !r.mappedProject).length,
+    [discoveredRepos]
+  )
 
   const refreshAfterMutation = useCallback(async () => {
     await loadGroups()
@@ -326,7 +353,7 @@ export function ProjectMappingPanel({
   // 扫描结果单行一键归属到某项目
   const handleAssignRepoToProject = async (repo: DiscoveredRepo, targetProject: string) => {
     const cleanTarget = targetProject.trim()
-    if (!cleanTarget || bindingRepoPath) return
+    if (!cleanTarget || bindingRepoPath || batchBinding) return
     setBindingRepoPath(repo.dirPath)
     try {
       await api.addProjectPath(cleanTarget, repo.dirPath)
@@ -339,12 +366,41 @@ export function ProjectMappingPanel({
     }
   }
 
+  // 将当前关键词筛选出的多仓库一键合并归入同一项目
+  const handleAssignFilteredBatch = async () => {
+    const target = (batchProjectName.trim() || repoFilter.trim()).trim()
+    if (!target || filteredRepos.length === 0 || batchBinding || bindingRepoPath) return
+    setBatchBinding(true)
+    let bound = 0
+    try {
+      for (const repo of filteredRepos) {
+        if (repo.mappedProject === target) continue
+        await api.addProjectPath(target, repo.dirPath)
+        bound += 1
+      }
+      setBatchProjectName('')
+      await refreshAfterMutation()
+      notify(
+        bound > 0
+          ? `已将 ${bound} 个筛选仓库合并归入项目「${target}」`
+          : `筛选出的仓库均已归属项目「${target}」`,
+        bound > 0 ? 'success' : 'info'
+      )
+    } catch (err) {
+      if (bound > 0) await refreshAfterMutation()
+      notify(getErrorMessage(err, '批量归入仓库失败'), 'error')
+    } finally {
+      setBatchBinding(false)
+    }
+  }
+
   const isBusy =
     addingPath ||
     addingForProject !== null ||
     removingPathId !== null ||
     renamingBusy ||
-    bindingRepoPath !== null
+    bindingRepoPath !== null ||
+    batchBinding
 
   useEffect(() => {
     onBusyChange?.(isBusy)
@@ -464,61 +520,152 @@ export function ProjectMappingPanel({
         </form>
       )}
 
-      {/* 展开区 B：扫描本机 Git 仓库（逐行一键归类，告别先勾再找底部栏） */}
+      {/* 展开区 B：扫描本机 Git 仓库（支持实时关键词筛选 + 单行归类 + 筛选结果一键合并） */}
       {showDiscover && (
         <section className="rounded-xl border border-zinc-200/80 bg-zinc-50/75 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-800">
-              扫描本地 Git 仓库，直接按行归属到项目
-            </span>
-            <button
-              type="button"
-              onClick={() => setShowDiscover(false)}
-              className="inline-flex size-6 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700"
-              aria-label="收起扫描面板"
-            >
-              <X className="size-3.5" strokeWidth={1.8} />
-            </button>
-          </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-zinc-800">
+                本地 Git 仓库发现
+              </span>
+              <span
+                title={scanRootDir || '默认自动推断工作区目录'}
+                className="max-w-[260px] truncate rounded-md bg-white px-2 py-0.5 font-mono text-[11px] text-zinc-500 ring-1 ring-zinc-200/75"
+              >
+                范围：{scanRootDir || '默认工作区'}
+              </span>
+            </div>
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              void handleScanRepos()
-            }}
-            className="flex flex-col gap-2 sm:flex-row sm:items-center"
-          >
-            <Input
-              aria-label="扫描根目录"
-              value={scanRootDir}
-              disabled={scanningRepos}
-              onChange={(e) => setScanRootDir(e.target.value)}
-              placeholder="留空则扫描默认工作区，或指定上级文件夹路径"
-              className="min-w-0 flex-1 font-mono"
-            />
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
-                disabled={scanningRepos}
+                disabled={scanningRepos || batchBinding}
                 onClick={() => void handlePickScanRoot()}
-                className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white px-2.5 text-xs leading-none font-medium text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50 disabled:opacity-45"
+                className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2 text-[11.5px] font-medium text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-45"
               >
-                <FolderOpen className="size-3.5 shrink-0 text-zinc-500" strokeWidth={1.75} />
-                <span>选目录</span>
+                <FolderOpen className="size-3 shrink-0 text-zinc-400" strokeWidth={1.75} />
+                <span>更换目录</span>
               </button>
+              {scanRootDir && (
+                <button
+                  type="button"
+                  disabled={scanningRepos || batchBinding}
+                  onClick={() => {
+                    setScanRootDir('')
+                    void handleScanRepos('')
+                  }}
+                  className="inline-flex h-7 items-center justify-center rounded-md px-2 text-[11.5px] text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-800 disabled:opacity-45"
+                >
+                  恢复默认
+                </button>
+              )}
               <button
-                type="submit"
-                disabled={scanningRepos}
-                className="inline-flex h-[34px] items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
+                type="button"
+                disabled={scanningRepos || batchBinding}
+                onClick={() => void handleScanRepos()}
+                className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-zinc-200/85 bg-white px-2 text-[11.5px] font-medium text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-45"
               >
                 <RefreshCw
-                  className={clsx('size-3.5 shrink-0', scanningRepos && 'animate-spin')}
+                  className={clsx('size-3 shrink-0 text-zinc-400', scanningRepos && 'animate-spin')}
                   strokeWidth={1.8}
                 />
-                <span>{scanningRepos ? '扫描中…' : '扫描'}</span>
+                <span>{scanningRepos ? '扫描中…' : '重新扫描'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowDiscover(false)}
+                className="inline-flex size-7 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700"
+                aria-label="收起扫描面板"
+              >
+                <X className="size-3.5" strokeWidth={1.8} />
               </button>
             </div>
-          </form>
+          </div>
+
+          {/* 实时关键词筛选栏 */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[200px] flex-1">
+              <Search
+                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-zinc-400"
+                strokeWidth={1.8}
+              />
+              <Input
+                aria-label="按仓库名或路径实时筛选"
+                value={repoFilter}
+                onChange={(e) => setRepoFilter(e.target.value)}
+                placeholder="输入关键词实时筛选仓库名或路径（如 danmaku）…"
+                className="pr-7 pl-8"
+              />
+              {repoFilter && (
+                <button
+                  type="button"
+                  onClick={() => setRepoFilter('')}
+                  aria-label="清空筛选"
+                  className="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+                >
+                  <X className="size-3" strokeWidth={2} />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setOnlyUnmapped((prev) => !prev)}
+              className={clsx(
+                'inline-flex h-8.5 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors',
+                onlyUnmapped
+                  ? 'border-zinc-800 bg-zinc-800 text-white'
+                  : 'border-zinc-200/85 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900'
+              )}
+            >
+              <span>只看未绑定</span>
+              <span className="tabular-nums opacity-75">({unmappedTotalCount})</span>
+            </button>
+
+            <span className="text-xs tabular-nums text-zinc-400">
+              显示 {filteredRepos.length} / {discoveredRepos.length}
+            </span>
+          </div>
+
+          {/* 当筛选出多个相关仓库时，提供一键批量归入同一项目 */}
+          {repoFilter.trim() && filteredRepos.length >= 2 && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200/80 bg-white px-3 py-2">
+              <span className="text-xs text-zinc-600">
+                将筛选出的 <strong className="font-semibold text-zinc-900">{filteredRepos.length}</strong> 个仓库合并到同一项目：
+              </span>
+              <Input
+                aria-label="合并目标项目名"
+                list="sevo-batch-project-names"
+                value={batchProjectName}
+                onChange={(e) => setBatchProjectName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    void handleAssignFilteredBatch()
+                  }
+                }}
+                placeholder={`默认项目名：${repoFilter.trim()}`}
+                className="h-7.5 w-44"
+              />
+              <datalist id="sevo-batch-project-names">
+                {existingProjectNames.map((name) => (
+                  <option key={name} value={name} />
+                ))}
+              </datalist>
+              <Button
+                size="xs"
+                disabled={batchBinding}
+                onClick={() => void handleAssignFilteredBatch()}
+              >
+                {batchBinding ? (
+                  <Loader2 className="size-3 animate-spin" strokeWidth={1.9} />
+                ) : (
+                  <Check className="size-3" strokeWidth={2.2} />
+                )}
+                <span>一键合并 ({filteredRepos.length})</span>
+              </Button>
+            </div>
+          )}
 
           {scanningRepos && discoveredRepos.length === 0 ? (
             <div className="flex items-center justify-center gap-2 rounded-lg bg-white py-7 text-xs text-zinc-500">
@@ -527,11 +674,15 @@ export function ProjectMappingPanel({
             </div>
           ) : discoveredRepos.length === 0 ? (
             <div className="rounded-lg border border-dashed border-zinc-200 bg-white px-4 py-6 text-center text-xs text-zinc-500">
-              未发现 Git 仓库，可点击上方「选目录」指定你的代码工作区后重新扫描。
+              未发现 Git 仓库，可点击右上角「更换目录」指定你的代码工作区后重新扫描。
+            </div>
+          ) : filteredRepos.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-zinc-200 bg-white px-4 py-6 text-center text-xs text-zinc-500">
+              没有匹配「{repoFilter}」的仓库，可清空关键词或点击右上角「更换目录」扩大扫描范围。
             </div>
           ) : (
             <ul className="max-h-72 divide-y divide-zinc-200/55 overflow-y-auto rounded-lg border border-zinc-200/75 bg-white">
-              {discoveredRepos.map((repo) => {
+              {filteredRepos.map((repo) => {
                 const busyThis = bindingRepoPath === repo.dirPath
                 return (
                   <li
@@ -548,9 +699,9 @@ export function ProjectMappingPanel({
                           {repo.repoName}
                         </span>
                         {repo.mappedProject ? (
-                          <Badge color="zinc">已归属：{repo.mappedProject}</Badge>
+                          <Badge tone="zinc">已归属：{repo.mappedProject}</Badge>
                         ) : (
-                          <Badge color="sky">未绑定</Badge>
+                          <Badge tone="sky">未绑定</Badge>
                         )}
                       </div>
                       <div
@@ -565,7 +716,7 @@ export function ProjectMappingPanel({
                       {!repo.mappedProject && (
                         <button
                           type="button"
-                          disabled={busyThis || bindingRepoPath !== null}
+                          disabled={busyThis || bindingRepoPath !== null || batchBinding}
                           onClick={() => void handleAssignRepoToProject(repo, repo.repoName)}
                           className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-zinc-200/85 bg-zinc-50/75 px-2 text-[11.5px] font-medium text-zinc-700 hover:border-zinc-300 hover:bg-white hover:text-zinc-900 disabled:opacity-45"
                         >
@@ -578,30 +729,23 @@ export function ProjectMappingPanel({
                         </button>
                       )}
 
-                      {existingProjectNames.length > 0 && (
-                        <select
-                          aria-label={`将 ${repo.repoName} 归入已有项目`}
-                          disabled={busyThis || bindingRepoPath !== null}
+                      {existingProjectNames.filter((name) => name !== repo.mappedProject).length > 0 && (
+                        <UiSelect
+                          ariaLabel={`将 ${repo.repoName} 归入已有项目`}
+                          disabled={busyThis || bindingRepoPath !== null || batchBinding}
+                          size="xs"
+                          className="max-w-[155px]"
                           value=""
-                          onChange={(e) => {
-                            const target = e.target.value
+                          placeholder={repo.mappedProject ? '合并到其他项目…' : '归入已有项目…'}
+                          onValueChange={(target) => {
                             if (target) {
                               void handleAssignRepoToProject(repo, target)
                             }
                           }}
-                          className="h-7 max-w-[150px] rounded-md border border-zinc-200/85 bg-white px-2 text-[11.5px] text-zinc-700 focus:border-zinc-400 focus:outline-none disabled:opacity-45"
-                        >
-                          <option value="">
-                            {repo.mappedProject ? '合并到其他项目…' : '归入已有项目…'}
-                          </option>
-                          {existingProjectNames
+                          options={existingProjectNames
                             .filter((name) => name !== repo.mappedProject)
-                            .map((name) => (
-                              <option key={name} value={name}>
-                                {name}
-                              </option>
-                            ))}
-                        </select>
+                            .map((name) => ({ value: name, label: name }))}
+                        />
                       )}
                     </div>
                   </li>
@@ -857,8 +1001,8 @@ export function ProjectMappingDialog({
         />
       </DialogBody>
 
-      <DialogActions className="mt-4!">
-        <Button plain disabled={busy} onClick={onClose}>
+      <DialogActions className="mt-4">
+        <Button variant="ghost" disabled={busy} onClick={onClose}>
           关闭
         </Button>
       </DialogActions>
