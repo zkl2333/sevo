@@ -20,7 +20,7 @@ import type {
 } from '../types'
 import { CuratorEnginePanel } from './CuratorEnginePanel'
 import { ProjectMappingPanel } from './ProjectMappingDialog'
-import { Heading, Subheading } from './catalyst/heading'
+import { Heading, Subheading } from './ui/heading'
 import { Switch } from './ui/switch'
 
 export type IngestSubTab = 'sources' | 'projects' | 'engines' | 'mcp'
@@ -209,7 +209,7 @@ export function IngestView({
     return (
       <li
         key={source.id}
-        className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 transition-colors duration-150 hover:bg-zinc-900/[0.014] dark:bg-white/[0.04]"
+        className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 transition-colors duration-150 hover:bg-accent"
       >
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -253,7 +253,7 @@ export function IngestView({
             type="button"
             disabled={isScanningAny || isThisToggling}
             onClick={() => void onScanSessions([source.id])}
-            className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <RefreshCw
               className={clsx(
@@ -291,7 +291,7 @@ export function IngestView({
           type="button"
           disabled={isScanningAny || enabledCount === 0}
           onClick={() => void onScanSessions()}
-          className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+          className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-primary px-3.5 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
         >
           <RefreshCw
             className={clsx('size-3.5 shrink-0', isScanningAll && 'animate-spin')}
@@ -573,7 +573,7 @@ export function IngestView({
             <button
               type="button"
               onClick={() => void handleCopyMcpConfig()}
-              className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700"
+              className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-primary px-3.5 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:opacity-90"
             >
               {copiedMcp ? (
                 <>

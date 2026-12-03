@@ -518,7 +518,7 @@ export function ProjectMappingPanel({
           <button
             type="button"
             onClick={() => setShowNewForm((prev) => !prev)}
-            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-colors hover:bg-zinc-700"
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-primary px-3 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-colors hover:opacity-90"
           >
             <Plus className="size-3.5 shrink-0" strokeWidth={2} />
             <span>绑定新目录</span>
@@ -623,7 +623,7 @@ export function ProjectMappingPanel({
                               {item.sourceProjects.map((src) => (
                                 <span
                                   key={src}
-                                  className="rounded-md bg-amber-50 dark:bg-amber-950/50 px-2 py-0.5 font-medium text-amber-800 dark:text-amber-400 ring-1 ring-amber-200/70"
+                                  className="rounded-md bg-amber-50 dark:bg-amber-950/50 px-2 py-0.5 font-medium text-amber-800 dark:text-amber-400 ring-1 ring-amber-500/25"
                                 >
                                   {src}
                                 </span>
@@ -747,7 +747,7 @@ export function ProjectMappingPanel({
             <button
               type="submit"
               disabled={addingPath || !newProject.trim() || !newDirPath.trim()}
-              className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3.5 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-primary px-3.5 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
             >
               {addingPath ? (
                 <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
@@ -770,7 +770,7 @@ export function ProjectMappingPanel({
               </span>
               <span
                 title={scanRootDir || '默认自动推断工作区目录'}
-                className="max-w-[260px] truncate rounded-md bg-white dark:bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-500 dark:text-zinc-400 ring-1 ring-zinc-200/75"
+                className="max-w-[260px] truncate rounded-md bg-card px-2 py-0.5 font-mono text-[11px] text-muted-foreground ring-1 ring-border"
               >
                 范围：{scanRootDir || '默认工作区'}
               </span>
@@ -854,7 +854,7 @@ export function ProjectMappingPanel({
               className={clsx(
                 'inline-flex h-8.5 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors',
                 onlyUnmapped
-                  ? 'border-zinc-800 bg-zinc-800 text-white'
+                  ? 'border-primary bg-primary text-primary-foreground'
                   : 'border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100'
               )}
             >
@@ -1047,7 +1047,7 @@ export function ProjectMappingPanel({
                           type="button"
                           disabled={!renameDraft.trim() || renamingBusy}
                           onClick={() => void handleSaveRename(group.project)}
-                          className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
+                          className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-primary px-3 text-xs leading-none font-medium text-primary-foreground hover:opacity-90 disabled:opacity-45"
                         >
                           {renamingBusy ? (
                             <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
@@ -1060,7 +1060,7 @@ export function ProjectMappingPanel({
                           type="button"
                           disabled={renamingBusy}
                           onClick={cancelRename}
-                          className="inline-flex h-8 items-center justify-center rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
+                          className="inline-flex h-8 items-center justify-center rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
                         >
                           取消
                         </button>
@@ -1087,7 +1087,7 @@ export function ProjectMappingPanel({
                           type="button"
                           disabled={isAddingThis}
                           onClick={() => void handleAddDirToExistingProject(group.project)}
-                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
+                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
                         >
                           {isAddingThis ? (
                             <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
@@ -1100,7 +1100,7 @@ export function ProjectMappingPanel({
                         <button
                           type="button"
                           onClick={() => startRename(group.project)}
-                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100"
+                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100"
                         >
                           <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
                           <span>重命名</span>
@@ -1133,7 +1133,7 @@ export function ProjectMappingPanel({
                       type="button"
                       disabled={!inlineDirPath.trim() || isAddingThis}
                       onClick={() => void handleSubmitInlineDir(group.project)}
-                      className="inline-flex h-8 items-center rounded-lg bg-zinc-800 px-3 text-xs font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
+                      className="inline-flex h-8 items-center rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-45"
                     >
                       绑定
                     </button>

@@ -80,7 +80,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
             'inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] leading-none font-medium transition-colors duration-150',
             copied
               ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400'
-              : 'text-zinc-500 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100'
+              : 'text-zinc-500 dark:text-zinc-400 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100'
           )}
         >
           {copied ? (

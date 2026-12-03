@@ -181,9 +181,9 @@ pub fn render_skill_markdown(skill_name: &str, input: &SkillProjectInput) -> Str
     out.push_str("## 二、按需查阅目录\n\n");
     for note in &input.notes {
         let badge = match (note.pinned, note.scope.as_str()) {
-            (true, "team") => " [已置顶 · 团队]",
+            (true, "team") => " [已置顶 · 共享]",
             (true, _) => " [已置顶]",
-            (false, "team") => " [团队]",
+            (false, "team") => " [共享]",
             (false, _) => "",
         };
         out.push_str(&format!(

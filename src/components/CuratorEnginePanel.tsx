@@ -20,7 +20,7 @@ import type {
   CuratorEngineProtocol,
   CuratorEngineTestResult,
 } from '../types'
-import { Subheading } from './catalyst/heading'
+import { Subheading } from './ui/heading'
 import { UiSelect } from './ui/select'
 import { Switch } from './ui/switch'
 
@@ -228,7 +228,7 @@ export function CuratorEnginePanel({
         <button
           type="button"
           onClick={() => setDraft(null)}
-          className="inline-flex h-6 items-center justify-center rounded-md px-1.5 text-zinc-400 dark:text-zinc-500 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-700 dark:hover:text-zinc-300"
+          className="inline-flex h-6 items-center justify-center rounded-md px-1.5 text-zinc-400 dark:text-zinc-500 hover:bg-accent hover:text-zinc-700 dark:hover:text-zinc-300"
           aria-label="关闭编辑"
         >
           <X className="size-3.5" strokeWidth={1.8} />
@@ -350,7 +350,7 @@ export function CuratorEnginePanel({
             type="button"
             disabled={saving}
             onClick={() => setDraft(null)}
-            className="inline-flex h-7 items-center justify-center rounded-lg px-2.5 text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
+            className="inline-flex h-7 items-center justify-center rounded-lg px-2.5 text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
           >
             取消
           </button>
@@ -358,7 +358,7 @@ export function CuratorEnginePanel({
             type="button"
             disabled={saving || !current.label.trim() || !current.command.trim()}
             onClick={() => void handleSaveDraft()}
-            className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg bg-primary px-3 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
           >
             {saving ? (
               <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.8} />
@@ -379,7 +379,7 @@ export function CuratorEnginePanel({
     const cmdLine = [engine.command, ...engine.args].filter(Boolean).join(' ')
 
     return (
-      <li key={engine.id} className="px-5 py-3.5 transition-colors duration-150 hover:bg-zinc-900/[0.012] dark:bg-white/[0.04]">
+      <li key={engine.id} className="px-5 py-3.5 transition-colors duration-150 hover:bg-accent">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -510,7 +510,7 @@ export function CuratorEnginePanel({
                 type="button"
                 disabled={isTesting || saving}
                 onClick={() => void handleTest(engine.id)}
-                className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+                className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {isTesting ? (
                   <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
@@ -526,7 +526,7 @@ export function CuratorEnginePanel({
                 type="button"
                 disabled={saving}
                 onClick={() => void onSetDefaultEngine(engine.id)}
-                className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-40"
+                className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-40"
               >
                 <Star className="size-3 shrink-0" strokeWidth={1.75} />
                 <span>设为默认</span>
@@ -537,7 +537,7 @@ export function CuratorEnginePanel({
               type="button"
               disabled={saving}
               onClick={() => (isEditing ? setDraft(null) : openEdit(engine))}
-              className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-40"
+              className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-40"
             >
               <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
               <span>配置</span>
@@ -595,7 +595,7 @@ export function CuratorEnginePanel({
               type="button"
               disabled={refreshing}
               onClick={() => void onRefresh()}
-              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
+              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
             >
               <RefreshCw
                 className={clsx('size-3.5 shrink-0', refreshing && 'animate-spin')}
@@ -607,7 +607,7 @@ export function CuratorEnginePanel({
             <button
               type="button"
               onClick={openNewCustom}
-              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-2.5 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-colors hover:bg-zinc-700"
+              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-lg bg-primary px-2.5 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-colors hover:opacity-90"
             >
               <Plus className="size-3.5 shrink-0" strokeWidth={2} />
               <span>新增 ACP 引擎</span>
@@ -631,7 +631,7 @@ export function CuratorEnginePanel({
           <button
             type="button"
             onClick={() => setShowUnavailable((prev) => !prev)}
-            className="flex w-full items-center justify-between gap-2 px-5 py-3 text-left transition-colors hover:bg-zinc-900/[0.015] dark:bg-white/[0.04]"
+            className="flex w-full items-center justify-between gap-2 px-5 py-3 text-left transition-colors hover:bg-accent"
           >
             <div className="flex items-center gap-2">
               {showUnavailable ? (

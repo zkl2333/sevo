@@ -1,12 +1,22 @@
 <!doctype html>
-<html lang="zh-CN" class="bg-zinc-100 antialiased">
+<html lang="zh-CN" class="antialiased">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" href="/src/assets/app-icon.png" />
     <title>Sevo</title>
+    <script>
+      ;(() => {
+        try {
+          const saved = localStorage.getItem('sevo-theme')
+          const mode = saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system'
+          const dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+          if (dark) document.documentElement.classList.add('dark')
+        } catch {}
+      })()
+    </script>
   </head>
-  <body class="text-zinc-950">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

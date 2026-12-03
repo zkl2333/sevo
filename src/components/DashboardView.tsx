@@ -26,7 +26,7 @@ import type {
   SkillSyncState,
   TeamState,
 } from '../types'
-import { Heading } from './catalyst/heading'
+import { Heading } from './ui/heading'
 import { RsiHealthPanel } from './RsiHealthPanel'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -254,7 +254,7 @@ export function DashboardView({
         <button
           type="button"
           onClick={() => onOpenKnowledge()}
-          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 dark:hover:border-zinc-700/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
+          className="group flex cursor-pointer flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 hover:shadow-[0_2px_8px_rgba(15,23,42,0.06)]"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">知识沉淀</span>
@@ -280,7 +280,7 @@ export function DashboardView({
         <button
           type="button"
           onClick={onOpenPending}
-          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 dark:hover:border-zinc-700/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
+          className="group flex cursor-pointer flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 hover:shadow-[0_2px_8px_rgba(15,23,42,0.06)]"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">待审与线索</span>
@@ -304,10 +304,10 @@ export function DashboardView({
         <button
           type="button"
           onClick={onOpenProjectSpaces}
-          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 dark:hover:border-zinc-700/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
+          className="group flex cursor-pointer flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 hover:shadow-[0_2px_8px_rgba(15,23,42,0.06)]"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">项目协作与设备</span>
+            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">项目共享与设备</span>
             <Users
               className="size-3.5 text-zinc-400 dark:text-zinc-500 transition-colors group-hover:text-zinc-700 dark:group-hover:text-zinc-300"
               strokeWidth={1.75}
@@ -317,7 +317,7 @@ export function DashboardView({
             <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900 dark:text-zinc-100">
               {spaces.length}
             </span>
-            <span className="text-xs text-zinc-400 dark:text-zinc-500">个协作项目</span>
+            <span className="text-xs text-zinc-400 dark:text-zinc-500">个共享项目</span>
           </div>
           <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500 dark:text-zinc-400">
             <span className="tabular-nums">
@@ -330,7 +330,7 @@ export function DashboardView({
         <button
           type="button"
           onClick={onOpenSkills}
-          className="group flex flex-col justify-between rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-zinc-300/90 dark:hover:border-zinc-700/90 hover:shadow-[0_2px_8px_rgba(15,23,42,0.05)]"
+          className="group flex cursor-pointer flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 hover:shadow-[0_2px_8px_rgba(15,23,42,0.06)]"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">全局 Skills 分发</span>
@@ -393,7 +393,7 @@ export function DashboardView({
                         <button
                           type="button"
                           onClick={() => onOpenKnowledge(row.project)}
-                          className="group w-full rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-zinc-900/[0.03] dark:bg-white/[0.04]"
+                          className="group w-full cursor-pointer rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-accent"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-1.5">
@@ -402,7 +402,7 @@ export function DashboardView({
                               </span>
                               {row.sharedMode && (
                                 <Badge tone={row.sharedMode === 'peer' ? 'emerald' : 'sky'}>
-                                  {row.sharedMode === 'peer' ? '平等互信' : '协作中'}
+                                  {row.sharedMode === 'peer' ? '平等互信' : '审稿发布'}
                                 </Badge>
                               )}
                               {row.pathCount > 0 && (
@@ -416,9 +416,9 @@ export function DashboardView({
                               {row.clueCount > 0 ? ` · ${row.clueCount} 线索` : ''}
                             </span>
                           </div>
-                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted">
                             <div
-                              className="h-full rounded-full bg-zinc-800/80 transition-all duration-300 group-hover:bg-zinc-900"
+                              className="h-full rounded-full bg-primary/75 transition-all duration-300 group-hover:bg-primary"
                               style={{ width: `${row.noteCount > 0 ? widthPct : 0}%` }}
                             />
                           </div>
@@ -460,7 +460,7 @@ export function DashboardView({
                       <button
                         type="button"
                         onClick={onOpenPending}
-                        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-zinc-900/[0.03] dark:bg-white/[0.04]"
+                        className="flex w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-accent"
                       >
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -481,7 +481,7 @@ export function DashboardView({
                       <button
                         type="button"
                         onClick={onOpenProjectSpaces}
-                        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-zinc-900/[0.03] dark:bg-white/[0.04]"
+                        className="flex w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-accent"
                       >
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -541,7 +541,7 @@ export function DashboardView({
               <button
                 type="button"
                 onClick={onOpenIngestSources}
-                className="flex w-full items-center justify-between gap-3 rounded-lg border border-zinc-200/70 dark:border-zinc-800/70 px-3.5 py-2.5 text-left transition-colors hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/80 dark:hover:bg-zinc-800/80"
+                className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-border px-3.5 py-2.5 text-left transition-colors hover:border-foreground/20 hover:bg-accent"
               >
                 <div className="space-y-0.5">
                   <div className="text-xs font-medium text-zinc-800 dark:text-zinc-200">
@@ -574,7 +574,7 @@ export function DashboardView({
             <CardContent>
               {peers.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-zinc-50/50 dark:bg-zinc-800/50 px-4 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                  暂未配对其他设备，前往「分发与同步」即可用一次性配对码连接多台设备或项目协作成员。
+                  暂未配对其他设备，前往「分发与同步」即可用一次性配对码连接我的多台设备或项目共享成员。
                 </div>
               ) : (
                 <ul className="divide-y divide-zinc-200/50 dark:divide-zinc-800/50 rounded-lg bg-zinc-900/[0.025] dark:bg-white/[0.04]">
@@ -600,7 +600,7 @@ export function DashboardView({
                                 ? '我的设备'
                                 : peer.sharedProjects.length > 0
                                   ? peer.sharedProjects.slice(0, 2).join('、')
-                                  : '协作成员'}
+                                  : '共享成员'}
                             </Badge>
                           </div>
                           <div className="truncate text-[11px] tabular-nums text-zinc-400 dark:text-zinc-500">

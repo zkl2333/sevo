@@ -1037,7 +1037,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       if (notesDb[idx].scope !== 'personal') {
         const project = notesDb[idx].project
         if (projectSpacesDb.some((sp) => sp.project === project)) {
-          throw new Error('该项目仍在协作中，请先在「分发与同步」退出项目协作，再删除本地副本')
+          throw new Error('该项目仍在共享中，请先在「分发与同步 → 项目共享」退出共享，再删除本地副本')
         }
       }
       notesDb.splice(idx, 1)
@@ -1061,7 +1061,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         throw new Error(`未找到笔记: ${noteId}`)
       }
       if (note.scope !== 'personal') {
-        throw new Error('协作只读副本为只读笔记，不能调整项目分类')
+        throw new Error('共享只读副本为只读笔记，不能调整项目分类')
       }
       if (!cleanProject) {
         throw new Error('目标分类不能为空')
@@ -1368,7 +1368,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         slug: n.slug,
         title: n.title,
         content: n.content,
-        summary: String(args.summary || `分享《${n.title}》到项目协作`),
+        summary: String(args.summary || `分享《${n.title}》到项目共享`),
         author: '我（本机）',
         status: 'queued',
         createdAt: '刚刚',
@@ -1758,7 +1758,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         ? (args.projects as string[]).map((p) => String(p).trim()).filter(Boolean)
         : []
       if (role === 'team' && projects.length === 0) {
-        throw new Error('邀请项目协作成员时，请至少选择 1 个共享项目')
+        throw new Error('邀请项目共享成员时，请至少选择 1 个共享项目')
       }
       const spaceMode = role === 'team' ? (String(args.spaceMode ?? 'review') === 'peer' ? 'peer' : 'review') : ''
       const inviteeRole =

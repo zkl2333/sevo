@@ -1,17 +1,15 @@
 import { useCallback, useMemo, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
-  CheckCircleIcon,
-  ExclamationCircleIcon,
-  InformationCircleIcon,
-} from '@heroicons/react/20/solid'
-import {
+  AlertCircle,
   ArrowDownToLine,
   ArrowUpFromLine,
   BookOpen,
+  CheckCircle2,
   Download,
   FolderOpen,
   Inbox,
+  Info,
   LayoutDashboard,
   Monitor,
   Moon,
@@ -19,25 +17,26 @@ import {
   Sun,
   X,
 } from 'lucide-react'
+import { isTauriRuntime } from './api'
+import appIcon from './assets/app-icon.png'
 import { Badge } from './components/ui/badge'
 import { TooltipProvider } from './components/ui/tooltip'
-import { Navbar, NavbarItem, NavbarSection } from './components/catalyst/navbar'
 import {
+  AppShell,
   Sidebar,
   SidebarBody,
   SidebarFooter,
   SidebarItem,
   SidebarLabel,
   SidebarSection,
-} from './components/catalyst/sidebar'
-import { SidebarLayout } from './components/catalyst/sidebar-layout'
+} from './components/ui/app-shell'
 import { DashboardView } from './components/DashboardView'
 import { DeliveryView, type DeliverySubTab } from './components/DeliveryView'
 import { IngestView, type IngestSubTab } from './components/IngestView'
 import { KnowledgeView } from './components/KnowledgeView'
 import { PendingView } from './components/PendingView'
 import { UpdateModal } from './components/UpdateModal'
-import { WindowTitleBar } from './components/WindowTitleBar'
+import { WindowTitleBar, isMacOverlayTitleBar } from './components/WindowTitleBar'
 import { useSevoWorkspace } from './hooks/useSevoWorkspace'
 import { useToast } from './hooks/useToast'
 import { useUpdater } from './hooks/useUpdater'
@@ -93,6 +92,14 @@ export default function App() {
     setTab('delivery')
   }, [])
 
+  const inTauri = isTauriRuntime()
+  const useMacOverlayBar = isMacOverlayTitleBar()
+  const themeTitle =
+    theme === 'light'
+      ? '当前外观：浅色（点击切换深色）'
+      : theme === 'dark'
+        ? '当前外观：深色（点击跟随系统）'
+        : '当前外观：跟随系统（点击切换浅色）'
   const pendingCount = ws.overview?.pendingCount ?? 0
   const clueCount =
     ws.overview?.clueCount ?? ws.clues.filter((c) => c.status === 'pending').length
@@ -118,45 +125,56 @@ export default function App() {
 
   return (
     <TooltipProvider>
-      <div className="flex h-screen flex-col overflow-clip border border-zinc-950/[0.07] bg-[#F5F5F7]">
-        <WindowTitleBar />
+      <div className="flex h-screen flex-col overflow-clip border border-border bg-background text-foreground">
+        <WindowTitleBar theme={theme} onCycleTheme={cycleTheme} />
 
-        <SidebarLayout
-          navbar={
-            <Navbar>
-              <NavbarSection>
-                <NavbarItem current>Sevo</NavbarItem>
-              </NavbarSection>
-              <NavbarSection className="ml-auto">
-                <button
-                  type="button"
-                  onClick={cycleTheme}
-                  title={
-                    theme === 'light'
-                      ? '当前：浅色，点击切换深色'
-                      : theme === 'dark'
-                        ? '当前：深色，点击跟随系统'
-                        : '当前：跟随系统，点击切换浅色'
-                  }
-                  aria-label="切换外观"
-                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.05] hover:text-zinc-800 dark:text-zinc-400 dark:hover:bg-white/[0.04] dark:hover:text-zinc-200"
-                >
-                  {theme === 'light' ? (
-                    <Sun className="size-4" strokeWidth={1.75} />
-                  ) : theme === 'dark' ? (
-                    <Moon className="size-4" strokeWidth={1.75} />
-                  ) : (
-                    <Monitor className="size-4" strokeWidth={1.75} />
-                  )}
-                </button>
-              </NavbarSection>
-            </Navbar>
-          }
+        <AppShell
+          macOverlay={useMacOverlayBar}
           sidebar={
             <Sidebar>
-              <SidebarBody className="pt-3!">
+              {useMacOverlayBar && (
+                <div data-tauri-drag-region className="h-[38px] shrink-0" />
+              )}
+              <SidebarBody className={useMacOverlayBar ? 'pt-1' : 'pt-2'}>
+                <div className="mb-4 flex items-center justify-between gap-2 px-2 select-none">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <img
+                      src={appIcon}
+                      alt=""
+                      aria-hidden="true"
+                      draggable={false}
+                      className="size-5 shrink-0 rounded-[5px] object-cover ring-1 ring-black/10 dark:ring-white/15"
+                    />
+                    <span className="truncate text-[13.5px] font-semibold tracking-tight text-foreground">
+                      Sevo
+                    </span>
+                    {!inTauri && (
+                      <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                        预览
+                      </span>
+                    )}
+                  </div>
+                  {useMacOverlayBar && (
+                    <button
+                      type="button"
+                      onClick={cycleTheme}
+                      title={themeTitle}
+                      aria-label={themeTitle}
+                      className="inline-flex size-6.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                    >
+                      {theme === 'light' ? (
+                        <Sun className="size-3.5" strokeWidth={1.85} />
+                      ) : theme === 'dark' ? (
+                        <Moon className="size-3.5" strokeWidth={1.85} />
+                      ) : (
+                        <Monitor className="size-3.5" strokeWidth={1.85} />
+                      )}
+                    </button>
+                  )}
+                </div>
+
                 <div className="space-y-1">
-                  <div className="px-2.5 text-[11px] font-medium tracking-wide text-zinc-400 dark:text-zinc-500">
+                  <div className="px-2.5 text-[11px] font-medium tracking-wide text-muted-foreground/80">
                     工作台
                   </div>
                   <SidebarSection>
@@ -241,16 +259,16 @@ export default function App() {
                 </div>
               </SidebarBody>
 
-              <SidebarFooter className="space-y-1 border-t-zinc-950/[0.045]! px-3.5! py-2.5!">
+              <SidebarFooter className="space-y-1">
                 <div className="flex items-center justify-between gap-2 px-2 py-0.5">
-                  <span className="font-mono text-[10.5px] leading-none text-zinc-400 dark:text-zinc-500">
+                  <span className="font-mono text-[10.5px] leading-none text-muted-foreground">
                     v{updater.appVersion}
                   </span>
                   {updater.availableUpdate ? (
                     <button
                       type="button"
                       onClick={() => updater.setUpdateModalOpen(true)}
-                      className="inline-flex items-center gap-1 rounded-md bg-emerald-500/[0.11] px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 dark:text-emerald-400 transition-colors hover:bg-emerald-500/[0.18]"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-400"
                     >
                       <Download className="size-3 shrink-0" strokeWidth={1.9} />
                       <span>更新 v{updater.availableUpdate.version}</span>
@@ -260,7 +278,7 @@ export default function App() {
                       type="button"
                       disabled={updater.checkingUpdate}
                       onClick={() => void updater.checkForUpdates(false)}
-                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] leading-none font-medium text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.04] dark:bg-white/[0.04] hover:text-zinc-600 dark:hover:text-zinc-400 disabled:opacity-50"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] leading-none font-medium text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground disabled:opacity-50"
                     >
                       <RefreshCw
                         className={`size-2.5 shrink-0 ${updater.checkingUpdate ? 'animate-spin' : ''}`}
@@ -276,10 +294,10 @@ export default function App() {
                     type="button"
                     onClick={() => void ws.handleRevealDataDir()}
                     title={`在资源管理器中打开：${ws.overview.dataDir}`}
-                    className="group flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[11px] leading-none text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.04] dark:bg-white/[0.04] hover:text-zinc-600 dark:hover:text-zinc-400"
+                    className="group flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[11px] leading-none text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground"
                   >
                     <FolderOpen
-                      className="size-3.5 shrink-0 text-zinc-400/85 dark:text-zinc-500/85 transition-colors duration-150 group-hover:text-zinc-600 dark:group-hover:text-zinc-400"
+                      className="size-3.5 shrink-0 text-muted-foreground/80 transition-colors duration-150 group-hover:text-foreground"
                       strokeWidth={1.75}
                     />
                     <span className="min-w-0 flex-1 truncate font-mono text-[10.5px]">
@@ -292,7 +310,7 @@ export default function App() {
           }
         >
           {ws.loadError && (
-            <div className="mb-4 flex items-start justify-between gap-4 rounded-xl border border-red-200/80 dark:border-red-900/80 bg-red-50/90 dark:bg-red-950/50/90 px-4 py-3 text-[13px] text-red-800 dark:text-red-400 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+            <div className="mb-4 flex items-start justify-between gap-4 rounded-xl border border-red-200/80 bg-red-50/90 px-4 py-3 text-[13px] text-red-800 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-red-900/70 dark:bg-red-950/45 dark:text-red-300">
               <div className="min-w-0">
                 <div className="font-semibold">初始化数据加载失败</div>
                 <div className="mt-0.5 break-all text-xs text-red-700 dark:text-red-400">{ws.loadError}</div>
@@ -300,7 +318,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void ws.refreshAll()}
-                className="shrink-0 rounded-lg border border-red-300 bg-white dark:bg-zinc-900 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+                className="shrink-0 cursor-pointer rounded-lg border border-red-300 bg-card px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800/70 dark:text-red-300 dark:hover:bg-red-950/60"
               >
                 重试加载
               </button>
@@ -365,7 +383,9 @@ export default function App() {
               onCancelCurate={() => void ws.handleCancelCurate()}
               onDismissClue={ws.handleDismissClue}
               onClearProcessedClues={ws.handleClearProcessedClues}
-              onPromoteToTeam={(noteId, title) => void ws.handlePromoteToTeam(noteId, title)}
+              onPromoteToTeam={(noteId, title, project) =>
+                void ws.handlePromoteToTeam(noteId, title, project)
+              }
               onAddHabit={ws.handleAddHabit}
               onUpdateHabit={ws.handleUpdateHabit}
               onDeleteHabit={ws.handleDeleteHabit}
@@ -376,7 +396,9 @@ export default function App() {
           {tab === 'knowledge' && (
             <KnowledgeView
               lastSyncedAt={ws.overview?.lastSyncedAt ?? '--:--'}
-              onPromoteToTeam={(noteId, title) => void ws.handlePromoteToTeam(noteId, title)}
+              onPromoteToTeam={(noteId, title, project) =>
+                void ws.handlePromoteToTeam(noteId, title, project)
+              }
               onNotesChanged={() => void ws.refreshAll()}
               onNotify={showToast}
               onOpenProjectMapping={handleOpenProjectMapping}
@@ -446,10 +468,11 @@ export default function App() {
               onSyncPeer={ws.handleSyncPeer}
               onSyncAllPeers={ws.handleSyncAllPeers}
               onRemovePeer={ws.handleRemovePeer}
+              onOpenKnowledge={handleOpenKnowledge}
               onNotify={showToast}
             />
           )}
-        </SidebarLayout>
+        </AppShell>
 
         <UpdateModal
           open={updater.updateModalOpen}
@@ -476,21 +499,21 @@ export default function App() {
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 6, scale: 0.98 }}
                 transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-                className="pointer-events-auto flex items-center gap-2.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 py-2.5 pr-2.5 pl-3.5 text-[13px] leading-5 font-medium tabular-nums text-zinc-800 dark:text-zinc-200 shadow-[0_4px_12px_rgba(15,23,42,0.08),0_12px_28px_-6px_rgba(15,23,42,0.12)] ring-1 ring-zinc-950/[0.08] backdrop-blur-md"
+                className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-border bg-popover/95 py-2.5 pr-2.5 pl-3.5 text-[13px] leading-5 font-medium tabular-nums text-popover-foreground shadow-[0_4px_12px_rgba(15,23,42,0.12),0_12px_28px_-6px_rgba(15,23,42,0.18)] backdrop-blur-md"
               >
                 {toast.tone === 'error' ? (
-                  <ExclamationCircleIcon className="size-4 shrink-0 text-red-500 dark:text-red-400" />
+                  <AlertCircle className="size-4 shrink-0 text-red-500 dark:text-red-400" strokeWidth={2} />
                 ) : toast.tone === 'info' ? (
-                  <InformationCircleIcon className="size-4 shrink-0 text-amber-500 dark:text-amber-400" />
+                  <Info className="size-4 shrink-0 text-amber-500 dark:text-amber-400" strokeWidth={2} />
                 ) : (
-                  <CheckCircleIcon className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
                 )}
                 <span className="min-w-0 flex-1 break-words">{toast.message}</span>
                 <button
                   type="button"
                   onClick={dismissToast}
                   aria-label="关闭通知"
-                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-colors hover:bg-zinc-900/[0.06] dark:bg-white/[0.04] hover:text-zinc-700 dark:hover:text-zinc-300"
+                  className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                 >
                   <X className="size-3.5" strokeWidth={1.8} />
                 </button>

@@ -31,8 +31,8 @@ import clsx from 'clsx'
 import { api } from '../api'
 import type { ImportFileInput, NoteDetail, NoteRevision, NoteSummary } from '../types'
 import { MarkdownViewer } from './MarkdownViewer'
-import { Badge } from './catalyst/badge'
-import { Button } from './catalyst/button'
+import { Badge } from './ui/badge'
+import { Button } from './ui/button'
 import {
   Dialog,
   DialogActions,
@@ -40,14 +40,14 @@ import {
   DialogDescription,
   DialogTitle,
 } from './ui/dialog'
-import { Field, Label } from './catalyst/fieldset'
-import { Heading, Subheading } from './catalyst/heading'
-import { Input, InputGroup } from './catalyst/input'
+import { Field, Label } from './ui/field'
+import { Heading, Subheading } from './ui/heading'
+import { Input, InputGroup } from './ui/input'
 import { UiSelect } from './ui/select'
 
 interface KnowledgeViewProps {
   lastSyncedAt: string
-  onPromoteToTeam: (noteId: string, title: string) => void
+  onPromoteToTeam: (noteId: string, title: string, project?: string) => void
   onNotesChanged: () => void
   onNotify?: (message: string, tone?: 'success' | 'info' | 'error') => void
   onOpenProjectMapping?: () => void
@@ -682,7 +682,7 @@ export function KnowledgeView({
             本地 Markdown 只读查阅、分类整理与版本回滚；内容撰写与修订由 AI 助手提交审批。
           </p>
         </div>
-        <Button color="dark/zinc" onClick={openImportDialog}>
+        <Button variant="default" onClick={openImportDialog}>
           <Upload data-slot="icon" strokeWidth={1.85} />
           <span>导入 Markdown</span>
         </Button>
@@ -713,7 +713,7 @@ export function KnowledgeView({
                 : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
             )}
           >
-            协作 · 已同步 · {lastSyncedAt}
+            共享 · 已同步 · {lastSyncedAt}
           </button>
         </div>
 
@@ -805,7 +805,7 @@ export function KnowledgeView({
                 {query.trim() === '' && project === ALL_PROJECT
                   ? scope === 'personal'
                     ? '还没有个人笔记，可点击右上角「导入 Markdown」或接入 AI 自动沉淀'
-                    : '还没有协作共享笔记'
+                    : '还没有项目共享笔记'
                   : '未找到匹配的笔记'}
               </div>
             ) : (
@@ -819,15 +819,15 @@ export function KnowledgeView({
                     className={clsx(
                       'w-full rounded-xl border px-3.5 py-3 text-left transition-[border-color,background-color,box-shadow] duration-150',
                       active
-                        ? 'border-zinc-300/70 dark:border-zinc-700/70 bg-[#F2F3F5] shadow-[0_1px_2px_rgba(15,23,42,0.03)]'
-                        : 'border-zinc-200/60 dark:border-zinc-800/60 bg-white/80 dark:bg-zinc-900/80 shadow-[0_1px_2px_rgba(15,23,42,0.015)] hover:border-zinc-200/95 dark:hover:border-zinc-800/95 hover:bg-white dark:hover:bg-zinc-900'
+                        ? 'border-foreground/15 bg-accent shadow-[0_1px_2px_rgba(15,23,42,0.04)]'
+                        : 'border-border bg-card/80 shadow-[0_1px_2px_rgba(15,23,42,0.015)] hover:border-foreground/15 hover:bg-card'
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <Badge
-                          color="zinc"
-                          className={clsx(active && 'bg-white/85 dark:bg-zinc-900/85! text-zinc-600 dark:text-zinc-400')}
+                          tone="zinc"
+                          className={clsx(active && 'bg-card/90 text-foreground/80')}
                         >
                           {item.project}
                         </Badge>
@@ -883,12 +883,12 @@ export function KnowledgeView({
                 {/* 顶行：标签 + 无框轻量 Ghost 工具栏 */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge color={detail.scope === 'team' ? 'sky' : 'zinc'} className="tabular-nums">
+                    <Badge tone={detail.scope === 'team' ? 'sky' : 'zinc'} className="tabular-nums">
                       {detail.scope === 'team'
-                        ? `协作只读副本 · 已同步 · ${lastSyncedAt}`
+                        ? `共享只读副本 · 已同步 · ${lastSyncedAt}`
                         : `个人 · v${detail.version}`}
                     </Badge>
-                    <Badge color="zinc">{detail.project}</Badge>
+                    <Badge tone="zinc">{detail.project}</Badge>
                   </div>
 
                   <div
@@ -904,7 +904,7 @@ export function KnowledgeView({
                         'inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium transition-colors duration-150 disabled:opacity-50',
                         detail.pinned
                           ? 'bg-amber-500/[0.1] text-amber-800 dark:text-amber-400 hover:bg-amber-500/[0.16]'
-                          : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100'
+                          : 'text-zinc-600 dark:text-zinc-400 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100'
                       )}
                     >
                       <Pin
@@ -924,7 +924,7 @@ export function KnowledgeView({
                         'inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium transition-colors duration-150',
                         showHistory
                           ? 'bg-zinc-900/[0.06] dark:bg-white/[0.04] text-zinc-900 dark:text-zinc-100'
-                          : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100'
+                          : 'text-zinc-600 dark:text-zinc-400 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100'
                       )}
                     >
                       <History className="size-3.5 shrink-0" strokeWidth={1.75} />
@@ -936,7 +936,7 @@ export function KnowledgeView({
                         <button
                           type="button"
                           onClick={openMoveDialog}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors duration-150 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100"
                         >
                           <FolderInput className="size-3.5 shrink-0" strokeWidth={1.75} />
                           <span>移动分类</span>
@@ -944,11 +944,11 @@ export function KnowledgeView({
                         <button
                           type="button"
                           disabled={Boolean(pushedNoteIds[detail.id])}
-                          onClick={() => onPromoteToTeam(detail.id, detail.title)}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:pointer-events-none disabled:opacity-45"
+                          onClick={() => onPromoteToTeam(detail.id, detail.title, detail.project)}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors duration-150 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:pointer-events-none disabled:opacity-45"
                         >
                           <Share2 className="size-3.5 shrink-0" strokeWidth={1.75} />
-                          <span>{pushedNoteIds[detail.id] ? '已分享到项目协作' : '分享到项目协作'}</span>
+                          <span>{pushedNoteIds[detail.id] ? '已分享到项目共享' : '分享到项目共享'}</span>
                         </button>
                         <button
                           type="button"
@@ -1019,7 +1019,7 @@ export function KnowledgeView({
                         type="button"
                         disabled={savingTrigger}
                         onClick={() => void handleSaveTrigger()}
-                        className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md bg-zinc-800 px-2.5 text-[11.5px] leading-none font-medium text-white transition-colors duration-150 hover:bg-zinc-700 disabled:opacity-45"
+                        className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md bg-primary px-2.5 text-[11.5px] leading-none font-medium text-primary-foreground transition-colors duration-150 hover:opacity-90 disabled:opacity-45"
                       >
                         <span>{savingTrigger ? '保存中…' : '保存'}</span>
                       </button>
@@ -1027,7 +1027,7 @@ export function KnowledgeView({
                         type="button"
                         disabled={savingTrigger}
                         onClick={cancelEditTrigger}
-                        className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-45"
+                        className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-45"
                       >
                         <span>取消</span>
                       </button>
@@ -1044,7 +1044,7 @@ export function KnowledgeView({
                         <button
                           type="button"
                           onClick={startEditTrigger}
-                          className="-mr-2 inline-flex shrink-0 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
+                          className="-mr-2 inline-flex shrink-0 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
                         >
                           <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
                           <span>修改</span>
@@ -1064,7 +1064,7 @@ export function KnowledgeView({
                     <button
                       type="button"
                       onClick={() => void handleRevealInExplorer(detail.filePath)}
-                      className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
+                      className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
                     >
                       <FolderOpen className="size-3 shrink-0" strokeWidth={1.75} />
                       <span>定位文件</span>
@@ -1076,7 +1076,7 @@ export function KnowledgeView({
                         'inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium transition-colors duration-150',
                         copiedPath
                           ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400'
-                          : 'text-zinc-500 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200'
+                          : 'text-zinc-500 dark:text-zinc-400 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200'
                       )}
                     >
                       {copiedPath ? (
@@ -1140,7 +1140,7 @@ export function KnowledgeView({
                       '-mr-2.5 inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium transition-colors duration-150',
                       copiedContent
                         ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400'
-                        : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100'
+                        : 'text-zinc-600 dark:text-zinc-400 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100'
                     )}
                   >
                     {copiedContent ? (
@@ -1197,7 +1197,7 @@ export function KnowledgeView({
                             className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-900/[0.028] dark:bg-white/[0.04] px-3.5 py-2.5 text-xs"
                           >
                             <div className="flex flex-wrap items-center gap-2">
-                              <Badge color="zinc">v{rev.version}</Badge>
+                              <Badge tone="zinc">v{rev.version}</Badge>
                               <span className="font-medium text-zinc-800 dark:text-zinc-200">{rev.summary}</span>
                               <span className="tabular-nums text-zinc-400 dark:text-zinc-500">{rev.createdAt}</span>
                               {rev.version === detail.version && (
@@ -1208,7 +1208,8 @@ export function KnowledgeView({
                             </div>
                             {detail.scope === 'personal' && rev.version !== detail.version && (
                               <Button
-                                outline
+                                variant="outline"
+                                size="sm"
                                 disabled={rollingBackId !== null}
                                 onClick={() => void handleRollback(rev.id)}
                               >
@@ -1229,7 +1230,7 @@ export function KnowledgeView({
               {sortedNotes.length === 0
                 ? scope === 'personal'
                   ? '暂无个人笔记，点击右上角「导入 Markdown」或接入 AI 自动沉淀知识'
-                  : '暂无协作只读副本，开启项目协作同步或分享笔记后将在此展示'
+                  : '暂无共享只读副本，开启项目共享或加入他人项目后将在此展示'
                 : '从左侧选择一条笔记查看详情'}
             </div>
           )}
@@ -1268,7 +1269,7 @@ export function KnowledgeView({
                       className={clsx(
                         'rounded-md border px-2.5 py-1 text-xs leading-none font-medium transition-colors',
                         selected
-                          ? 'border-zinc-800 bg-zinc-800 text-white'
+                          ? 'border-primary bg-primary text-primary-foreground'
                           : 'border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/80 dark:bg-zinc-800/80 text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                       )}
                     >
@@ -1373,11 +1374,11 @@ export function KnowledgeView({
           )}
         </DialogBody>
         <DialogActions>
-          <Button plain disabled={importing} onClick={() => setImportOpen(false)}>
+          <Button variant="ghost" disabled={importing} onClick={() => setImportOpen(false)}>
             取消
           </Button>
           <Button
-            color="dark/zinc"
+            variant="default"
             disabled={importing || !importProject.trim() || importFiles.length === 0}
             onClick={() => void handleConfirmImport()}
           >
@@ -1400,9 +1401,9 @@ export function KnowledgeView({
         </DialogDescription>
         <DialogBody className="space-y-4">
           {detail && (
-            <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <span>当前所属项目：</span>
-              <Badge color="zinc">{detail.project}</Badge>
+              <Badge tone="zinc">{detail.project}</Badge>
             </div>
           )}
           <Field>
@@ -1431,8 +1432,8 @@ export function KnowledgeView({
                       className={clsx(
                         'rounded-md border px-2.5 py-1 text-xs leading-none font-medium transition-colors',
                         isSelected
-                          ? 'border-zinc-800 bg-zinc-800 text-white'
-                          : 'border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/80 dark:bg-zinc-800/80 text-zinc-600 dark:text-zinc-400 hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                          ? 'border-primary bg-primary text-primary-foreground'
+                          : 'border-border bg-muted text-muted-foreground hover:border-foreground/20 hover:bg-accent hover:text-foreground'
                       )}
                     >
                       {p}
@@ -1451,11 +1452,11 @@ export function KnowledgeView({
           )}
         </DialogBody>
         <DialogActions>
-          <Button plain disabled={moving} onClick={() => setMoveOpen(false)}>
+          <Button variant="ghost" disabled={moving} onClick={() => setMoveOpen(false)}>
             取消
           </Button>
           <Button
-            color="dark/zinc"
+            variant="default"
             disabled={moving || !moveTarget.trim() || moveTarget.trim() === detail?.project}
             onClick={() => void handleConfirmMove()}
           >
@@ -1477,15 +1478,15 @@ export function KnowledgeView({
         </DialogTitle>
         <DialogDescription>
           {detail?.scope === 'team'
-            ? '仅移除本机的协作副本，不影响协作者那边的源笔记；下次加入该项目协作后会重新同步。此操作不可撤销。'
+            ? '仅移除本机的共享只读副本，不影响源笔记；下次加入该项目共享后会重新同步。此操作不可撤销。'
             : '删除后将同步移除本地 Markdown 文件及该笔记的全部历史快照，此操作不可撤销。'}
         </DialogDescription>
         <DialogBody className="space-y-3">
           {detail && (
             <div className="rounded-xl bg-zinc-900/[0.03] dark:bg-white/[0.04] p-3.5 text-xs">
               <div className="flex items-center gap-2">
-                <Badge color="zinc">{detail.project}</Badge>
-                <span className="font-medium text-zinc-900 dark:text-zinc-100">{detail.title}</span>
+                <Badge tone="zinc">{detail.project}</Badge>
+                <span className="font-medium text-foreground">{detail.title}</span>
               </div>
               <div className="mt-2 truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400" title={detail.filePath}>
                 {detail.filePath}
@@ -1499,10 +1500,10 @@ export function KnowledgeView({
           )}
         </DialogBody>
         <DialogActions>
-          <Button plain disabled={deleting} onClick={() => setDeleteOpen(false)}>
+          <Button variant="ghost" disabled={deleting} onClick={() => setDeleteOpen(false)}>
             取消
           </Button>
-          <Button color="red" disabled={deleting} onClick={() => void handleConfirmDelete()}>
+          <Button variant="destructive" disabled={deleting} onClick={() => void handleConfirmDelete()}>
             {deleting ? '删除中…' : '确认删除'}
           </Button>
         </DialogActions>

@@ -1694,7 +1694,7 @@ impl SevoStore {
         let mut reg_issues: Vec<String> = Vec::new();
         if let Some(note) = &target_note {
             if note.scope != "personal" {
-                reg_issues.push("协作只读副本为只读文件，不能直接修改".to_string());
+                reg_issues.push("共享只读副本为只读文件，不能直接修改".to_string());
             }
             if !before_text.is_empty() && !note.content.contains(before_text) {
                 reg_issues.push("目标笔记中未找到待替换原文".to_string());
@@ -1820,7 +1820,7 @@ impl SevoStore {
 
         let note = self.read_note(&proposal.target_note_id)?;
         if note.scope != "personal" {
-            return Err("协作只读副本为只读文件，请先在个人笔记修改后推送".to_string());
+            return Err("共享只读副本为只读文件，请先在个人笔记修改后推送".to_string());
         }
         let updated_content = if proposal.before_text.is_empty() {
             if proposal.after_text.trim().is_empty() {
@@ -2161,7 +2161,7 @@ impl SevoStore {
     ) -> Result<NoteDetail, String> {
         let existing = self.read_note(note_id)?;
         if existing.scope != "personal" {
-            return Err("协作只读副本为只读文件，请先在个人笔记修改后推送".to_string());
+            return Err("共享只读副本为只读文件，请先在个人笔记修改后推送".to_string());
         }
         let clean_title = title.trim();
         if clean_title.is_empty() {
@@ -2622,7 +2622,7 @@ impl SevoStore {
     pub fn rollback_note(&self, note_id: &str, revision_id: i64) -> Result<NoteDetail, String> {
         let existing = self.read_note(note_id)?;
         if existing.scope != "personal" {
-            return Err("协作只读副本不支持直接回滚".to_string());
+            return Err("共享只读副本不支持直接回滚".to_string());
         }
 
         let (rev_version, rev_content): (u32, String) = self
@@ -2677,7 +2677,7 @@ impl SevoStore {
         match mode.trim() {
             "review" => Ok("review"),
             "peer" => Ok("peer"),
-            other => Err(format!("不支持的项目协作模式: {other}（仅支持 review / peer）")),
+            other => Err(format!("不支持的项目共享模式: {other}（仅支持 review / peer）")),
         }
     }
 
@@ -2887,7 +2887,7 @@ impl SevoStore {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("分享《{}》到项目协作", note.title));
+            .unwrap_or_else(|| format!("分享《{}》到项目共享", note.title));
 
         self.ensure_project_space_if_missing(&note.project, "review", "maintainer")?;
         let is_peer_mode = self
@@ -3342,7 +3342,7 @@ impl SevoStore {
                 )
                 .map_err(|e| format!("检查项目协作状态失败: {e}"))?;
             if active_space > 0 {
-                return Err("该项目仍在协作中，请先在「分发与同步」退出项目协作，再删除本地副本".to_string());
+                return Err("该项目仍在共享中，请先在「分发与同步 → 项目共享」退出共享，再删除本地副本".to_string());
             }
         }
 
@@ -3376,7 +3376,7 @@ impl SevoStore {
     pub fn move_note_project(&self, note_id: &str, project: &str) -> Result<NoteDetail, String> {
         let existing = self.read_note(note_id)?;
         if existing.scope != "personal" {
-            return Err("协作只读副本为只读笔记，不能调整项目分类".to_string());
+            return Err("共享只读副本为只读笔记，不能调整项目分类".to_string());
         }
         let clean_project = project.trim();
         if clean_project.is_empty() {
@@ -4893,7 +4893,7 @@ impl SevoStore {
                 "UPDATE team_inbox SET project = ?1 WHERE project = ?2",
                 params![new_clean, old_clean],
             )
-            .map_err(|e| format!("更新团队发布队列项目名失败: {e}"))?;
+            .map_err(|e| format!("更新项目共享发布队列项目名失败: {e}"))?;
 
         // 4. Keep project_spaces and trusted_peers.shared_projects_json in sync
         if let Some((mode, role)) = self.get_project_space_record(old_clean)? {
@@ -7546,7 +7546,7 @@ mod tests {
         let team_err = store
             .delete_note("team-desktop-client-ws-error-codes")
             .expect_err("team note in active space must not be deleted");
-        assert!(team_err.contains("退出项目协作"));
+        assert!(team_err.contains("退出共享"));
         assert!(store.read_note("team-desktop-client-ws-error-codes").is_ok());
 
         // 2. 退出项目协作后，本地副本可删除（源不受影响）
@@ -7596,11 +7596,11 @@ mod tests {
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
         store.seed_demo_data().expect("seed demo data");
 
-        // 禁止移动协作只读笔记
+        // 禁止移动共享只读副本
         let team_err = store
             .move_note_project("team-desktop-client-ws-error-codes", "云端控制台")
             .expect_err("team note cannot be moved");
-        assert!(team_err.contains("协作"));
+        assert!(team_err.contains("共享只读副本"));
 
         // 禁止空分类
         let empty_err = store

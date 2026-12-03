@@ -76,9 +76,9 @@ export function UpdateModal({
                   : formatBytes(downloadedBytes)}
               </span>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200/80 dark:bg-zinc-800/80">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
               <div
-                className="h-full rounded-full bg-zinc-800 transition-[width] duration-200"
+                className="h-full rounded-full bg-primary transition-[width] duration-200"
                 style={{ width: `${percent ?? 35}%` }}
               />
             </div>

@@ -16,7 +16,7 @@ export function TabsList({
   return (
     <BaseTabs.List
       className={cn(
-        'inline-flex items-center rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] p-0.5',
+        'inline-flex items-center rounded-lg bg-muted p-0.5',
         className
       )}
       {...props}
@@ -31,7 +31,7 @@ export function TabsTrigger({
   return (
     <BaseTabs.Tab
       className={cn(
-        'inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color,box-shadow] duration-150 outline-none hover:text-zinc-800 dark:hover:text-zinc-200 focus-visible:ring-2 focus-visible:ring-zinc-400/50 data-[selected]:bg-white dark:data-[selected]:bg-zinc-900 data-[selected]:text-zinc-900 dark:data-[selected]:text-zinc-100 data-[selected]:shadow-[0_1px_2px_rgba(15,23,42,0.06)]',
+        'inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium text-muted-foreground transition-[background-color,color,box-shadow] duration-150 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 data-[selected]:bg-card data-[selected]:text-foreground data-[selected]:shadow-[0_1px_2px_rgba(15,23,42,0.08)]',
         className
       )}
       {...props}

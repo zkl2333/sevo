@@ -399,7 +399,7 @@ impl P2pManager {
     ) -> Result<PairingTicketInfo, String> {
         let clean_role = role.trim();
         if clean_role != "personal" && clean_role != "team" {
-            return Err("配对角色仅支持 personal（我的个人设备）或 team（项目协作成员）".to_string());
+            return Err("配对角色仅支持 personal（我的个人设备）或 team（项目共享成员）".to_string());
         }
 
         let (clean_projects, clean_mode, clean_invitee_role) = if clean_role == "team" {
@@ -411,7 +411,7 @@ impl P2pManager {
                 }
             }
             if list.is_empty() {
-                return Err("邀请项目协作成员时，请至少选择 1 个共享项目".to_string());
+                return Err("邀请项目共享成员时，请至少选择 1 个共享项目".to_string());
             }
             let mode = match space_mode.as_deref().map(str::trim).unwrap_or("review") {
                 "peer" => "peer".to_string(),

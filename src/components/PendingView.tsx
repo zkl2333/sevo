@@ -11,8 +11,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { Badge } from './catalyst/badge'
-import { Button } from './catalyst/button'
+import { Badge } from './ui/badge'
+import { Button } from './ui/button'
 import {
   Dialog,
   DialogActions,
@@ -21,9 +21,9 @@ import {
   DialogTitle,
 } from './ui/dialog'
 import { UiSelect } from './ui/select'
-import { Divider } from './catalyst/divider'
-import { Heading, Subheading } from './catalyst/heading'
-import { Input } from './catalyst/input'
+import { Separator } from './ui/separator'
+import { Heading, Subheading } from './ui/heading'
+import { Input } from './ui/input'
 import type {
   Clue,
   ClueSignalKind,
@@ -63,7 +63,7 @@ interface PendingViewProps {
   onCancelCurate: () => void
   onDismissClue: (clueId: string) => Promise<void>
   onClearProcessedClues: () => Promise<void>
-  onPromoteToTeam: (noteId: string, title: string) => void
+  onPromoteToTeam: (noteId: string, title: string, project?: string) => void
   onAddHabit: (ruleText: string) => Promise<void>
   onUpdateHabit: (id: number, ruleText: string) => Promise<void>
   onDeleteHabit: (id: number) => Promise<void>
@@ -357,14 +357,14 @@ export function PendingView({
             <Heading>待处理</Heading>
             {filter === 'clues' ? (
               <Badge
-                color={pendingClueCount > 0 ? 'amber' : 'zinc'}
+                tone={pendingClueCount > 0 ? 'amber' : 'zinc'}
                 className="tabular-nums"
               >
                 {pendingClueCount > 0 ? `${pendingClueCount} 条待提炼` : '线索池已清空'}
               </Badge>
             ) : (
               <Badge
-                color={
+                tone={
                   pendingCount > 0
                     ? 'amber'
                     : scopedProposals.length > 0
@@ -444,7 +444,8 @@ export function PendingView({
 
           {filter !== 'clues' && approvedCount > 0 && (
             <Button
-              plain
+              variant="ghost"
+              size="sm"
               disabled={clearingApproved}
               onClick={() => void handleClearApprovedClick()}
             >
@@ -505,7 +506,7 @@ export function PendingView({
                   type="button"
                   disabled={clearingProcessedClues}
                   onClick={() => void onClearProcessedClues()}
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-45"
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-45"
                 >
                   <Trash2 className="size-3.5 shrink-0" strokeWidth={1.75} />
                   <span>{clearingProcessedClues ? '清理中…' : '清理已处理'}</span>
@@ -557,7 +558,7 @@ export function PendingView({
                       onClick={onOpenCuratorEngines}
                       title="配置 ACP / CLI 提炼引擎与预设"
                       aria-label="配置提炼引擎"
-                      className="inline-flex size-8 items-center justify-center rounded-lg text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
+                      className="inline-flex size-8 items-center justify-center rounded-lg text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
                     >
                       <Settings2 className="size-3.5 shrink-0" strokeWidth={1.75} />
                     </button>
@@ -567,7 +568,7 @@ export function PendingView({
                 <button
                   type="button"
                   onClick={onOpenCuratorEngines}
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] px-2.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors hover:bg-zinc-900/[0.08] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100"
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] px-2.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100"
                 >
                   <Settings2 className="size-3.5 shrink-0" strokeWidth={1.75} />
                   <span>配置 ACP / CLI 引擎</span>
@@ -582,7 +583,7 @@ export function PendingView({
                 type="button"
                 disabled={!canCurate}
                 onClick={() => void handleCurateAction()}
-                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-primary px-3 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {isCuratingBatch ? (
                   <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
@@ -626,7 +627,7 @@ export function PendingView({
                       <button
                         type="button"
                         onClick={() => setClueSubFilter('processed')}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
                       >
                         查看已处理 ({processedClueCount})
                       </button>
@@ -673,7 +674,7 @@ export function PendingView({
                         <span className="inline-flex items-center justify-center gap-1 rounded-md bg-zinc-900/[0.06] dark:bg-white/[0.04] px-1.5 py-[3.5px] text-[11.5px] leading-none font-medium text-zinc-700 dark:text-zinc-300">
                           {clueSourceLabel(clue.source)}
                         </span>
-                        <Badge color={clueSignalBadgeColor(clue.signalKind)}>
+                        <Badge tone={clueSignalBadgeColor(clue.signalKind)}>
                           {clue.signalKind}
                         </Badge>
                         <span className="inline-flex items-center justify-center gap-1 rounded-md bg-zinc-900/[0.035] dark:bg-white/[0.04] px-1.5 py-[3.5px] text-[11.5px] leading-none font-medium text-zinc-500 dark:text-zinc-400">
@@ -702,7 +703,7 @@ export function PendingView({
                                   : '核实源码并将此条线索提炼为提案'
                               }
                               onClick={() => void handleCurateAction([clue.id])}
-                              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
+                              className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               {isThisCurating ? (
                                 <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
@@ -723,9 +724,9 @@ export function PendingView({
                             </button>
                           </>
                         ) : clue.status === 'curated' ? (
-                          <Badge color="green">已转为提案</Badge>
+                          <Badge tone="green">已转为提案</Badge>
                         ) : (
-                          <Badge color="zinc">已忽略</Badge>
+                          <Badge tone="zinc">已忽略</Badge>
                         )}
                       </div>
                     </div>
@@ -760,7 +761,7 @@ export function PendingView({
                           type="button"
                           onClick={() => toggleSnippet(clue.id)}
                           aria-expanded={expanded}
-                          className="-ml-1.5 inline-flex items-center justify-center gap-1.5 rounded-md px-1.5 py-1 text-xs leading-none font-medium text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-700 dark:hover:text-zinc-300"
+                          className="-ml-1.5 inline-flex items-center justify-center gap-1.5 rounded-md px-1.5 py-1 text-xs leading-none font-medium text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-700 dark:hover:text-zinc-300"
                         >
                           <ChevronDown
                             className={`size-3.5 shrink-0 transition-transform duration-150 ${expanded ? 'rotate-180' : ''}`}
@@ -807,7 +808,7 @@ export function PendingView({
                         type="button"
                         disabled={!canCurate}
                         onClick={() => void handleCurateAction()}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-primary px-3 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         {isCuratingBatch ? (
                           <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
@@ -837,7 +838,7 @@ export function PendingView({
                   </p>
                   {effectiveProjectFilter && (
                     <div className="mt-4">
-                      <Button outline onClick={() => setProjectFilter('')}>
+                      <Button variant="outline" onClick={() => setProjectFilter('')}>
                         显示全部项目
                       </Button>
                     </div>
@@ -852,7 +853,7 @@ export function PendingView({
                   <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前没有待确认提案</div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                     线索池中有 <span className="font-medium tabular-nums text-zinc-700 dark:text-zinc-300">{pendingClueCount}</span> 条新采集的踩坑线索待提炼
-                    {approvedCount > 0 ? `，另有 ${approvedCount} 条已采纳记录可查看或分享到项目协作。` : '。'}
+                    {approvedCount > 0 ? `，另有 ${approvedCount} 条已采纳记录可查看或分享到项目共享。` : '。'}
                   </p>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
@@ -867,7 +868,7 @@ export function PendingView({
                         type="button"
                         disabled={!canCurate}
                         onClick={() => void handleCurateAction()}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-xs leading-none font-medium text-white shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-primary px-3 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         {isCuratingBatch ? (
                           <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
@@ -887,7 +888,7 @@ export function PendingView({
                       <button
                         type="button"
                         onClick={() => setFilter('approved')}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] dark:bg-white/[0.04] hover:text-zinc-800 dark:hover:text-zinc-200"
+                        className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
                       >
                         查看已采纳 ({approvedCount})
                       </button>
@@ -899,10 +900,10 @@ export function PendingView({
                   <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前没有待确认建议</div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                     所有建议均已处理完成，当前还有{' '}
-                    <span className="tabular-nums">{approvedCount}</span> 条已采纳记录可查看或分享到项目协作。
+                    <span className="tabular-nums">{approvedCount}</span> 条已采纳记录可查看或分享到项目共享。
                   </p>
                   <div className="mt-4">
-                    <Button outline onClick={() => setFilter('approved')}>
+                    <Button variant="outline" onClick={() => setFilter('approved')}>
                       <span className="tabular-nums">查看已采纳 ({approvedCount})</span>
                     </Button>
                   </div>
@@ -911,11 +912,11 @@ export function PendingView({
                 <>
                   <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">暂无已采纳记录</div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
-                    采纳待确认建议后，会在这里保留落盘记录并支持分享到项目协作。
+                    采纳待确认建议后，会在这里保留落盘记录并支持分享到项目共享。
                   </p>
                   {pendingCount > 0 && (
                     <div className="mt-4">
-                      <Button outline onClick={() => setFilter('pending')}>
+                      <Button variant="outline" onClick={() => setFilter('pending')}>
                         <span className="tabular-nums">查看待确认 ({pendingCount})</span>
                       </Button>
                     </div>
@@ -925,7 +926,7 @@ export function PendingView({
                 <>
                   <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前筛选下暂无记录</div>
                   <div className="mt-4">
-                    <Button outline onClick={() => setFilter('all')}>
+                    <Button variant="outline" onClick={() => setFilter('all')}>
                       查看全部
                     </Button>
                   </div>
@@ -949,9 +950,9 @@ export function PendingView({
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="space-y-1.5">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge color={kindBadgeColor(proposal.kind)}>{proposal.kind}</Badge>
-                        <Badge color="zinc">{proposal.project}</Badge>
-                        {isApproved && <Badge color="green">已采纳落盘</Badge>}
+                        <Badge tone={kindBadgeColor(proposal.kind)}>{proposal.kind}</Badge>
+                        <Badge tone="zinc">{proposal.project}</Badge>
+                        {isApproved && <Badge tone="green">已采纳落盘</Badge>}
                       </div>
                       <Subheading className="text-[15px]/6 text-zinc-900 dark:text-zinc-100">
                         {proposal.title}
@@ -992,7 +993,7 @@ export function PendingView({
                       </div>
                       <div className="max-h-96 divide-y divide-zinc-200/50 dark:divide-zinc-800/50 overflow-y-auto font-mono text-xs/5">
                         {proposal.beforeText.trim() ? (
-                          <div className="bg-red-50/50 dark:bg-red-950/50/50 px-3.5 py-2 text-red-900/90 dark:text-red-400/90">
+                          <div className="bg-red-500/10 px-3.5 py-2 text-red-900 dark:bg-red-500/15 dark:text-red-300">
                             {proposal.beforeText.split('\n').map((line, idx) => (
                               <div key={idx} className="whitespace-pre-wrap break-words">
                                 - {line}
@@ -1000,11 +1001,11 @@ export function PendingView({
                             ))}
                           </div>
                         ) : (
-                          <div className="bg-zinc-50/50 dark:bg-zinc-800/50 px-3.5 py-2 text-zinc-500 dark:text-zinc-400 italic">
+                          <div className="bg-muted px-3.5 py-2 text-muted-foreground italic">
                             （新建个人笔记，无旧内容替换）
                           </div>
                         )}
-                        <div className="bg-emerald-50/50 dark:bg-emerald-950/50/50 px-3.5 py-2 text-emerald-950/90 dark:text-emerald-300/90">
+                        <div className="bg-emerald-500/10 px-3.5 py-2 text-emerald-900 dark:bg-emerald-500/15 dark:text-emerald-300">
                           {proposal.afterText.trim() ? (
                             proposal.afterText.split('\n').map((line, idx) => (
                               <div key={idx} className="whitespace-pre-wrap break-words">
@@ -1028,24 +1029,26 @@ export function PendingView({
                     <div className="flex items-center gap-2">
                       {isApproved ? (
                         <Button
-                          outline
+                          variant="outline"
                           disabled={pushed}
-                          onClick={() => onPromoteToTeam(proposal.targetNoteId, proposal.title)}
+                          onClick={() =>
+                            onPromoteToTeam(proposal.targetNoteId, proposal.title, proposal.project)
+                          }
                         >
                           <Share2 data-slot="icon" strokeWidth={1.75} />
-                          <span>{pushed ? '已分享到项目协作' : '分享到项目协作'}</span>
+                          <span>{pushed ? '已分享到项目共享' : '分享到项目共享'}</span>
                         </Button>
                       ) : (
                         <>
                           <Button
-                            plain
+                            variant="ghost"
                             disabled={isBusy}
                             onClick={() => setDismissTarget(proposal)}
                           >
                             忽略
                           </Button>
                           <Button
-                            color="dark/zinc"
+                            variant="default"
                             disabled={isBusy}
                             onClick={() => onApprove(proposal.id)}
                           >
@@ -1062,14 +1065,14 @@ export function PendingView({
         </div>
       )}
 
-      <Divider soft />
+      <Separator soft />
 
       {/* 底部紧凑整理习惯卡片 */}
-      <section className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+      <section className="rounded-xl border border-border bg-card p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <Subheading>整理习惯</Subheading>
-            <Badge color="zinc" className="tabular-nums">
+            <Badge tone="zinc" className="tabular-nums">
               {habits.length} 条
             </Badge>
           </div>
@@ -1086,7 +1089,7 @@ export function PendingView({
             className="flex-1"
             disabled={addingHabit}
           />
-          <Button type="submit" outline disabled={!newHabit.trim() || addingHabit}>
+          <Button type="submit" variant="outline" disabled={!newHabit.trim() || addingHabit}>
             <Plus data-slot="icon" strokeWidth={1.85} />
             <span>添加</span>
           </Button>
@@ -1127,14 +1130,16 @@ export function PendingView({
                       />
                       <div className="flex shrink-0 items-center gap-1.5">
                         <Button
-                          color="dark/zinc"
+                          variant="default"
+                          size="sm"
                           disabled={!editingHabitText.trim() || editingHabitSaving}
                           onClick={() => void handleSaveHabitEdit(habit.id)}
                         >
                           {editingHabitSaving ? '保存中…' : '保存'}
                         </Button>
                         <Button
-                          plain
+                          variant="ghost"
+                          size="sm"
                           disabled={editingHabitSaving}
                           onClick={cancelEditHabit}
                         >
@@ -1152,7 +1157,7 @@ export function PendingView({
                         <button
                           type="button"
                           onClick={() => startEditHabit(habit)}
-                          className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 after:absolute after:inset-[-4px] hover:bg-zinc-900/[0.05] dark:bg-white/[0.04] hover:text-zinc-700 dark:hover:text-zinc-300"
+                          className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 after:absolute after:inset-[-4px] hover:bg-accent hover:text-zinc-700 dark:hover:text-zinc-300"
                           title="编辑习惯"
                           aria-label="编辑习惯"
                         >
@@ -1201,14 +1206,14 @@ export function PendingView({
         )}
         <DialogActions>
           <Button
-            plain
+            variant="ghost"
             disabled={dismissSubmitting}
             onClick={() => setDismissTarget(null)}
           >
             取消
           </Button>
           <Button
-            color="red"
+            variant="destructive"
             disabled={dismissSubmitting}
             onClick={() => void handleConfirmDismiss()}
           >

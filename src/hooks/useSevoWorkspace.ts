@@ -458,13 +458,25 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     }
   }
 
-  const handlePromoteToTeam = async (noteId: string, title: string) => {
+  const handlePromoteToTeam = async (noteId: string, title: string, project?: string) => {
     try {
-      const item = await api.promoteToTeam(noteId, `分享《${title}》到项目协作`)
+      const targetProject = project?.trim()
+      if (targetProject && !(teamState?.spaces ?? []).some((s) => s.project === targetProject)) {
+        await api.upsertProjectSpace(targetProject, 'peer', 'maintainer')
+      }
+      const item = await api.promoteToTeam(noteId, `分享《${title}》到项目共享`)
+      const hasMembers = (p2pState?.peers ?? []).some(
+        (p) => p.role === 'team' && p.sharedProjects.includes(item.project)
+      )
       if (item.status === 'published') {
-        showToast(`《${title}》已直接发布到项目「${item.project}」共享库`, 'success')
+        showToast(
+          hasMembers
+            ? `《${title}》已同步到「${item.project}」项目共享`
+            : `《${title}》已加入「${item.project}」项目共享（可在「分发与同步 → 项目共享」邀请成员）`,
+          'success'
+        )
       } else {
-        showToast(`《${title}》已投递到项目「${item.project}」待审队列`, 'success')
+        showToast(`《${title}》已投递到「${item.project}」待审队列`, 'success')
       }
       await refreshAll()
     } catch (err) {
@@ -515,7 +527,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       setTeamState(next)
       setOverview(await api.getOverview())
       showToast(
-        `已更新项目「${project}」协作配置（${mode === 'peer' ? '平等互信' : localRole === 'maintainer' ? '审稿 · 维护者' : '审稿 · 协作者'}）`,
+        `已更新项目「${project}」共享配置（${mode === 'peer' ? '平等互信' : localRole === 'maintainer' ? '审稿 · 维护者' : '审稿 · 协作者'}）`,
         'success'
       )
     } catch (err) {
@@ -603,7 +615,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       if (role === 'personal') {
         showToast('已生成「我的设备」一次性配对码', 'success')
       } else {
-        showToast(`已生成「${info.projects.join('、')}」项目协作配对码`, 'success')
+        showToast(`已生成「${info.projects.join('、')}」项目共享邀请码`, 'success')
         await refreshAll(true)
       }
       return info
@@ -620,7 +632,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       const next = await api.updatePeerSharedProjects(endpointId, sharedProjects)
       setP2pState(next)
       await refreshAll(true)
-      showToast('已更新该协作设备的共享项目范围', 'success')
+      showToast('已更新该成员的项目共享范围', 'success')
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
     }
