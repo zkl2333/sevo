@@ -3333,7 +3333,17 @@ impl SevoStore {
     pub fn delete_note(&self, note_id: &str) -> Result<(), String> {
         let note = self.read_note(note_id)?;
         if note.scope != "personal" {
-            return Err("协作只读副本为只读笔记，不能直接删除".to_string());
+            let active_space: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM project_spaces WHERE project = ?1",
+                    params![note.project],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("检查项目协作状态失败: {e}"))?;
+            if active_space > 0 {
+                return Err("该项目仍在协作中，请先在「分发与同步」退出项目协作，再删除本地副本".to_string());
+            }
         }
 
         let disk_path = Path::new(&note.file_path);
@@ -7529,13 +7539,22 @@ mod tests {
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
         store.seed_demo_data().expect("seed demo data");
 
-        // 1. 禁止删除协作只读笔记
+        // 1. 协作中的只读副本禁止删除；退出项目协作后可删本地副本
+        store
+            .upsert_project_space("桌面客户端", "review", "maintainer")
+            .expect("upsert space");
         let team_err = store
             .delete_note("team-desktop-client-ws-error-codes")
-            .expect_err("team note must not be deleted");
-        assert!(team_err.contains("协作"));
+            .expect_err("team note in active space must not be deleted");
+        assert!(team_err.contains("退出项目协作"));
         assert!(store.read_note("team-desktop-client-ws-error-codes").is_ok());
-        assert!(tmp
+
+        // 2. 退出项目协作后，本地副本可删除（源不受影响）
+        store.remove_project_space("桌面客户端").expect("remove space");
+        store
+            .delete_note("team-desktop-client-ws-error-codes")
+            .expect("team note deletable after exiting space");
+        assert!(!tmp
             .path
             .join("team/桌面客户端/ws-error-codes.md")
             .exists());

@@ -501,17 +501,18 @@ export function KnowledgeView({
     }
   }
 
-  // ---- 删除个人笔记 ----
+  // ---- 删除笔记（个人笔记 / 已退出协作的只读副本） ----
   const openDeleteDialog = () => {
-    if (!detail || detail.scope !== 'personal') return
+    if (!detail) return
     setDeleteError(null)
     setDeleteOpen(true)
   }
 
   const handleConfirmDelete = async () => {
-    if (!detail || detail.scope !== 'personal') return
+    if (!detail) return
     const deletingTitle = detail.title
     const deletingId = detail.id
+    const deletingIsTeam = detail.scope === 'team'
     setDeleting(true)
     setDeleteError(null)
     try {
@@ -526,7 +527,11 @@ export function KnowledgeView({
       selectedIdRef.current = null
       await loadList(scope, nextFilterProject, query, null)
       onNotesChanged()
-      showNotice(`已删除笔记《${deletingTitle}》及本地快照`)
+      showNotice(
+        deletingIsTeam
+          ? `已移除本地副本《${deletingTitle}》`
+          : `已删除笔记《${deletingTitle}》及本地快照`
+      )
     } catch (err) {
       setDeleteError(getErrorMessage(err, '删除笔记失败'))
     } finally {
@@ -954,6 +959,17 @@ export function KnowledgeView({
                           <span>删除</span>
                         </button>
                       </>
+                    )}
+
+                    {detail.scope === 'team' && (
+                      <button
+                        type="button"
+                        onClick={openDeleteDialog}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-500 transition-colors duration-150 hover:bg-red-50 hover:text-red-600"
+                      >
+                        <Trash2 className="size-3.5 shrink-0" strokeWidth={1.75} />
+                        <span>移除本地副本</span>
+                      </button>
                     )}
                   </div>
                 </div>
@@ -1448,7 +1464,7 @@ export function KnowledgeView({
         </DialogActions>
       </Dialog>
 
-      {/* 删除个人笔记确认弹窗 */}
+      {/* 删除笔记确认弹窗 */}
       <Dialog
         open={deleteOpen}
         onClose={() => {
@@ -1456,9 +1472,13 @@ export function KnowledgeView({
         }}
         size="md"
       >
-        <DialogTitle>确认删除个人笔记</DialogTitle>
+        <DialogTitle>
+          {detail?.scope === 'team' ? '确认移除本地副本' : '确认删除个人笔记'}
+        </DialogTitle>
         <DialogDescription>
-          删除后将同步移除本地 Markdown 文件及该笔记的全部历史快照，此操作不可撤销。
+          {detail?.scope === 'team'
+            ? '仅移除本机的协作副本，不影响协作者那边的源笔记；下次加入该项目协作后会重新同步。此操作不可撤销。'
+            : '删除后将同步移除本地 Markdown 文件及该笔记的全部历史快照，此操作不可撤销。'}
         </DialogDescription>
         <DialogBody className="space-y-3">
           {detail && (

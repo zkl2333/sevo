@@ -1035,7 +1035,10 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         throw new Error(`未找到笔记: ${noteId}`)
       }
       if (notesDb[idx].scope !== 'personal') {
-        throw new Error('协作只读副本为只读笔记，不能直接删除')
+        const project = notesDb[idx].project
+        if (projectSpacesDb.some((sp) => sp.project === project)) {
+          throw new Error('该项目仍在协作中，请先在「分发与同步」退出项目协作，再删除本地副本')
+        }
       }
       notesDb.splice(idx, 1)
       for (let i = revisionsDb.length - 1; i >= 0; i -= 1) {
