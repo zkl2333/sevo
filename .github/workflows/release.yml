@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '发布标签名（留空则自动使用 v<package.json version>）'
+        description: '发布标签名（留空则自动使用 v<package.json version>；在 main 上手动触发可自动刷新主分支 Release 缓存）'
         required: false
         default: ''
 
@@ -19,7 +19,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 与双端 Release 打包并行执行，不阻塞打包关键路径；任一测试失败会阻断最终转正发布
+  verify:
+    name: Typecheck & Rust Tests
+    runs-on: macos-latest
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust test artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          shared-key: 'sevo-verify'
+          cache-on-failure: true
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run frontend typecheck & backend tests
+        run: |
+          pnpm exec tsc --noEmit
+          cargo test --manifest-path src-tauri/Cargo.toml
+
   build-and-release:
+    name: Build (${{ matrix.platform }})
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
     strategy:
@@ -29,11 +69,17 @@ jobs:
           - platform: macos-latest
             arch: aarch64-apple-darwin
             bundle_config: src-tauri/tauri.bundle.macos.conf.json
+            macosx_deployment_target: '10.13'
           - platform: windows-latest
             arch: x86_64-pc-windows-msvc
             bundle_config: src-tauri/tauri.bundle.conf.json
+            macosx_deployment_target: ''
 
     runs-on: ${{ matrix.platform }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      # 与 tauri-build 默认值对齐，避免先编 sevo-mcp 再跑 tauri-action 时触发全量二次重编
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
 
     steps:
       - name: Checkout repository
@@ -75,21 +121,19 @@ jobs:
         with:
           targets: ${{ matrix.arch }}
 
-      - name: Cache Rust artifacts
+      - name: Cache Rust release artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
+          shared-key: 'sevo-release-${{ matrix.arch }}'
+          cache-on-failure: true
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run frontend typecheck & backend tests
-        run: |
-          pnpm exec tsc --noEmit
-          cargo test --manifest-path src-tauri/Cargo.toml
-
       - name: Build sevo-mcp binary
-        run: cargo build --release --bin sevo-mcp --target ${{ matrix.arch }} --manifest-path src-tauri/Cargo.toml
+        # 显式启用 tauri/custom-protocol，与后续 tauri build 复用同一份 Release 依赖指纹
+        run: cargo build --release --bin sevo-mcp --features tauri/custom-protocol --target ${{ matrix.arch }} --manifest-path src-tauri/Cargo.toml
 
       - name: Stage sevo-mcp for bundle resources
         shell: bash
@@ -127,10 +171,12 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-and-release
+    needs:
+      - verify
+      - build-and-release
     runs-on: ubuntu-latest
     steps:
-      - name: Publish draft release once all platforms succeed
+      - name: Publish draft release once tests and all platforms succeed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.build-and-release.outputs.tag }}
