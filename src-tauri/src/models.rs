@@ -12,6 +12,7 @@ pub struct Overview {
     pub host_mode: bool,
     pub data_dir: String,
     pub mcp_binary_path: String,
+    pub synced_skill_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +27,7 @@ pub struct Proposal {
     pub source_context: String,
     pub before_text: String,
     pub after_text: String,
+    pub trigger_hint: String,
     pub status: String,
     pub reject_reason: Option<String>,
     pub revision_count: u32,
@@ -69,6 +71,8 @@ pub struct NoteSummary {
     pub slug: String,
     pub title: String,
     pub excerpt: String,
+    pub trigger_hint: String,
+    pub pinned: bool,
     pub file_path: String,
     pub version: u32,
     pub updated_at: String,
@@ -83,6 +87,8 @@ pub struct NoteDetail {
     pub slug: String,
     pub title: String,
     pub content: String,
+    pub trigger_hint: String,
+    pub pinned: bool,
     pub file_path: String,
     pub version: u32,
     pub updated_at: String,
@@ -185,6 +191,8 @@ pub struct SubmitChangeInput {
     pub target_slug: Option<String>,
     pub before_text: Option<String>,
     pub after_text: String,
+    #[serde(default, alias = "trigger_hint")]
+    pub trigger_hint: Option<String>,
     pub force_draft: Option<bool>,
     #[serde(default, alias = "source_clue_ids")]
     pub source_clue_ids: Option<Vec<String>>,
@@ -333,4 +341,77 @@ pub struct ProjectMappingRecord {
     pub dir_path: String,
     pub is_git: bool,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapPinnedItem {
+    pub note_id: String,
+    pub title: String,
+    pub trigger_hint: String,
+    pub digest: String,
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapIndexItem {
+    pub note_id: String,
+    pub scope: String,
+    pub title: String,
+    pub trigger_hint: String,
+    pub file_path: String,
+    pub pinned: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapPack {
+    pub resolved_project: String,
+    pub matched_by: String,
+    pub pinned_rules: Vec<BootstrapPinnedItem>,
+    pub note_map: Vec<BootstrapIndexItem>,
+    pub habits: Vec<String>,
+    pub all_projects: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedSkillSummary {
+    pub project: String,
+    pub skill_name: String,
+    pub skill_file_path: String,
+    pub note_count: usize,
+    pub pinned_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSyncState {
+    pub enabled: bool,
+    pub skills_dir: String,
+    pub synced_count: usize,
+    pub last_synced_at: String,
+    pub items: Vec<SyncedSkillSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestSourceStatus {
+    pub id: String,
+    pub category: String,
+    pub label: String,
+    pub description: String,
+    pub location_hint: String,
+    pub detected: bool,
+    pub enabled: bool,
+    pub captured_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestState {
+    pub last_scanned_at: String,
+    pub sources: Vec<IngestSourceStatus>,
 }

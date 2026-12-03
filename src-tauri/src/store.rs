@@ -8,15 +8,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chrono::Local;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::collector::{self, CollectorRoots};
 use crate::models::{
-    ApproveResult, Clue, DiscoveredRepo, DropClueInput, Habit, ImportFileInput, NoteDetail,
-    NoteRevision, NoteSummary, Overview, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath,
-    ProjectMappingRecord, ProjectRuleGroup, Proposal, PublishResult, RejectedProposalHint,
-    ResubmitRejectedResult, SelfCheckItem, SelfCheckResult, SourceCursor, SubmitChangeInput,
+    ApproveResult, BootstrapIndexItem, BootstrapPack, BootstrapPinnedItem, Clue, DiscoveredRepo,
+    DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
+    Overview, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath, ProjectMappingRecord,
+    ProjectRuleGroup, Proposal, PublishResult, RejectedProposalHint, ResubmitRejectedResult,
+    SelfCheckItem, SelfCheckResult, SkillSyncState, SourceCursor, SubmitChangeInput,
     SubmitChangeResult, TeamInboxItem, TeamState,
 };
 #[cfg(test)]
 use crate::seed::{seed_habits, seed_notes, seed_proposals};
+use crate::skill_sync::{
+    inspect_synced_skills, sync_skills_to_dir, SkillNoteEntry, SkillProjectInput,
+};
 
 static PROPOSAL_SEQ: AtomicU64 = AtomicU64::new(1);
 static CLUE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -658,6 +663,125 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn truncate_within_max(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let head: String = text.chars().take(max_chars - 1).collect();
+    format!("{head}…")
+}
+
+fn clean_inline_trigger_text(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_first_key_point(content: &str) -> String {
+    let mut in_code_fence = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence
+            || trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("---")
+            || trimmed.starts_with("***")
+        {
+            continue;
+        }
+        let mut s = trimmed.trim_start_matches('>').trim();
+        // Strip leading bullet or numbered list prefix
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("+ "))
+        {
+            s = rest.trim();
+        } else {
+            let digits_end = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_end > 0 {
+                let after = &s[digits_end..];
+                if let Some(rest) = after.strip_prefix(". ").or_else(|| after.strip_prefix("、")) {
+                    s = rest.trim();
+                }
+            }
+        }
+        let cleaned = clean_inline_trigger_text(&s.replace("**", ""));
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    String::new()
+}
+
+/// Generate a compact (<= 60 chars) trigger hint from title + first key point when `trigger_hint` is empty.
+pub fn derive_default_trigger_hint(title: &str, content: &str) -> String {
+    let clean_title = clean_inline_trigger_text(title);
+    let first_point = extract_first_key_point(content);
+
+    let candidate = match (clean_title.is_empty(), first_point.is_empty()) {
+        (true, true) => "查阅相关模块历史经验与注意事项时阅读".to_string(),
+        (true, false) => format!("涉及「{first_point}」相关场景时阅读"),
+        (false, true) => format!("涉及「{clean_title}」相关开发或排查时阅读"),
+        (false, false) => {
+            if first_point == clean_title {
+                format!("涉及「{clean_title}」相关开发或排查时阅读")
+            } else {
+                format!("涉及「{clean_title}」时阅读：{first_point}")
+            }
+        }
+    };
+
+    truncate_within_max(&candidate, 60)
+}
+
+pub(crate) fn effective_trigger_hint(raw_hint: &str, title: &str, content: &str) -> String {
+    let cleaned = clean_inline_trigger_text(raw_hint);
+    if !cleaned.is_empty() {
+        cleaned
+    } else {
+        derive_default_trigger_hint(title, content)
+    }
+}
+
+pub(crate) fn build_pinned_digest(content: &str, max_chars: usize) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut skipped_leading_h1 = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !skipped_leading_h1 && trimmed.is_empty() && lines.is_empty() {
+            continue;
+        }
+        if !skipped_leading_h1 && trimmed.starts_with("# ") && lines.is_empty() {
+            skipped_leading_h1 = true;
+            continue;
+        }
+        if trimmed.is_empty() && lines.is_empty() {
+            continue;
+        }
+        lines.push(line.trim_end());
+    }
+    let body = lines.join("\n").trim().to_string();
+    let source = if body.is_empty() {
+        content.trim()
+    } else {
+        body.as_str()
+    };
+    truncate_within_max(source, max_chars)
+}
+
 fn normalize_anchor_path(raw: &str) -> String {
     let trimmed = raw
         .trim()
@@ -784,10 +908,19 @@ fn apply_text_patch(content: &str, before_text: &str, after_text: &str) -> Resul
 pub struct SevoStore {
     data_dir: PathBuf,
     conn: Connection,
+    skills_dir_override: Option<PathBuf>,
 }
 
 impl SevoStore {
     pub fn open(data_dir: PathBuf) -> Result<Self, String> {
+        Self::open_internal(data_dir, None)
+    }
+
+    pub fn open_with_skills_dir(data_dir: PathBuf, skills_dir: PathBuf) -> Result<Self, String> {
+        Self::open_internal(data_dir, Some(skills_dir))
+    }
+
+    fn open_internal(data_dir: PathBuf, skills_dir_override: Option<PathBuf>) -> Result<Self, String> {
         fs::create_dir_all(&data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
         fs::create_dir_all(data_dir.join("personal"))
             .map_err(|e| format!("创建个人笔记目录失败: {e}"))?;
@@ -802,7 +935,11 @@ impl SevoStore {
         )
         .map_err(|e| format!("配置 SQLite 并发模式失败: {e}"))?;
 
-        let store = Self { data_dir, conn };
+        let store = Self {
+            data_dir,
+            conn,
+            skills_dir_override,
+        };
         store.init_schema()?;
         store.init_default_settings()?;
         Ok(store)
@@ -810,6 +947,33 @@ impl SevoStore {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn resolve_skills_dir(&self) -> PathBuf {
+        if let Some(ref override_dir) = self.skills_dir_override {
+            return override_dir.clone();
+        }
+        #[cfg(not(test))]
+        if let Ok(val) = std::env::var("SEVO_SKILLS_DIR") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Ok(setting) = self.get_setting("skills_dir", "") {
+            let trimmed = setting.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        #[cfg(test)]
+        {
+            self.data_dir.join("generated_skills")
+        }
+        #[cfg(not(test))]
+        {
+            crate::skill_sync::default_user_skills_dir()
+        }
     }
 
     fn note_disk_path(&self, scope: &str, project: &str, slug: &str) -> PathBuf {
@@ -841,6 +1005,8 @@ impl SevoStore {
                     file_path TEXT NOT NULL,
                     version INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL,
+                    trigger_hint TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(scope, project, slug)
                 );
 
@@ -874,6 +1040,7 @@ impl SevoStore {
                     before_text TEXT NOT NULL,
                     after_text TEXT NOT NULL,
                     compact_after_text TEXT NOT NULL,
+                    trigger_hint TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'pending',
                     reject_reason TEXT,
                     needs_rewrite INTEGER NOT NULL DEFAULT 0,
@@ -947,7 +1114,38 @@ impl SevoStore {
                 ",
             )
             .map_err(|e| format!("初始化表结构失败: {e}"))?;
+        self.ensure_note_columns()?;
         self.ensure_proposal_columns()
+    }
+
+    fn ensure_note_columns(&self) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(notes)")
+            .map_err(|e| format!("检查 notes 表结构失败: {e}"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("读取 notes 字段失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析 notes 字段失败: {e}"))?;
+
+        if !cols.iter().any(|c| c == "trigger_hint") {
+            self.conn
+                .execute(
+                    "ALTER TABLE notes ADD COLUMN trigger_hint TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 notes.trigger_hint 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "pinned") {
+            self.conn
+                .execute(
+                    "ALTER TABLE notes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("迁移 notes.pinned 失败: {e}"))?;
+        }
+        Ok(())
     }
 
     fn ensure_proposal_columns(&self) -> Result<(), String> {
@@ -977,15 +1175,33 @@ impl SevoStore {
                 )
                 .map_err(|e| format!("迁移 proposals.needs_rewrite 失败: {e}"))?;
         }
+        if !cols.iter().any(|c| c == "trigger_hint") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN trigger_hint TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.trigger_hint 失败: {e}"))?;
+        }
         Ok(())
     }
 
     fn upsert_fts(&self, id: &str, scope: &str, project: &str, title: &str, content: &str) -> Result<(), String> {
+        let trigger_hint: String = self
+            .conn
+            .query_row(
+                "SELECT trigger_hint FROM notes WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or_default();
         self.conn
             .execute("DELETE FROM notes_fts WHERE note_id = ?1", params![id])
             .map_err(|e| format!("清理旧全文索引失败: {e}"))?;
 
-        let combined = format!("{project} {title} {content}");
+        let combined = format!("{project} {title} {trigger_hint} {content}");
         let tokens = build_search_tokens(&combined);
         self.conn
             .execute(
@@ -1004,6 +1220,8 @@ impl SevoStore {
             ("team_version", "0"),
             ("last_synced_at", hhmm.as_str()),
             ("host_address", "http://192.168.31.88:7340/sevo"),
+            ("skill_sync_enabled", "true"),
+            ("skill_last_synced_at", ""),
         ] {
             self.conn
                 .execute(
@@ -1180,6 +1398,7 @@ impl SevoStore {
             .map_err(|e| format!("统计整理习惯失败: {e}"))?;
         let last_synced_at = self.current_last_synced_at()?;
         let host_mode = self.get_setting("host_mode", "false")? == "true";
+        let synced_skill_count = inspect_synced_skills(&self.resolve_skills_dir()).len();
 
         Ok(Overview {
             pending_count: pending_count as usize,
@@ -1191,6 +1410,7 @@ impl SevoStore {
             host_mode,
             data_dir: self.data_dir.to_string_lossy().to_string(),
             mcp_binary_path: resolve_mcp_binary_path(),
+            synced_skill_count,
         })
     }
 
@@ -1221,7 +1441,7 @@ impl SevoStore {
             .prepare(
                 "SELECT p.id, p.kind, p.title, p.project, p.target_note_id,
                         COALESCE(n.file_path, ''), p.target_slug, p.source_context, p.before_text,
-                        p.after_text, p.status, p.reject_reason, p.revision_count, p.created_at
+                        p.after_text, p.trigger_hint, p.status, p.reject_reason, p.revision_count, p.created_at
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  ORDER BY CASE p.status WHEN 'pending' THEN 0 ELSE 1 END, p.rowid ASC",
@@ -1251,10 +1471,11 @@ impl SevoStore {
                     source_context: row.get(7)?,
                     before_text: row.get(8)?,
                     after_text: row.get(9)?,
-                    status: row.get(10)?,
-                    reject_reason: row.get(11)?,
-                    revision_count: row.get::<_, u32>(12)?,
-                    created_at: row.get(13)?,
+                    trigger_hint: row.get(10)?,
+                    status: row.get(11)?,
+                    reject_reason: row.get(12)?,
+                    revision_count: row.get::<_, u32>(13)?,
+                    created_at: row.get(14)?,
                 })
             })
             .map_err(|e| format!("映射建议列表失败: {e}"))?;
@@ -1271,7 +1492,7 @@ impl SevoStore {
             .query_row(
                 "SELECT p.id, p.kind, p.title, p.project, p.target_note_id,
                         COALESCE(n.file_path, ''), p.target_slug, p.source_context, p.before_text,
-                        p.after_text, p.status, p.reject_reason, p.revision_count,
+                        p.after_text, p.trigger_hint, p.status, p.reject_reason, p.revision_count,
                         p.created_at, p.compact_after_text
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
@@ -1300,12 +1521,13 @@ impl SevoStore {
                             source_context: row.get(7)?,
                             before_text: row.get(8)?,
                             after_text: row.get(9)?,
-                            status: row.get(10)?,
-                            reject_reason: row.get(11)?,
-                            revision_count: row.get::<_, u32>(12)?,
-                            created_at: row.get(13)?,
+                            trigger_hint: row.get(10)?,
+                            status: row.get(11)?,
+                            reject_reason: row.get(12)?,
+                            revision_count: row.get::<_, u32>(13)?,
+                            created_at: row.get(14)?,
                         },
-                        row.get::<_, String>(14)?,
+                        row.get::<_, String>(15)?,
                         target_slug,
                     ))
                 },
@@ -1534,6 +1756,7 @@ impl SevoStore {
                 &final_content,
                 Some(&preferred_slug),
                 &format!("采纳建议：{}", proposal.title),
+                Some(&proposal.trigger_hint),
             )?;
 
             self.conn
@@ -1544,6 +1767,8 @@ impl SevoStore {
                     params![created_note.id, proposal.id],
                 )
                 .map_err(|e| format!("更新建议状态失败: {e}"))?;
+
+            self.maybe_auto_sync_skills();
 
             let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
             return Ok(ApproveResult {
@@ -1567,15 +1792,25 @@ impl SevoStore {
         };
         let next_version = note.version + 1;
         let now = now_str();
+        let clean_proposal_hint = clean_inline_trigger_text(&proposal.trigger_hint);
 
         self.write_note_file(Path::new(&note.file_path), &updated_content)?;
 
-        self.conn
-            .execute(
-                "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3 WHERE id = ?4",
-                params![updated_content, next_version, now, note.id],
-            )
-            .map_err(|e| format!("更新笔记失败: {e}"))?;
+        if !clean_proposal_hint.is_empty() {
+            self.conn
+                .execute(
+                    "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3, trigger_hint = ?4 WHERE id = ?5",
+                    params![updated_content, next_version, now, clean_proposal_hint, note.id],
+                )
+                .map_err(|e| format!("更新笔记失败: {e}"))?;
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![updated_content, next_version, now, note.id],
+                )
+                .map_err(|e| format!("更新笔记失败: {e}"))?;
+        }
 
         self.upsert_fts(
             &note.id,
@@ -1605,6 +1840,8 @@ impl SevoStore {
                 params![proposal.id],
             )
             .map_err(|e| format!("更新建议状态失败: {e}"))?;
+
+        self.maybe_auto_sync_skills();
 
         let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
         let updated_note = self.read_note(&note.id)?;
@@ -1728,7 +1965,7 @@ impl SevoStore {
 
         if let Some(fts_expr) = build_fts_query(q_trimmed) {
             let mut sql = String::from(
-                "SELECT n.id, n.scope, n.project, n.slug, n.title, n.content, n.file_path, n.version, n.updated_at
+                "SELECT n.id, n.scope, n.project, n.slug, n.title, n.content, n.file_path, n.version, n.updated_at, n.trigger_hint, n.pinned
                  FROM notes_fts f
                  JOIN notes n ON n.id = f.note_id
                  WHERE notes_fts MATCH ?1",
@@ -1745,7 +1982,7 @@ impl SevoStore {
                 sql.push_str(&format!(" AND n.project = ?{idx}"));
                 param_values.push(p.to_string());
             }
-            sql.push_str(" ORDER BY bm25(notes_fts), n.updated_at DESC");
+            sql.push_str(" ORDER BY n.pinned DESC, bm25(notes_fts), n.updated_at DESC");
 
             let mut stmt = self
                 .conn
@@ -1756,14 +1993,19 @@ impl SevoStore {
 
             let rows = stmt
                 .query_map(params_refs.as_slice(), |row| {
+                    let title: String = row.get(4)?;
                     let content: String = row.get(5)?;
+                    let raw_hint: String = row.get(9)?;
+                    let pinned: i64 = row.get(10)?;
                     Ok(NoteSummary {
                         id: row.get(0)?,
                         scope: row.get(1)?,
                         project: row.get(2)?,
                         slug: row.get(3)?,
-                        title: row.get(4)?,
                         excerpt: make_excerpt(&content),
+                        trigger_hint: effective_trigger_hint(&raw_hint, &title, &content),
+                        pinned: pinned != 0,
+                        title,
                         file_path: row.get(6)?,
                         version: row.get(7)?,
                         updated_at: row.get(8)?,
@@ -1778,7 +2020,7 @@ impl SevoStore {
         }
 
         let mut sql = String::from(
-            "SELECT id, scope, project, slug, title, content, file_path, version, updated_at
+            "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned
              FROM notes WHERE 1=1",
         );
         let mut param_values: Vec<String> = Vec::new();
@@ -1793,7 +2035,7 @@ impl SevoStore {
             sql.push_str(&format!(" AND project = ?{idx}"));
             param_values.push(p.to_string());
         }
-        sql.push_str(" ORDER BY updated_at DESC, rowid ASC");
+        sql.push_str(" ORDER BY pinned DESC, updated_at DESC, rowid ASC");
 
         let mut stmt = self
             .conn
@@ -1804,14 +2046,19 @@ impl SevoStore {
 
         let rows = stmt
             .query_map(params_refs.as_slice(), |row| {
+                let title: String = row.get(4)?;
                 let content: String = row.get(5)?;
+                let raw_hint: String = row.get(9)?;
+                let pinned: i64 = row.get(10)?;
                 Ok(NoteSummary {
                     id: row.get(0)?,
                     scope: row.get(1)?,
                     project: row.get(2)?,
                     slug: row.get(3)?,
-                    title: row.get(4)?,
                     excerpt: make_excerpt(&content),
+                    trigger_hint: effective_trigger_hint(&raw_hint, &title, &content),
+                    pinned: pinned != 0,
+                    title,
                     file_path: row.get(6)?,
                     version: row.get(7)?,
                     updated_at: row.get(8)?,
@@ -1826,24 +2073,31 @@ impl SevoStore {
     }
 
     pub fn read_note(&self, note_id: &str) -> Result<NoteDetail, String> {
-        let mut detail: NoteDetail = self
+        let (mut detail, raw_hint): (NoteDetail, String) = self
             .conn
             .query_row(
-                "SELECT id, scope, project, slug, title, content, file_path, version, updated_at
+                "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned
                  FROM notes WHERE id = ?1",
                 params![note_id],
                 |row| {
-                    Ok(NoteDetail {
-                        id: row.get(0)?,
-                        scope: row.get(1)?,
-                        project: row.get(2)?,
-                        slug: row.get(3)?,
-                        title: row.get(4)?,
-                        content: row.get(5)?,
-                        file_path: row.get(6)?,
-                        version: row.get(7)?,
-                        updated_at: row.get(8)?,
-                    })
+                    let raw_hint: String = row.get(9)?;
+                    let pinned: i64 = row.get(10)?;
+                    Ok((
+                        NoteDetail {
+                            id: row.get(0)?,
+                            scope: row.get(1)?,
+                            project: row.get(2)?,
+                            slug: row.get(3)?,
+                            title: row.get(4)?,
+                            content: row.get(5)?,
+                            trigger_hint: String::new(),
+                            pinned: pinned != 0,
+                            file_path: row.get(6)?,
+                            version: row.get(7)?,
+                            updated_at: row.get(8)?,
+                        },
+                        raw_hint,
+                    ))
                 },
             )
             .optional()
@@ -1853,7 +2107,41 @@ impl SevoStore {
         if let Ok(disk_content) = fs::read_to_string(&detail.file_path) {
             detail.content = disk_content;
         }
+        detail.trigger_hint = effective_trigger_hint(&raw_hint, &detail.title, &detail.content);
         Ok(detail)
+    }
+
+    pub fn toggle_note_pin(&self, note_id: &str, pinned: bool) -> Result<NoteDetail, String> {
+        let existing = self.read_note(note_id)?;
+        let pinned_int: i64 = if pinned { 1 } else { 0 };
+        self.conn
+            .execute(
+                "UPDATE notes SET pinned = ?1 WHERE id = ?2",
+                params![pinned_int, existing.id],
+            )
+            .map_err(|e| format!("更新笔记置顶状态失败: {e}"))?;
+        self.maybe_auto_sync_skills();
+        self.read_note(&existing.id)
+    }
+
+    pub fn update_note_trigger(&self, note_id: &str, trigger_hint: &str) -> Result<NoteDetail, String> {
+        let existing = self.read_note(note_id)?;
+        let clean_hint = clean_inline_trigger_text(trigger_hint);
+        self.conn
+            .execute(
+                "UPDATE notes SET trigger_hint = ?1 WHERE id = ?2",
+                params![clean_hint, existing.id],
+            )
+            .map_err(|e| format!("更新笔记适用场景失败: {e}"))?;
+        self.upsert_fts(
+            &existing.id,
+            &existing.scope,
+            &existing.project,
+            &existing.title,
+            &existing.content,
+        )?;
+        self.maybe_auto_sync_skills();
+        self.read_note(&existing.id)
     }
 
     pub fn save_note(
@@ -1905,6 +2193,7 @@ impl SevoStore {
             )
             .map_err(|e| format!("写入版本历史失败: {e}"))?;
 
+        self.maybe_auto_sync_skills();
         self.read_note(note_id)
     }
 
@@ -1914,7 +2203,9 @@ impl SevoStore {
         title: &str,
         content: &str,
     ) -> Result<NoteDetail, String> {
-        self.create_note_internal(project, title, content, None, "新建笔记")
+        let note = self.create_note_internal(project, title, content, None, "新建笔记", None)?;
+        self.maybe_auto_sync_skills();
+        Ok(note)
     }
 
     fn create_note_internal(
@@ -1924,6 +2215,7 @@ impl SevoStore {
         content: &str,
         preferred_slug: Option<&str>,
         revision_summary: &str,
+        trigger_hint: Option<&str>,
     ) -> Result<NoteDetail, String> {
         let clean_title = title.trim();
         let clean_project = if project.trim().is_empty() {
@@ -1971,6 +2263,9 @@ impl SevoStore {
         } else {
             content.to_string()
         };
+        let clean_trigger = trigger_hint
+            .map(clean_inline_trigger_text)
+            .unwrap_or_default();
         let now = now_str();
 
         self.write_note_file(&disk_path, &final_content)?;
@@ -1978,8 +2273,8 @@ impl SevoStore {
 
         self.conn
             .execute(
-                "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at)
-                 VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned)
+                 VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, 0)",
                 params![
                     id,
                     clean_project,
@@ -1987,7 +2282,8 @@ impl SevoStore {
                     clean_title,
                     final_content,
                     path_str,
-                    now
+                    now,
+                    clean_trigger
                 ],
             )
             .map_err(|e| format!("新建笔记失败: {e}"))?;
@@ -2189,14 +2485,19 @@ impl SevoStore {
         } else {
             String::new()
         };
+        let clean_trigger_hint = input
+            .trigger_hint
+            .as_deref()
+            .map(clean_inline_trigger_text)
+            .unwrap_or_default();
 
         self.conn
             .execute(
                 "INSERT INTO proposals (
                     id, kind, title, project, target_note_id, target_slug,
-                    source_context, before_text, after_text, compact_after_text,
+                    source_context, before_text, after_text, compact_after_text, trigger_hint,
                     status, reject_reason, needs_rewrite, revision_count, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', 'pending', NULL, 0, 0, ?10)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, 'pending', NULL, 0, 0, ?11)",
                 params![
                     proposal_id,
                     kind,
@@ -2207,6 +2508,7 @@ impl SevoStore {
                     scene,
                     before_text,
                     after_text,
+                    clean_trigger_hint,
                     now
                 ],
             )
@@ -2363,6 +2665,7 @@ impl SevoStore {
             )
             .map_err(|e| format!("记录回滚快照失败: {e}"))?;
 
+        self.maybe_auto_sync_skills();
         self.read_note(note_id)
     }
 
@@ -2492,6 +2795,7 @@ impl SevoStore {
 
     pub fn check_team_sync(&self) -> Result<TeamState, String> {
         self.set_setting("last_synced_at", &now_hhmm())?;
+        self.maybe_auto_sync_skills();
         self.get_team_state()
     }
 
@@ -2535,22 +2839,33 @@ impl SevoStore {
         let now = now_str();
         let released_count = queued.len();
 
-        for (inbox_id, _src_note_id, project, slug, title, content, summary) in queued {
+        for (inbox_id, src_note_id, project, slug, title, content, summary) in queued {
             let team_note_id = format!("team-{}-{slug}", project_folder(&project));
             let disk_path = self.note_disk_path("team", &project, &slug);
             self.write_note_file(&disk_path, &content)?;
             let path_str = disk_path.to_string_lossy().to_string();
+            let src_trigger_hint: String = self
+                .conn
+                .query_row(
+                    "SELECT trigger_hint FROM notes WHERE id = ?1",
+                    params![src_note_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or_default();
 
             self.conn
                 .execute(
-                    "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at)
-                     VALUES (?1, 'team', ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned)
+                     VALUES (?1, 'team', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
                      ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         content = excluded.content,
                         file_path = excluded.file_path,
                         version = excluded.version,
-                        updated_at = excluded.updated_at",
+                        updated_at = excluded.updated_at,
+                        trigger_hint = CASE WHEN excluded.trigger_hint != '' THEN excluded.trigger_hint ELSE notes.trigger_hint END",
                     params![
                         team_note_id,
                         project,
@@ -2559,7 +2874,8 @@ impl SevoStore {
                         content,
                         path_str,
                         next_ver,
-                        now
+                        now,
+                        src_trigger_hint
                     ],
                 )
                 .map_err(|e| format!("写入团队镜像笔记失败: {e}"))?;
@@ -2581,6 +2897,7 @@ impl SevoStore {
 
         self.set_setting("team_version", &next_ver.to_string())?;
         self.set_setting("last_synced_at", &now_hhmm())?;
+        self.maybe_auto_sync_skills();
         let team_state = self.get_team_state()?;
         Ok(PublishResult {
             released_count,
@@ -2692,6 +3009,7 @@ impl SevoStore {
             .execute("DELETE FROM notes WHERE id = ?1", params![note.id])
             .map_err(|e| format!("删除笔记记录失败: {e}"))?;
 
+        self.maybe_auto_sync_skills();
         Ok(())
     }
 
@@ -2795,6 +3113,7 @@ impl SevoStore {
             )
             .map_err(|e| format!("记录分类调整快照失败: {e}"))?;
 
+        self.maybe_auto_sync_skills();
         self.read_note(&existing.id)
     }
 
@@ -2835,6 +3154,7 @@ impl SevoStore {
                 normalized,
                 preferred_slug,
                 "本地导入 Markdown",
+                None,
             )?;
             created.push(note);
         }
@@ -2843,6 +3163,7 @@ impl SevoStore {
             return Err("所选文件内容均为空，未导入任何笔记".to_string());
         }
 
+        self.maybe_auto_sync_skills();
         Ok(created)
     }
 
@@ -2868,8 +3189,15 @@ impl SevoStore {
         let canonical_target = fs::canonicalize(&full_path)
             .map_err(|e| format!("解析目标路径失败: {e}"))?;
 
-        if !canonical_target.starts_with(&canonical_base) {
-            return Err("安全校验未通过：仅允许访问 Sevo 数据目录内的文件或目录".to_string());
+        let skills_dir = self.resolve_skills_dir();
+        let in_skills_dir = skills_dir
+            .exists()
+            .then(|| fs::canonicalize(&skills_dir).ok())
+            .flatten()
+            .is_some_and(|canonical_skills| canonical_target.starts_with(&canonical_skills));
+
+        if !canonical_target.starts_with(&canonical_base) && !in_skills_dir {
+            return Err("安全校验未通过：仅允许访问 Sevo 数据目录或全局 Skills 目录内的文件或目录".to_string());
         }
 
         Ok(canonical_target)
@@ -3277,6 +3605,169 @@ impl SevoStore {
         Ok(Some(self.get_clue(&id)?))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_memory_clue(
+        &self,
+        source: &str,
+        canonical_hash_id: &str,
+        project_path: Option<&str>,
+        project: &str,
+        signal_kind: &str,
+        title: &str,
+        summary: &str,
+        anchors: &[String],
+        snippet: &str,
+    ) -> Result<Option<Clue>, String> {
+        let clean_title = truncate_chars(title.trim(), 80);
+        let clean_summary = truncate_chars(summary.trim(), 320);
+        if clean_title.is_empty() || clean_summary.is_empty() {
+            return Ok(None);
+        }
+        let clean_project = if project.trim().is_empty() {
+            "通用"
+        } else {
+            project.trim()
+        };
+        let clean_snippet = truncate_chars(snippet.trim(), 1200);
+        let clean_hash_id = canonical_hash_id.trim();
+        if !clean_hash_id.is_empty() && self.has_clue_with_canonical_thread_id(clean_hash_id)? {
+            return Ok(None);
+        }
+
+        let mut clean_anchors = Vec::new();
+        for a in anchors {
+            let trimmed = a.trim();
+            if !trimmed.is_empty() && !clean_anchors.iter().any(|x| x == trimmed) {
+                clean_anchors.push(trimmed.to_string());
+            }
+        }
+
+        let seq = CLUE_SEQ.fetch_add(1, Ordering::SeqCst);
+        let id = format!("clue-{source}-{}-{seq}", Local::now().timestamp_millis());
+        let now = now_str();
+        let anchors_json =
+            serde_json::to_string(&clean_anchors).map_err(|e| format!("序列化线索锚点失败: {e}"))?;
+
+        self.conn
+            .execute(
+                "INSERT INTO clues (
+                    id, source, canonical_thread_id, project_path, project, signal_kind,
+                    title, summary, anchors_json, snippet, status, proposal_id, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11)",
+                params![
+                    id,
+                    source,
+                    if clean_hash_id.is_empty() {
+                        None
+                    } else {
+                        Some(clean_hash_id)
+                    },
+                    project_path,
+                    clean_project,
+                    signal_kind,
+                    clean_title,
+                    clean_summary,
+                    anchors_json,
+                    clean_snippet,
+                    now
+                ],
+            )
+            .map_err(|e| format!("写入记忆采集线索失败: {e}"))?;
+
+        Ok(Some(self.get_clue(&id)?))
+    }
+
+    pub fn has_clue_with_canonical_thread_id(
+        &self,
+        canonical_thread_id: &str,
+    ) -> Result<bool, String> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM clues WHERE canonical_thread_id = ?1",
+                params![canonical_thread_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("查询线索哈希去重失败: {e}"))?;
+        Ok(count > 0)
+    }
+
+    pub fn count_clues_by_source(&self) -> Result<HashMap<String, usize>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT source, COUNT(*) FROM clues GROUP BY source")
+            .map_err(|e| format!("统计各源线索数量失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| format!("映射各源线索统计失败: {e}"))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (src, cnt) = row.map_err(|e| format!("读取各源线索统计失败: {e}"))?;
+            map.insert(src, cnt.max(0) as usize);
+        }
+        Ok(map)
+    }
+
+    pub fn get_disabled_ingest_sources(&self) -> Result<HashSet<String>, String> {
+        let raw = self.get_setting("ingest_disabled_sources", "[]")?;
+        let parsed: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(parsed
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect())
+    }
+
+    pub fn set_ingest_source_enabled(
+        &self,
+        source_id: &str,
+        enabled: bool,
+    ) -> Result<HashSet<String>, String> {
+        let normalized = source_id.trim().to_ascii_lowercase();
+        if !collector::is_known_ingest_source(&normalized) {
+            return Err(format!("未知的输入采集源: {source_id}"));
+        }
+        let mut disabled = self.get_disabled_ingest_sources()?;
+        if enabled {
+            disabled.remove(&normalized);
+        } else {
+            disabled.insert(normalized);
+        }
+        let mut sorted: Vec<String> = disabled.iter().cloned().collect();
+        sorted.sort();
+        let json_str = serde_json::to_string(&sorted)
+            .map_err(|e| format!("序列化输入采集源开关失败: {e}"))?;
+        self.set_setting("ingest_disabled_sources", &json_str)?;
+        Ok(disabled)
+    }
+
+    pub fn get_last_ingest_scanned_at(&self) -> Result<String, String> {
+        self.get_setting("last_ingest_scanned_at", "")
+    }
+
+    pub fn set_last_ingest_scanned_at(&self, ts: &str) -> Result<(), String> {
+        self.set_setting("last_ingest_scanned_at", ts)
+    }
+
+    pub fn get_ingest_state(&self) -> Result<IngestState, String> {
+        collector::build_ingest_state(self, &CollectorRoots::from_env())
+    }
+
+    pub fn toggle_ingest_source(
+        &self,
+        source_id: &str,
+        enabled: bool,
+    ) -> Result<IngestState, String> {
+        collector::toggle_ingest_source_with_roots(
+            self,
+            &CollectorRoots::from_env(),
+            source_id,
+            enabled,
+        )
+    }
+
     pub fn get_clue(&self, clue_id: &str) -> Result<Clue, String> {
         self.conn
             .query_row(
@@ -3631,6 +4122,7 @@ impl SevoStore {
                 .map_err(|e| format!("保存项目路径绑定失败: {e}"))?;
         }
 
+        self.maybe_auto_sync_skills();
         self.build_project_rule_group(clean_project)
     }
 
@@ -3642,6 +4134,7 @@ impl SevoStore {
         if affected == 0 {
             return Err(format!("未找到对应项目路径绑定: {id}"));
         }
+        self.maybe_auto_sync_skills();
         Ok(())
     }
 
@@ -3780,6 +4273,7 @@ impl SevoStore {
             )
             .map_err(|e| format!("更新团队发布队列项目名失败: {e}"))?;
 
+        self.maybe_auto_sync_skills();
         Ok(())
     }
 
@@ -4012,6 +4506,298 @@ impl SevoStore {
         });
 
         Ok(results)
+    }
+
+    // ==================== Bootstrap Pack & Skill Sync ====================
+
+    fn resolve_project_for_bootstrap(
+        &self,
+        explicit_project: Option<&str>,
+        project_path: Option<&str>,
+        all_projects: &[String],
+    ) -> (String, String) {
+        let explicit_clean = explicit_project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let norm_path = project_path
+            .map(normalize_dir_path)
+            .filter(|s| !s.is_empty());
+
+        let align_case = |candidate: String| -> String {
+            if all_projects.iter().any(|p| p == &candidate) {
+                return candidate;
+            }
+            if let Some(found) = all_projects
+                .iter()
+                .find(|p| p.eq_ignore_ascii_case(&candidate))
+            {
+                return found.clone();
+            }
+            candidate
+        };
+
+        if let Some(pp) = norm_path {
+            let mappings = self.list_project_mapping_records().unwrap_or_default();
+
+            // 1. Direct longest-prefix match against explicit project_mappings
+            if let Some(mapped) = match_longest_mapping(&mappings, &pp) {
+                return (align_case(mapped), "mapped_path".to_string());
+            }
+
+            // 2. Git auto-discovery upward (including worktree -> main repo)
+            if let Some(git_root) = find_git_root(Path::new(&pp)) {
+                let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
+                if let Some(mapped) = match_longest_mapping(&mappings, &git_root_str) {
+                    return (align_case(mapped), "mapped_path".to_string());
+                }
+                if let Some(exp) = explicit_clean {
+                    return (align_case(exp), "explicit_project".to_string());
+                }
+                if let Some(repo_name) = git_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return (align_case(repo_name.to_string()), "git_root".to_string());
+                }
+            }
+
+            // 3. Explicit project or non-Git leaf directory fallback
+            if let Some(exp) = explicit_clean {
+                return (align_case(exp), "explicit_project".to_string());
+            }
+            if let Some(dir_name) = dir_name_from_path(&pp) {
+                return (align_case(dir_name), "dir_name".to_string());
+            }
+            return (String::new(), "overview".to_string());
+        }
+
+        if let Some(exp) = explicit_clean {
+            return (align_case(exp), "explicit_project".to_string());
+        }
+
+        (String::new(), "overview".to_string())
+    }
+
+    pub fn bootstrap_project(
+        &self,
+        project: Option<&str>,
+        project_path: Option<&str>,
+    ) -> Result<BootstrapPack, String> {
+        let all_projects = self.list_projects()?;
+        let habits: Vec<String> = self
+            .list_habits()?
+            .into_iter()
+            .map(|h| h.rule_text)
+            .collect();
+
+        let (resolved_project, mut matched_by) =
+            self.resolve_project_for_bootstrap(project, project_path, &all_projects);
+
+        let mut pinned_rules: Vec<BootstrapPinnedItem> = Vec::new();
+        let mut note_map: Vec<BootstrapIndexItem> = Vec::new();
+
+        if !resolved_project.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, scope, title, content, file_path, updated_at, trigger_hint, pinned
+                     FROM notes
+                     WHERE project = ?1
+                     ORDER BY pinned DESC, updated_at DESC, rowid ASC",
+                )
+                .map_err(|e| format!("查询项目引导地图失败: {e}"))?;
+
+            let rows = stmt
+                .query_map(params![resolved_project], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)? != 0,
+                    ))
+                })
+                .map_err(|e| format!("映射项目引导地图失败: {e}"))?;
+
+            for row in rows {
+                let (note_id, scope, title, db_content, file_path, updated_at, raw_hint, pinned) =
+                    row.map_err(|e| format!("读取项目引导条目失败: {e}"))?;
+                let content = fs::read_to_string(&file_path).unwrap_or(db_content);
+                let trigger_hint = effective_trigger_hint(&raw_hint, &title, &content);
+
+                if pinned {
+                    pinned_rules.push(BootstrapPinnedItem {
+                        note_id: note_id.clone(),
+                        title: title.clone(),
+                        trigger_hint: trigger_hint.clone(),
+                        digest: build_pinned_digest(&content, 280),
+                        file_path: file_path.clone(),
+                    });
+                }
+
+                note_map.push(BootstrapIndexItem {
+                    note_id,
+                    scope,
+                    title,
+                    trigger_hint,
+                    file_path,
+                    pinned,
+                    updated_at,
+                });
+            }
+        }
+
+        if resolved_project.is_empty() {
+            matched_by = "overview".to_string();
+        }
+
+        Ok(BootstrapPack {
+            resolved_project,
+            matched_by,
+            pinned_rules,
+            note_map,
+            habits,
+            all_projects,
+        })
+    }
+
+    fn collect_skill_project_inputs(&self) -> Result<Vec<SkillProjectInput>, String> {
+        let mappings = self.list_project_mapping_records().unwrap_or_default();
+        let mut bound_names_by_project: HashMap<String, Vec<String>> = HashMap::new();
+        for m in mappings {
+            let norm = normalize_dir_path(&m.dir_path);
+            let leaf = norm
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&norm)
+                .to_string();
+            let list = bound_names_by_project.entry(m.project).or_default();
+            if !list.iter().any(|x| x == &leaf) {
+                list.push(leaf);
+            }
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, scope, project, title, content, file_path, trigger_hint, pinned
+                 FROM notes
+                 WHERE TRIM(project) != ''
+                 ORDER BY project ASC, pinned DESC, updated_at DESC, rowid ASC",
+            )
+            .map_err(|e| format!("查询待同步技能笔记失败: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)? != 0,
+                ))
+            })
+            .map_err(|e| format!("映射待同步技能笔记失败: {e}"))?;
+
+        let mut by_project: BTreeMap<String, Vec<SkillNoteEntry>> = BTreeMap::new();
+        for row in rows {
+            let (note_id, scope, project, title, db_content, file_path, raw_hint, pinned) =
+                row.map_err(|e| format!("读取待同步技能笔记失败: {e}"))?;
+            let content = fs::read_to_string(&file_path).unwrap_or(db_content);
+            let trigger_hint = effective_trigger_hint(&raw_hint, &title, &content);
+            let digest = if pinned {
+                build_pinned_digest(&content, 280)
+            } else {
+                String::new()
+            };
+            by_project
+                .entry(project.trim().to_string())
+                .or_default()
+                .push(SkillNoteEntry {
+                    note_id,
+                    scope,
+                    title,
+                    trigger_hint,
+                    digest,
+                    file_path,
+                    pinned,
+                });
+        }
+
+        let inputs = by_project
+            .into_iter()
+            .map(|(project, notes)| {
+                let bound_repo_names = bound_names_by_project
+                    .remove(&project)
+                    .unwrap_or_default();
+                SkillProjectInput {
+                    project,
+                    bound_repo_names,
+                    notes,
+                }
+            })
+            .collect();
+
+        Ok(inputs)
+    }
+
+    pub fn get_skill_sync_state(&self) -> Result<SkillSyncState, String> {
+        let enabled = self.get_setting("skill_sync_enabled", "true")? == "true";
+        let skills_dir = self.resolve_skills_dir();
+        let last_synced_at = self.get_setting("skill_last_synced_at", "")?;
+        let items = inspect_synced_skills(&skills_dir);
+        let synced_count = items.len();
+        Ok(SkillSyncState {
+            enabled,
+            skills_dir: skills_dir.to_string_lossy().to_string(),
+            synced_count,
+            last_synced_at,
+            items,
+        })
+    }
+
+    pub fn toggle_skill_sync(&self, enabled: bool) -> Result<SkillSyncState, String> {
+        self.set_setting("skill_sync_enabled", if enabled { "true" } else { "false" })?;
+        if enabled {
+            self.sync_all_skills()
+        } else {
+            self.get_skill_sync_state()
+        }
+    }
+
+    pub fn sync_all_skills(&self) -> Result<SkillSyncState, String> {
+        let enabled = self.get_setting("skill_sync_enabled", "true")? == "true";
+        let skills_dir = self.resolve_skills_dir();
+        let inputs = self.collect_skill_project_inputs()?;
+        let now = now_str();
+        let items = sync_skills_to_dir(&skills_dir, &inputs, &now)?;
+        self.set_setting("skill_last_synced_at", &now)?;
+        let synced_count = items.len();
+        Ok(SkillSyncState {
+            enabled,
+            skills_dir: skills_dir.to_string_lossy().to_string(),
+            synced_count,
+            last_synced_at: now,
+            items,
+        })
+    }
+
+    fn maybe_auto_sync_skills(&self) {
+        if self.get_setting("skill_sync_enabled", "true").ok().as_deref() == Some("true") {
+            let _ = self.sync_all_skills();
+        }
     }
 }
 
@@ -4403,6 +5189,7 @@ mod tests {
                 target_slug: Some("port-conflict-guide".to_string()),
                 before_text: None,
                 after_text: "- 使用 `netstat -ano | findstr 7340` 定位占用进程\n- 确认无代理残留后重启 PC 客户端".to_string(),
+                trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
             })
@@ -4462,6 +5249,7 @@ mod tests {
                 target_slug: Some("mobile-id-check".to_string()),
                 before_text: None,
                 after_text: "- 先检查 pc_client_id 与 DesktopClient.exe 注册表项".to_string(),
+                trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
             })
@@ -4480,6 +5268,7 @@ mod tests {
                 target_slug: Some("auth-order-example".to_string()),
                 before_text: None,
                 after_text: "- 请求头 `Authorization: Bearer demo_token`，配置 `secret=demo`，测试单号 `13800138000`".to_string(),
+                trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
             })
@@ -4651,6 +5440,7 @@ mod tests {
                 "# 已有同名日志入口\n\n占坑内容\n",
                 Some("elk-domains"),
                 "新建笔记",
+                None,
             )
             .expect("create blocker");
         assert_eq!(blocker.slug, "elk-domains");
@@ -4973,6 +5763,7 @@ mod tests {
                 target_slug: Some("pc-identity".to_string()),
                 before_text: None,
                 after_text: "- PC 端上报字段为 `pc_client_id`（来源：`src/telemetry.ts`）".to_string(),
+                trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: Some(vec![clue1.id.clone()]),
             })
@@ -5261,6 +6052,7 @@ mod tests {
                 target_slug: None,
                 before_text: None,
                 after_text: "- 验证 rename_project 同步更新提案项目名".to_string(),
+                trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
             })
@@ -5317,5 +6109,408 @@ mod tests {
         );
         assert_eq!(store.get_clue(&clue.id).unwrap().project, "新项目乙");
         assert_eq!(store.get_team_state().unwrap().inbox[0].project, "新项目乙");
+    }
+
+    #[test]
+    fn test_legacy_db_column_migration_and_default_trigger_hint_fallback() {
+        let tmp = TempDirGuard::new("legacy-migration");
+        fs::create_dir_all(tmp.path.join("personal/legacy-proj")).unwrap();
+        let legacy_md = tmp.path.join("personal/legacy-proj/old-note.md");
+        let legacy_content = "# 老版本排障笔记\n\n- 修改 WebSocket 重连超时参数前必须确认 `heartbeat_interval` 与网关一致\n";
+        fs::write(&legacy_md, legacy_content).unwrap();
+
+        // Manually build an old-schema sevo.db WITHOUT trigger_hint/pinned on notes and WITHOUT trigger_hint on proposals
+        {
+            let conn = Connection::open(tmp.path.join("sevo.db")).expect("open raw legacy db");
+            conn.execute_batch(
+                "
+                CREATE TABLE notes (
+                    id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(scope, project, slug)
+                );
+                CREATE TABLE proposals (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    target_note_id TEXT NOT NULL,
+                    source_context TEXT NOT NULL,
+                    before_text TEXT NOT NULL,
+                    after_text TEXT NOT NULL,
+                    compact_after_text TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    reject_reason TEXT,
+                    revision_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                ",
+            )
+            .expect("create legacy tables");
+
+            conn.execute(
+                "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at)
+                 VALUES ('personal-legacy-old', 'personal', 'legacy-proj', 'old-note', '老版本排障笔记', ?1, ?2, 1, '2026-01-01 10:00:00')",
+                params![legacy_content, legacy_md.to_string_lossy().to_string()],
+            )
+            .expect("insert legacy note");
+
+            conn.execute(
+                "INSERT INTO proposals (id, kind, title, project, target_note_id, source_context, before_text, after_text, compact_after_text, status, revision_count, created_at)
+                 VALUES ('prop-legacy-1', '修正', '老提案', 'legacy-proj', 'personal-legacy-old', '老背景', '旧片段', '新片段', '', 'pending', 0, '2026-01-01 10:00:00')",
+                [],
+            )
+            .expect("insert legacy proposal");
+        }
+
+        // Opening via SevoStore must smoothly migrate columns without data loss
+        let store = SevoStore::open(tmp.path.clone()).expect("open and migrate legacy db");
+        let note = store
+            .read_note("personal-legacy-old")
+            .expect("read migrated note");
+        assert!(!note.pinned);
+        assert!(!note.trigger_hint.is_empty());
+        assert!(note.trigger_hint.chars().count() <= 60);
+        assert!(note.trigger_hint.contains("老版本排障笔记"));
+
+        let proposals = store.list_proposals().expect("list migrated proposals");
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].id, "prop-legacy-1");
+        assert_eq!(proposals[0].trigger_hint, "");
+
+        // Verify derive_default_trigger_hint strictly caps length at <= 60 chars even for very long content
+        let long_hint = derive_default_trigger_hint(
+            "超长标题测试场景验证跨端重连与断网重试策略以及日志字段核对",
+            "# 超长标题\n\n- 这是一段非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的首条排查要点说明，用来验证截断不超过六十个字符",
+        );
+        assert!(!long_hint.is_empty());
+        assert!(long_hint.chars().count() <= 60);
+    }
+
+    #[test]
+    fn test_pin_sorting_trigger_update_and_proposal_trigger_propagation() {
+        let tmp = TempDirGuard::new("pin-and-trigger");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        let n1 = store
+            .create_note(
+                "核心后端",
+                "第一篇普通笔记",
+                "# 第一篇普通笔记\n\n- 涉及 `ws_token` 校验逻辑\n",
+            )
+            .expect("create n1");
+        // Make n2 have a strictly newer updated_at than n1
+        let n2 = store
+            .create_note(
+                "核心后端",
+                "第二篇较新笔记",
+                "# 第二篇较新笔记\n\n- 涉及 `ws_token` 刷新逻辑\n",
+            )
+            .expect("create n2");
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET updated_at = '2026-12-01 08:00:00' WHERE id = ?1",
+                params![n1.id],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET updated_at = '2026-12-02 12:00:00' WHERE id = ?1",
+                params![n2.id],
+            )
+            .unwrap();
+
+        // Before pinning: n2 (newer) comes before n1
+        let before = store
+            .search_notes(None, None, Some("核心后端"))
+            .expect("list before pin");
+        assert_eq!(before[0].id, n2.id);
+        assert_eq!(before[1].id, n1.id);
+
+        // Pin n1 -> n1 must jump ahead of newer n2 in both list and FTS search!
+        let pinned_n1 = store.toggle_note_pin(&n1.id, true).expect("pin n1");
+        assert!(pinned_n1.pinned);
+
+        let after_list = store
+            .search_notes(None, None, Some("核心后端"))
+            .expect("list after pin");
+        assert_eq!(after_list[0].id, n1.id);
+        assert!(after_list[0].pinned);
+        assert_eq!(after_list[1].id, n2.id);
+
+        let after_fts = store
+            .search_notes(Some("ws_token"), None, Some("核心后端"))
+            .expect("fts after pin");
+        assert_eq!(after_fts.len(), 2);
+        assert_eq!(after_fts[0].id, n1.id);
+
+        // Update custom trigger_hint and verify persistence + FTS match
+        let updated_trigger = store
+            .update_note_trigger(&n1.id, "修改鉴权中间件或排查 401 拒绝访问时必读")
+            .expect("update trigger");
+        assert_eq!(
+            updated_trigger.trigger_hint,
+            "修改鉴权中间件或排查 401 拒绝访问时必读"
+        );
+        let trigger_fts = store
+            .search_notes(Some("鉴权中间件"), None, Some("核心后端"))
+            .expect("fts matches trigger_hint");
+        assert!(trigger_fts.iter().any(|n| n.id == n1.id));
+
+        // Proposal trigger_hint propagates into target note on approve_proposal (both new & update)
+        let sub_new = store
+            .submit_change(SubmitChangeInput {
+                project: "核心后端".to_string(),
+                kind: "新增".to_string(),
+                title: "数据库死锁避坑".to_string(),
+                scene: "线上事务并发死锁".to_string(),
+                note_id: None,
+                target_slug: Some("db-deadlock".to_string()),
+                before_text: None,
+                after_text: "- 批量更新必须先按主键升序排序再加锁".to_string(),
+                trigger_hint: Some("编写批量更新 SQL 或排查事务死锁时阅读".to_string()),
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .expect("submit new proposal with trigger");
+        assert_eq!(
+            sub_new.proposal.trigger_hint,
+            "编写批量更新 SQL 或排查事务死锁时阅读"
+        );
+        let approved_new = store
+            .approve_proposal(&sub_new.proposal.id)
+            .expect("approve new");
+        assert_eq!(
+            approved_new.updated_note.trigger_hint,
+            "编写批量更新 SQL 或排查事务死锁时阅读"
+        );
+
+        let sub_edit = store
+            .submit_change(SubmitChangeInput {
+                project: "核心后端".to_string(),
+                kind: "修正".to_string(),
+                title: "补充死锁超时配置".to_string(),
+                scene: "补充锁等待超时说明".to_string(),
+                note_id: Some(approved_new.updated_note.id.clone()),
+                target_slug: None,
+                before_text: Some("- 批量更新必须先按主键升序排序再加锁".to_string()),
+                after_text: "- 批量更新必须先按主键升序排序再加锁，并设置 `lock_wait_timeout <= 5s`"
+                    .to_string(),
+                trigger_hint: Some("修改批量 SQL 或调整锁等待超时阈值时必读".to_string()),
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .expect("submit edit proposal with new trigger");
+        let approved_edit = store
+            .approve_proposal(&sub_edit.proposal.id)
+            .expect("approve edit");
+        assert_eq!(
+            approved_edit.updated_note.trigger_hint,
+            "修改批量 SQL 或调整锁等待超时阈值时必读"
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_project_resolves_mapped_subpath_git_root_and_overview() {
+        let tmp = TempDirGuard::new("bootstrap-project");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let mapped_repo = tmp.path.join("suite-backend");
+        let mapped_sub = mapped_repo.join("src").join("handlers");
+        let git_only_repo = tmp.path.join("solo-worker");
+        let git_only_sub = git_only_repo.join("cmd");
+        fs::create_dir_all(mapped_repo.join(".git")).unwrap();
+        fs::create_dir_all(&mapped_sub).unwrap();
+        fs::create_dir_all(git_only_repo.join(".git")).unwrap();
+        fs::create_dir_all(&git_only_sub).unwrap();
+
+        store
+            .add_project_path("统一交易平台", &mapped_repo.to_string_lossy())
+            .expect("bind mapped_repo");
+        store.add_habit("结论先行，给出真实文件路径").expect("habit");
+
+        let pinned_note = store
+            .create_note(
+                "统一交易平台",
+                "回调幂等键规范",
+                "# 回调幂等键规范\n\n- 严禁使用自增 ID 作为外部回调幂等键，必须使用 `biz_order_no + channel`\n",
+            )
+            .expect("create pinned");
+        store
+            .update_note_trigger(&pinned_note.id, "开发支付或订单回调接口时查阅")
+            .expect("set trigger");
+        store
+            .toggle_note_pin(&pinned_note.id, true)
+            .expect("pin note");
+        store
+            .create_note(
+                "统一交易平台",
+                "慢查询排查",
+                "# 慢查询排查\n\n- 检查 `idx_created_at` 索引命中情况\n",
+            )
+            .expect("create normal");
+
+        store
+            .create_note(
+                "solo-worker",
+                "队列消费重试",
+                "# 队列消费重试\n\n- 死信队列最大重试 3 次\n",
+            )
+            .expect("create git-only note");
+
+        // 1. Subdirectory of mapped repo resolves via mapped_path
+        let pack_mapped = store
+            .bootstrap_project(None, Some(&mapped_sub.to_string_lossy()))
+            .expect("bootstrap mapped");
+        assert_eq!(pack_mapped.resolved_project, "统一交易平台");
+        assert_eq!(pack_mapped.matched_by, "mapped_path");
+        assert_eq!(pack_mapped.pinned_rules.len(), 1);
+        assert_eq!(pack_mapped.pinned_rules[0].note_id, pinned_note.id);
+        assert!(pack_mapped.pinned_rules[0].digest.contains("biz_order_no"));
+        assert!(pack_mapped.pinned_rules[0].digest.chars().count() <= 280);
+        assert_eq!(pack_mapped.note_map.len(), 2);
+        assert!(pack_mapped.note_map[0].pinned);
+        assert_eq!(pack_mapped.habits, vec!["结论先行，给出真实文件路径"]);
+        assert!(pack_mapped.all_projects.contains(&"统一交易平台".to_string()));
+        assert!(pack_mapped.all_projects.contains(&"solo-worker".to_string()));
+
+        // 2. Unmapped git repo subdirectory resolves via git_root
+        let pack_git = store
+            .bootstrap_project(None, Some(&git_only_sub.to_string_lossy()))
+            .expect("bootstrap git");
+        assert_eq!(pack_git.resolved_project, "solo-worker");
+        assert_eq!(pack_git.matched_by, "git_root");
+        assert_eq!(pack_git.pinned_rules.len(), 0);
+        assert_eq!(pack_git.note_map.len(), 1);
+        assert_eq!(pack_git.note_map[0].title, "队列消费重试");
+
+        // 3. Empty args return overview with allProjects list
+        let pack_overview = store
+            .bootstrap_project(None, None)
+            .expect("bootstrap overview");
+        assert_eq!(pack_overview.resolved_project, "");
+        assert_eq!(pack_overview.matched_by, "overview");
+        assert!(pack_overview.note_map.is_empty());
+        assert_eq!(pack_overview.all_projects.len(), 2);
+    }
+
+    #[test]
+    fn test_skill_sync_generates_cleans_managed_dirs_and_never_touches_third_party_skills() {
+        let tmp = TempDirGuard::new("skill-sync");
+        let data_dir = tmp.path.join("sevo-data");
+        let store = SevoStore::open(data_dir.clone()).expect("open store");
+        let skills_dir = store.resolve_skills_dir();
+        assert_eq!(skills_dir, data_dir.join("generated_skills"));
+
+        // Seed unmanaged third-party skill directories (including one starting with `sevo-` WITHOUT marker!)
+        let third_party_commit = skills_dir.join("commit");
+        let third_party_triage = skills_dir.join("ticket-triage");
+        let unmanaged_sevo_prefix = skills_dir.join("sevo-custom-manual");
+        fs::create_dir_all(&third_party_commit).unwrap();
+        fs::create_dir_all(&third_party_triage).unwrap();
+        fs::create_dir_all(&unmanaged_sevo_prefix).unwrap();
+        fs::write(third_party_commit.join("SKILL.md"), "# Third-party commit").unwrap();
+        fs::write(third_party_triage.join("SKILL.md"), "# Third-party triage").unwrap();
+        fs::write(
+            unmanaged_sevo_prefix.join("SKILL.md"),
+            "# User manual sevo-custom skill",
+        )
+        .unwrap();
+
+        // Bind a repo and create notes -> auto-sync generates SKILL.md + .sevo-managed.json
+        let repo_a = tmp.path.join("alpha-api");
+        fs::create_dir_all(repo_a.join(".git")).unwrap();
+        store
+            .add_project_path("AlphaProj", &repo_a.to_string_lossy())
+            .expect("bind repo");
+        let n1 = store
+            .create_note(
+                "AlphaProj",
+                "连接池参数上限",
+                "# 连接池参数上限\n\n- 连接池最大连接数不得超过 32\n",
+            )
+            .expect("create n1");
+        store
+            .update_note_trigger(&n1.id, "修改数据库连接池参数时查阅")
+            .expect("set trigger");
+        store.toggle_note_pin(&n1.id, true).expect("pin n1");
+
+        let state = store.get_skill_sync_state().expect("get state");
+        assert!(state.enabled);
+        assert_eq!(state.synced_count, 1);
+        assert_eq!(state.items[0].project, "AlphaProj");
+        assert_eq!(state.items[0].skill_name, "sevo-alphaproj");
+        assert_eq!(state.items[0].note_count, 1);
+        assert_eq!(state.items[0].pinned_count, 1);
+
+        let skill_md_path = PathBuf::from(&state.items[0].skill_file_path);
+        assert!(skill_md_path.is_file());
+        let skill_md = fs::read_to_string(&skill_md_path).expect("read generated SKILL.md");
+        assert!(skill_md.starts_with("---\nname: sevo-alphaproj\n"));
+        assert!(skill_md.contains("关联目录：alpha-api"));
+        assert!(skill_md.contains("## 一、置顶重点"));
+        assert!(skill_md.contains("连接池最大连接数不得超过 32"));
+        assert!(skill_md.contains("## 二、按需查阅目录"));
+        assert!(skill_md.contains("修改数据库连接池参数时查阅"));
+        assert!(skill_md.contains(&n1.id));
+        assert!(skill_md.contains(&n1.file_path));
+
+        let marker_path = skill_md_path
+            .parent()
+            .unwrap()
+            .join(crate::skill_sync::MANAGED_MARKER_FILE);
+        assert!(marker_path.is_file());
+        let marker_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&marker_path).unwrap()).unwrap();
+        assert_eq!(marker_json["managedBy"], "sevo");
+        assert_eq!(marker_json["project"], "AlphaProj");
+
+        // Rename project -> old sevo-alphaproj cleaned up, new sevo-betaproj created
+        store
+            .rename_project("AlphaProj", "BetaProj")
+            .expect("rename project");
+        assert!(!skills_dir.join("sevo-alphaproj").exists());
+        assert!(skills_dir.join("sevo-betaproj").join("SKILL.md").is_file());
+
+        // Delete the only note -> sevo-betaproj becomes empty and gets cleaned up
+        store.delete_note(&n1.id).expect("delete last note");
+        assert!(!skills_dir.join("sevo-betaproj").exists());
+        assert_eq!(store.get_skill_sync_state().unwrap().synced_count, 0);
+
+        // Verify ALL unmanaged third-party skill directories are 100% untouched!
+        assert_eq!(
+            fs::read_to_string(third_party_commit.join("SKILL.md")).unwrap(),
+            "# Third-party commit"
+        );
+        assert_eq!(
+            fs::read_to_string(third_party_triage.join("SKILL.md")).unwrap(),
+            "# Third-party triage"
+        );
+        assert_eq!(
+            fs::read_to_string(unmanaged_sevo_prefix.join("SKILL.md")).unwrap(),
+            "# User manual sevo-custom skill"
+        );
+
+        // Verify toggle_skill_sync(false) disables auto-sync and toggle_skill_sync(true) re-syncs
+        let disabled = store.toggle_skill_sync(false).expect("disable sync");
+        assert!(!disabled.enabled);
+        store
+            .create_note("GammaProj", "测试开关", "# 测试开关\n\n- 禁用时不自动生成\n")
+            .expect("create while disabled");
+        assert!(!skills_dir.join("sevo-gammaproj").exists());
+
+        let reenabled = store.toggle_skill_sync(true).expect("enable sync");
+        assert!(reenabled.enabled);
+        assert_eq!(reenabled.synced_count, 1);
+        assert!(skills_dir.join("sevo-gammaproj").join("SKILL.md").is_file());
     }
 }

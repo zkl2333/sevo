@@ -5,23 +5,21 @@ import {
   InformationCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/20/solid'
-import { BookOpen, Check, Copy, FolderOpen, Inbox, RefreshCw, Terminal } from 'lucide-react'
+import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  BookOpen,
+  FolderOpen,
+  Inbox,
+} from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api } from './api'
+import { DeliveryView } from './components/DeliveryView'
+import { IngestView, type IngestSubTab } from './components/IngestView'
 import { KnowledgeView } from './components/KnowledgeView'
 import { PendingView } from './components/PendingView'
-import { ProjectMappingDialog } from './components/ProjectMappingDialog'
-import { TeamView } from './components/TeamView'
 import { WindowTitleBar } from './components/WindowTitleBar'
 import { Badge } from './components/catalyst/badge'
-import { Button } from './components/catalyst/button'
-import {
-  Dialog,
-  DialogActions,
-  DialogBody,
-  DialogDescription,
-  DialogTitle,
-} from './components/catalyst/dialog'
 import { Navbar, NavbarItem, NavbarSection } from './components/catalyst/navbar'
 import {
   Sidebar,
@@ -37,15 +35,16 @@ import type {
   CurateResult,
   CuratorEngineInfo,
   Habit,
+  IngestState,
   Overview,
   Proposal,
   ScanSessionsResult,
   SelfCheckResult,
+  SkillSyncState,
   TeamState,
 } from './types'
 
-type NavTab = 'pending' | 'knowledge' | 'team'
-type AiSetupTab = 'prompt' | 'json'
+type NavTab = 'pending' | 'knowledge' | 'ingest' | 'delivery'
 export type ToastTone = 'success' | 'info' | 'error'
 
 interface ToastState {
@@ -56,29 +55,29 @@ interface ToastState {
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>('pending')
+  const [ingestSubTab, setIngestSubTab] = useState<IngestSubTab>('sources')
   const [overview, setOverview] = useState<Overview | null>(null)
   const [proposals, setProposals] = useState<Proposal[]>([])
   const [clues, setClues] = useState<Clue[]>([])
   const [curatorEngines, setCuratorEngines] = useState<CuratorEngineInfo[]>([])
   const [habits, setHabits] = useState<Habit[]>([])
   const [teamState, setTeamState] = useState<TeamState | null>(null)
+  const [ingestState, setIngestState] = useState<IngestState | null>(null)
+  const [skillSyncState, setSkillSyncState] = useState<SkillSyncState | null>(null)
   const [checkResults, setCheckResults] = useState<Record<string, SelfCheckResult>>({})
   const [pushedNoteIds, setPushedNoteIds] = useState<Record<string, boolean>>({})
   const [busyId, setBusyId] = useState<string | null>(null)
   const [clearingApproved, setClearingApproved] = useState(false)
-  const [scanningSessions, setScanningSessions] = useState(false)
+  const [scanningTarget, setScanningTarget] = useState<string | null>(null)
+  const [togglingSourceId, setTogglingSourceId] = useState<string | null>(null)
   const [curatingTarget, setCuratingTarget] = useState<string | null>(null)
   const [dismissingClueId, setDismissingClueId] = useState<string | null>(null)
   const [clearingProcessedClues, setClearingProcessedClues] = useState(false)
   const [teamBusy, setTeamBusy] = useState(false)
+  const [skillSyncBusy, setSkillSyncBusy] = useState(false)
   const [toast, setToast] = useState<ToastState | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [aiDialogOpen, setAiDialogOpen] = useState(false)
-  const [aiDialogTab, setAiDialogTab] = useState<AiSetupTab>('prompt')
-  const [copiedAiSetup, setCopiedAiSetup] = useState(false)
-  const [projectDialogOpen, setProjectDialogOpen] = useState(false)
   const [projectVersion, setProjectVersion] = useState(0)
-  const copyTimerRef = useRef<number | null>(null)
   const toastTimerRef = useRef<number | null>(null)
   const toastIdRef = useRef(0)
   const refreshingRef = useRef(false)
@@ -136,7 +135,9 @@ export default function App() {
           queuedMap[item.noteId] = true
         }
       }
-      setPushedNoteIds((prev) => (JSON.stringify(prev) === JSON.stringify(queuedMap) ? prev : queuedMap))
+      setPushedNoteIds((prev) =>
+        JSON.stringify(prev) === JSON.stringify(queuedMap) ? prev : queuedMap
+      )
     },
     []
   )
@@ -149,15 +150,27 @@ export default function App() {
         if (!silent) {
           setLoadError(null)
         }
-        const [ov, props, habs, team, clueList] = await Promise.all([
+        const [ov, props, habs, team, clueList, skillState, nextIngest] = await Promise.all([
           api.getOverview(),
           api.listProposals(),
           api.listHabits(),
           api.getTeamState(),
           api.listClues(),
+          api.getSkillSyncState().catch(() => null),
+          api.getIngestState().catch(() => null),
         ])
         setLoadError(null)
         applySnapshot(ov, props, habs, team, clueList)
+        if (skillState) {
+          setSkillSyncState((prev) =>
+            JSON.stringify(prev) === JSON.stringify(skillState) ? prev : skillState
+          )
+        }
+        if (nextIngest) {
+          setIngestState((prev) =>
+            JSON.stringify(prev) === JSON.stringify(nextIngest) ? prev : nextIngest
+          )
+        }
       } catch (err) {
         if (!silent) {
           const msg = err instanceof Error ? err.message : String(err)
@@ -195,6 +208,14 @@ export default function App() {
       window.removeEventListener('focus', onFocus)
     }
   }, [refreshAll])
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current)
+      }
+    }
+  }, [])
 
   const handleRunSelfCheck = async (proposalId: string) => {
     setBusyId(proposalId)
@@ -276,22 +297,49 @@ export default function App() {
     }
   }
 
-  const handleScanSessions = async (): Promise<ScanSessionsResult | null> => {
-    if (scanningSessions) return null
-    setScanningSessions(true)
+  const handleToggleIngestSource = async (sourceId: string, enabled: boolean) => {
+    if (togglingSourceId !== null) return
+    setTogglingSourceId(sourceId)
     try {
-      const res = await api.scanSessions()
+      const next = await api.toggleIngestSource(sourceId, enabled)
+      setIngestState(next)
+      const label = next.sources.find((s) => s.id === sourceId)?.label ?? sourceId
       showToast(
-        `已扫描 TSpace / Antigravity / Codex / Cursor，新增 ${res.totalAdded} 条线索`,
-        res.totalAdded > 0 ? 'success' : 'info'
+        enabled ? `已启用「${label}」` : `已暂停「${label}」`,
+        enabled ? 'success' : 'info'
       )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setTogglingSourceId(null)
+    }
+  }
+
+  const handleScanSessions = async (sources?: string[]): Promise<ScanSessionsResult | null> => {
+    if (scanningTarget !== null) return null
+    const targetKey = sources && sources.length === 1 ? sources[0] : '__all__'
+    setScanningTarget(targetKey)
+    try {
+      const res = await api.scanSessions(sources)
+      if (sources && sources.length === 1) {
+        const label = ingestState?.sources.find((s) => s.id === sources[0])?.label ?? sources[0]
+        showToast(
+          `已扫描「${label}」，新增 ${res.totalAdded} 条线索`,
+          res.totalAdded > 0 ? 'success' : 'info'
+        )
+      } else {
+        showToast(
+          `已扫描 ${res.sources.length} 个已启用源，新增 ${res.totalAdded} 条线索`,
+          res.totalAdded > 0 ? 'success' : 'info'
+        )
+      }
       await refreshAll()
       return res
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
       return null
     } finally {
-      setScanningSessions(false)
+      setScanningTarget(null)
     }
   }
 
@@ -306,10 +354,7 @@ export default function App() {
       const res = await api.curateClues(clueIds, engine)
       if (res.createdProposalCount > 0) {
         const noisePart = res.dismissedCount > 0 ? `，过滤 ${res.dismissedCount} 条噪音` : ''
-        showToast(
-          `总编已生成 ${res.createdProposalCount} 条提案${noisePart}`,
-          'success'
-        )
+        showToast(`总编已生成 ${res.createdProposalCount} 条提案${noisePart}`, 'success')
       } else {
         const warningSuffix = res.warnings.length > 0 ? `（${res.warnings[0]}）` : ''
         showToast(
@@ -439,6 +484,41 @@ export default function App() {
     }
   }
 
+  const handleToggleSkillSync = async (enabled: boolean) => {
+    if (skillSyncBusy) return
+    setSkillSyncBusy(true)
+    try {
+      const next = await api.toggleSkillSync(enabled)
+      setSkillSyncState(next)
+      await refreshAll(true)
+      showToast(
+        enabled
+          ? `已开启全局 Skills 自动同步（共 ${next.syncedCount} 项）`
+          : '已暂停全局 Skills 自动同步',
+        enabled ? 'success' : 'info'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSkillSyncBusy(false)
+    }
+  }
+
+  const handleSyncAllSkills = async () => {
+    if (skillSyncBusy) return
+    setSkillSyncBusy(true)
+    try {
+      const next = await api.syncAllSkills()
+      setSkillSyncState(next)
+      await refreshAll(true)
+      showToast(`已同步 ${next.syncedCount} 个项目的全局 Skills`, 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSkillSyncBusy(false)
+    }
+  }
+
   const handleRevealDataDir = async () => {
     if (!overview?.dataDir) return
     try {
@@ -453,101 +533,27 @@ export default function App() {
     await refreshAll()
   }, [refreshAll])
 
+  const handleOpenProjectMapping = useCallback(() => {
+    setIngestSubTab('projects')
+    setTab('ingest')
+  }, [])
+
   const pendingCount = overview?.pendingCount ?? 0
   const clueCount = overview?.clueCount ?? clues.filter((c) => c.status === 'pending').length
+  const totalNoteCount = (overview?.personalNoteCount ?? 0) + (overview?.teamNoteCount ?? 0)
   const queuedTeamCount = teamState?.inbox.filter((i) => i.status === 'queued').length ?? 0
+  const syncedSkillCount = skillSyncState?.syncedCount ?? overview?.syncedSkillCount ?? 0
+  const skillSyncEnabled = skillSyncState?.enabled ?? true
   const mcpBinaryPath = overview?.mcpBinaryPath || 'sevo-mcp.exe'
   const dataDir = overview?.dataDir || '默认本地数据目录'
 
-  const aiSetupPrompt = useMemo(
-    () =>
-      [
-        '请帮我接入本地 Sevo 知识库 MCP 插件，并按以下双轨约定协作：',
-        '',
-        '1. 插件挂载',
-        `- 本机 sevo-mcp 路径：${mcpBinaryPath}（本地数据目录：${dataDir}）`,
-        '- 若当前客户端尚未配置 sevo MCP，请先注册为 Stdio MCP 服务（命令即上述路径，无需额外参数）。',
-        '',
-        '2. 日常排查与防乱报约定（一线模型遵守）',
-        '- 排查问题或改代码前，先用 sevo_search / sevo_read 查阅对应项目已有经验，避免重复踩坑。',
-        '- 普通顺畅完成的任务不要主动上报；仅当遇到以下情况时，调用 sevo_drop_clue 投递客观线索：',
-        '  · 被用户当场纠正了错误认知或旧口径；',
-        '  · 排查踩了反直觉弯路后最终修通；',
-        '  · 用户明确要求记录到知识库。',
-        '- 投递线索必须附带本机真实存在的源码文件路径、函数名或日志字段等锚点，禁止直接改写已有笔记全文。',
-        '',
-        '3. 总编提炼模式（当用户要求整理线索池时）',
-        '- 先调用 sevo_list_clues 拉取待提炼线索与整理习惯，并按锚点核对本机真实源码与已有笔记。',
-        '- 确认有复用价值的条目用 sevo_submit_change（传 source_clue_ids）生成精炼提案；无价值噪音用 sevo_dismiss_clue 忽略。',
-      ].join('\n'),
-    [mcpBinaryPath, dataDir]
-  )
-
-  const mcpConfigJson = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          mcpServers: {
-            sevo: {
-              command: mcpBinaryPath,
-            },
-          },
-        },
-        null,
-        2
-      ),
-    [mcpBinaryPath]
-  )
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current)
-      }
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current)
-      }
+  const { enabledIngestCount, totalIngestCount } = useMemo(() => {
+    const list = ingestState?.sources ?? []
+    return {
+      enabledIngestCount: list.filter((s) => s.enabled).length,
+      totalIngestCount: list.length,
     }
-  }, [])
-
-  const handleSwitchAiTab = (nextTab: AiSetupTab) => {
-    setAiDialogTab(nextTab)
-    setCopiedAiSetup(false)
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current)
-      copyTimerRef.current = null
-    }
-  }
-
-  const handleCopyAiSetup = async () => {
-    const content = aiDialogTab === 'prompt' ? aiSetupPrompt : mcpConfigJson
-    const successToast = aiDialogTab === 'prompt' ? '已复制 AI 接入 Prompt' : '已复制 MCP 插件 JSON'
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(content)
-      } else {
-        const el = document.createElement('textarea')
-        el.value = content
-        el.style.position = 'fixed'
-        el.style.opacity = '0'
-        document.body.appendChild(el)
-        el.select()
-        document.execCommand('copy')
-        document.body.removeChild(el)
-      }
-      setCopiedAiSetup(true)
-      showToast(successToast, 'success')
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current)
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        setCopiedAiSetup(false)
-        copyTimerRef.current = null
-      }, 2000)
-    } catch {
-      showToast('复制失败，请手动选中下方内容复制', 'error')
-    }
-  }
+  }, [ingestState])
 
   return (
     <div className="flex h-screen flex-col overflow-hidden border border-zinc-950/[0.07] bg-[#F5F5F7]">
@@ -564,90 +570,95 @@ export default function App() {
         sidebar={
           <Sidebar>
             <SidebarBody className="pt-3!">
-              <div className="mb-1.5 px-2.5 text-[11px] font-medium tracking-wide text-zinc-400">
-                工作台
+              <div className="space-y-1">
+                <div className="px-2.5 text-[11px] font-medium tracking-wide text-zinc-400">
+                  工作台
+                </div>
+                <SidebarSection>
+                  <SidebarItem current={tab === 'pending'} onClick={() => setTab('pending')}>
+                    <Inbox data-slot="icon" strokeWidth={1.75} />
+                    <SidebarLabel className="text-[13px]">待处理</SidebarLabel>
+                    {pendingCount > 0 ? (
+                      <Badge
+                        color="amber"
+                        className="ml-auto px-1.5 py-[2.5px] text-[11px] tabular-nums"
+                      >
+                        {pendingCount}
+                      </Badge>
+                    ) : clueCount > 0 ? (
+                      <Badge
+                        color="zinc"
+                        className="ml-auto px-1.5 py-[2.5px] text-[11px] tabular-nums"
+                      >
+                        {clueCount}
+                      </Badge>
+                    ) : null}
+                  </SidebarItem>
+
+                  <SidebarItem current={tab === 'knowledge'} onClick={() => setTab('knowledge')}>
+                    <BookOpen data-slot="icon" strokeWidth={1.75} />
+                    <SidebarLabel className="text-[13px]">知识库</SidebarLabel>
+                    {totalNoteCount > 0 && (
+                      <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400">
+                        {totalNoteCount}
+                      </span>
+                    )}
+                  </SidebarItem>
+                </SidebarSection>
               </div>
-              <SidebarSection>
-                <SidebarItem current={tab === 'pending'} onClick={() => setTab('pending')}>
-                  <Inbox data-slot="icon" strokeWidth={1.75} />
-                  <SidebarLabel className="text-[13px]">待处理</SidebarLabel>
-                  {pendingCount > 0 ? (
-                    <Badge color="amber" className="ml-auto px-1.5 py-[2.5px] text-[11px] tabular-nums">
-                      {pendingCount}
-                    </Badge>
-                  ) : clueCount > 0 ? (
-                    <Badge color="zinc" className="ml-auto px-1.5 py-[2.5px] text-[11px] tabular-nums">
-                      {clueCount}
-                    </Badge>
-                  ) : null}
-                </SidebarItem>
 
-                <SidebarItem current={tab === 'knowledge'} onClick={() => setTab('knowledge')}>
-                  <BookOpen data-slot="icon" strokeWidth={1.75} />
-                  <SidebarLabel className="text-[13px]">知识库</SidebarLabel>
-                  {(overview?.personalNoteCount ?? 0) > 0 && (
-                    <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400">
-                      {overview?.personalNoteCount}
-                    </span>
-                  )}
-                </SidebarItem>
+              <div className="mt-5 space-y-1">
+                <div className="px-2.5 text-[11px] font-medium tracking-wide text-zinc-400">
+                  流转与连接
+                </div>
+                <SidebarSection>
+                  <SidebarItem current={tab === 'ingest'} onClick={() => setTab('ingest')}>
+                    <ArrowDownToLine data-slot="icon" strokeWidth={1.75} />
+                    <SidebarLabel className="text-[13px]">采集与接入</SidebarLabel>
+                    {totalIngestCount > 0 && (
+                      <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400">
+                        {enabledIngestCount}/{totalIngestCount}
+                      </span>
+                    )}
+                  </SidebarItem>
 
-                <SidebarItem current={tab === 'team'} onClick={() => setTab('team')}>
-                  <RefreshCw data-slot="icon" strokeWidth={1.75} />
-                  <SidebarLabel className="text-[13px]">团队同步</SidebarLabel>
-                  {queuedTeamCount > 0 && (
-                    <Badge color="sky" className="ml-auto px-1.5 py-[2.5px] text-[11px] tabular-nums">
-                      {queuedTeamCount}
-                    </Badge>
-                  )}
-                </SidebarItem>
-              </SidebarSection>
+                  <SidebarItem current={tab === 'delivery'} onClick={() => setTab('delivery')}>
+                    <ArrowUpFromLine data-slot="icon" strokeWidth={1.75} />
+                    <SidebarLabel className="text-[13px]">分发与同步</SidebarLabel>
+                    {queuedTeamCount > 0 ? (
+                      <Badge
+                        color="amber"
+                        className="ml-auto px-1.5 py-[2.5px] text-[11px] tabular-nums"
+                      >
+                        {queuedTeamCount}
+                      </Badge>
+                    ) : skillSyncEnabled && syncedSkillCount > 0 ? (
+                      <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400">
+                        {syncedSkillCount}
+                      </span>
+                    ) : null}
+                  </SidebarItem>
+                </SidebarSection>
+              </div>
             </SidebarBody>
 
-            <SidebarFooter className="gap-2.5 px-4! py-3!">
-              <button
-                type="button"
-                onClick={() => setAiDialogOpen(true)}
-                className="group flex w-full items-center justify-between gap-2 rounded-lg border border-zinc-200/70 bg-white/80 px-2.5 py-2 text-left text-[12.5px] leading-none font-medium text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition-[border-color,background-color,color,transform] duration-150 hover:border-zinc-300/80 hover:bg-white hover:text-zinc-900 active:scale-[0.98]"
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <Terminal
-                    className="size-3.5 shrink-0 text-zinc-400 transition-colors duration-150 group-hover:text-zinc-700"
+            <SidebarFooter className="border-t-zinc-950/[0.045]! px-3.5! py-2.5!">
+              {overview?.dataDir && (
+                <button
+                  type="button"
+                  onClick={() => void handleRevealDataDir()}
+                  title={`在资源管理器中打开：${overview.dataDir}`}
+                  className="group flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-[11px] leading-none text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.04] hover:text-zinc-600"
+                >
+                  <FolderOpen
+                    className="size-3.5 shrink-0 text-zinc-400/85 transition-colors duration-150 group-hover:text-zinc-600"
                     strokeWidth={1.75}
                   />
-                  <span className="truncate">AI 接入</span>
-                </span>
-                <span className="shrink-0 rounded bg-zinc-900/[0.045] px-1.5 py-0.5 text-[10px] leading-none font-medium tracking-tight text-zinc-400 transition-colors duration-150 group-hover:text-zinc-600">
-                  Prompt / JSON
-                </span>
-              </button>
-
-              <div className="space-y-1.5 rounded-lg bg-zinc-900/[0.03] px-2.5 py-2">
-                <div className="flex items-center justify-between gap-2 text-[11px] leading-4">
-                  <span className="text-zinc-400">团队镜像</span>
-                  <span className="inline-flex items-center gap-1.5 font-medium tabular-nums text-zinc-600">
-                    <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
-                    <span>已同步 · {overview?.lastSyncedAt ?? '--:--'}</span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-[10.5px]">
+                    {overview.dataDir}
                   </span>
-                </div>
-
-                {overview?.dataDir && (
-                  <button
-                    type="button"
-                    onClick={() => void handleRevealDataDir()}
-                    title={`在资源管理器中打开：${overview.dataDir}`}
-                    className="group -mx-1 flex w-[calc(100%+0.5rem)] items-center gap-1.5 rounded px-1 py-0.5 text-left text-[11px] leading-4 text-zinc-400 transition-[background-color,color] duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-700"
-                  >
-                    <FolderOpen
-                      className="size-3 shrink-0 text-zinc-400 transition-colors duration-150 group-hover:text-zinc-600"
-                      strokeWidth={1.75}
-                    />
-                    <span className="min-w-0 flex-1 truncate font-mono text-[10.5px]">
-                      {overview.dataDir}
-                    </span>
-                  </button>
-                )}
-              </div>
+                </button>
+              )}
             </SidebarFooter>
           </Sidebar>
         }
@@ -678,7 +689,7 @@ export default function App() {
             pushedNoteIds={pushedNoteIds}
             busyId={busyId}
             clearingApproved={clearingApproved}
-            scanningSessions={scanningSessions}
+            scanningSessions={scanningTarget !== null}
             curatingTarget={curatingTarget}
             dismissingClueId={dismissingClueId}
             clearingProcessedClues={clearingProcessedClues}
@@ -687,7 +698,7 @@ export default function App() {
             onReject={handleReject}
             onDismiss={handleDismissProposal}
             onClearApproved={handleClearApproved}
-            onScanSessions={handleScanSessions}
+            onScanSessions={() => handleScanSessions()}
             onCurateClues={handleCurateClues}
             onDismissClue={handleDismissClue}
             onClearProcessedClues={handleClearProcessedClues}
@@ -695,7 +706,7 @@ export default function App() {
             onAddHabit={handleAddHabit}
             onUpdateHabit={handleUpdateHabit}
             onDeleteHabit={handleDeleteHabit}
-            onOpenProjectMapping={() => setProjectDialogOpen(true)}
+            onOpenProjectMapping={handleOpenProjectMapping}
           />
         )}
 
@@ -705,19 +716,40 @@ export default function App() {
             onPromoteToTeam={(noteId, title) => void handlePromoteToTeam(noteId, title)}
             onNotesChanged={() => void refreshAll()}
             onNotify={showToast}
-            onOpenProjectMapping={() => setProjectDialogOpen(true)}
+            onOpenProjectMapping={handleOpenProjectMapping}
             projectVersion={projectVersion}
             pushedNoteIds={pushedNoteIds}
           />
         )}
 
-        {tab === 'team' && (
-          <TeamView
+        {tab === 'ingest' && (
+          <IngestView
+            activeSubTab={ingestSubTab}
+            onSubTabChange={setIngestSubTab}
+            ingestState={ingestState}
+            scanningTarget={scanningTarget}
+            togglingSourceId={togglingSourceId}
+            mcpBinaryPath={mcpBinaryPath}
+            dataDir={dataDir}
+            onScanSessions={handleScanSessions}
+            onToggleIngestSource={handleToggleIngestSource}
+            onProjectMappingChanged={handleProjectMappingChanged}
+            onNotify={showToast}
+          />
+        )}
+
+        {tab === 'delivery' && (
+          <DeliveryView
+            skillSyncState={skillSyncState}
+            skillSyncBusy={skillSyncBusy}
             teamState={teamState}
-            busy={teamBusy}
+            teamBusy={teamBusy}
+            onToggleSkillSync={(enabled) => void handleToggleSkillSync(enabled)}
+            onSyncAllSkills={() => void handleSyncAllSkills()}
             onToggleHost={(enabled) => void handleToggleHost(enabled)}
-            onCheckSync={() => void handleCheckTeamSync()}
+            onCheckTeamSync={() => void handleCheckTeamSync()}
             onPublishRelease={() => void handlePublishRelease()}
+            onNotify={showToast}
           />
         )}
       </SidebarLayout>
@@ -759,96 +791,6 @@ export default function App() {
           )}
         </AnimatePresence>
       </div>
-
-      <ProjectMappingDialog
-        open={projectDialogOpen}
-        onClose={() => setProjectDialogOpen(false)}
-        onChanged={handleProjectMappingChanged}
-        onNotify={showToast}
-      />
-
-      <Dialog open={aiDialogOpen} onClose={() => setAiDialogOpen(false)} size="2xl">
-        <DialogTitle>AI 接入</DialogTitle>
-        <DialogDescription>
-          复制双轨协作 Prompt 让 AI 自动挂载插件并遵守防乱报规范，或复制插件 JSON 手动写入客户端配置。
-        </DialogDescription>
-        <DialogBody className="space-y-3">
-          <div
-            role="tablist"
-            aria-label="AI 接入方式"
-            className="grid grid-cols-2 rounded-lg bg-zinc-900/[0.045] p-0.5"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={aiDialogTab === 'prompt'}
-              onClick={() => handleSwitchAiTab('prompt')}
-              className={
-                aiDialogTab === 'prompt'
-                  ? 'rounded-md bg-white px-3 py-1.5 text-xs leading-none font-medium text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)] transition-[background-color,color,box-shadow] duration-150'
-                  : 'rounded-md px-3 py-1.5 text-xs leading-none font-medium text-zinc-500 transition-colors duration-150 hover:text-zinc-800'
-              }
-            >
-              接入 Prompt
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={aiDialogTab === 'json'}
-              onClick={() => handleSwitchAiTab('json')}
-              className={
-                aiDialogTab === 'json'
-                  ? 'rounded-md bg-white px-3 py-1.5 text-xs leading-none font-medium text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.05)] transition-[background-color,color,box-shadow] duration-150'
-                  : 'rounded-md px-3 py-1.5 text-xs leading-none font-medium text-zinc-500 transition-colors duration-150 hover:text-zinc-800'
-              }
-            >
-              插件 JSON
-            </button>
-          </div>
-
-          {aiDialogTab === 'prompt' ? (
-            <>
-              <p className="text-xs/5 text-zinc-500">
-                直接发给 AI 编程助手自动挂载 MCP，或写入项目/全局规则，让一线排查克制上报、总编核对源码后再出提案。
-              </p>
-              <div className="max-h-[28rem] overflow-y-auto rounded-xl border border-zinc-200/65 bg-zinc-50/80 px-4 py-3.5 text-[12px] leading-[1.65] text-zinc-700">
-                <pre className="whitespace-pre-wrap break-words font-sans">{aiSetupPrompt}</pre>
-              </div>
-            </>
-          ) : (
-            <>
-              <p className="text-xs/5 text-zinc-500">
-                适合手动粘贴到 Cursor、Claude Desktop、Windsurf 等工具的{' '}
-                <code className="font-mono text-zinc-700">mcpServers</code> 配置文件中。
-              </p>
-              <div className="overflow-x-auto rounded-xl border border-zinc-200/65 bg-zinc-900 p-4 font-mono text-xs/5 text-zinc-100">
-                <pre className="whitespace-pre-wrap break-all">{mcpConfigJson}</pre>
-              </div>
-              <div className="text-xs text-zinc-500">
-                接入程序路径：<span className="font-mono text-zinc-700">{mcpBinaryPath}</span>
-              </div>
-            </>
-          )}
-        </DialogBody>
-        <DialogActions>
-          <Button plain onClick={() => setAiDialogOpen(false)}>
-            关闭
-          </Button>
-          <Button color="dark/zinc" onClick={() => void handleCopyAiSetup()}>
-            {copiedAiSetup ? (
-              <>
-                <Check data-slot="icon" strokeWidth={1.9} />
-                <span>{aiDialogTab === 'prompt' ? '已复制 Prompt' : '已复制插件 JSON'}</span>
-              </>
-            ) : (
-              <>
-                <Copy data-slot="icon" strokeWidth={1.75} />
-                <span>{aiDialogTab === 'prompt' ? '复制 Prompt' : '复制插件 JSON'}</span>
-              </>
-            )}
-          </Button>
-        </DialogActions>
-      </Dialog>
     </div>
   )
 }

@@ -18,6 +18,8 @@ import {
   FolderInput,
   FolderOpen,
   History,
+  Pencil,
+  Pin,
   RotateCcw,
   Search,
   Share2,
@@ -92,6 +94,9 @@ function sortNoteList(rows: NoteSummary[], sortBy: SortBy): NoteSummary[] {
   if (rows.length <= 1) return rows
   const indexed = rows.map((item, index) => ({ item, index }))
   indexed.sort((a, b) => {
+    if (a.item.pinned !== b.item.pinned) {
+      return a.item.pinned ? -1 : 1
+    }
     if (sortBy === 'title') {
       const cmp = a.item.title.localeCompare(b.item.title, 'zh-CN', {
         numeric: true,
@@ -151,6 +156,10 @@ export function KnowledgeView({
 
   const [copiedContent, setCopiedContent] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
+  const [togglingPin, setTogglingPin] = useState(false)
+  const [editingTrigger, setEditingTrigger] = useState(false)
+  const [triggerDraft, setTriggerDraft] = useState('')
+  const [savingTrigger, setSavingTrigger] = useState(false)
 
   // 导入 Markdown 弹窗
   const [importOpen, setImportOpen] = useState(false)
@@ -179,6 +188,7 @@ export function KnowledgeView({
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const dragDepthRef = useRef(0)
   const historySectionRef = useRef<HTMLDivElement | null>(null)
+  const triggerInputRef = useRef<HTMLInputElement | null>(null)
   const copyContentTimerRef = useRef<number | null>(null)
   const copyPathTimerRef = useRef<number | null>(null)
 
@@ -217,6 +227,8 @@ export function KnowledgeView({
     }
     setCopiedContent(false)
     setCopiedPath(false)
+    setEditingTrigger(false)
+    setTriggerDraft('')
 
     const seq = ++detailReqSeqRef.current
     try {
@@ -304,6 +316,66 @@ export function KnowledgeView({
     }
     return [ALL_PROJECT, ...Array.from(set)]
   }, [projects, project])
+
+  const handleTogglePin = async () => {
+    if (!detail || togglingPin) return
+    setTogglingPin(true)
+    try {
+      const updated = await api.toggleNotePin(detail.id, !detail.pinned)
+      setDetail(updated)
+      setNotes((prev) =>
+        prev.map((item) =>
+          item.id === updated.id
+            ? { ...item, pinned: updated.pinned, triggerHint: updated.triggerHint }
+            : item
+        )
+      )
+      onNotesChanged()
+      showNotice(updated.pinned ? '已置顶笔记' : '已取消置顶', updated.pinned ? 'success' : 'info')
+    } catch (err) {
+      showNotice(getErrorMessage(err, '更新置顶状态失败'), 'error')
+    } finally {
+      setTogglingPin(false)
+    }
+  }
+
+  const startEditTrigger = () => {
+    if (!detail || detail.scope !== 'personal') return
+    setTriggerDraft(detail.triggerHint ?? '')
+    setEditingTrigger(true)
+    window.requestAnimationFrame(() => {
+      triggerInputRef.current?.focus()
+      triggerInputRef.current?.select()
+    })
+  }
+
+  const cancelEditTrigger = () => {
+    if (savingTrigger) return
+    setEditingTrigger(false)
+    setTriggerDraft('')
+  }
+
+  const handleSaveTrigger = async () => {
+    if (!detail || detail.scope !== 'personal' || savingTrigger) return
+    setSavingTrigger(true)
+    try {
+      const updated = await api.updateNoteTrigger(detail.id, triggerDraft.trim())
+      setDetail(updated)
+      setNotes((prev) =>
+        prev.map((item) =>
+          item.id === updated.id ? { ...item, triggerHint: updated.triggerHint } : item
+        )
+      )
+      setEditingTrigger(false)
+      setTriggerDraft('')
+      onNotesChanged()
+      showNotice('已更新适用场景', 'success')
+    } catch (err) {
+      showNotice(getErrorMessage(err, '更新适用场景失败'), 'error')
+    } finally {
+      setSavingTrigger(false)
+    }
+  }
 
   const handleCopyContent = async () => {
     if (!detail) return
@@ -741,13 +813,24 @@ export function KnowledgeView({
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <Badge
-                        color="zinc"
-                        className={clsx(active && 'bg-white/85! text-zinc-600')}
-                      >
-                        {item.project}
-                      </Badge>
-                      <span className="text-[11px] leading-none tabular-nums text-zinc-400">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <Badge
+                          color="zinc"
+                          className={clsx(active && 'bg-white/85! text-zinc-600')}
+                        >
+                          {item.project}
+                        </Badge>
+                        {item.pinned && (
+                          <span className="inline-flex shrink-0 items-center justify-center gap-1 rounded-md bg-amber-500/[0.1] px-1.5 py-[3px] text-[11px] leading-none font-medium text-amber-800/90">
+                            <Pin
+                              className="size-2.5 shrink-0 fill-amber-600/25 text-amber-700/85"
+                              strokeWidth={2}
+                            />
+                            <span>置顶</span>
+                          </span>
+                        )}
+                      </div>
+                      <span className="shrink-0 text-[11px] leading-none tabular-nums text-zinc-400">
                         {item.scope === 'team' ? '只读共享' : `v${item.version}`}
                       </span>
                     </div>
@@ -759,9 +842,9 @@ export function KnowledgeView({
                     >
                       {item.title}
                     </div>
-                    {item.excerpt && (
+                    {(item.triggerHint || item.excerpt) && (
                       <div className="mt-1 line-clamp-2 text-xs/5 text-pretty text-zinc-500">
-                        {item.excerpt}
+                        {item.triggerHint || item.excerpt}
                       </div>
                     )}
                     <div className="mt-2 flex items-center gap-1.5 text-[11px] leading-none tabular-nums text-zinc-400">
@@ -797,6 +880,27 @@ export function KnowledgeView({
                     aria-label="笔记操作工具栏"
                     className="-mr-2.5 flex flex-wrap items-center gap-0.5"
                   >
+                    <button
+                      type="button"
+                      disabled={togglingPin}
+                      onClick={() => void handleTogglePin()}
+                      className={clsx(
+                        'inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium transition-colors duration-150 disabled:opacity-50',
+                        detail.pinned
+                          ? 'bg-amber-500/[0.1] text-amber-800 hover:bg-amber-500/[0.16]'
+                          : 'text-zinc-600 hover:bg-zinc-900/[0.045] hover:text-zinc-900'
+                      )}
+                    >
+                      <Pin
+                        className={clsx(
+                          'size-3.5 shrink-0',
+                          detail.pinned ? 'fill-amber-600/25 text-amber-700' : ''
+                        )}
+                        strokeWidth={1.75}
+                      />
+                      <span>{detail.pinned ? '已置顶' : '置顶'}</span>
+                    </button>
+
                     <button
                       type="button"
                       onClick={handleToggleHistory}
@@ -853,8 +957,73 @@ export function KnowledgeView({
                   </span>
                 </div>
 
+                {/* 适用场景无框轻量元信息行 */}
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[12px] leading-5 text-zinc-500">
+                  {editingTrigger ? (
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <span className="shrink-0 text-[11.5px] leading-none text-zinc-400">
+                        适用场景：
+                      </span>
+                      <input
+                        ref={triggerInputRef}
+                        type="text"
+                        value={triggerDraft}
+                        disabled={savingTrigger}
+                        onChange={(e) => setTriggerDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing) return
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void handleSaveTrigger()
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault()
+                            cancelEditTrigger()
+                          }
+                        }}
+                        placeholder="一句话说明在什么场景下查阅此笔记（留空自动生成）"
+                        className="h-7 min-w-0 flex-1 rounded-md border border-zinc-300/80 bg-zinc-50/70 px-2 text-xs text-zinc-800 placeholder:text-zinc-400 focus:border-zinc-500 focus:bg-white focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingTrigger}
+                        onClick={() => void handleSaveTrigger()}
+                        className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md bg-zinc-800 px-2.5 text-[11.5px] leading-none font-medium text-white transition-colors duration-150 hover:bg-zinc-700 disabled:opacity-45"
+                      >
+                        <span>{savingTrigger ? '保存中…' : '保存'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingTrigger}
+                        onClick={cancelEditTrigger}
+                        className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md px-2 text-[11.5px] leading-none font-medium text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800 disabled:opacity-45"
+                      >
+                        <span>取消</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="min-w-0 flex-1 truncate" title={detail.triggerHint || undefined}>
+                        <span className="text-[11.5px] text-zinc-400">适用场景：</span>
+                        <span className="text-[12px] text-zinc-600">
+                          {detail.triggerHint || '未填写'}
+                        </span>
+                      </div>
+                      {detail.scope === 'personal' && (
+                        <button
+                          type="button"
+                          onClick={startEditTrigger}
+                          className="-mr-2 inline-flex shrink-0 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11.5px] leading-none font-medium text-zinc-500 transition-colors duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-800"
+                        >
+                          <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
+                          <span>修改</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+
                 {/* 磁盘路径无框轻量元信息行 */}
-                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px] leading-none text-zinc-400">
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] leading-none text-zinc-400">
                   <div className="min-w-0 flex-1 truncate" title={detail.filePath}>
                     <span>磁盘路径：</span>
                     <span className="font-mono text-zinc-500">{detail.filePath}</span>

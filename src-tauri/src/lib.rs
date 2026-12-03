@@ -3,6 +3,7 @@ pub mod curator;
 pub mod models;
 #[cfg(test)]
 mod seed;
+pub mod skill_sync;
 pub mod store;
 
 use std::path::PathBuf;
@@ -11,9 +12,10 @@ use std::sync::Mutex;
 use tauri::State;
 
 use crate::models::{
-    ApproveResult, Clue, CurateResult, CuratorEngineInfo, DiscoveredRepo, DropClueInput, Habit,
-    ImportFileInput, NoteDetail, NoteRevision, NoteSummary, Overview, ProjectRuleGroup, Proposal,
-    PublishResult, ScanSessionsResult, SelfCheckResult, TeamInboxItem, TeamState,
+    ApproveResult, BootstrapPack, Clue, CurateResult, CuratorEngineInfo, DiscoveredRepo,
+    DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
+    Overview, ProjectRuleGroup, Proposal, PublishResult, ScanSessionsResult, SelfCheckResult,
+    SkillSyncState, TeamInboxItem, TeamState,
 };
 use crate::store::{normalize_dir_path, resolve_data_dir, SevoStore};
 
@@ -90,6 +92,48 @@ fn search_notes(
 #[tauri::command]
 fn read_note(state: State<AppState>, note_id: String) -> Result<NoteDetail, String> {
     lock_store(&state)?.read_note(&note_id)
+}
+
+#[tauri::command]
+fn toggle_note_pin(
+    state: State<AppState>,
+    note_id: String,
+    pinned: bool,
+) -> Result<NoteDetail, String> {
+    lock_store(&state)?.toggle_note_pin(&note_id, pinned)
+}
+
+#[tauri::command]
+fn update_note_trigger(
+    state: State<AppState>,
+    note_id: String,
+    trigger_hint: String,
+) -> Result<NoteDetail, String> {
+    lock_store(&state)?.update_note_trigger(&note_id, &trigger_hint)
+}
+
+#[tauri::command]
+fn bootstrap_project(
+    state: State<AppState>,
+    project: Option<String>,
+    project_path: Option<String>,
+) -> Result<BootstrapPack, String> {
+    lock_store(&state)?.bootstrap_project(project.as_deref(), project_path.as_deref())
+}
+
+#[tauri::command]
+fn get_skill_sync_state(state: State<AppState>) -> Result<SkillSyncState, String> {
+    lock_store(&state)?.get_skill_sync_state()
+}
+
+#[tauri::command]
+fn toggle_skill_sync(state: State<AppState>, enabled: bool) -> Result<SkillSyncState, String> {
+    lock_store(&state)?.toggle_skill_sync(enabled)
+}
+
+#[tauri::command]
+fn sync_all_skills(state: State<AppState>) -> Result<SkillSyncState, String> {
+    lock_store(&state)?.sync_all_skills()
 }
 
 #[tauri::command]
@@ -222,6 +266,20 @@ fn dismiss_clue(state: State<AppState>, clue_id: String) -> Result<(), String> {
 #[tauri::command]
 fn clear_processed_clues(state: State<AppState>) -> Result<usize, String> {
     lock_store(&state)?.clear_processed_clues()
+}
+
+#[tauri::command]
+fn get_ingest_state(state: State<AppState>) -> Result<IngestState, String> {
+    lock_store(&state)?.get_ingest_state()
+}
+
+#[tauri::command]
+fn toggle_ingest_source(
+    state: State<AppState>,
+    source_id: String,
+    enabled: bool,
+) -> Result<IngestState, String> {
+    lock_store(&state)?.toggle_ingest_source(&source_id, enabled)
 }
 
 #[tauri::command]
@@ -372,6 +430,12 @@ pub fn run() {
             delete_habit,
             search_notes,
             read_note,
+            toggle_note_pin,
+            update_note_trigger,
+            bootstrap_project,
+            get_skill_sync_state,
+            toggle_skill_sync,
+            sync_all_skills,
             save_note,
             create_note,
             list_revisions,
@@ -393,6 +457,8 @@ pub fn run() {
             drop_clue,
             dismiss_clue,
             clear_processed_clues,
+            get_ingest_state,
+            toggle_ingest_source,
             scan_sessions,
             list_curator_engines,
             curate_clues,

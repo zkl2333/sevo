@@ -31,6 +31,14 @@ import { Input } from './catalyst/input'
 
 type DialogTab = 'mappings' | 'discover'
 
+interface ProjectMappingPanelProps {
+  active?: boolean
+  embedded?: boolean
+  onChanged: () => void | Promise<void>
+  onNotify?: (message: string, tone?: 'success' | 'info' | 'error') => void
+  onBusyChange?: (busy: boolean) => void
+}
+
 interface ProjectMappingDialogProps {
   open: boolean
   onClose: () => void
@@ -44,12 +52,13 @@ function getErrorMessage(err: unknown, fallback: string): string {
   return text || fallback
 }
 
-export function ProjectMappingDialog({
-  open,
-  onClose,
+export function ProjectMappingPanel({
+  active = true,
+  embedded = false,
   onChanged,
   onNotify,
-}: ProjectMappingDialogProps) {
+  onBusyChange,
+}: ProjectMappingPanelProps) {
   const [activeTab, setActiveTab] = useState<DialogTab>('mappings')
 
   // Tab A: 项目与绑定目录
@@ -153,18 +162,18 @@ export function ProjectMappingDialog({
   )
 
   useEffect(() => {
-    if (!open) return
+    if (!active) return
     setRenamingProject(null)
     setRenameDraft('')
     void loadGroups()
-  }, [open, loadGroups])
+  }, [active, loadGroups])
 
   useEffect(() => {
-    if (!open) return
+    if (!active) return
     if (activeTab === 'discover' && !hasScannedRepos && !scanningRepos) {
       void handleScanRepos()
     }
-  }, [open, activeTab, hasScannedRepos, scanningRepos, handleScanRepos])
+  }, [active, activeTab, hasScannedRepos, scanningRepos, handleScanRepos])
 
   const existingProjectNames = useMemo(
     () => groups.map((g) => g.project),
@@ -344,26 +353,29 @@ export function ProjectMappingDialog({
 
   const isBusy = addingPath || removingPathId !== null || renamingBusy || mergingRepos
 
-  return (
-    <Dialog
-      open={open}
-      onClose={() => {
-        if (!isBusy) onClose()
-      }}
-      size="2xl"
-    >
-      <DialogTitle>项目划分与目录映射</DialogTitle>
-      <DialogDescription>
-        未绑定时默认按 Git 仓库名自动归类；你也可以将多个关联 Git 仓库合并为同一项目，或指定任意非 Git 目录。
-      </DialogDescription>
+  useEffect(() => {
+    onBusyChange?.(isBusy)
+  }, [isBusy, onBusyChange])
 
-      <DialogBody className="mt-4! space-y-3.5">
-        {/* 顶部双选项卡 Segmented Control */}
-        <div
-          role="tablist"
-          aria-label="项目映射视图切换"
-          className="grid grid-cols-2 rounded-lg bg-zinc-900/[0.045] p-0.5"
-        >
+  return (
+    <div className="space-y-4">
+      {embedded && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-[13px] leading-5 text-pretty text-zinc-500">
+            未绑定时默认按 Git 仓库名自动归类；可将多个关联仓库归并为同一项目，或指定任意非 Git 目录。
+          </p>
+        </div>
+      )}
+
+      {/* 顶部双选项卡 Segmented Control */}
+      <div
+        role="tablist"
+        aria-label="项目映射视图切换"
+        className={clsx(
+          'rounded-lg bg-zinc-900/[0.045] p-0.5',
+          embedded ? 'inline-grid grid-cols-2' : 'grid grid-cols-2'
+        )}
+      >
           <button
             type="button"
             role="tab"
@@ -504,7 +516,12 @@ export function ProjectMappingDialog({
                 </p>
               </div>
             ) : (
-              <div className="max-h-[25rem] space-y-2 overflow-y-auto pr-0.5">
+              <div
+                className={clsx(
+                  'space-y-2',
+                  !embedded && 'max-h-[25rem] overflow-y-auto pr-0.5'
+                )}
+              >
                 {groups.map((group) => {
                   const isRenaming = renamingProject === group.project
                   const isAutoDiscovered = group.paths.length === 0
@@ -754,7 +771,12 @@ export function ProjectMappingDialog({
                 </p>
               </div>
             ) : (
-              <div className="max-h-[18.5rem] divide-y divide-zinc-200/55 overflow-y-auto rounded-xl border border-zinc-200/65 bg-white">
+              <div
+                className={clsx(
+                  'divide-y divide-zinc-200/55 rounded-xl border border-zinc-200/65 bg-white',
+                  !embedded && 'max-h-[18.5rem] overflow-y-auto'
+                )}
+              >
                 {discoveredRepos.map((repo) => {
                   const checked = selectedSet.has(repo.dirPath)
                   return (
@@ -882,10 +904,42 @@ export function ProjectMappingDialog({
             )}
           </div>
         )}
+    </div>
+  )
+}
+
+export function ProjectMappingDialog({
+  open,
+  onClose,
+  onChanged,
+  onNotify,
+}: ProjectMappingDialogProps) {
+  const [busy, setBusy] = useState(false)
+
+  return (
+    <Dialog
+      open={open}
+      onClose={() => {
+        if (!busy) onClose()
+      }}
+      size="2xl"
+    >
+      <DialogTitle>项目划分与目录映射</DialogTitle>
+      <DialogDescription>
+        未绑定时默认按 Git 仓库名自动归类；你也可以将多个关联 Git 仓库合并为同一项目，或指定任意非 Git 目录。
+      </DialogDescription>
+
+      <DialogBody className="mt-4!">
+        <ProjectMappingPanel
+          active={open}
+          onChanged={onChanged}
+          onNotify={onNotify}
+          onBusyChange={setBusy}
+        />
       </DialogBody>
 
       <DialogActions className="mt-4!">
-        <Button plain disabled={isBusy} onClick={onClose}>
+        <Button plain disabled={busy} onClick={onClose}>
           关闭
         </Button>
       </DialogActions>

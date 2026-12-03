@@ -1,5 +1,6 @@
 import type {
   ApproveResult,
+  BootstrapPack,
   Clue,
   CurateResult,
   CuratorEngineInfo,
@@ -7,6 +8,8 @@ import type {
   DropClueInput,
   Habit,
   ImportFileInput,
+  IngestSourceStatus,
+  IngestState,
   NoteDetail,
   NoteRevision,
   NoteSummary,
@@ -17,6 +20,8 @@ import type {
   PublishResult,
   ScanSessionsResult,
   SelfCheckResult,
+  SkillSyncState,
+  SyncedSkillSummary,
   TeamInboxItem,
   TeamState,
 } from './types'
@@ -30,6 +35,8 @@ const notesDb: NoteDetail[] = [
     title: '客户端上报标识说明',
     content:
       '# 客户端上报标识说明\n\n排查掉线和登录异常时，先核对日志里的上报字段：\n\n- 统一使用 `client_id` 区分终端来源\n- 旧字段 `device_tag` 已废弃，不再用于新版本统计\n- 核对日志索引：`gateway-client-*`\n',
+    triggerHint: '排查桌面端掉线或查询客户端上报日志字段时查阅',
+    pinned: true,
     filePath: '.sevo/personal/desktop-client/client-identity.md',
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
@@ -42,6 +49,8 @@ const notesDb: NoteDetail[] = [
     title: '常用日志查询入口',
     content:
       '# 常用日志查询入口\n\n排查多区域与异步订单问题时，按环境选择对应入口：\n\n- 主集群正式环境：`logs.internal.example`\n- 旧版备用入口：`legacy-logs.internal.example`（历史兼容说明，遇到超时可切换）\n- 华东集群环境：`logs-east.internal.example`\n- 华西集群环境：`logs-west.internal.example`\n',
+    triggerHint: '排查多区域异步订单日志、选择对应集群查询入口时阅读',
+    pinned: false,
     filePath: '.sevo/personal/cloud-console/elk-domains.md',
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
@@ -54,6 +63,8 @@ const notesDb: NoteDetail[] = [
     title: '灰度上线核查步骤',
     content:
       '# 灰度上线核查步骤\n\n每次发版后需人工打开后台逐项核对以下指标：\n\n1. 进入日志平台筛选 `app_version`\n2. 手动对比近 30 分钟错误率与崩溃率\n3. 确认无批量 `401` 掉线告警后通知群里放量\n',
+    triggerHint: '移动端灰度发版或检查批量 401 掉线告警时阅读',
+    pinned: false,
     filePath: '.sevo/personal/mobile-app/gray-release-check.md',
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
@@ -66,6 +77,8 @@ const notesDb: NoteDetail[] = [
     title: 'WebSocket 常见错误码对照',
     content:
       '# WebSocket 常见错误码对照\n\n- `4001`：登录态过期，需重新扫码\n- `4003`：同一账号在其他设备抢占登录\n- `4008`：心跳超时，检查本地代理或休眠策略\n',
+    triggerHint: '排查 WebSocket 断连错误码（4001/4003/4008）时阅读',
+    pinned: false,
     filePath: '.sevo/team/desktop-client/ws-error-codes.md',
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
@@ -85,6 +98,7 @@ const proposalsDb: Proposal[] = [
     beforeText: '- 统一使用 `client_id` 区分终端来源',
     afterText:
       '- PC 端日志请筛选 `pc_client_id`（对应前端采集模块中的 PC 上报逻辑，详见 `src/main/telemetry.ts`）\n- 移动端日志请筛选 `mobile_device_id`（移动端使用独立上报通道，排查时请勿与 PC 字段混查）',
+    triggerHint: '排查 PC 或移动端掉线工单、核对上报设备标识字段时阅读',
     status: 'pending',
     rejectReason: null,
     revisionCount: 0,
@@ -101,6 +115,7 @@ const proposalsDb: Proposal[] = [
       '同事按笔记访问 legacy-logs.internal.example 持续超时；运维确认该旧域名上月已下线，移除避免误导。',
     beforeText: '- 旧版备用入口：`legacy-logs.internal.example`（历史兼容说明，遇到超时可切换）',
     afterText: '',
+    triggerHint: '查询多区域订单日志并选择正确日志集群域名时阅读',
     status: 'pending',
     rejectReason: null,
     revisionCount: 0,
@@ -119,6 +134,7 @@ const proposalsDb: Proposal[] = [
       '1. 进入日志平台筛选 `app_version`\n2. 手动对比近 30 分钟错误率与崩溃率\n3. 确认无批量 `401` 掉线告警后通知群里放量',
     afterText:
       '发版后执行一键核查脚本检查最近 30 分钟的错误率、崩溃率与 401 告警情况：\n```bash\npnpm check:gray --version <版本号> --window 30m\n```\n当脚本返回错误率低于 0.5% 且无批量 401 掉线记录时，即可通知群内继续放量。',
+    triggerHint: '移动端灰度发版执行一键错误率与 401 核查命令时阅读',
     status: 'pending',
     rejectReason: null,
     revisionCount: 0,
@@ -192,6 +208,36 @@ const cluesDb: Clue[] = [
     proposalId: null,
     createdAt: '2026-12-02 19:00:00',
   },
+  {
+    id: 'clue-codex-memory-demo-5',
+    source: 'codex_memory',
+    canonicalThreadId: 'memhash:preview-codex-memory-01',
+    projectPath: 'E:\\workspace\\work\\desktop-client',
+    project: '桌面客户端',
+    signalKind: '外部记忆',
+    title: 'Codex 记忆：桌面端打包与 IPC 调试偏好',
+    summary: '新增记忆章节（E:\\workspace\\work\\desktop-client）：桌面端主进程与渲染进程通信变更后需同步更新 preload 类型声明',
+    anchors: ['~/.codex/memories/MEMORY.md', 'src/preload/index.ts'],
+    snippet: '[来源] Codex MEMORY.md / Task Group: 桌面端打包与 IPC 调试偏好\n\n### User preferences\n- 修改 IPC 通道后同步核对 preload 与渲染层类型定义\n\n### Reusable knowledge\n- 打包前先执行 typecheck 与单测，避免发布阶段才暴露字段不匹配',
+    status: 'pending',
+    proposalId: null,
+    createdAt: '2026-12-02 19:15:00',
+  },
+  {
+    id: 'clue-repo-rules-demo-6',
+    source: 'cursor_and_repo_rules',
+    canonicalThreadId: 'memhash:preview-repo-rules-01',
+    projectPath: 'E:\\workspace\\work\\sevo',
+    project: 'Sevo',
+    signalKind: '仓库规则',
+    title: '仓库规则(AGENTS.md)：构建与验证命令',
+    summary: '新增记忆章节：后端改动完成后需运行 cargo test 与 cargo check --bins，前端改动需通过 tsc --noEmit',
+    anchors: ['AGENTS.md', 'src-tauri/src/collector.rs'],
+    snippet: '[来源] AGENTS.md / 构建与验证命令\n\n```bash\n# 后端校验\ncargo test\ncargo check --bins\n```',
+    status: 'pending',
+    proposalId: null,
+    createdAt: '2026-12-02 19:20:00',
+  },
 ]
 
 const curatorEnginesMock: CuratorEngineInfo[] = [
@@ -239,7 +285,189 @@ function nowHhmm(): string {
 
 let hostMode = false
 let lastSyncedAt = nowHhmm()
+let skillSyncEnabled = true
+let skillLastSyncedAt = '2026-12-02 10:00:00'
+let ingestLastScannedAt = '2026-12-02 19:20:00'
+const disabledIngestSources = new Set<string>()
 const inboxDb: TeamInboxItem[] = []
+
+interface MockIngestSourceMeta {
+  id: string
+  category: 'session' | 'memory'
+  label: string
+  description: string
+  locationHint: string
+  detected: boolean
+}
+
+const mockIngestCatalog: MockIngestSourceMeta[] = [
+  {
+    id: 'tspace',
+    category: 'session',
+    label: 'TSpace 会话记录',
+    description: '增量提取 TSpace 本地会话中的用户纠正与排障修复线索',
+    locationHint: '~/.canvas-dev-local/data-local/agent_threads',
+    detected: true,
+  },
+  {
+    id: 'antigravity',
+    category: 'session',
+    label: 'Antigravity 会话日志',
+    description: '增量解析 Antigravity 对话转录日志中的用户纠正与排障线索',
+    locationHint: '~/.gemini/antigravity-cli/brain',
+    detected: true,
+  },
+  {
+    id: 'codex',
+    category: 'session',
+    label: 'Codex 终端会话',
+    description: '增量读取 Codex CLI 终端会话中的工具报错修复与纠正信号',
+    locationHint: '~/.codex/sessions',
+    detected: true,
+  },
+  {
+    id: 'cursor',
+    category: 'session',
+    label: 'Cursor 对话记录',
+    description: '只读检索 Cursor 本地会话数据库中的近期对话线索',
+    locationHint: '%APPDATA%\\Cursor\\User\\globalStorage\\state.vscdb',
+    detected: true,
+  },
+  {
+    id: 'codex_memory',
+    category: 'memory',
+    label: 'Codex 长期记忆',
+    description: '按任务分组与章节哈希增量采集 Codex 长期记忆与全局 AGENTS.md 规则',
+    locationHint: '~/.codex/memories/MEMORY.md · ~/.codex/AGENTS.md',
+    detected: true,
+  },
+  {
+    id: 'tspace_memory',
+    category: 'memory',
+    label: 'TSpace 助手记忆',
+    description: '采集 TSpace 助手配置中的长期记忆与主题页，自动跳过运行时快照',
+    locationHint: '~/.canvas-dev-local/data-local/bots/bots.json',
+    detected: true,
+  },
+  {
+    id: 'claude_memory',
+    category: 'memory',
+    label: 'Claude Code 记忆与规则',
+    description: '增量采集 Claude Code 全局规则、rules 目录与项目记忆文件',
+    locationHint: '~/.claude/CLAUDE.md · ~/.claude/rules/*.md',
+    detected: true,
+  },
+  {
+    id: 'gemini_memory',
+    category: 'memory',
+    label: 'Gemini / Antigravity 全局规则',
+    description: '增量采集 Gemini 全局说明与 Antigravity 自定义规则目录',
+    locationHint: '~/.gemini/GEMINI.md · ~/.gemini/config/rules/*.md',
+    detected: true,
+  },
+  {
+    id: 'opencode_memory',
+    category: 'memory',
+    label: 'OpenCode / Pi 全局规则',
+    description: '增量采集 OpenCode 与 Pi 代理的全局 AGENTS.md 规则章节',
+    locationHint: '~/.config/opencode/AGENTS.md · ~/.pi/agent/AGENTS.md',
+    detected: true,
+  },
+  {
+    id: 'cursor_and_repo_rules',
+    category: 'memory',
+    label: 'Cursor 规则记忆与绑定仓库规则',
+    description: '只读读取 Cursor 个人规则与候选记忆，并扫描已绑定项目的仓库规则文件',
+    locationHint: 'Cursor state.vscdb (ItemTable) · 已绑定仓库 AGENTS.md / CLAUDE.md / .cursor/rules/*.mdc',
+    detected: true,
+  },
+]
+
+function buildMockIngestState(): IngestState {
+  const counts = new Map<string, number>()
+  for (const clue of cluesDb) {
+    counts.set(clue.source, (counts.get(clue.source) ?? 0) + 1)
+  }
+  const sources: IngestSourceStatus[] = mockIngestCatalog.map((item) => ({
+    ...item,
+    enabled: !disabledIngestSources.has(item.id),
+    capturedCount: counts.get(item.id) ?? 0,
+  }))
+  return {
+    lastScannedAt: ingestLastScannedAt,
+    sources,
+  }
+}
+
+function deriveMockTriggerHint(title: string, content: string): string {
+  const firstPoint = content
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l && !l.startsWith('#') && !l.startsWith('```'))
+    ?.replace(/^[-*+\d.、\s]+/, '')
+    .trim()
+  const raw = firstPoint ? `涉及「${title}」时阅读：${firstPoint}` : `涉及「${title}」相关开发或排查时阅读`
+  return raw.length > 60 ? `${raw.slice(0, 59)}…` : raw
+}
+
+function fnv1a32Hex(input: string): string {
+  let hash = 0x811c9dc5
+  const bytes = new TextEncoder().encode(input)
+  for (const b of bytes) {
+    hash ^= b
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16).padStart(8, '0')
+}
+
+function safeMockSkillSlug(project: string): string {
+  const trimmed = project.trim()
+  let ascii = ''
+  let prevDash = false
+  let hasNonAscii = false
+  for (const ch of trimmed) {
+    if (/[a-zA-Z0-9]/.test(ch)) {
+      ascii += ch.toLowerCase()
+      prevDash = false
+    } else if (/[\s_\-/\\.]/.test(ch)) {
+      if (!prevDash && ascii.length > 0) {
+        ascii += '-'
+        prevDash = true
+      }
+    } else if (ch.charCodeAt(0) > 127) {
+      hasNonAscii = true
+      if (!prevDash && ascii.length > 0) {
+        ascii += '-'
+        prevDash = true
+      }
+    }
+  }
+  const clean = ascii.replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '')
+  if (!hasNonAscii && clean) return clean
+  const hash = fnv1a32Hex(trimmed)
+  return clean ? `${clean}-${hash}` : `proj-${hash}`
+}
+
+function buildMockSkillItems(): SyncedSkillSummary[] {
+  const grouped = new Map<string, NoteDetail[]>()
+  for (const n of notesDb) {
+    const arr = grouped.get(n.project) ?? []
+    arr.push(n)
+    grouped.set(n.project, arr)
+  }
+  return Array.from(grouped.entries())
+    .map(([project, list]) => {
+      const skillName = `sevo-${safeMockSkillSlug(project)}`
+      return {
+        project,
+        skillName,
+        skillFilePath: `~/.agents/skills/${skillName}/SKILL.md`,
+        noteCount: list.length,
+        pinnedCount: list.filter((x) => x.pinned).length,
+      }
+    })
+    .sort((a, b) => b.noteCount - a.noteCount || a.project.localeCompare(b.project))
+}
 
 interface MockProjectMapping {
   id: number
@@ -361,6 +589,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         hostMode,
         dataDir: '.sevo（浏览器预览模式）',
         mcpBinaryPath: 'sevo-mcp.exe',
+        syncedSkillCount: buildMockSkillItems().length,
       } satisfies Overview
     case 'list_proposals':
       return [...proposalsDb]
@@ -389,6 +618,9 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       const n = notesDb.find((x) => x.id === p.targetNoteId)!
       p.status = 'approved'
       n.content = p.afterText ? n.content.replace(p.beforeText, p.afterText) : n.content.replace(p.beforeText, '')
+      if (p.triggerHint?.trim()) {
+        n.triggerHint = p.triggerHint.trim()
+      }
       n.version += 1
       revisionsDb.unshift({
         id: revisionsDb.length + 1,
@@ -679,6 +911,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           slug,
           title,
           content: normalized,
+          triggerHint: deriveMockTriggerHint(title, normalized),
+          pinned: false,
           filePath: `.sevo/personal/${folder}/${slug}.md`,
           version: 1,
           updatedAt: '刚刚',
@@ -713,7 +947,14 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       return notesDb
         .filter((n) => (!scope || scope === 'all' || n.scope === scope))
         .filter((n) => (!project || project === '全部' || n.project === project))
-        .filter((n) => !q || n.title.toLowerCase().includes(q) || n.content.toLowerCase().includes(q))
+        .filter(
+          (n) =>
+            !q ||
+            n.title.toLowerCase().includes(q) ||
+            n.content.toLowerCase().includes(q) ||
+            n.triggerHint.toLowerCase().includes(q),
+        )
+        .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt))
         .map<NoteSummary>((n) => ({
           id: n.id,
           scope: n.scope,
@@ -721,6 +962,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           slug: n.slug,
           title: n.title,
           excerpt: n.content.split('\n').find((l) => l && !l.startsWith('#')) || '',
+          triggerHint: n.triggerHint || deriveMockTriggerHint(n.title, n.content),
+          pinned: n.pinned,
           filePath: n.filePath,
           version: n.version,
           updatedAt: n.updatedAt,
@@ -728,6 +971,100 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
     }
     case 'read_note':
       return { ...notesDb.find((n) => n.id === args.noteId)! }
+    case 'toggle_note_pin': {
+      const noteId = String(args.noteId ?? '')
+      const n = notesDb.find((x) => x.id === noteId)
+      if (!n) throw new Error(`未找到笔记: ${noteId}`)
+      n.pinned = Boolean(args.pinned)
+      return { ...n }
+    }
+    case 'update_note_trigger': {
+      const noteId = String(args.noteId ?? '')
+      const n = notesDb.find((x) => x.id === noteId)
+      if (!n) throw new Error(`未找到笔记: ${noteId}`)
+      const hint = String(args.triggerHint ?? '').trim()
+      n.triggerHint = hint || deriveMockTriggerHint(n.title, n.content)
+      return { ...n }
+    }
+    case 'bootstrap_project': {
+      const explicitProject = String(args.project ?? '').trim()
+      const projectPath = normalizeDirPath(String(args.projectPath ?? ''))
+      const allProjects = Array.from(new Set(notesDb.map((n) => n.project)))
+      let resolvedProject = ''
+      let matchedBy = 'overview'
+      if (projectPath) {
+        const lower = projectPath.toLowerCase()
+        const hit = projectMappingsDb.find(
+          (m) => lower === m.dirPath.toLowerCase() || lower.startsWith(`${m.dirPath.toLowerCase()}/`),
+        )
+        if (hit) {
+          resolvedProject = hit.project
+          matchedBy = 'mapped_path'
+        } else if (explicitProject) {
+          resolvedProject = explicitProject
+          matchedBy = 'explicit_project'
+        } else {
+          const leaf = projectPath.split('/').pop() || ''
+          if (leaf) {
+            resolvedProject = leaf
+            matchedBy = 'git_root'
+          }
+        }
+      } else if (explicitProject) {
+        resolvedProject = explicitProject
+        matchedBy = 'explicit_project'
+      }
+      const matchedNotes = resolvedProject
+        ? notesDb
+            .filter((n) => n.project === resolvedProject)
+            .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt))
+        : []
+      return {
+        resolvedProject,
+        matchedBy,
+        pinnedRules: matchedNotes
+          .filter((n) => n.pinned)
+          .map((n) => ({
+            noteId: n.id,
+            title: n.title,
+            triggerHint: n.triggerHint || deriveMockTriggerHint(n.title, n.content),
+            digest: n.content.replace(/^# .*\n+/, '').trim().slice(0, 280),
+            filePath: n.filePath,
+          })),
+        noteMap: matchedNotes.map((n) => ({
+          noteId: n.id,
+          scope: n.scope,
+          title: n.title,
+          triggerHint: n.triggerHint || deriveMockTriggerHint(n.title, n.content),
+          filePath: n.filePath,
+          pinned: n.pinned,
+          updatedAt: n.updatedAt,
+        })),
+        habits: habitsDb.map((h) => h.ruleText),
+        allProjects,
+      } satisfies BootstrapPack
+    }
+    case 'get_skill_sync_state': {
+      const items = buildMockSkillItems()
+      return {
+        enabled: skillSyncEnabled,
+        skillsDir: '~/.agents/skills（浏览器预览模式）',
+        syncedCount: items.length,
+        lastSyncedAt: skillLastSyncedAt,
+        items,
+      } satisfies SkillSyncState
+    }
+    case 'toggle_skill_sync': {
+      skillSyncEnabled = Boolean(args.enabled)
+      if (skillSyncEnabled) {
+        skillLastSyncedAt = `2026-12-02 ${nowHhmm()}:00`
+      }
+      return runBrowserFallback('get_skill_sync_state')
+    }
+    case 'sync_all_skills': {
+      skillLastSyncedAt = `2026-12-02 ${nowHhmm()}:00`
+      return runBrowserFallback('get_skill_sync_state')
+    }
     case 'save_note': {
       const n = notesDb.find((x) => x.id === args.noteId)!
       n.title = String(args.title)
@@ -745,13 +1082,17 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
     }
     case 'create_note': {
       const id = `personal-${Date.now()}`
+      const title = String(args.title)
+      const content = String(args.content)
       const n: NoteDetail = {
         id,
         scope: 'personal',
         project: String(args.project),
         slug: `note-${Date.now()}`,
-        title: String(args.title),
-        content: String(args.content),
+        title,
+        content,
+        triggerHint: deriveMockTriggerHint(title, content),
+        pinned: false,
         filePath: `.sevo/personal/${Date.now()}.md`,
         version: 1,
         updatedAt: '刚刚',
@@ -829,6 +1170,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
             slug: item.slug,
             title: item.title,
             content: item.content,
+            triggerHint: deriveMockTriggerHint(item.title, item.content),
+            pinned: false,
             filePath: `.sevo/team/${item.slug}.md`,
             version: 1,
             updatedAt: nowHhmm(),
@@ -900,10 +1243,25 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       }
       return removed
     }
+    case 'get_ingest_state':
+      return buildMockIngestState()
+    case 'toggle_ingest_source': {
+      const sourceId = String(args.sourceId ?? '').trim().toLowerCase()
+      const enabled = Boolean(args.enabled)
+      if (!mockIngestCatalog.some((s) => s.id === sourceId)) {
+        throw new Error(`未知的输入采集源: ${sourceId}`)
+      }
+      if (enabled) {
+        disabledIngestSources.delete(sourceId)
+      } else {
+        disabledIngestSources.add(sourceId)
+      }
+      return buildMockIngestState()
+    }
     case 'scan_sessions': {
       const reqSources = Array.isArray(args.sources) && args.sources.length > 0
         ? (args.sources as string[])
-        : ['antigravity', 'codex', 'cursor', 'tspace']
+        : mockIngestCatalog.filter((s) => !disabledIngestSources.has(s.id)).map((s) => s.id)
       const addedId = `clue-antigravity-scan-${Date.now()}`
       const alreadyHasScanned = cluesDb.some((c) => c.source === 'antigravity')
       let added = 0
@@ -925,6 +1283,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         })
         added = 1
       }
+      ingestLastScannedAt = `2026-12-02 ${nowHhmm()}:00`
       return {
         totalAdded: added,
         pendingClueCount: cluesDb.filter((c) => c.status === 'pending').length,
@@ -934,7 +1293,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           addedClues: src === 'antigravity' ? added : 0,
           skippedReason: null,
         })),
-        scannedAt: nowHhmm(),
+        scannedAt: ingestLastScannedAt,
       } satisfies ScanSessionsResult
     }
     case 'list_curator_engines':
@@ -961,6 +1320,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           sourceContext: clue.summary,
           beforeText: '',
           afterText: `- ${clue.summary}\n- 参考锚点：${clue.anchors.map((a) => `\`${a}\``).join('、')}`,
+          triggerHint: `处理「${clue.title.replace(/^(用户纠正：|排障修复：)/, '')}」相关场景时阅读`,
           status: 'pending',
           rejectReason: null,
           revisionCount: 0,

@@ -87,6 +87,8 @@ pub(crate) struct CuratorAction {
     pub before_text: String,
     #[serde(default)]
     pub after_text: String,
+    #[serde(default)]
+    pub trigger_hint: String,
 }
 
 fn configure_no_window(cmd: &mut Command) {
@@ -380,7 +382,8 @@ fn build_curator_json_schema() -> Value {
                         "target_note_id",
                         "target_slug",
                         "before_text",
-                        "after_text"
+                        "after_text",
+                        "trigger_hint"
                     ],
                     "additionalProperties": false,
                     "properties": {
@@ -403,7 +406,8 @@ fn build_curator_json_schema() -> Value {
                         "target_note_id": { "type": "string" },
                         "target_slug": { "type": "string" },
                         "before_text": { "type": "string" },
-                        "after_text": { "type": "string" }
+                        "after_text": { "type": "string" },
+                        "trigger_hint": { "type": "string" }
                     }
                 }
             }
@@ -420,8 +424,8 @@ fn build_curator_prompt(
     prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
     prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
     prompt.push_str("## 审编规则\n");
-    prompt.push_str("1. 逐条审视线索：若只是日常琐事、一次性临时操作、无跨会话复用价值的噪音，输出 `decision: \"dismiss\"`，其余提案字段留空字符串 `\"\"`，在 `reason` 中简述丢弃原因。\n");
-    prompt.push_str("2. 若确有跨会话复用的排障锚点、架构边界、用户明确纠正或防坑价值，合并同类线索输出 `decision: \"propose\"`，并填齐 `kind`（修正/新增/清理/转脚本）、`project`、`title`、`scene`、`after_text`、`source_clue_ids`。\n");
+    prompt.push_str("1. 逐条审视线索：若只是日常琐事、一次性临时操作、无跨会话复用价值的噪音，输出 `decision: \"dismiss\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，在 `reason` 中简述丢弃原因。\n");
+    prompt.push_str("2. 若确有跨会话复用的排查锚点、架构边界、用户明确纠正或常见问题处理经验，合并同类线索输出 `decision: \"propose\"`，并填齐 `kind`（修正/新增/清理/转脚本）、`project`、`title`、`scene`、`after_text`、`trigger_hint`、`source_clue_ids`。其中 `trigger_hint` 必须用一句简短的话（≤50 字）说明适用场景（即后续在什么具体开发或排查场景下需要查阅此笔记，例如：排查连接断开与心跳超时问题时查阅）。\n");
     prompt.push_str("3. 若已有高度相关的个人笔记，填写对应的 `target_note_id` 与精准的 `before_text`（必须与下方现有笔记原文完全一致，若为文末追加则 `before_text` 留空）；若无相关笔记则 `kind` 用 `新增`、`target_note_id` 留空。\n");
     prompt.push_str("4. 严守用户整理习惯：结论先行、精简不超 240 字、保留真实源码路径/字段名/日志索引，PC 与移动端严格分端隔离不串词。\n");
     prompt.push_str("5. 每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n\n");
@@ -876,6 +880,11 @@ pub fn curate_clues_with_cli(
                         Some(before_text.clone())
                     },
                     after_text: after_text.clone(),
+                    trigger_hint: if action.trigger_hint.trim().is_empty() {
+                        None
+                    } else {
+                        Some(action.trigger_hint.trim().to_string())
+                    },
                     force_draft: Some(force_draft),
                     source_clue_ids: Some(valid_cids.clone()),
                 };
@@ -937,13 +946,14 @@ mod tests {
         // 2. Wrapped CLI JSON envelope with markdown code fence inside result string
         let wrapped = json!({
             "type": "result",
-            "result": "```json\n{\"actions\":[{\"decision\":\"propose\",\"source_clue_ids\":[\"clue-2\"],\"reason\":\"\",\"kind\":\"新增\",\"project\":\"Sevo\",\"title\":\"测试提案\",\"scene\":\"排障沉淀\",\"target_note_id\":\"\",\"target_slug\":\"test-slug\",\"before_text\":\"\",\"after_text\":\"- 结论先行\"}]}\n```"
+            "result": "```json\n{\"actions\":[{\"decision\":\"propose\",\"source_clue_ids\":[\"clue-2\"],\"reason\":\"\",\"kind\":\"新增\",\"project\":\"Sevo\",\"title\":\"测试提案\",\"scene\":\"排障沉淀\",\"target_note_id\":\"\",\"target_slug\":\"test-slug\",\"before_text\":\"\",\"after_text\":\"- 结论先行\",\"trigger_hint\":\"排查总编解析异常时阅读\"}]}\n```"
         })
         .to_string();
         let parsed2 = parse_curator_output(&wrapped).expect("parse wrapped");
         assert_eq!(parsed2.actions.len(), 1);
         assert_eq!(parsed2.actions[0].decision, "propose");
         assert_eq!(parsed2.actions[0].title, "测试提案");
+        assert_eq!(parsed2.actions[0].trigger_hint, "排查总编解析异常时阅读");
     }
 
     #[test]

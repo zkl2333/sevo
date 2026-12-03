@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { runBrowserFallback } from './browserFallback'
 import type {
   ApproveResult,
+  BootstrapPack,
   Clue,
   CurateResult,
   CuratorEngineInfo,
@@ -9,6 +10,7 @@ import type {
   DropClueInput,
   Habit,
   ImportFileInput,
+  IngestState,
   NoteDetail,
   NoteRevision,
   NoteSummary,
@@ -18,6 +20,7 @@ import type {
   PublishResult,
   ScanSessionsResult,
   SelfCheckResult,
+  SkillSyncState,
   TeamInboxItem,
   TeamState,
 } from './types'
@@ -72,6 +75,19 @@ export const api = {
       project: project ?? null,
     }),
   readNote: (noteId: string) => callCommand<NoteDetail>('read_note', { noteId }),
+  toggleNotePin: (noteId: string, pinned: boolean) =>
+    callCommand<NoteDetail>('toggle_note_pin', { noteId, pinned }),
+  updateNoteTrigger: (noteId: string, triggerHint: string) =>
+    callCommand<NoteDetail>('update_note_trigger', { noteId, triggerHint }),
+  bootstrapProject: (project?: string, projectPath?: string) =>
+    callCommand<BootstrapPack>('bootstrap_project', {
+      project: project ?? null,
+      projectPath: projectPath ?? null,
+    }),
+  getSkillSyncState: () => callCommand<SkillSyncState>('get_skill_sync_state'),
+  toggleSkillSync: (enabled: boolean) =>
+    callCommand<SkillSyncState>('toggle_skill_sync', { enabled }),
+  syncAllSkills: () => callCommand<SkillSyncState>('sync_all_skills'),
   saveNote: (noteId: string, title: string, content: string, summary?: string) =>
     callCommand<NoteDetail>('save_note', {
       noteId,
@@ -108,6 +124,9 @@ export const api = {
   dropClue: (input: DropClueInput) => callCommand<Clue>('drop_clue', { input }),
   dismissClue: (clueId: string) => callCommand<void>('dismiss_clue', { clueId }),
   clearProcessedClues: () => callCommand<number>('clear_processed_clues'),
+  getIngestState: () => callCommand<IngestState>('get_ingest_state'),
+  toggleIngestSource: (sourceId: string, enabled: boolean) =>
+    callCommand<IngestState>('toggle_ingest_source', { sourceId, enabled }),
   scanSessions: (sources?: string[]) =>
     callCommand<ScanSessionsResult>('scan_sessions', { sources: sources ?? null }),
   listCuratorEngines: () =>

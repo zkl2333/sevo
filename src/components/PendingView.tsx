@@ -92,14 +92,28 @@ function clueSourceLabel(source: ClueSource): string {
       return 'Codex'
     case 'cursor':
       return 'Cursor'
+    case 'codex_memory':
+      return 'Codex 记忆'
+    case 'tspace_memory':
+      return 'TSpace 记忆'
+    case 'claude_memory':
+      return 'Claude 记忆'
+    case 'gemini_memory':
+      return 'Gemini 规则'
+    case 'opencode_memory':
+      return 'OpenCode 规则'
+    case 'cursor_and_repo_rules':
+      return 'Cursor / 仓库规则'
     default:
       return source
   }
 }
 
-function clueSignalBadgeColor(kind: ClueSignalKind): 'amber' | 'sky' | 'zinc' {
+function clueSignalBadgeColor(kind: ClueSignalKind): 'amber' | 'sky' | 'indigo' | 'emerald' | 'zinc' {
   if (kind === '用户纠正') return 'amber'
   if (kind === '踩坑排障') return 'sky'
+  if (kind === '外部记忆') return 'indigo'
+  if (kind === '仓库规则') return 'emerald'
   return 'zinc'
 }
 
@@ -461,7 +475,7 @@ export function PendingView({
                   className={`size-3.5 shrink-0 text-zinc-500 ${scanningSessions ? 'animate-spin' : ''}`}
                   strokeWidth={1.75}
                 />
-                <span>{scanningSessions ? '扫描中…' : '扫描本机会话'}</span>
+                <span>{scanningSessions ? '扫描中…' : '扫描已启用源'}</span>
               </button>
 
               {availableEngines.length > 0 ? (
@@ -518,7 +532,7 @@ export function PendingView({
                 <>
                   <div className="text-sm font-semibold text-zinc-700">当前没有待提炼的线索</div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
-                    点击「扫描本机会话」可增量采集 TSpace / Antigravity / Codex / Cursor 中的踩坑与纠偏记录，或由 AI 通过 MCP 主动上报线索。
+                    点击「扫描已启用源」或前往左侧「采集与接入」管理本机会话与跨工具长期记忆源，也可由 AI 通过 MCP 主动上报线索。
                   </p>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
@@ -531,7 +545,7 @@ export function PendingView({
                         className={`size-3.5 shrink-0 text-zinc-500 ${scanningSessions ? 'animate-spin' : ''}`}
                         strokeWidth={1.75}
                       />
-                      <span>{scanningSessions ? '扫描中…' : '扫描本机会话'}</span>
+                      <span>{scanningSessions ? '扫描中…' : '扫描已启用源'}</span>
                     </button>
                     {processedClueCount > 0 && (
                       <button
@@ -734,7 +748,7 @@ export function PendingView({
                 <>
                   <div className="text-sm font-semibold text-zinc-700">暂无待处理改动</div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
-                    在左下角点击「AI 接入」，复制接入 Prompt 发给 AI 或粘贴插件 JSON 后，日常排障沉淀的笔记改动建议会出现在这里等待你的确认。
+                    前往左侧「采集与接入」扫描本机会话/记忆或复制 MCP 接入配置，日常排障沉淀的笔记改动建议会出现在这里等待你的确认。
                   </p>
                 </>
               )}
@@ -851,6 +865,12 @@ export function PendingView({
                       <Subheading className="text-[15px]/6 text-zinc-900">
                         {proposal.title}
                       </Subheading>
+                      {proposal.triggerHint?.trim() && (
+                        <p className="text-xs leading-5 text-pretty text-zinc-500">
+                          <span className="text-zinc-400">适用场景：</span>
+                          {proposal.triggerHint.trim()}
+                        </p>
+                      )}
                     </div>
                     <span
                       className="max-w-full truncate rounded-md bg-zinc-900/[0.035] px-2 py-1 font-mono text-[11.5px] leading-none text-zinc-500"

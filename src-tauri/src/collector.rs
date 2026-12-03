@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -6,17 +6,114 @@ use std::time::UNIX_EPOCH;
 
 use chrono::{DateTime, Local};
 use rusqlite::{params, types::ValueRef, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::models::{ProjectMappingRecord, ScanSessionsResult, ScanSourceStat, SourceCursor};
+use crate::models::{
+    IngestSourceStatus, IngestState, ProjectMappingRecord, ScanSessionsResult, ScanSourceStat,
+    SourceCursor,
+};
 use crate::store::{
-    extract_existing_anchor_paths, resolve_project_for_paths, truncate_chars, SevoStore,
+    extract_existing_anchor_paths, normalize_dir_path, normalize_path_for_compare,
+    resolve_project_for_paths, truncate_chars, SevoStore,
 };
 
 pub const INTERNAL_RUN_MARKER: &str = "SEVO_EDITOR_INTERNAL_RUN";
 const INTERNAL_DIGEST_MARKER: &str = "[SEVO_INTERNAL_DIGEST]";
+const SEVO_MANAGED_COMMENT: &str = "<!-- SEVO_MANAGED -->";
 const COLD_START_WINDOW_MS: i64 = 48 * 3600 * 1000;
 const MAX_CLUES_PER_SCAN: usize = 30;
+const MAX_MEMORY_CLUES_PER_SCAN: usize = 30;
+const MEMORY_DEDUP_SOURCE: &str = "__memory_dedup__";
+const MEMORY_DEDUP_LOCATOR: &str = "__global__";
+const MAX_DEDUP_HASHES: usize = 2500;
+const REPO_RULE_MAX_DEPTH: usize = 4;
+
+struct IngestSourceDef {
+    id: &'static str,
+    category: &'static str,
+    label: &'static str,
+    description: &'static str,
+    location_hint: &'static str,
+}
+
+const INGEST_SOURCE_CATALOG: &[IngestSourceDef] = &[
+    IngestSourceDef {
+        id: "tspace",
+        category: "session",
+        label: "TSpace 会话记录",
+        description: "增量提取 TSpace 本地会话中的用户纠正与排障修复线索",
+        location_hint: "~/.canvas-dev-local/data-local/agent_threads",
+    },
+    IngestSourceDef {
+        id: "antigravity",
+        category: "session",
+        label: "Antigravity 会话日志",
+        description: "增量解析 Antigravity 对话转录日志中的用户纠正与排障线索",
+        location_hint: "~/.gemini/antigravity-cli/brain",
+    },
+    IngestSourceDef {
+        id: "codex",
+        category: "session",
+        label: "Codex 终端会话",
+        description: "增量读取 Codex CLI 终端会话中的工具报错修复与纠正信号",
+        location_hint: "~/.codex/sessions",
+    },
+    IngestSourceDef {
+        id: "cursor",
+        category: "session",
+        label: "Cursor 对话记录",
+        description: "只读检索 Cursor 本地会话数据库中的近期对话线索",
+        location_hint: "%APPDATA%\\Cursor\\User\\globalStorage\\state.vscdb",
+    },
+    IngestSourceDef {
+        id: "codex_memory",
+        category: "memory",
+        label: "Codex 长期记忆",
+        description: "按任务分组与章节哈希增量采集 Codex 长期记忆与全局 AGENTS.md 规则",
+        location_hint: "~/.codex/memories/MEMORY.md · ~/.codex/AGENTS.md",
+    },
+    IngestSourceDef {
+        id: "tspace_memory",
+        category: "memory",
+        label: "TSpace 助手记忆",
+        description: "采集 TSpace 助手配置中的长期记忆与主题页，自动跳过运行时快照",
+        location_hint: "~/.canvas-dev-local/data-local/bots/bots.json",
+    },
+    IngestSourceDef {
+        id: "claude_memory",
+        category: "memory",
+        label: "Claude Code 记忆与规则",
+        description: "增量采集 Claude Code 全局规则、rules 目录与项目记忆文件",
+        location_hint: "~/.claude/CLAUDE.md · ~/.claude/rules/*.md",
+    },
+    IngestSourceDef {
+        id: "gemini_memory",
+        category: "memory",
+        label: "Gemini / Antigravity 全局规则",
+        description: "增量采集 Gemini 全局说明与 Antigravity 自定义规则目录",
+        location_hint: "~/.gemini/GEMINI.md · ~/.gemini/config/rules/*.md",
+    },
+    IngestSourceDef {
+        id: "opencode_memory",
+        category: "memory",
+        label: "OpenCode / Pi 全局规则",
+        description: "增量采集 OpenCode 与 Pi 代理的全局 AGENTS.md 规则章节",
+        location_hint: "~/.config/opencode/AGENTS.md · ~/.pi/agent/AGENTS.md",
+    },
+    IngestSourceDef {
+        id: "cursor_and_repo_rules",
+        category: "memory",
+        label: "Cursor 规则记忆与绑定仓库规则",
+        description: "只读读取 Cursor 个人规则与候选记忆，并扫描已绑定项目的仓库规则文件",
+        location_hint: "Cursor state.vscdb (ItemTable) · 已绑定仓库 AGENTS.md / CLAUDE.md / .cursor/rules/*.mdc",
+    },
+];
+
+pub fn is_known_ingest_source(source_id: &str) -> bool {
+    let norm = source_id.trim().to_ascii_lowercase();
+    INGEST_SOURCE_CATALOG.iter().any(|def| def.id == norm)
+}
 
 const CORRECTION_KEYWORDS: &[&str] = &[
     "不对",
@@ -35,12 +132,16 @@ const CORRECTION_KEYWORDS: &[&str] = &[
     "搞错了",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CollectorRoots {
     pub tspace_root: Option<PathBuf>,
     pub antigravity_root: Option<PathBuf>,
     pub codex_root: Option<PathBuf>,
     pub cursor_root: Option<PathBuf>,
+    pub claude_root: Option<PathBuf>,
+    pub gemini_root: Option<PathBuf>,
+    pub opencode_root: Option<PathBuf>,
+    pub pi_root: Option<PathBuf>,
 }
 
 impl CollectorRoots {
@@ -63,8 +164,125 @@ impl CollectorRoots {
                 .map(|h| h.join(".gemini").join("antigravity-cli")),
             codex_root: home.as_ref().map(|h| h.join(".codex")),
             cursor_root: appdata.map(|a| a.join("Cursor").join("User")),
+            claude_root: home.as_ref().map(|h| h.join(".claude")),
+            gemini_root: home.as_ref().map(|h| h.join(".gemini")),
+            opencode_root: home
+                .as_ref()
+                .map(|h| h.join(".config").join("opencode")),
+            pi_root: home.as_ref().map(|h| h.join(".pi")),
         }
     }
+}
+
+fn detect_ingest_source(
+    source_id: &str,
+    roots: &CollectorRoots,
+    mappings: &[ProjectMappingRecord],
+) -> bool {
+    match source_id {
+        "tspace" => roots
+            .tspace_root
+            .as_ref()
+            .map(|r| r.join("agent_threads").is_dir())
+            .unwrap_or(false),
+        "antigravity" => roots
+            .antigravity_root
+            .as_ref()
+            .map(|r| r.join("brain").is_dir())
+            .unwrap_or(false),
+        "codex" => roots
+            .codex_root
+            .as_ref()
+            .map(|r| r.join("sessions").is_dir())
+            .unwrap_or(false),
+        "cursor" => roots
+            .cursor_root
+            .as_ref()
+            .map(|r| r.join("globalStorage").join("state.vscdb").is_file())
+            .unwrap_or(false),
+        "codex_memory" => roots
+            .codex_root
+            .as_ref()
+            .map(|r| r.join("memories").join("MEMORY.md").is_file() || r.join("AGENTS.md").is_file())
+            .unwrap_or(false),
+        "tspace_memory" => roots
+            .tspace_root
+            .as_ref()
+            .map(|r| r.join("bots").join("bots.json").is_file())
+            .unwrap_or(false),
+        "claude_memory" => roots
+            .claude_root
+            .as_ref()
+            .map(|r| {
+                r.join("CLAUDE.md").is_file()
+                    || r.join("rules").is_dir()
+                    || r.join("projects").is_dir()
+            })
+            .unwrap_or(false),
+        "gemini_memory" => roots
+            .gemini_root
+            .as_ref()
+            .map(|r| r.join("GEMINI.md").is_file() || r.join("config").join("rules").is_dir())
+            .unwrap_or(false),
+        "opencode_memory" => {
+            roots
+                .opencode_root
+                .as_ref()
+                .map(|r| r.join("AGENTS.md").is_file())
+                .unwrap_or(false)
+                || roots
+                    .pi_root
+                    .as_ref()
+                    .map(|r| r.join("agent").join("AGENTS.md").is_file())
+                    .unwrap_or(false)
+        }
+        "cursor_and_repo_rules" => {
+            let has_cursor_db = roots
+                .cursor_root
+                .as_ref()
+                .map(|r| r.join("globalStorage").join("state.vscdb").is_file())
+                .unwrap_or(false);
+            let has_bound_repo = mappings.iter().any(|m| Path::new(&m.dir_path).is_dir());
+            has_cursor_db || has_bound_repo
+        }
+        _ => false,
+    }
+}
+
+pub fn build_ingest_state(store: &SevoStore, roots: &CollectorRoots) -> Result<IngestState, String> {
+    let disabled = store.get_disabled_ingest_sources()?;
+    let counts = store.count_clues_by_source()?;
+    let mappings = store.list_project_mapping_records().unwrap_or_default();
+    let last_scanned_at = store.get_last_ingest_scanned_at()?;
+
+    let sources = INGEST_SOURCE_CATALOG
+        .iter()
+        .map(|def| IngestSourceStatus {
+            id: def.id.to_string(),
+            category: def.category.to_string(),
+            label: def.label.to_string(),
+            description: def.description.to_string(),
+            location_hint: def.location_hint.to_string(),
+            detected: detect_ingest_source(def.id, roots, &mappings),
+            enabled: !disabled.contains(def.id),
+            captured_count: counts.get(def.id).copied().unwrap_or(0),
+        })
+        .collect();
+
+    Ok(IngestState {
+        last_scanned_at,
+        sources,
+    })
+}
+
+pub fn toggle_ingest_source_with_roots(
+    store: &SevoStore,
+    roots: &CollectorRoots,
+    source_id: &str,
+    enabled: bool,
+) -> Result<IngestState, String> {
+    store.set_ingest_source_enabled(source_id, enabled)?;
+    build_ingest_state(store, roots)
 }
 
 #[derive(Debug, Clone)]
@@ -100,26 +318,38 @@ pub fn scan_sessions_with_roots(
     sources: Option<&[String]>,
     now_ms: i64,
 ) -> Result<ScanSessionsResult, String> {
+    let disabled = store.get_disabled_ingest_sources().unwrap_or_default();
     let selected: HashSet<String> = match sources {
         Some(list) if !list.is_empty() => list
             .iter()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect(),
-        _ => ["antigravity", "codex", "cursor", "tspace"]
-            .into_iter()
+        _ => INGEST_SOURCE_CATALOG
+            .iter()
+            .map(|d| d.id)
+            .filter(|id| !disabled.contains(*id))
             .map(String::from)
             .collect(),
     };
 
-    // Order: native richer sources first (antigravity, codex, cursor), then tspace so cross-source dedup prefers native details
+    // Order: native richer session sources first (antigravity, codex, cursor), then tspace so cross-source dedup prefers native details
     let mappings = store.list_project_mapping_records().unwrap_or_default();
-    let ordered_sources = ["antigravity", "codex", "cursor", "tspace"];
+    let ordered_session_sources = ["antigravity", "codex", "cursor", "tspace"];
+    let ordered_memory_sources = [
+        "codex_memory",
+        "tspace_memory",
+        "claude_memory",
+        "gemini_memory",
+        "opencode_memory",
+        "cursor_and_repo_rules",
+    ];
     let mut stats = Vec::new();
-    let mut remaining_budget = MAX_CLUES_PER_SCAN;
+    let mut session_budget = MAX_CLUES_PER_SCAN;
+    let mut memory_budget = MAX_MEMORY_CLUES_PER_SCAN;
     let mut total_added = 0usize;
 
-    for src in ordered_sources {
+    for src in ordered_session_sources {
         if !selected.contains(src) {
             continue;
         }
@@ -129,28 +359,28 @@ pub fn scan_sessions_with_roots(
                 &mappings,
                 roots.antigravity_root.as_deref(),
                 now_ms,
-                &mut remaining_budget,
+                &mut session_budget,
             ),
             "codex" => scan_codex(
                 store,
                 &mappings,
                 roots.codex_root.as_deref(),
                 now_ms,
-                &mut remaining_budget,
+                &mut session_budget,
             ),
             "cursor" => scan_cursor(
                 store,
                 &mappings,
                 roots.cursor_root.as_deref(),
                 now_ms,
-                &mut remaining_budget,
+                &mut session_budget,
             ),
             "tspace" => scan_tspace(
                 store,
                 &mappings,
                 roots.tspace_root.as_deref(),
                 now_ms,
-                &mut remaining_budget,
+                &mut session_budget,
             ),
             _ => continue,
         };
@@ -158,16 +388,83 @@ pub fn scan_sessions_with_roots(
         stats.push(stat);
     }
 
+    let any_memory_selected = ordered_memory_sources.iter().any(|s| selected.contains(*s));
+    if any_memory_selected {
+        let mut dedup = CrossSourceDedup::load(store);
+        for src in ordered_memory_sources {
+            if !selected.contains(src) {
+                continue;
+            }
+            let stat = match src {
+                "codex_memory" => scan_codex_memory(
+                    store,
+                    &mappings,
+                    roots.codex_root.as_deref(),
+                    now_ms,
+                    &mut memory_budget,
+                    &mut dedup,
+                ),
+                "tspace_memory" => scan_tspace_memory(
+                    store,
+                    &mappings,
+                    roots.tspace_root.as_deref(),
+                    now_ms,
+                    &mut memory_budget,
+                    &mut dedup,
+                ),
+                "claude_memory" => scan_claude_memory(
+                    store,
+                    &mappings,
+                    roots.claude_root.as_deref(),
+                    now_ms,
+                    &mut memory_budget,
+                    &mut dedup,
+                ),
+                "gemini_memory" => scan_gemini_memory(
+                    store,
+                    &mappings,
+                    roots.gemini_root.as_deref(),
+                    now_ms,
+                    &mut memory_budget,
+                    &mut dedup,
+                ),
+                "opencode_memory" => scan_opencode_memory(
+                    store,
+                    &mappings,
+                    roots.opencode_root.as_deref(),
+                    roots.pi_root.as_deref(),
+                    now_ms,
+                    &mut memory_budget,
+                    &mut dedup,
+                ),
+                "cursor_and_repo_rules" => scan_cursor_and_repo_rules(
+                    store,
+                    &mappings,
+                    roots.cursor_root.as_deref(),
+                    now_ms,
+                    &mut memory_budget,
+                    &mut dedup,
+                ),
+                _ => continue,
+            };
+            total_added += stat.added_clues;
+            stats.push(stat);
+        }
+        dedup.save(store);
+    }
+
     let pending_clue_count = store
         .list_clues(Some("pending"))
         .map(|v| v.len())
         .unwrap_or(0);
+    let scanned_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let _ = store.set_last_ingest_scanned_at(&scanned_at);
 
     Ok(ScanSessionsResult {
         total_added,
         pending_clue_count,
         sources: stats,
-        scanned_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        scanned_at,
     })
 }
 
@@ -1889,6 +2186,2315 @@ fn scan_cursor(
     stat
 }
 
+// ==================== 5-10. Long-Term Memory & Repo Rules Hash-Diff Engine ====================
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
+];
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.chunks_exact(64) {
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let base = i * 4;
+            *word = u32::from_be_bytes([
+                chunk[base],
+                chunk[base + 1],
+                chunk[base + 2],
+                chunk[base + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryCursorItem {
+    heading_path: String,
+    content_hash: String,
+    updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryCursorExtra {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
+    file_sha256: String,
+    #[serde(default)]
+    partial: bool,
+    #[serde(default)]
+    last_rev: i64,
+    #[serde(default)]
+    items: BTreeMap<String, MemoryCursorItem>,
+}
+
+struct CrossSourceDedup {
+    seen: HashSet<String>,
+    order: Vec<String>,
+    dirty: bool,
+}
+
+impl CrossSourceDedup {
+    fn load(store: &SevoStore) -> Self {
+        let mut seen = HashSet::new();
+        let mut order = Vec::new();
+        if let Ok(Some(cur)) = store.get_source_cursor(MEMORY_DEDUP_SOURCE, MEMORY_DEDUP_LOCATOR) {
+            if let Ok(val) = serde_json::from_str::<Value>(&cur.extra_json) {
+                if let Some(arr) = val.get("seenHashes").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(h) = item.as_str() {
+                            if seen.insert(h.to_string()) {
+                                order.push(h.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            seen,
+            order,
+            dirty: false,
+        }
+    }
+
+    fn contains(&self, hash: &str) -> bool {
+        self.seen.contains(hash)
+    }
+
+    fn insert(&mut self, hash: String) {
+        if self.seen.insert(hash.clone()) {
+            self.order.push(hash);
+            if self.order.len() > MAX_DEDUP_HASHES {
+                let drop_count = self.order.len() - MAX_DEDUP_HASHES;
+                for old in self.order.drain(0..drop_count) {
+                    self.seen.remove(&old);
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn save(&mut self, store: &SevoStore) {
+        if !self.dirty {
+            return;
+        }
+        let _ = store.upsert_source_cursor(&SourceCursor {
+            source: MEMORY_DEDUP_SOURCE.to_string(),
+            locator: MEMORY_DEDUP_LOCATOR.to_string(),
+            mtime_ms: Local::now().timestamp_millis(),
+            byte_offset: 0,
+            last_seq: self.order.len() as i64,
+            extra_json: json!({
+                "schemaVersion": 1,
+                "seenHashes": self.order,
+            })
+            .to_string(),
+            updated_at: String::new(),
+        });
+        self.dirty = false;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FrontmatterMeta {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub globs: Option<String>,
+    pub always_apply: Option<bool>,
+    pub mem_type: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MarkdownSection {
+    pub canonical_id: String,
+    pub heading: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone)]
+struct MemoryItemCandidate {
+    canonical_id: String,
+    heading_path: String,
+    project_path: Option<String>,
+    project: String,
+    signal_kind: &'static str,
+    title: String,
+    updated_title: String,
+    summary_context: Option<String>,
+    anchors: Vec<String>,
+    body: String,
+    snippet_header: String,
+}
+
+pub fn contains_managed_or_internal_marker(text: &str) -> bool {
+    is_internal_run_text(text) || text.contains(SEVO_MANAGED_COMMENT)
+}
+
+fn has_sevo_managed_marker(dir: &Path) -> bool {
+    if dir.join(".sevo-managed.json").symlink_metadata().is_ok() {
+        return true;
+    }
+    let parts: Vec<String> = dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    for pair in parts.windows(2) {
+        if (pair[0] == "skills" || pair[0] == "skill") && pair[1].starts_with("sevo-") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_blacklisted_dir_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".git"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | "out"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".next"
+            | ".nuxt"
+            | ".turbo"
+            | ".cache"
+            | "vendor"
+            | ".idea"
+            | ".vscode"
+            | "coverage"
+            | ".gradle"
+            | "pods"
+            | "skills"
+            | "skill"
+            | "sessions"
+            | "session-env"
+            | "backups"
+            | "plugins"
+            | "brain"
+            | "code_tracker"
+            | "rollout_summaries"
+            | "contexts"
+            | "homes"
+            | "runs"
+    ) {
+        return true;
+    }
+    lower.contains(".bak")
+        || lower.starts_with("agent.bak-")
+        || lower.starts_with("zcode-import-backup-")
+        || lower.starts_with("sevo-")
+}
+
+fn resolve_rule_file_safely(path: &Path) -> Option<PathBuf> {
+    let sym_meta = fs::symlink_metadata(path).ok()?;
+    if sym_meta.file_type().is_symlink() {
+        // Check target reachability without panicking/failing on dangling symlinks
+        let target_meta = fs::metadata(path).ok()?;
+        if !target_meta.is_file() {
+            return None;
+        }
+        return fs::canonicalize(path).ok();
+    }
+    if !sym_meta.is_file() {
+        return None;
+    }
+    Some(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+pub fn is_pointer_only_markdown(content: &str) -> bool {
+    let trimmed = content.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let non_empty: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.len() != 1 {
+        return false;
+    }
+    let line = non_empty[0];
+    let lower = line.to_ascii_lowercase();
+    if !(lower.ends_with(".md") || lower.ends_with(".mdc")) {
+        return false;
+    }
+    if line.starts_with('@') {
+        return true;
+    }
+    if !line.chars().any(char::is_whitespace) {
+        return true;
+    }
+    let bytes = line.as_bytes();
+    let is_win_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\');
+    let is_unc = line.starts_with(r"\\");
+    let is_unix_abs =
+        line.starts_with('/') || line.starts_with("./") || line.starts_with("../");
+    is_win_abs || is_unc || is_unix_abs
+}
+
+pub fn strip_html_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn normalize_section_text(text: &str) -> String {
+    let lf = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = Vec::new();
+    let mut consecutive_blank = 0usize;
+    for raw_line in lf.lines() {
+        let trimmed_end = raw_line.trim_end();
+        if trimmed_end.is_empty() {
+            consecutive_blank += 1;
+            if consecutive_blank <= 1 && !lines.is_empty() {
+                lines.push("");
+            }
+        } else {
+            consecutive_blank = 0;
+            lines.push(trimmed_end);
+        }
+    }
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    lines.join("\n").trim().to_string()
+}
+
+pub fn compute_cross_source_hash(heading: &str, body: &str) -> String {
+    let clean_heading = strip_html_comments(heading);
+    let clean_heading = clean_heading
+        .trim()
+        .trim_start_matches('#')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let clean_body = strip_html_comments(body)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let canonical = format!("{clean_heading}\n{clean_body}");
+    sha256_hex(canonical.as_bytes())
+}
+
+fn stable_heading_slug(heading: &str) -> String {
+    let clean = strip_html_comments(heading);
+    let trimmed = clean.trim().trim_start_matches('#').trim();
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.chars().count() >= 48 {
+            break;
+        }
+    }
+    let cleaned = out.trim_matches('-').to_string();
+    if cleaned.is_empty() {
+        format!("sec-{}", &sha256_hex(trimmed.as_bytes())[..10])
+    } else {
+        cleaned
+    }
+}
+
+pub fn strip_yaml_frontmatter(raw: &str) -> (FrontmatterMeta, &str) {
+    let text = raw.trim_start_matches('\u{feff}');
+    let rest = if let Some(r) = text.strip_prefix("---\r\n") {
+        r
+    } else if let Some(r) = text.strip_prefix("---\n") {
+        r
+    } else {
+        return (FrontmatterMeta::default(), text);
+    };
+
+    let mut meta = FrontmatterMeta::default();
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let stripped = line.trim_end_matches(&['\r', '\n'][..]);
+        offset += line.len();
+        if stripped.trim() == "---" {
+            return (meta, &rest[offset..]);
+        }
+        if let Some((k, v)) = stripped.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim()
+                .to_string();
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "name" => meta.name = Some(val),
+                "description" => meta.description = Some(val),
+                "globs" => meta.globs = Some(val),
+                "alwaysapply" => {
+                    meta.always_apply = match val.to_ascii_lowercase().as_str() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    };
+                }
+                "type" => meta.mem_type = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    // Unclosed frontmatter: treat original text as body
+    (FrontmatterMeta::default(), text)
+}
+
+fn detect_code_fence_line(line: &str) -> Option<(char, usize, bool)> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let trimmed = &line[leading_spaces..];
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = &trimmed[count..];
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    let is_closing_eligible = rest.trim().is_empty();
+    Some((first, count, is_closing_eligible))
+}
+
+fn update_fence_state(line: &str, active_fence: &mut Option<(char, usize)>) -> bool {
+    if let Some((ch, count, closing_ok)) = detect_code_fence_line(line) {
+        match *active_fence {
+            None => {
+                *active_fence = Some((ch, count));
+                return true;
+            }
+            Some((open_ch, open_count)) => {
+                if ch == open_ch && count >= open_count && closing_ok {
+                    *active_fence = None;
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let trimmed = &line[leading_spaces..];
+    let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let after = &trimmed[level..];
+    if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+        return None;
+    }
+    let title = after
+        .trim()
+        .trim_end_matches('#')
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+    Some((level, title))
+}
+
+fn finalize_markdown_section(
+    sections: &mut Vec<MarkdownSection>,
+    used_ids: &mut HashMap<String, usize>,
+    heading: String,
+    lines: &[&str],
+) {
+    let raw_body = lines.join("\n");
+    let norm_body = normalize_section_text(&raw_body);
+    let visible = strip_html_comments(&norm_body);
+    if visible.trim().chars().count() < 4 {
+        return;
+    }
+    let base_id = stable_heading_slug(&heading);
+    let count = used_ids.entry(base_id.clone()).or_insert(0);
+    *count += 1;
+    let canonical_id = if *count == 1 {
+        base_id
+    } else {
+        format!("{base_id}-{count}")
+    };
+    sections.push(MarkdownSection {
+        canonical_id,
+        heading,
+        body: norm_body,
+    });
+}
+
+pub fn split_markdown_sections(raw: &str) -> (FrontmatterMeta, Vec<MarkdownSection>) {
+    let (meta, body_str) = strip_yaml_frontmatter(raw);
+    let normalized = body_str.replace("\r\n", "\n").replace('\r', "\n");
+
+    // First fence-aware pass: count H1 and H2 outside code fences
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut h1_count = 0usize;
+    let mut h2_count = 0usize;
+    for line in normalized.lines() {
+        if update_fence_state(line, &mut active_fence) {
+            continue;
+        }
+        if active_fence.is_none() {
+            if let Some((lvl, _)) = parse_atx_heading(line) {
+                if lvl == 1 {
+                    h1_count += 1;
+                } else if lvl == 2 {
+                    h2_count += 1;
+                }
+            }
+        }
+    }
+
+    let mut sections = Vec::new();
+    let mut used_ids: HashMap<String, usize> = HashMap::new();
+
+    if h2_count == 0 && h1_count == 0 {
+        let heading = meta
+            .name
+            .clone()
+            .or_else(|| meta.description.clone().map(|d| truncate_chars(&d, 40)))
+            .unwrap_or_else(|| "概览".to_string());
+        let all_lines: Vec<&str> = normalized.lines().collect();
+        finalize_markdown_section(&mut sections, &mut used_ids, heading, &all_lines);
+        if let Some(first) = sections.first_mut() {
+            first.canonical_id = "root".to_string();
+        }
+        return (meta, sections);
+    }
+
+    let split_level = if h2_count > 0 { 2 } else { 1 };
+    let mut current_h1: Option<String> = None;
+    let mut current_heading: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+    active_fence = None;
+
+    for line in normalized.lines() {
+        if update_fence_state(line, &mut active_fence) {
+            current_lines.push(line);
+            continue;
+        }
+        if active_fence.is_none() {
+            if let Some((lvl, title)) = parse_atx_heading(line) {
+                if split_level == 2 && lvl == 1 {
+                    if let Some(prev_h) = current_heading.take() {
+                        finalize_markdown_section(&mut sections, &mut used_ids, prev_h, &current_lines);
+                        current_lines.clear();
+                    } else if !current_lines.is_empty() {
+                        finalize_markdown_section(
+                            &mut sections,
+                            &mut used_ids,
+                            "概览".to_string(),
+                            &current_lines,
+                        );
+                        current_lines.clear();
+                    }
+                    current_h1 = Some(title.clone());
+                    current_heading = Some(title);
+                    continue;
+                }
+                if lvl == split_level {
+                    if let Some(prev_h) = current_heading.take() {
+                        finalize_markdown_section(&mut sections, &mut used_ids, prev_h, &current_lines);
+                        current_lines.clear();
+                    } else if !current_lines.is_empty() {
+                        let intro_heading = current_h1
+                            .clone()
+                            .or_else(|| meta.name.clone())
+                            .unwrap_or_else(|| "概览".to_string());
+                        finalize_markdown_section(
+                            &mut sections,
+                            &mut used_ids,
+                            intro_heading,
+                            &current_lines,
+                        );
+                        current_lines.clear();
+                    }
+                    let heading = if split_level == 2 && h1_count > 1 {
+                        if let Some(ref h1) = current_h1 {
+                            format!("{h1} / {title}")
+                        } else {
+                            title
+                        }
+                    } else {
+                        title
+                    };
+                    current_heading = Some(heading);
+                    continue;
+                }
+            }
+        }
+        current_lines.push(line);
+    }
+
+    if let Some(last_h) = current_heading.take() {
+        finalize_markdown_section(&mut sections, &mut used_ids, last_h, &current_lines);
+    } else if !current_lines.is_empty() {
+        let fallback_h = current_h1
+            .or_else(|| meta.name.clone())
+            .unwrap_or_else(|| "概览".to_string());
+        finalize_markdown_section(&mut sections, &mut used_ids, fallback_h, &current_lines);
+    }
+
+    (meta, sections)
+}
+
+#[derive(Debug, Clone)]
+struct CodexTaskGroupEntry {
+    canonical_id: String,
+    group_cwd: Option<String>,
+    topic: String,
+    heading_path: String,
+    body: String,
+}
+
+fn looks_like_filesystem_path(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("(none)") {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    let is_win = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\');
+    is_win || t.starts_with('/') || t.starts_with("~/") || t.contains('\\')
+}
+
+fn parse_codex_memory_md(raw: &str) -> Vec<CodexTaskGroupEntry> {
+    let normalized = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    let mut groups_raw: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for line in normalized.lines() {
+        if update_fence_state(line, &mut active_fence) {
+            if let Some((_, lines)) = groups_raw.last_mut() {
+                lines.push(line);
+            }
+            continue;
+        }
+        if active_fence.is_none() {
+            if let Some((1, title)) = parse_atx_heading(line) {
+                let lower = title.to_ascii_lowercase();
+                if lower.starts_with("task group:") {
+                    let rest = title["task group:".len()..].trim().to_string();
+                    groups_raw.push((rest, Vec::new()));
+                    continue;
+                }
+            }
+        }
+        if let Some((_, lines)) = groups_raw.last_mut() {
+            lines.push(line);
+        }
+    }
+
+    let mut results = Vec::new();
+    let mut used_ids: HashMap<String, usize> = HashMap::new();
+
+    for (header_rest, lines) in groups_raw {
+        let (group_cwd, topic) = if let Some((left, right)) = header_rest.split_once(" / ") {
+            if looks_like_filesystem_path(left) {
+                (Some(left.trim().to_string()), right.trim().to_string())
+            } else {
+                (None, header_rest.clone())
+            }
+        } else if looks_like_filesystem_path(&header_rest) {
+            (Some(header_rest.clone()), header_rest.clone())
+        } else {
+            (None, header_rest.clone())
+        };
+
+        let mut prefs: Vec<&str> = Vec::new();
+        let mut knowledge: Vec<&str> = Vec::new();
+        let mut failures: Vec<&str> = Vec::new();
+        let mut overview: Vec<&str> = Vec::new();
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SubSection {
+            Overview,
+            Preferences,
+            Knowledge,
+            Failures,
+            Skip,
+        }
+
+        let mut cur_sub = SubSection::Overview;
+        let mut inner_fence: Option<(char, usize)> = None;
+
+        for line in lines {
+            if update_fence_state(line, &mut inner_fence) {
+                match cur_sub {
+                    SubSection::Preferences => prefs.push(line),
+                    SubSection::Knowledge => knowledge.push(line),
+                    SubSection::Failures => failures.push(line),
+                    SubSection::Overview => overview.push(line),
+                    SubSection::Skip => {}
+                }
+                continue;
+            }
+            if inner_fence.is_none() {
+                if let Some((lvl, title)) = parse_atx_heading(line) {
+                    let lower = title.to_ascii_lowercase();
+                    if lvl == 2 {
+                        cur_sub = if lower == "user preferences" {
+                            SubSection::Preferences
+                        } else if lower == "reusable knowledge" {
+                            SubSection::Knowledge
+                        } else if lower == "failures and how to do differently"
+                            || lower.starts_with("failures")
+                        {
+                            SubSection::Failures
+                        } else {
+                            SubSection::Skip
+                        };
+                        continue;
+                    } else if lvl == 3
+                        && (lower == "rollout_summary_files" || lower == "keywords")
+                    {
+                        cur_sub = SubSection::Skip;
+                        continue;
+                    }
+                }
+            }
+            match cur_sub {
+                SubSection::Preferences => prefs.push(line),
+                SubSection::Knowledge => knowledge.push(line),
+                SubSection::Failures => failures.push(line),
+                SubSection::Overview => overview.push(line),
+                SubSection::Skip => {}
+            }
+        }
+
+        let mut blocks = Vec::new();
+        let prefs_norm = normalize_section_text(&prefs.join("\n"));
+        if !prefs_norm.is_empty() {
+            blocks.push(format!("### User preferences\n{prefs_norm}"));
+        }
+        let know_norm = normalize_section_text(&knowledge.join("\n"));
+        if !know_norm.is_empty() {
+            blocks.push(format!("### Reusable knowledge\n{know_norm}"));
+        }
+        let fail_norm = normalize_section_text(&failures.join("\n"));
+        if !fail_norm.is_empty() {
+            blocks.push(format!("### Failures and how to do differently\n{fail_norm}"));
+        }
+        if blocks.is_empty() {
+            let ov_norm = normalize_section_text(&overview.join("\n"));
+            if ov_norm.chars().count() >= 10 {
+                blocks.push(ov_norm);
+            }
+        }
+        if blocks.is_empty() {
+            continue;
+        }
+
+        let base_id = format!("task-group::{}", stable_heading_slug(&header_rest));
+        let cnt = used_ids.entry(base_id.clone()).or_insert(0);
+        *cnt += 1;
+        let canonical_id = if *cnt == 1 {
+            base_id
+        } else {
+            format!("{base_id}-{cnt}")
+        };
+        let topic_clean = if topic.trim().is_empty() {
+            header_rest.clone()
+        } else {
+            topic
+        };
+        results.push(CodexTaskGroupEntry {
+            canonical_id,
+            group_cwd,
+            topic: topic_clean.clone(),
+            heading_path: format!("Task Group: {topic_clean}"),
+            body: blocks.join("\n\n"),
+        });
+    }
+
+    results
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_memory_items(
+    store: &SevoStore,
+    source: &str,
+    locator: &str,
+    mtime_ms: i64,
+    byte_offset: i64,
+    last_seq: i64,
+    file_sha256: &str,
+    prev_cursor: Option<&SourceCursor>,
+    items: Vec<MemoryItemCandidate>,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+) -> usize {
+    let prev_extra: MemoryCursorExtra = prev_cursor
+        .and_then(|c| serde_json::from_str(&c.extra_json).ok())
+        .unwrap_or_default();
+
+    let mut next_items: BTreeMap<String, MemoryCursorItem> = BTreeMap::new();
+    let mut partial = false;
+    let mut added = 0usize;
+
+    for item in items {
+        if contains_managed_or_internal_marker(&item.body)
+            || contains_managed_or_internal_marker(&item.heading_path)
+        {
+            continue;
+        }
+        let norm_body = normalize_section_text(&item.body);
+        if strip_html_comments(&norm_body).trim().chars().count() < 4 {
+            continue;
+        }
+        let content_hash = sha256_hex(norm_body.as_bytes());
+        let prev_item = prev_extra.items.get(&item.canonical_id);
+
+        if let Some(prev) = prev_item {
+            if prev.content_hash == content_hash {
+                next_items.insert(item.canonical_id, prev.clone());
+                continue;
+            }
+        }
+
+        let cross_hash = compute_cross_source_hash(&item.heading_path, &norm_body);
+        let canonical_hash_id = format!("memhash:{cross_hash}");
+        let already_seen = dedup.contains(&cross_hash)
+            || store
+                .has_clue_with_canonical_thread_id(&canonical_hash_id)
+                .unwrap_or(false);
+
+        if already_seen {
+            next_items.insert(
+                item.canonical_id,
+                MemoryCursorItem {
+                    heading_path: item.heading_path,
+                    content_hash,
+                    updated_at_ms: now_ms,
+                },
+            );
+            continue;
+        }
+
+        if *remaining_budget == 0 {
+            partial = true;
+            if let Some(prev) = prev_item {
+                next_items.insert(item.canonical_id, prev.clone());
+            }
+            continue;
+        }
+
+        let is_modified = prev_item.is_some();
+        let title = if is_modified {
+            item.updated_title
+        } else {
+            item.title
+        };
+        let change_label = if is_modified {
+            "章节内容更新"
+        } else {
+            "新增记忆章节"
+        };
+        let preview_line = first_meaningful_line(&strip_html_comments(&norm_body));
+        let summary = match item.summary_context {
+            Some(ctx) if !ctx.trim().is_empty() => format!(
+                "{change_label}（{}）：{}",
+                truncate_chars(ctx.trim(), 80),
+                truncate_chars(&preview_line, 180)
+            ),
+            _ => format!("{change_label}：{}", truncate_chars(&preview_line, 220)),
+        };
+
+        let mut snippet = String::new();
+        if !item.snippet_header.trim().is_empty() {
+            snippet.push_str(item.snippet_header.trim());
+            snippet.push('\n');
+        }
+        if let Some(prev) = prev_item {
+            let prev_short = &prev.content_hash[..prev.content_hash.len().min(8)];
+            let next_short = &content_hash[..content_hash.len().min(8)];
+            snippet.push_str(&format!("[内容哈希变更] {prev_short} -> {next_short}\n"));
+        }
+        snippet.push('\n');
+        snippet.push_str(&norm_body);
+
+        let anchors = if item.anchors.is_empty() {
+            vec![format!("source:{source}")]
+        } else {
+            item.anchors
+        };
+
+        if let Ok(Some(_)) = store.insert_memory_clue(
+            source,
+            &canonical_hash_id,
+            item.project_path.as_deref(),
+            &item.project,
+            item.signal_kind,
+            &title,
+            &summary,
+            &anchors,
+            &snippet,
+        ) {
+            added += 1;
+            *remaining_budget = remaining_budget.saturating_sub(1);
+            dedup.insert(cross_hash);
+        }
+
+        next_items.insert(
+            item.canonical_id,
+            MemoryCursorItem {
+                heading_path: item.heading_path,
+                content_hash,
+                updated_at_ms: now_ms,
+            },
+        );
+    }
+
+    let extra = MemoryCursorExtra {
+        schema_version: 1,
+        file_sha256: file_sha256.to_string(),
+        partial,
+        last_rev: last_seq,
+        items: next_items,
+    };
+    let _ = store.upsert_source_cursor(&SourceCursor {
+        source: source.to_string(),
+        locator: locator.to_string(),
+        mtime_ms,
+        byte_offset,
+        last_seq,
+        extra_json: serde_json::to_string(&extra).unwrap_or_else(|_| "{}".to_string()),
+        updated_at: String::new(),
+    });
+
+    added
+}
+
+fn should_skip_file_fast_path(
+    prev_cursor: Option<&SourceCursor>,
+    mtime_ms: i64,
+    size: i64,
+    now_ms: i64,
+) -> bool {
+    let Some(cur) = prev_cursor else {
+        return false;
+    };
+    let prev_extra: MemoryCursorExtra =
+        serde_json::from_str(&cur.extra_json).unwrap_or_default();
+    if prev_extra.partial {
+        return false;
+    }
+    // Within 2s of file mtime, verify file_sha256 to handle coarse filesystem timestamp granularity
+    let recently_touched = (now_ms - mtime_ms).abs() <= 2_000;
+    !recently_touched && mtime_ms <= cur.mtime_ms && size == cur.byte_offset
+}
+
+fn should_skip_same_file_sha(
+    store: &SevoStore,
+    prev_cursor: Option<&SourceCursor>,
+    file_sha256: &str,
+    mtime_ms: i64,
+    size: i64,
+    last_seq: i64,
+) -> bool {
+    let Some(cur) = prev_cursor else {
+        return false;
+    };
+    let prev_extra: MemoryCursorExtra =
+        serde_json::from_str(&cur.extra_json).unwrap_or_default();
+    if !prev_extra.partial && !prev_extra.file_sha256.is_empty() && prev_extra.file_sha256 == file_sha256 {
+        if mtime_ms != cur.mtime_ms || size != cur.byte_offset || last_seq != cur.last_seq {
+            let _ = store.upsert_source_cursor(&SourceCursor {
+                source: cur.source.clone(),
+                locator: cur.locator.clone(),
+                mtime_ms,
+                byte_offset: size,
+                last_seq,
+                extra_json: cur.extra_json.clone(),
+                updated_at: String::new(),
+            });
+        }
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_markdown_memory_file(
+    store: &SevoStore,
+    source: &str,
+    path: &Path,
+    display_label: &str,
+    project: &str,
+    project_path: Option<&str>,
+    signal_kind: &'static str,
+    title_prefix: &str,
+    updated_title_prefix: &str,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+    stat: &mut ScanSourceStat,
+) {
+    if let Some(parent) = path.parent() {
+        if has_sevo_managed_marker(parent) {
+            return;
+        }
+    }
+    let Some(canonical) = resolve_rule_file_safely(path) else {
+        return;
+    };
+    let Some((mtime_ms, size)) = file_mtime_and_size(&canonical) else {
+        return;
+    };
+    let locator = normalize_dir_path(&canonical.to_string_lossy());
+    let prev_cursor = store.get_source_cursor(source, &locator).ok().flatten();
+
+    if should_skip_file_fast_path(prev_cursor.as_ref(), mtime_ms, size, now_ms) {
+        return;
+    }
+
+    let Ok(raw) = fs::read_to_string(&canonical) else {
+        return;
+    };
+    if is_pointer_only_markdown(&raw) || contains_managed_or_internal_marker(&raw) {
+        return;
+    }
+
+    let file_sha256 = sha256_hex(raw.as_bytes());
+    if should_skip_same_file_sha(store, prev_cursor.as_ref(), &file_sha256, mtime_ms, size, 0) {
+        return;
+    }
+
+    stat.scanned_files += 1;
+    let (meta, sections) = split_markdown_sections(&raw);
+    let mut summary_ctx_parts = Vec::new();
+    if let Some(ref desc) = meta.description {
+        summary_ctx_parts.push(desc.clone());
+    }
+    if let Some(ref globs) = meta.globs {
+        summary_ctx_parts.push(format!("范围: {globs}"));
+    }
+    let file_ctx = if summary_ctx_parts.is_empty() {
+        None
+    } else {
+        Some(summary_ctx_parts.join(" · "))
+    };
+
+    let candidates: Vec<MemoryItemCandidate> = sections
+        .into_iter()
+        .map(|sec| {
+            let mut anchors = vec![display_label.to_string()];
+            for tok in extract_anchors_from_texts(&[&sec.heading, &sec.body]) {
+                if anchors.len() >= 8 {
+                    break;
+                }
+                if !anchors.iter().any(|a| a == &tok) {
+                    anchors.push(tok);
+                }
+            }
+            let short_heading = truncate_chars(&sec.heading, 42);
+            MemoryItemCandidate {
+                canonical_id: sec.canonical_id,
+                heading_path: sec.heading.clone(),
+                project_path: project_path.map(String::from),
+                project: project.to_string(),
+                signal_kind,
+                title: format!("{title_prefix}：{short_heading}"),
+                updated_title: format!("{updated_title_prefix}：{short_heading}"),
+                summary_context: file_ctx.clone(),
+                anchors,
+                body: sec.body,
+                snippet_header: format!("[来源] {display_label} / {}", sec.heading),
+            }
+        })
+        .collect();
+
+    stat.added_clues += process_memory_items(
+        store,
+        source,
+        &locator,
+        mtime_ms,
+        size,
+        0,
+        &file_sha256,
+        prev_cursor.as_ref(),
+        candidates,
+        now_ms,
+        remaining_budget,
+        dedup,
+    );
+}
+
+fn collect_md_files_under(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if !dir.is_dir() || has_sevo_managed_marker(dir) {
+        return;
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            if max_depth > 0 && !is_blacklisted_dir_name(name) && !has_sevo_managed_marker(&path) {
+                collect_md_files_under(&path, max_depth - 1, out);
+            }
+        } else {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".md") && !lower.contains(".bak") {
+                out.push(path);
+            }
+        }
+    }
+}
+
+// ==================== 5. Codex Long-Term Memory ====================
+
+fn scan_codex_memory(
+    store: &SevoStore,
+    mappings: &[ProjectMappingRecord],
+    root: Option<&Path>,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+) -> ScanSourceStat {
+    let mut stat = ScanSourceStat {
+        source: "codex_memory".to_string(),
+        scanned_files: 0,
+        added_clues: 0,
+        skipped_reason: None,
+    };
+    let Some(root) = root.filter(|p| p.exists()) else {
+        stat.skipped_reason = Some("未检测到 Codex 长期记忆目录".to_string());
+        return stat;
+    };
+
+    let memory_md = root.join("memories").join("MEMORY.md");
+    let agents_md = root.join("AGENTS.md");
+    if !memory_md.is_file() && !agents_md.is_file() {
+        stat.skipped_reason = Some("未找到 MEMORY.md 或全局 AGENTS.md".to_string());
+        return stat;
+    }
+
+    // 1. Scan memories/MEMORY.md (aggregated per # Task Group)
+    if let Some(canonical) = resolve_rule_file_safely(&memory_md) {
+        if let Some((mtime_ms, size)) = file_mtime_and_size(&canonical) {
+            let locator = normalize_dir_path(&canonical.to_string_lossy());
+            let prev_cursor = store.get_source_cursor("codex_memory", &locator).ok().flatten();
+            if !should_skip_file_fast_path(prev_cursor.as_ref(), mtime_ms, size, now_ms) {
+                if let Ok(raw) = fs::read_to_string(&canonical) {
+                    if !is_pointer_only_markdown(&raw) && !contains_managed_or_internal_marker(&raw) {
+                        let file_sha256 = sha256_hex(raw.as_bytes());
+                        if !should_skip_same_file_sha(
+                            store,
+                            prev_cursor.as_ref(),
+                            &file_sha256,
+                            mtime_ms,
+                            size,
+                            0,
+                        ) {
+                            stat.scanned_files += 1;
+                            let groups = parse_codex_memory_md(&raw);
+                            let candidates: Vec<MemoryItemCandidate> = if !groups.is_empty() {
+                                groups
+                                    .into_iter()
+                                    .map(|g| {
+                                        let mut anchors = vec!["~/.codex/memories/MEMORY.md".to_string()];
+                                        for tok in extract_anchors_from_texts(&[&g.topic, &g.body]) {
+                                            if anchors.len() >= 8 {
+                                                break;
+                                            }
+                                            if !anchors.iter().any(|a| a == &tok) {
+                                                anchors.push(tok);
+                                            }
+                                        }
+                                        let project = classify_project_with_mappings(
+                                            mappings,
+                                            &anchors,
+                                            g.group_cwd.as_deref(),
+                                        );
+                                        let short_topic = truncate_chars(&g.topic, 42);
+                                        MemoryItemCandidate {
+                                            canonical_id: g.canonical_id,
+                                            heading_path: g.heading_path.clone(),
+                                            project_path: g.group_cwd.clone(),
+                                            project,
+                                            signal_kind: "外部记忆",
+                                            title: format!("Codex 记忆：{short_topic}"),
+                                            updated_title: format!("Codex 记忆更新：{short_topic}"),
+                                            summary_context: g.group_cwd.clone(),
+                                            anchors,
+                                            body: g.body,
+                                            snippet_header: format!(
+                                                "[来源] Codex MEMORY.md / {}",
+                                                g.heading_path
+                                            ),
+                                        }
+                                    })
+                                    .collect()
+                            } else {
+                                let (_, sections) = split_markdown_sections(&raw);
+                                sections
+                                    .into_iter()
+                                    .map(|sec| {
+                                        let mut anchors = vec!["~/.codex/memories/MEMORY.md".to_string()];
+                                        for tok in extract_anchors_from_texts(&[&sec.heading, &sec.body]) {
+                                            if anchors.len() >= 8 {
+                                                break;
+                                            }
+                                            if !anchors.iter().any(|a| a == &tok) {
+                                                anchors.push(tok);
+                                            }
+                                        }
+                                        let short_h = truncate_chars(&sec.heading, 42);
+                                        MemoryItemCandidate {
+                                            canonical_id: sec.canonical_id,
+                                            heading_path: sec.heading.clone(),
+                                            project_path: None,
+                                            project: "通用".to_string(),
+                                            signal_kind: "外部记忆",
+                                            title: format!("Codex 记忆：{short_h}"),
+                                            updated_title: format!("Codex 记忆更新：{short_h}"),
+                                            summary_context: None,
+                                            anchors,
+                                            body: sec.body,
+                                            snippet_header: format!(
+                                                "[来源] Codex MEMORY.md / {}",
+                                                sec.heading
+                                            ),
+                                        }
+                                    })
+                                    .collect()
+                            };
+
+                            stat.added_clues += process_memory_items(
+                                store,
+                                "codex_memory",
+                                &locator,
+                                mtime_ms,
+                                size,
+                                0,
+                                &file_sha256,
+                                prev_cursor.as_ref(),
+                                candidates,
+                                now_ms,
+                                remaining_budget,
+                                dedup,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan global ~/.codex/AGENTS.md
+    if agents_md.is_file() {
+        scan_markdown_memory_file(
+            store,
+            "codex_memory",
+            &agents_md,
+            "~/.codex/AGENTS.md",
+            "通用",
+            None,
+            "外部记忆",
+            "外部规则",
+            "外部规则更新",
+            now_ms,
+            remaining_budget,
+            dedup,
+            &mut stat,
+        );
+    }
+
+    stat
+}
+
+// ==================== 6. TSpace Bot Memory ====================
+
+fn read_tspace_bot_latest_rev(bots_dir: &Path, bot_id: &str) -> i64 {
+    let history_path = bots_dir.join(bot_id).join("memory-history.jsonl");
+    let Ok(raw) = fs::read_to_string(&history_path) else {
+        return 0;
+    };
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(rev) = val.get("rev").and_then(|v| v.as_i64()) {
+                return rev;
+            }
+        }
+        break;
+    }
+    0
+}
+
+fn extract_tspace_memory_pages(pages_val: &Value) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    match pages_val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for slug in keys {
+                let Some(val) = map.get(slug) else {
+                    continue;
+                };
+                if let Some(s) = val.as_str() {
+                    if !s.trim().is_empty() {
+                        out.push((slug.clone(), slug.clone(), s.to_string()));
+                    }
+                } else if let Some(obj) = val.as_object() {
+                    let content = obj
+                        .get("content")
+                        .or_else(|| obj.get("text"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !content.trim().is_empty() {
+                        let title = obj
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(slug)
+                            .to_string();
+                        out.push((slug.clone(), title, content.to_string()));
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, val) in arr.iter().enumerate() {
+                if let Some(obj) = val.as_object() {
+                    let content = obj
+                        .get("content")
+                        .or_else(|| obj.get("text"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if content.trim().is_empty() {
+                        continue;
+                    }
+                    let slug = obj
+                        .get("slug")
+                        .or_else(|| obj.get("id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("page-{}", idx + 1));
+                    let title = obj
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&slug)
+                        .to_string();
+                    out.push((slug, title, content.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn scan_tspace_memory(
+    store: &SevoStore,
+    mappings: &[ProjectMappingRecord],
+    root: Option<&Path>,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+) -> ScanSourceStat {
+    let mut stat = ScanSourceStat {
+        source: "tspace_memory".to_string(),
+        scanned_files: 0,
+        added_clues: 0,
+        skipped_reason: None,
+    };
+    let Some(root) = root.filter(|p| p.exists()) else {
+        stat.skipped_reason = Some("未检测到 TSpace 本地目录".to_string());
+        return stat;
+    };
+    let bots_dir = root.join("bots");
+    let bots_json_path = bots_dir.join("bots.json");
+    if !bots_json_path.is_file() {
+        stat.skipped_reason = Some("未找到 TSpace bots/bots.json".to_string());
+        return stat;
+    }
+
+    let Some((bots_mtime, bots_size)) = file_mtime_and_size(&bots_json_path) else {
+        return stat;
+    };
+    let Ok(raw_json) = fs::read_to_string(&bots_json_path) else {
+        return stat;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw_json) else {
+        stat.skipped_reason = Some("解析 TSpace bots.json 失败".to_string());
+        return stat;
+    };
+    let bots = parsed
+        .get("bots")
+        .and_then(|v| v.as_array())
+        .or_else(|| parsed.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    for bot in bots {
+        let Some(bot_id) = bot
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let bot_name = bot
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(bot_id);
+        let bot_cwd = bot
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let memory_str = bot
+            .get("memory")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let pages = bot
+            .get("memory_pages")
+            .map(extract_tspace_memory_pages)
+            .unwrap_or_default();
+
+        if memory_str.trim().is_empty() && pages.is_empty() {
+            continue;
+        }
+
+        let locator = format!("tspace:bot:{bot_id}");
+        let latest_rev = read_tspace_bot_latest_rev(&bots_dir, bot_id);
+        let prev_cursor = store.get_source_cursor("tspace_memory", &locator).ok().flatten();
+
+        let slice_repr = serde_json::to_string(&json!({
+            "memory": memory_str,
+            "memory_pages": pages,
+        }))
+        .unwrap_or_default();
+        let slice_sha = sha256_hex(slice_repr.as_bytes());
+
+        if let Some(ref cur) = prev_cursor {
+            let prev_extra: MemoryCursorExtra =
+                serde_json::from_str(&cur.extra_json).unwrap_or_default();
+            let recently_touched = (now_ms - bots_mtime).abs() <= 2_000;
+            if !prev_extra.partial
+                && !recently_touched
+                && bots_mtime <= cur.mtime_ms
+                && latest_rev <= cur.last_seq
+            {
+                continue;
+            }
+            if should_skip_same_file_sha(
+                store,
+                Some(cur),
+                &slice_sha,
+                bots_mtime,
+                bots_size,
+                latest_rev,
+            ) {
+                continue;
+            }
+        }
+
+        stat.scanned_files += 1;
+        let mut candidates = Vec::new();
+
+        if !memory_str.trim().is_empty() && !contains_managed_or_internal_marker(memory_str) {
+            let (_, sections) = split_markdown_sections(memory_str);
+            for sec in sections {
+                let mut anchors = vec![format!("tspace:bot:{bot_id}"), "bots.json".to_string()];
+                for tok in extract_anchors_from_texts(&[&sec.heading, &sec.body]) {
+                    if anchors.len() >= 8 {
+                        break;
+                    }
+                    if !anchors.iter().any(|a| a == &tok) {
+                        anchors.push(tok);
+                    }
+                }
+                let project =
+                    classify_project_with_mappings(mappings, &anchors, bot_cwd.as_deref());
+                let heading_display = format!("{bot_name} · {}", sec.heading);
+                let short_h = truncate_chars(&heading_display, 42);
+                candidates.push(MemoryItemCandidate {
+                    canonical_id: format!("memory::{}", sec.canonical_id),
+                    heading_path: heading_display.clone(),
+                    project_path: bot_cwd.clone(),
+                    project,
+                    signal_kind: "外部记忆",
+                    title: format!("TSpace 记忆：{short_h}"),
+                    updated_title: format!("TSpace 记忆更新：{short_h}"),
+                    summary_context: bot_cwd.clone(),
+                    anchors,
+                    body: sec.body,
+                    snippet_header: format!("[来源] TSpace 助手({bot_name}) / {}", sec.heading),
+                });
+            }
+        }
+
+        for (slug, page_title, page_content) in pages {
+            if contains_managed_or_internal_marker(&page_content) {
+                continue;
+            }
+            let (_, sections) = split_markdown_sections(&page_content);
+            for sec in sections {
+                let mut anchors = vec![format!("tspace:bot:{bot_id}"), format!("page:{slug}")];
+                for tok in extract_anchors_from_texts(&[&page_title, &sec.heading, &sec.body]) {
+                    if anchors.len() >= 8 {
+                        break;
+                    }
+                    if !anchors.iter().any(|a| a == &tok) {
+                        anchors.push(tok);
+                    }
+                }
+                let project =
+                    classify_project_with_mappings(mappings, &anchors, bot_cwd.as_deref());
+                let heading_display = format!("{bot_name} · {page_title} / {}", sec.heading);
+                let short_h = truncate_chars(&heading_display, 42);
+                candidates.push(MemoryItemCandidate {
+                    canonical_id: format!("page::{slug}::{}", sec.canonical_id),
+                    heading_path: heading_display.clone(),
+                    project_path: bot_cwd.clone(),
+                    project,
+                    signal_kind: "外部记忆",
+                    title: format!("TSpace 记忆：{short_h}"),
+                    updated_title: format!("TSpace 记忆更新：{short_h}"),
+                    summary_context: bot_cwd.clone(),
+                    anchors,
+                    body: sec.body,
+                    snippet_header: format!(
+                        "[来源] TSpace 助手({bot_name}) 主题页 {page_title} / {}",
+                        sec.heading
+                    ),
+                });
+            }
+        }
+
+        stat.added_clues += process_memory_items(
+            store,
+            "tspace_memory",
+            &locator,
+            bots_mtime,
+            bots_size,
+            latest_rev,
+            &slice_sha,
+            prev_cursor.as_ref(),
+            candidates,
+            now_ms,
+            remaining_budget,
+            dedup,
+        );
+    }
+
+    stat
+}
+
+// ==================== 7. Claude Code Memory & Rules ====================
+
+fn resolve_claude_project_slug(
+    mappings: &[ProjectMappingRecord],
+    proj_slug: &str,
+) -> String {
+    let lower_slug = proj_slug.trim().to_ascii_lowercase();
+    if lower_slug.is_empty() {
+        return "通用".to_string();
+    }
+    for m in mappings {
+        let norm = normalize_dir_path(&m.dir_path).to_ascii_lowercase();
+        let encoded = norm
+            .replace(":/", "--")
+            .replace('/', "-")
+            .replace('\\', "-");
+        if encoded == lower_slug || lower_slug.ends_with(&format!("-{}", m.project.to_ascii_lowercase())) {
+            return m.project.clone();
+        }
+    }
+    "通用".to_string()
+}
+
+fn scan_claude_memory(
+    store: &SevoStore,
+    mappings: &[ProjectMappingRecord],
+    root: Option<&Path>,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+) -> ScanSourceStat {
+    let mut stat = ScanSourceStat {
+        source: "claude_memory".to_string(),
+        scanned_files: 0,
+        added_clues: 0,
+        skipped_reason: None,
+    };
+    let Some(root) = root.filter(|p| p.exists()) else {
+        stat.skipped_reason = Some("未检测到 Claude Code 本地目录".to_string());
+        return stat;
+    };
+
+    let claude_md = root.join("CLAUDE.md");
+    let rules_dir = root.join("rules");
+    let projects_dir = root.join("projects");
+    if !claude_md.is_file() && !rules_dir.is_dir() && !projects_dir.is_dir() {
+        stat.skipped_reason = Some("未找到 CLAUDE.md、rules 或 projects 目录".to_string());
+        return stat;
+    }
+
+    if claude_md.is_file() {
+        scan_markdown_memory_file(
+            store,
+            "claude_memory",
+            &claude_md,
+            "~/.claude/CLAUDE.md",
+            "通用",
+            None,
+            "外部记忆",
+            "外部规则",
+            "外部规则更新",
+            now_ms,
+            remaining_budget,
+            dedup,
+            &mut stat,
+        );
+    }
+
+    if rules_dir.is_dir() {
+        let mut rule_files = Vec::new();
+        collect_md_files_under(&rules_dir, 2, &mut rule_files);
+        for file in rule_files {
+            let rel = file
+                .strip_prefix(root)
+                .map(|p| format!("~/.claude/{}", p.to_string_lossy().replace('\\', "/")))
+                .unwrap_or_else(|_| file.to_string_lossy().to_string());
+            scan_markdown_memory_file(
+                store,
+                "claude_memory",
+                &file,
+                &rel,
+                "通用",
+                None,
+                "外部记忆",
+                "外部规则",
+                "外部规则更新",
+                now_ms,
+                remaining_budget,
+                dedup,
+                &mut stat,
+            );
+        }
+    }
+
+    if projects_dir.is_dir() {
+        let mut proj_entries: Vec<PathBuf> = fs::read_dir(&projects_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        proj_entries.sort();
+        for proj_dir in proj_entries {
+            if !proj_dir.is_dir() || has_sevo_managed_marker(&proj_dir) {
+                continue;
+            }
+            let mem_dir = proj_dir.join("memory");
+            if !mem_dir.is_dir() {
+                continue;
+            }
+            let proj_slug = proj_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let project = resolve_claude_project_slug(mappings, proj_slug);
+            let mut mem_files = Vec::new();
+            collect_md_files_under(&mem_dir, 2, &mut mem_files);
+            for file in mem_files {
+                let rel = file
+                    .strip_prefix(root)
+                    .map(|p| format!("~/.claude/{}", p.to_string_lossy().replace('\\', "/")))
+                    .unwrap_or_else(|_| file.to_string_lossy().to_string());
+                scan_markdown_memory_file(
+                    store,
+                    "claude_memory",
+                    &file,
+                    &rel,
+                    &project,
+                    None,
+                    "外部记忆",
+                    "Claude 记忆",
+                    "Claude 记忆更新",
+                    now_ms,
+                    remaining_budget,
+                    dedup,
+                    &mut stat,
+                );
+            }
+        }
+    }
+
+    stat
+}
+
+// ==================== 8. Gemini / Antigravity Global Rules ====================
+
+fn scan_gemini_memory(
+    store: &SevoStore,
+    _mappings: &[ProjectMappingRecord],
+    root: Option<&Path>,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+) -> ScanSourceStat {
+    let mut stat = ScanSourceStat {
+        source: "gemini_memory".to_string(),
+        scanned_files: 0,
+        added_clues: 0,
+        skipped_reason: None,
+    };
+    let Some(root) = root.filter(|p| p.exists()) else {
+        stat.skipped_reason = Some("未检测到 Gemini 本地目录".to_string());
+        return stat;
+    };
+
+    let gemini_md = root.join("GEMINI.md");
+    let config_rules_dir = root.join("config").join("rules");
+    if !gemini_md.is_file() && !config_rules_dir.is_dir() {
+        stat.skipped_reason = Some("未找到 GEMINI.md 或 config/rules 目录".to_string());
+        return stat;
+    }
+
+    if gemini_md.is_file() {
+        scan_markdown_memory_file(
+            store,
+            "gemini_memory",
+            &gemini_md,
+            "~/.gemini/GEMINI.md",
+            "通用",
+            None,
+            "外部记忆",
+            "外部规则",
+            "外部规则更新",
+            now_ms,
+            remaining_budget,
+            dedup,
+            &mut stat,
+        );
+    }
+
+    if config_rules_dir.is_dir() {
+        let mut rule_files = Vec::new();
+        collect_md_files_under(&config_rules_dir, 2, &mut rule_files);
+        for file in rule_files {
+            let rel = file
+                .strip_prefix(root)
+                .map(|p| format!("~/.gemini/{}", p.to_string_lossy().replace('\\', "/")))
+                .unwrap_or_else(|_| file.to_string_lossy().to_string());
+            scan_markdown_memory_file(
+                store,
+                "gemini_memory",
+                &file,
+                &rel,
+                "通用",
+                None,
+                "外部记忆",
+                "外部规则",
+                "外部规则更新",
+                now_ms,
+                remaining_budget,
+                dedup,
+                &mut stat,
+            );
+        }
+    }
+
+    stat
+}
+
+// ==================== 9. OpenCode / Pi Global Rules ====================
+
+fn scan_opencode_memory(
+    store: &SevoStore,
+    _mappings: &[ProjectMappingRecord],
+    opencode_root: Option<&Path>,
+    pi_root: Option<&Path>,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+) -> ScanSourceStat {
+    let mut stat = ScanSourceStat {
+        source: "opencode_memory".to_string(),
+        scanned_files: 0,
+        added_clues: 0,
+        skipped_reason: None,
+    };
+
+    let oc_agents = opencode_root.map(|r| r.join("AGENTS.md")).filter(|p| p.is_file());
+    let pi_agents = pi_root
+        .map(|r| r.join("agent").join("AGENTS.md"))
+        .filter(|p| p.is_file());
+
+    if oc_agents.is_none() && pi_agents.is_none() {
+        stat.skipped_reason = Some("未找到 OpenCode 或 Pi 全局 AGENTS.md".to_string());
+        return stat;
+    }
+
+    if let Some(path) = oc_agents {
+        scan_markdown_memory_file(
+            store,
+            "opencode_memory",
+            &path,
+            "~/.config/opencode/AGENTS.md",
+            "通用",
+            None,
+            "外部记忆",
+            "外部规则",
+            "外部规则更新",
+            now_ms,
+            remaining_budget,
+            dedup,
+            &mut stat,
+        );
+    }
+
+    if let Some(path) = pi_agents {
+        scan_markdown_memory_file(
+            store,
+            "opencode_memory",
+            &path,
+            "~/.pi/agent/AGENTS.md",
+            "通用",
+            None,
+            "外部记忆",
+            "外部规则",
+            "外部规则更新",
+            now_ms,
+            remaining_budget,
+            dedup,
+            &mut stat,
+        );
+    }
+
+    stat
+}
+
+// ==================== 10. Cursor Rules/Memories & Bound Repo Rules ====================
+
+fn collect_repo_rule_files(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if !dir.is_dir() || has_sevo_managed_marker(dir) {
+        return;
+    }
+
+    // 1. Prefer AGENTS.md before CLAUDE.md in the same directory so canonical dedup prefers AGENTS.md
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let candidate = dir.join(name);
+        if candidate.symlink_metadata().is_ok() {
+            out.push(candidate);
+        }
+    }
+
+    // 2. Inspect .cursor/rules/*.mdc and *.md explicitly
+    let cursor_rules_dir = dir.join(".cursor").join("rules");
+    if let Ok(meta) = fs::symlink_metadata(&cursor_rules_dir) {
+        if meta.file_type().is_dir() && !has_sevo_managed_marker(&cursor_rules_dir) {
+            let mut rule_entries: Vec<PathBuf> = fs::read_dir(&cursor_rules_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            rule_entries.sort();
+            for p in rule_entries {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    let lower = fname.to_ascii_lowercase();
+                    if (lower.ends_with(".mdc") || lower.ends_with(".md")) && !lower.contains(".bak") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    if depth == 0 {
+        return;
+    }
+
+    let mut subdirs: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    subdirs.sort();
+
+    for sub in subdirs {
+        let Ok(meta) = fs::symlink_metadata(&sub) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            // Skip files and symlinked directories (avoid symlink cycles)
+            continue;
+        }
+        let Some(name) = sub.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if is_blacklisted_dir_name(name) || name.eq_ignore_ascii_case(".cursor") {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(".claude") {
+            // Skip .claude/worktrees/ copies and .claude internal dirs inside repos
+            continue;
+        }
+        if has_sevo_managed_marker(&sub) {
+            continue;
+        }
+        collect_repo_rule_files(&sub, depth - 1, out);
+    }
+}
+
+fn scan_cursor_item_table_memories(
+    store: &SevoStore,
+    cursor_root: &Path,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+    stat: &mut ScanSourceStat,
+) {
+    let db_path = cursor_root.join("globalStorage").join("state.vscdb");
+    if !db_path.is_file() {
+        return;
+    }
+    let wal_path = cursor_root.join("globalStorage").join("state.vscdb-wal");
+    let db_mtime = file_mtime_and_size(&db_path).map(|(m, _)| m).unwrap_or(0);
+    let wal_mtime = file_mtime_and_size(&wal_path).map(|(m, _)| m).unwrap_or(0);
+    let combined_mtime = db_mtime.max(wal_mtime);
+
+    let Ok(conn) = open_sqlite_readonly(&db_path) else {
+        return;
+    };
+
+    // Strict key whitelist on ItemTable only (NEVER scan cursorDiskKV or secret://*)
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT key, value FROM ItemTable
+         WHERE key IN ('aicontext.personalContext', 'cursor/pendingMemories')",
+    ) else {
+        return;
+    };
+
+    let rows: Vec<(String, String)> = match stmt.query_map([], |row| {
+        let key: String = row.get(0)?;
+        let val = match row.get_ref(1)? {
+            ValueRef::Text(b) => String::from_utf8_lossy(b).to_string(),
+            ValueRef::Blob(b) => String::from_utf8_lossy(b).to_string(),
+            _ => String::new(),
+        };
+        Ok((key, val))
+    }) {
+        Ok(iter) => iter.flatten().collect(),
+        Err(_) => return,
+    };
+
+    for (key, raw_val) in rows {
+        let trimmed = raw_val.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if key == "aicontext.personalContext" {
+            let locator = "cursor:global:aicontext.personalContext";
+            let prev_cursor = store
+                .get_source_cursor("cursor_and_repo_rules", locator)
+                .ok()
+                .flatten();
+            let slice_sha = sha256_hex(trimmed.as_bytes());
+            if should_skip_same_file_sha(
+                store,
+                prev_cursor.as_ref(),
+                &slice_sha,
+                combined_mtime,
+                trimmed.len() as i64,
+                0,
+            ) {
+                continue;
+            }
+            if contains_managed_or_internal_marker(trimmed) {
+                continue;
+            }
+            stat.scanned_files += 1;
+            let (_, sections) = split_markdown_sections(trimmed);
+            let candidates: Vec<MemoryItemCandidate> = sections
+                .into_iter()
+                .map(|sec| {
+                    let mut anchors = vec!["cursor:aicontext.personalContext".to_string()];
+                    for tok in extract_anchors_from_texts(&[&sec.heading, &sec.body]) {
+                        if anchors.len() >= 8 {
+                            break;
+                        }
+                        if !anchors.iter().any(|a| a == &tok) {
+                            anchors.push(tok);
+                        }
+                    }
+                    let short_h = truncate_chars(&sec.heading, 42);
+                    MemoryItemCandidate {
+                        canonical_id: format!("personal::{}", sec.canonical_id),
+                        heading_path: format!("Cursor 个人规则 / {}", sec.heading),
+                        project_path: None,
+                        project: "通用".to_string(),
+                        signal_kind: "外部记忆",
+                        title: format!("Cursor 个人规则：{short_h}"),
+                        updated_title: format!("Cursor 个人规则更新：{short_h}"),
+                        summary_context: Some("Cursor 全局个人规则".to_string()),
+                        anchors,
+                        body: sec.body,
+                        snippet_header: "[来源] Cursor state.vscdb / aicontext.personalContext"
+                            .to_string(),
+                    }
+                })
+                .collect();
+
+            stat.added_clues += process_memory_items(
+                store,
+                "cursor_and_repo_rules",
+                locator,
+                combined_mtime,
+                trimmed.len() as i64,
+                0,
+                &slice_sha,
+                prev_cursor.as_ref(),
+                candidates,
+                now_ms,
+                remaining_budget,
+                dedup,
+            );
+        } else if key == "cursor/pendingMemories" {
+            let locator = "cursor:global:pendingMemories";
+            let prev_cursor = store
+                .get_source_cursor("cursor_and_repo_rules", locator)
+                .ok()
+                .flatten();
+            let slice_sha = sha256_hex(trimmed.as_bytes());
+            if should_skip_same_file_sha(
+                store,
+                prev_cursor.as_ref(),
+                &slice_sha,
+                combined_mtime,
+                trimmed.len() as i64,
+                0,
+            ) {
+                continue;
+            }
+            let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if arr.is_empty() {
+                continue;
+            }
+            stat.scanned_files += 1;
+            let mut candidates = Vec::new();
+            for item in arr {
+                let mem_title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let mem_body = item
+                    .get("memory")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if mem_body.is_empty() && mem_title.is_empty() {
+                    continue;
+                }
+                if contains_managed_or_internal_marker(mem_body)
+                    || contains_managed_or_internal_marker(mem_title)
+                {
+                    continue;
+                }
+                let combined_body = if mem_title.is_empty() {
+                    mem_body.to_string()
+                } else if mem_body.is_empty() {
+                    mem_title.to_string()
+                } else {
+                    format!("{mem_title}\n\n{mem_body}")
+                };
+                let canonical_id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("pending-{}", &sha256_hex(combined_body.as_bytes())[..12]));
+                let display_title = if !mem_title.is_empty() {
+                    mem_title.to_string()
+                } else {
+                    first_meaningful_line(mem_body)
+                };
+                let short_t = truncate_chars(&display_title, 42);
+                let mut anchors = vec!["cursor:pendingMemories".to_string()];
+                for tok in extract_anchors_from_texts(&[mem_title, mem_body]) {
+                    if anchors.len() >= 8 {
+                        break;
+                    }
+                    if !anchors.iter().any(|a| a == &tok) {
+                        anchors.push(tok);
+                    }
+                }
+                candidates.push(MemoryItemCandidate {
+                    canonical_id,
+                    heading_path: format!("Cursor 候选记忆 / {display_title}"),
+                    project_path: None,
+                    project: "通用".to_string(),
+                    signal_kind: "外部记忆",
+                    title: format!("Cursor 候选记忆：{short_t}"),
+                    updated_title: format!("Cursor 候选记忆更新：{short_t}"),
+                    summary_context: Some("Cursor 待确认候选记忆".to_string()),
+                    anchors,
+                    body: combined_body,
+                    snippet_header: "[来源] Cursor state.vscdb / cursor/pendingMemories（候选）"
+                        .to_string(),
+                });
+            }
+
+            stat.added_clues += process_memory_items(
+                store,
+                "cursor_and_repo_rules",
+                locator,
+                combined_mtime,
+                trimmed.len() as i64,
+                0,
+                &slice_sha,
+                prev_cursor.as_ref(),
+                candidates,
+                now_ms,
+                remaining_budget,
+                dedup,
+            );
+        }
+    }
+}
+
+fn scan_cursor_and_repo_rules(
+    store: &SevoStore,
+    mappings: &[ProjectMappingRecord],
+    cursor_root: Option<&Path>,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+) -> ScanSourceStat {
+    let mut stat = ScanSourceStat {
+        source: "cursor_and_repo_rules".to_string(),
+        scanned_files: 0,
+        added_clues: 0,
+        skipped_reason: None,
+    };
+
+    let has_cursor = cursor_root
+        .map(|r| r.join("globalStorage").join("state.vscdb").is_file())
+        .unwrap_or(false);
+    let existing_mappings: Vec<&ProjectMappingRecord> = mappings
+        .iter()
+        .filter(|m| Path::new(&m.dir_path).is_dir())
+        .collect();
+
+    if !has_cursor && existing_mappings.is_empty() {
+        stat.skipped_reason = Some("未检测到 Cursor 数据库且尚未绑定可用项目目录".to_string());
+        return stat;
+    }
+
+    // 1. Cursor ItemTable personal rules & pending memories
+    if let Some(root) = cursor_root.filter(|p| p.exists()) {
+        scan_cursor_item_table_memories(store, root, now_ms, remaining_budget, dedup, &mut stat);
+    }
+
+    // 2. Bound repository rules (AGENTS.md / independent CLAUDE.md / .cursor/rules/*.mdc)
+    let mut seen_canonical_files: HashSet<String> = HashSet::new();
+    for mapping in existing_mappings {
+        let root_dir = PathBuf::from(&mapping.dir_path);
+        let mut rule_files = Vec::new();
+        collect_repo_rule_files(&root_dir, REPO_RULE_MAX_DEPTH, &mut rule_files);
+
+        for file in rule_files {
+            let Some(canonical) = resolve_rule_file_safely(&file) else {
+                continue;
+            };
+            let canonical_cmp = normalize_path_for_compare(&canonical.to_string_lossy());
+            if !seen_canonical_files.insert(canonical_cmp) {
+                continue;
+            }
+            let rel_label = file
+                .strip_prefix(&root_dir)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| {
+                    file.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("AGENTS.md")
+                        .to_string()
+                });
+            let canonical_str = normalize_dir_path(&canonical.to_string_lossy());
+            let resolved_project = classify_project_with_mappings(
+                mappings,
+                &[canonical_str.clone()],
+                Some(&canonical_str),
+            );
+            let title_prefix = format!("仓库规则({rel_label})");
+            let updated_prefix = format!("仓库规则更新({rel_label})");
+
+            scan_markdown_memory_file(
+                store,
+                "cursor_and_repo_rules",
+                &file,
+                &rel_label,
+                &resolved_project,
+                Some(&mapping.dir_path),
+                "仓库规则",
+                &title_prefix,
+                &updated_prefix,
+                now_ms,
+                remaining_budget,
+                dedup,
+                &mut stat,
+            );
+        }
+    }
+
+    stat
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2194,6 +4800,7 @@ mod tests {
             antigravity_root: Some(ag_root),
             codex_root: Some(codex_root),
             cursor_root: Some(cursor_root),
+            ..Default::default()
         };
 
         // First scan: should collect exactly 4 clues (1 antigravity, 1 codex, 1 cursor, 1 tspace exclusive)
@@ -2300,6 +4907,7 @@ mod tests {
             antigravity_root: None,
             codex_root: Some(codex_root),
             cursor_root: None,
+            ..Default::default()
         };
 
         let res = scan_sessions_with_roots(
@@ -2323,5 +4931,749 @@ mod tests {
             .find(|c| c.snippet.contains("hmac_sha256"))
             .expect("payment clue");
         assert_eq!(pay_clue.project, "支付中心");
+    }
+
+    #[test]
+    fn test_fence_aware_markdown_splitter_and_sha256() {
+        // FIPS 180-4 SHA-256 test vectors
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let md = r#"---
+description: "Desktop client build guidelines"
+globs: "src/**/*.ts"
+alwaysApply: false
+---
+# Desktop Client Guide
+
+## 构建命令
+
+执行以下命令启动开发环境：
+
+```bash
+# 安装依赖
+pnpm install
+## 这不是标题，只是代码围栏里的注释
+pnpm dev
+```
+
+~~~sh
+# 另一种围栏里的注释也不应切分章节
+pnpm test
+~~~
+
+## 调试约定
+
+- 日志默认输出至本地 logs 目录
+"#;
+
+        let (meta, sections) = split_markdown_sections(md);
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("Desktop client build guidelines")
+        );
+        assert_eq!(meta.globs.as_deref(), Some("src/**/*.ts"));
+        assert_eq!(meta.always_apply, Some(false));
+
+        assert_eq!(
+            sections.len(),
+            2,
+            "code fence comments must NOT split sections: {:?}",
+            sections.iter().map(|s| &s.heading).collect::<Vec<_>>()
+        );
+        assert_eq!(sections[0].heading, "构建命令");
+        assert!(sections[0].body.contains("# 安装依赖"));
+        assert!(sections[0]
+            .body
+            .contains("## 这不是标题，只是代码围栏里的注释"));
+        assert!(sections[0]
+            .body
+            .contains("# 另一种围栏里的注释也不应切分章节"));
+        assert_eq!(sections[1].heading, "调试约定");
+    }
+
+    #[test]
+    fn test_section_level_hash_diff_idempotency_and_partial_update() {
+        let tmp = TestTempDir::new("hash-diff-idempotency");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let now_ms = Local::now().timestamp_millis();
+
+        let desktop_repo = tmp.path.join("desktop-client");
+        fs::create_dir_all(&desktop_repo).unwrap();
+        store
+            .add_project_path("桌面客户端", &desktop_repo.to_string_lossy())
+            .expect("bind desktop-client");
+
+        // 1. Codex MEMORY.md (Task Group aggregation) + AGENTS.md (section hash-diff)
+        // Also place redundant files (raw_memories.md, memory_summary.md, rollout_summaries/) to verify they are excluded
+        let codex_root = tmp.path.join("codex");
+        fs::create_dir_all(codex_root.join("memories").join("rollout_summaries")).unwrap();
+        fs::write(
+            codex_root.join("memories").join("raw_memories.md"),
+            "# Raw Memories\n\n## Thread raw-1\n不应被重复采集的原始中间产物\n",
+        )
+        .unwrap();
+        fs::write(
+            codex_root.join("memories").join("memory_summary.md"),
+            "## User Profile\n不应被重复采集的汇总镜像\n",
+        )
+        .unwrap();
+        fs::write(
+            codex_root
+                .join("memories")
+                .join("rollout_summaries")
+                .join("2026-12-02-abc.md"),
+            "## Task 1\n不应被重复采集的滚动摘要\n",
+        )
+        .unwrap();
+
+        let desktop_cwd = desktop_repo.to_string_lossy().to_string();
+        let memory_md_path = codex_root.join("memories").join("MEMORY.md");
+        fs::write(
+            &memory_md_path,
+            format!(
+                r#"# Task Group: {desktop_cwd} / IPC 通道调试
+
+桌面端主进程与渲染进程通信变更记录。
+
+## Task 1: 修复 preload 声明
+
+### rollout_summary_files
+- rollout_summaries/2026-12-02-abc.md
+
+### keywords
+- ipc, preload, desktop-client
+
+## User preferences
+- 修改 IPC 后同步更新 `src/preload/index.ts` 类型声明
+
+## Reusable knowledge
+- 主进程处理器统一注册在 `src/main/ipc.ts`
+
+## Failures and how to do differently
+- 忘记重新编译 preload 会导致渲染层拿到 undefined
+
+# Task Group: global / 通用代码评审偏好
+
+## User preferences
+- 结论优先给出具体文件路径与命令
+
+## Reusable knowledge
+- 变更前先跑 `cargo check --bins`
+"#
+            ),
+        )
+        .unwrap();
+
+        let agents_md_path = codex_root.join("AGENTS.md");
+        fs::write(
+            &agents_md_path,
+            r#"## 构建习惯
+- 修改 Rust 后端后先运行 `cargo test`
+
+## 响应风格
+- 保持表达简洁平实，直接给出核心结论
+
+## 目录约定
+- 临时脚本统一放在 scratch 目录，不污染仓库根目录
+"#,
+        )
+        .unwrap();
+
+        // 2. TSpace bots.json (memory + memory_pages + memory-history.jsonl rev) + ignored contexts/chat-*.md
+        let tspace_root = tmp.path.join("tspace");
+        let bots_dir = tspace_root.join("bots");
+        fs::create_dir_all(bots_dir.join("bot-alpha")).unwrap();
+        fs::create_dir_all(bots_dir.join("contexts")).unwrap();
+        fs::write(
+            bots_dir.join("contexts").join("chat-snapshot.md"),
+            "## Bot 记忆\n运行时拼接快照绝不可采集\n",
+        )
+        .unwrap();
+        fs::write(
+            bots_dir.join("bot-alpha").join("memory-history.jsonl"),
+            "{\"rev\":1,\"op\":\"append\",\"text\":\"旧版本已覆盖内容\"}\n{\"rev\":7,\"op\":\"replace_line\",\"text\":\"最新行\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            bots_dir.join("bots.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "bots": [
+                    {
+                        "id": "bot-alpha",
+                        "name": "研发助手",
+                        "cwd": desktop_cwd,
+                        "memory": "## 常用路径\n- 桌面端入口在 `src/main/index.ts`\n",
+                        "memory_pages": {
+                            "release": "## 发版核查\n- 发布前先检查版本号与更新日志\n"
+                        }
+                    },
+                    {
+                        "id": "bot-empty",
+                        "name": "空白助手",
+                        "memory": "",
+                        "memory_pages": null
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Cursor ItemTable (aicontext.personalContext + cursor/pendingMemories)
+        let cursor_root = tmp.path.join("cursor");
+        fs::create_dir_all(cursor_root.join("globalStorage")).unwrap();
+        let cursor_db = cursor_root.join("globalStorage").join("state.vscdb");
+        {
+            let conn = Connection::open(&cursor_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB);
+                 CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+                params![
+                    "aicontext.personalContext",
+                    "请始终使用中文交流，并优先执行最小改动验证。"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+                params![
+                    "cursor/pendingMemories",
+                    r#"[{"id":"pm-1","title":"偏好 pnpm","memory":"前端仓库统一使用 pnpm 管理依赖，不混用 npm lockfile","requestId":"r1","composerId":"c1","timestamp":1764700000000}]"#
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+                params!["secret://token", "不应读取敏感键"],
+            )
+            .unwrap();
+        }
+
+        let roots = CollectorRoots {
+            codex_root: Some(codex_root.clone()),
+            tspace_root: Some(tspace_root),
+            cursor_root: Some(cursor_root),
+            ..Default::default()
+        };
+
+        // First scan:
+        // - codex_memory: 2 Task Groups + 3 AGENTS.md sections = 5
+        // - tspace_memory: 1 memory section + 1 memory_page section = 2
+        // - cursor_and_repo_rules: 1 personalContext + 1 pendingMemory = 2
+        let scan1 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&[
+                "codex_memory".to_string(),
+                "tspace_memory".to_string(),
+                "cursor_and_repo_rules".to_string(),
+            ]),
+            now_ms,
+        )
+        .expect("first memory scan");
+        assert_eq!(scan1.total_added, 9, "stats: {:?}", scan1.sources);
+
+        let clues1 = store.list_clues(Some("pending")).unwrap();
+        assert_eq!(clues1.len(), 9);
+        assert!(clues1.iter().all(|c| c.signal_kind == "外部记忆"));
+        // Verify excluded redundant / snapshot files never leaked into clues
+        assert!(clues1.iter().all(|c| !c.snippet.contains("原始中间产物")
+            && !c.snippet.contains("汇总镜像")
+            && !c.snippet.contains("滚动摘要")
+            && !c.snippet.contains("运行时拼接快照")
+            && !c.snippet.contains("旧版本已覆盖内容")
+            && !c.snippet.contains("不应读取敏感键")));
+        // Verify Task Group project classification & skipped rollout_summary_files/keywords
+        let desktop_group_clue = clues1
+            .iter()
+            .find(|c| c.source == "codex_memory" && c.title.contains("IPC 通道调试"))
+            .expect("codex desktop task group clue");
+        assert_eq!(desktop_group_clue.project, "桌面客户端");
+        assert!(!desktop_group_clue.snippet.contains("rollout_summaries/"));
+        assert!(!desktop_group_clue.snippet.contains("keywords"));
+        // Verify TSpace bot history rev watermark recorded on cursor
+        let bot_cursor = store
+            .get_source_cursor("tspace_memory", "tspace:bot:bot-alpha")
+            .unwrap()
+            .expect("tspace bot cursor");
+        assert_eq!(bot_cursor.last_seq, 7);
+
+        // Second scan with NO modifications -> strictly 0 added (idempotent!)
+        let scan2 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&[
+                "codex_memory".to_string(),
+                "tspace_memory".to_string(),
+                "cursor_and_repo_rules".to_string(),
+            ]),
+            now_ms + 5_000,
+        )
+        .expect("second memory scan");
+        assert_eq!(scan2.total_added, 0, "second scan stats: {:?}", scan2.sources);
+
+        // Third scan: modify ONLY 1 section ("响应风格") in AGENTS.md -> must emit ONLY that 1 section!
+        fs::write(
+            &agents_md_path,
+            r#"## 构建习惯
+- 修改 Rust 后端后先运行 `cargo test`
+
+## 响应风格
+- 保持表达简洁平实，结论附带验证命令与结果
+
+## 目录约定
+- 临时脚本统一放在 scratch 目录，不污染仓库根目录
+"#,
+        )
+        .unwrap();
+
+        let scan3 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["codex_memory".to_string()]),
+            now_ms + 10_000,
+        )
+        .expect("third memory scan after 1-section edit");
+        assert_eq!(scan3.total_added, 1, "only modified section should emit: {:?}", scan3.sources);
+
+        let clues3 = store.list_clues(Some("pending")).unwrap();
+        assert_eq!(clues3.len(), 10);
+        let updated_clue = &clues3[0];
+        assert!(updated_clue.title.contains("响应风格"));
+        assert!(updated_clue.title.contains("更新"));
+        assert!(updated_clue.snippet.contains("[内容哈希变更]"));
+        assert!(updated_clue.snippet.contains("结论附带验证命令与结果"));
+
+        // Fourth scan with no further changes -> 0 added
+        let scan4 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["codex_memory".to_string()]),
+            now_ms + 15_000,
+        )
+        .expect("fourth memory scan");
+        assert_eq!(scan4.total_added, 0);
+    }
+
+    #[test]
+    fn test_cross_harness_identical_section_dedup_ignores_html_comments() {
+        let tmp = TestTempDir::new("cross-harness-dedup");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let now_ms = Local::now().timestamp_millis();
+
+        let codex_root = tmp.path.join("codex");
+        let claude_root = tmp.path.join("claude");
+        let gemini_root = tmp.path.join("gemini");
+        let opencode_root = tmp.path.join("opencode");
+        fs::create_dir_all(&codex_root).unwrap();
+        fs::create_dir_all(&claude_root).unwrap();
+        fs::create_dir_all(&gemini_root).unwrap();
+        fs::create_dir_all(&opencode_root).unwrap();
+
+        // Identical CodeGraph section across 4 harnesses with different HTML comments and blank lines
+        fs::write(
+            codex_root.join("AGENTS.md"),
+            "<!-- CODEGRAPH_START -->\n## CodeGraph\n\nIn repositories indexed by CodeGraph, call codegraph explore first.\n<!-- CODEGRAPH_END -->\n\n## Codex 独有偏好\n- 终端命令优先使用非交互参数\n",
+        )
+        .unwrap();
+        fs::write(
+            claude_root.join("CLAUDE.md"),
+            "## CodeGraph\nIn repositories indexed by CodeGraph, call codegraph explore first.\n\n## Claude 独有偏好\n- 每次修改后检查未使用的导入\n",
+        )
+        .unwrap();
+        fs::write(
+            gemini_root.join("GEMINI.md"),
+            "<!-- CODEGRAPH_START -->\n## CodeGraph\n\nIn repositories indexed by CodeGraph, call codegraph explore first.\n\n<!-- CODEGRAPH_END -->\n",
+        )
+        .unwrap();
+        fs::write(
+            opencode_root.join("AGENTS.md"),
+            "<!-- context7 -->\n<!-- From: global-template -->\n## CodeGraph\nIn repositories indexed by CodeGraph, call codegraph explore first.\n",
+        )
+        .unwrap();
+
+        let roots = CollectorRoots {
+            codex_root: Some(codex_root),
+            claude_root: Some(claude_root.clone()),
+            gemini_root: Some(gemini_root),
+            opencode_root: Some(opencode_root),
+            ..Default::default()
+        };
+
+        let res = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&[
+                "codex_memory".to_string(),
+                "claude_memory".to_string(),
+                "gemini_memory".to_string(),
+                "opencode_memory".to_string(),
+            ]),
+            now_ms,
+        )
+        .expect("cross-harness scan");
+
+        // 1 shared CodeGraph + 1 Codex unique + 1 Claude unique = 3 total!
+        assert_eq!(res.total_added, 3, "stats: {:?}", res.sources);
+        let clues = store.list_clues(Some("pending")).unwrap();
+        let cg_clues: Vec<_> = clues
+            .iter()
+            .filter(|c| c.title.contains("CodeGraph"))
+            .collect();
+        assert_eq!(cg_clues.len(), 1, "CodeGraph must only be ingested once across all 4 harnesses");
+        assert_eq!(cg_clues[0].source, "codex_memory");
+        assert_eq!(cg_clues[0].project, "通用");
+
+        // Re-scan must add 0
+        let res2 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&[
+                "codex_memory".to_string(),
+                "claude_memory".to_string(),
+                "gemini_memory".to_string(),
+                "opencode_memory".to_string(),
+            ]),
+            now_ms + 5_000,
+        )
+        .expect("rescan");
+        assert_eq!(res2.total_added, 0);
+
+        // Updating CodeGraph in claude_root produces 1 updated clue
+        fs::write(
+            claude_root.join("CLAUDE.md"),
+            "## CodeGraph\nIn repositories indexed by CodeGraph, call codegraph explore before grep or find.\n\n## Claude 独有偏好\n- 每次修改后检查未使用的导入\n",
+        )
+        .unwrap();
+        let res3 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["claude_memory".to_string()]),
+            now_ms + 10_000,
+        )
+        .expect("update scan");
+        assert_eq!(res3.total_added, 1);
+    }
+
+    #[test]
+    fn test_repo_rules_pointers_dangling_symlink_and_anti_feedback_guardrails() {
+        let tmp = TestTempDir::new("repo-rules-guardrails");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let now_ms = Local::now().timestamp_millis();
+
+        // Direct unit check on pointer detection
+        assert!(is_pointer_only_markdown("@AGENTS.md"));
+        assert!(is_pointer_only_markdown("  @./AGENTS.md \n"));
+        assert!(is_pointer_only_markdown("E:/workspace/work/desktop-client/AGENTS.md"));
+        assert!(is_pointer_only_markdown("D:\\workspace\\mobile-app\\AGENTS.md"));
+        assert!(is_pointer_only_markdown("../AGENTS.md"));
+        assert!(is_pointer_only_markdown("   \n  "));
+        assert!(!is_pointer_only_markdown(
+            "请先阅读 AGENTS.md 再开始修改代码"
+        ));
+        assert!(!is_pointer_only_markdown(
+            "## 规则\n- 参考 AGENTS.md\n"
+        ));
+
+        // Build a bound repo with valid rules + pointers + worktree copy + .sevo-managed.json + internal marker + dangling symlink
+        let repo = tmp.path.join("desktop-client");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(
+            repo.join("AGENTS.md"),
+            "# Desktop Client\n\n## 打包校验\n```bash\n# 编译前检查\npnpm build\n```\n",
+        )
+        .unwrap();
+        // Single-line @AGENTS.md pointer must be skipped
+        fs::write(repo.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+
+        // Git textified symlink path in subdir must be skipped
+        fs::create_dir_all(repo.join("packages").join("ptr")).unwrap();
+        fs::write(
+            repo.join("packages").join("ptr").join("CLAUDE.md"),
+            "E:/workspace/work/desktop-client/AGENTS.md\n",
+        )
+        .unwrap();
+
+        // Independent CLAUDE.md in subdir must be ingested
+        fs::create_dir_all(repo.join("packages").join("renderer")).unwrap();
+        fs::write(
+            repo.join("packages").join("renderer").join("CLAUDE.md"),
+            "## 渲染层规范\n- 状态管理模块统一位于 `src/renderer/store`\n",
+        )
+        .unwrap();
+
+        // .cursor/rules/*.mdc with YAML frontmatter must be ingested
+        fs::create_dir_all(repo.join(".cursor").join("rules")).unwrap();
+        fs::write(
+            repo.join(".cursor").join("rules").join("ipc-style.mdc"),
+            "---\ndescription: \"IPC 命名规范\"\nglobs: \"src/ipc/**/*.ts\"\nalwaysApply: false\n---\n## 命名约定\n- 所有 IPC 事件名使用小写短横线分隔\n",
+        )
+        .unwrap();
+
+        // .claude/worktrees copy must be skipped
+        fs::create_dir_all(repo.join(".claude").join("worktrees").join("wt-1")).unwrap();
+        fs::write(
+            repo.join(".claude")
+                .join("worktrees")
+                .join("wt-1")
+                .join("AGENTS.md"),
+            "## Worktree 副本\n- 这条来自 worktree 副本不应被采集\n",
+        )
+        .unwrap();
+
+        // Directory with .sevo-managed.json must be unconditionally skipped
+        fs::create_dir_all(repo.join("managed-export")).unwrap();
+        fs::write(
+            repo.join("managed-export").join(".sevo-managed.json"),
+            r#"{"managedBy":"sevo","project":"桌面客户端"}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join("managed-export").join("AGENTS.md"),
+            "## Sevo 托管输出\n- 严禁回流采集\n",
+        )
+        .unwrap();
+
+        // skills/sevo-* directory must be skipped
+        fs::create_dir_all(repo.join("skills").join("sevo-desktop-client")).unwrap();
+        fs::write(
+            repo.join("skills")
+                .join("sevo-desktop-client")
+                .join("AGENTS.md"),
+            "## 技能同步副本\n- 严禁回流采集\n",
+        )
+        .unwrap();
+
+        // File with SEVO_EDITOR_INTERNAL_RUN must be skipped
+        fs::create_dir_all(repo.join("internal-dir")).unwrap();
+        fs::write(
+            repo.join("internal-dir").join("AGENTS.md"),
+            "<!-- SEVO_EDITOR_INTERNAL_RUN -->\n## 内部整理\n- 绝不应采集\n",
+        )
+        .unwrap();
+
+        // Dangling symlink test (try real OS symlink if permitted; always verify safe resolver on missing path)
+        let dangling_dir = repo.join("packages").join("dangling");
+        fs::create_dir_all(&dangling_dir).unwrap();
+        let dangling_link = dangling_dir.join("CLAUDE.md");
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_file(
+            repo.join("non-existent-target").join("AGENTS.md"),
+            &dangling_link,
+        );
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(
+            repo.join("non-existent-target").join("AGENTS.md"),
+            &dangling_link,
+        );
+        assert!(resolve_rule_file_safely(&dangling_link).is_none());
+
+        store
+            .add_project_path("桌面客户端", &repo.to_string_lossy())
+            .expect("bind repo");
+
+        let roots = CollectorRoots::default();
+        let res = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["cursor_and_repo_rules".to_string()]),
+            now_ms,
+        )
+        .expect("scan repo rules");
+
+        // Expect exactly 3 clues: root AGENTS.md + renderer/CLAUDE.md + .cursor/rules/ipc-style.mdc
+        assert_eq!(res.total_added, 3, "stats: {:?}", res.sources);
+        let clues = store.list_clues(Some("pending")).unwrap();
+        assert_eq!(clues.len(), 3);
+        assert!(clues.iter().all(|c| c.signal_kind == "仓库规则"));
+        assert!(clues.iter().all(|c| c.project == "桌面客户端"));
+        assert!(clues.iter().any(|c| c.title.contains("打包校验")));
+        assert!(clues.iter().any(|c| c.title.contains("渲染层规范")));
+        assert!(clues
+            .iter()
+            .any(|c| c.title.contains("命名约定") && c.summary.contains("src/ipc/**/*.ts")));
+        assert!(clues.iter().all(|c| !c.snippet.contains("严禁回流采集")
+            && !c.snippet.contains("worktree 副本")
+            && !c.snippet.contains("SEVO_EDITOR_INTERNAL_RUN")));
+    }
+
+    #[test]
+    fn test_ingest_state_and_toggle_source_skips_disabled_on_scan() {
+        let tmp = TestTempDir::new("ingest-state-toggle");
+        let data_dir = tmp.path.join("sevo-data");
+        let store = SevoStore::open(data_dir.clone()).expect("open store");
+        let now_ms = Local::now().timestamp_millis();
+
+        let codex_root = tmp.path.join("codex");
+        let claude_root = tmp.path.join("claude");
+        let gemini_root = tmp.path.join("gemini");
+        fs::create_dir_all(&codex_root).unwrap();
+        fs::create_dir_all(&claude_root).unwrap();
+        fs::create_dir_all(&gemini_root).unwrap();
+
+        fs::write(
+            codex_root.join("AGENTS.md"),
+            "## Codex 专属规则\n- 使用非交互式构建参数\n",
+        )
+        .unwrap();
+        fs::write(
+            claude_root.join("CLAUDE.md"),
+            "## Claude 专属规则\n- 保持模块边界清晰，避免跨层直接引用\n",
+        )
+        .unwrap();
+        fs::write(
+            gemini_root.join("GEMINI.md"),
+            "## Gemini 专属规则\n- 修改接口类型后同步更新前端定义\n",
+        )
+        .unwrap();
+
+        let roots = CollectorRoots {
+            codex_root: Some(codex_root),
+            claude_root: Some(claude_root),
+            gemini_root: Some(gemini_root),
+            ..Default::default()
+        };
+
+        // 1. Default ingest state has 10 sources (4 session + 6 memory), all enabled
+        let initial = build_ingest_state(&store, &roots).expect("initial ingest state");
+        assert_eq!(initial.sources.len(), 10);
+        assert_eq!(
+            initial
+                .sources
+                .iter()
+                .filter(|s| s.category == "session")
+                .count(),
+            4
+        );
+        assert_eq!(
+            initial
+                .sources
+                .iter()
+                .filter(|s| s.category == "memory")
+                .count(),
+            6
+        );
+        assert!(initial.sources.iter().all(|s| s.enabled));
+        assert!(initial
+            .sources
+            .iter()
+            .find(|s| s.id == "codex_memory")
+            .unwrap()
+            .detected);
+        assert!(!initial
+            .sources
+            .iter()
+            .find(|s| s.id == "tspace")
+            .unwrap()
+            .detected);
+
+        // 2. Unknown source toggle must fail cleanly
+        assert!(toggle_ingest_source_with_roots(&store, &roots, "unknown_src", false).is_err());
+
+        // 3. Disable codex_memory and gemini_memory
+        let after_disable =
+            toggle_ingest_source_with_roots(&store, &roots, "codex_memory", false)
+                .expect("disable codex_memory");
+        assert!(!after_disable
+            .sources
+            .iter()
+            .find(|s| s.id == "codex_memory")
+            .unwrap()
+            .enabled);
+        let after_disable2 =
+            toggle_ingest_source_with_roots(&store, &roots, "gemini_memory", false)
+                .expect("disable gemini_memory");
+        assert!(!after_disable2
+            .sources
+            .iter()
+            .find(|s| s.id == "gemini_memory")
+            .unwrap()
+            .enabled);
+
+        // 4. Persistence across store reopen
+        drop(store);
+        let reopened = SevoStore::open(data_dir).expect("reopen store");
+        let persisted = build_ingest_state(&reopened, &roots).expect("persisted state");
+        assert!(!persisted
+            .sources
+            .iter()
+            .find(|s| s.id == "codex_memory")
+            .unwrap()
+            .enabled);
+        assert!(!persisted
+            .sources
+            .iter()
+            .find(|s| s.id == "gemini_memory")
+            .unwrap()
+            .enabled);
+        assert!(persisted
+            .sources
+            .iter()
+            .find(|s| s.id == "claude_memory")
+            .unwrap()
+            .enabled);
+
+        // 5. Auto scan (sources = None) skips disabled sources and scans only enabled ones
+        let scan_res = scan_sessions_with_roots(&reopened, &roots, None, now_ms).expect("auto scan");
+        assert_eq!(scan_res.total_added, 1, "stats: {:?}", scan_res.sources);
+        assert!(scan_res.sources.iter().all(|s| s.source != "codex_memory" && s.source != "gemini_memory"));
+        assert!(scan_res.sources.iter().any(|s| s.source == "claude_memory" && s.added_clues == 1));
+
+        let post_scan_state = build_ingest_state(&reopened, &roots).expect("post scan state");
+        assert!(!post_scan_state.last_scanned_at.is_empty());
+        assert_eq!(
+            post_scan_state
+                .sources
+                .iter()
+                .find(|s| s.id == "claude_memory")
+                .unwrap()
+                .captured_count,
+            1
+        );
+        assert_eq!(
+            post_scan_state
+                .sources
+                .iter()
+                .find(|s| s.id == "codex_memory")
+                .unwrap()
+                .captured_count,
+            0
+        );
+
+        // 6. Explicit single-source scan still works on demand
+        let targeted = scan_sessions_with_roots(
+            &reopened,
+            &roots,
+            Some(&["codex_memory".to_string()]),
+            now_ms + 1_000,
+        )
+        .expect("targeted codex_memory scan");
+        assert_eq!(targeted.total_added, 1);
+        assert_eq!(targeted.sources.len(), 1);
+        assert_eq!(targeted.sources[0].source, "codex_memory");
+
+        // 7. Re-enable gemini_memory and run auto scan
+        toggle_ingest_source_with_roots(&reopened, &roots, "gemini_memory", true)
+            .expect("re-enable gemini_memory");
+        let scan_after_enable =
+            scan_sessions_with_roots(&reopened, &roots, None, now_ms + 2_000)
+                .expect("scan after re-enable");
+        assert_eq!(scan_after_enable.total_added, 1);
+        assert!(scan_after_enable
+            .sources
+            .iter()
+            .any(|s| s.source == "gemini_memory" && s.added_clues == 1));
     }
 }

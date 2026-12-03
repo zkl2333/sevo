@@ -8,6 +8,7 @@ export interface Overview {
   hostMode: boolean
   dataDir: string
   mcpBinaryPath: string
+  syncedSkillCount: number
 }
 
 export interface Proposal {
@@ -20,6 +21,7 @@ export interface Proposal {
   sourceContext: string
   beforeText: string
   afterText: string
+  triggerHint: string
   status: 'pending' | 'approved' | string
   rejectReason: string | null
   revisionCount: number
@@ -55,6 +57,8 @@ export interface NoteSummary {
   slug: string
   title: string
   excerpt: string
+  triggerHint: string
+  pinned: boolean
   filePath: string
   version: number
   updatedAt: string
@@ -67,6 +71,8 @@ export interface NoteDetail {
   slug: string
   title: string
   content: string
+  triggerHint: string
+  pinned: boolean
   filePath: string
   version: number
   updatedAt: string
@@ -117,8 +123,20 @@ export interface ImportFileInput {
   content: string
 }
 
-export type ClueSource = 'mcp' | 'tspace' | 'antigravity' | 'codex' | 'cursor' | string
-export type ClueSignalKind = '主动上报' | '用户纠正' | '踩坑排障' | string
+export type ClueSource =
+  | 'mcp'
+  | 'tspace'
+  | 'antigravity'
+  | 'codex'
+  | 'cursor'
+  | 'codex_memory'
+  | 'tspace_memory'
+  | 'claude_memory'
+  | 'gemini_memory'
+  | 'opencode_memory'
+  | 'cursor_and_repo_rules'
+  | string
+export type ClueSignalKind = '主动上报' | '用户纠正' | '踩坑排障' | '外部记忆' | '仓库规则' | string
 export type ClueStatus = 'pending' | 'curated' | 'dismissed' | string
 
 export interface Clue {
@@ -198,4 +216,65 @@ export interface DiscoveredRepo {
   dirPath: string
   repoName: string
   mappedProject: string | null
+}
+
+export interface BootstrapPinnedItem {
+  noteId: string
+  title: string
+  triggerHint: string
+  digest: string
+  filePath: string
+}
+
+export interface BootstrapIndexItem {
+  noteId: string
+  scope: 'personal' | 'team' | string
+  title: string
+  triggerHint: string
+  filePath: string
+  pinned: boolean
+  updatedAt: string
+}
+
+export interface BootstrapPack {
+  resolvedProject: string
+  matchedBy: string
+  pinnedRules: BootstrapPinnedItem[]
+  noteMap: BootstrapIndexItem[]
+  habits: string[]
+  allProjects: string[]
+}
+
+export interface SyncedSkillSummary {
+  project: string
+  skillName: string
+  skillFilePath: string
+  noteCount: number
+  pinnedCount: number
+}
+
+export interface SkillSyncState {
+  enabled: boolean
+  skillsDir: string
+  syncedCount: number
+  lastSyncedAt: string
+  items: SyncedSkillSummary[]
+}
+
+export type IngestSourceCategory = 'session' | 'memory' | string
+
+export interface IngestSourceStatus {
+  id: string
+  category: IngestSourceCategory
+  label: string
+  description: string
+  locationHint: string
+  detected: boolean
+  enabled: boolean
+  capturedCount: number
+}
+
+export interface IngestState {
+  lastScannedAt: string
+  sources: IngestSourceStatus[]
 }

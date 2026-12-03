@@ -62,6 +62,24 @@ fn tool_err(message: impl Into<String>) -> Value {
 fn tool_definitions() -> Value {
     json!([
         {
+            "name": "sevo_bootstrap",
+            "description": "进入仓库开始任务前的首轮上下文读取工具：传入当前工作目录 project_path（或显式 project 名），自动按项目映射与 Git/Worktree 规则对齐规范项目，快速返回该项目的「置顶重点」与「按需查阅目录」（仅几百 Token），以及用户整理习惯与全库项目概览。开始开发或排查问题前建议先调用一次，遇到匹配适用场景的条目再用 sevo_read 阅读全文。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "可选，显式指定项目名称；若已传 project_path 可留空由 Sevo 自动识别"
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "推荐，当前工作目录或代码仓库路径（cwd）；Sevo 会通过项目映射与 Git/Worktree 规则自动识别规范项目"
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "sevo_search",
             "description": "搜索 Sevo 本地个人与团队知识库笔记，返回命中笔记的 id、title、project、scope、excerpt 与 filePath。开始排障或写文档前优先检索。",
             "inputSchema": {
@@ -163,6 +181,10 @@ fn tool_definitions() -> Value {
                     "after_text": {
                         "type": "string",
                         "description": "替换后的新内容或新增笔记正文（清理类型可传空字符串）"
+                    },
+                    "trigger_hint": {
+                        "type": "string",
+                        "description": "可选，一句话说明适用场景（后续 AI 助手在什么具体开发或排查场景下需要查阅此笔记，建议 ≤50 字）"
                     },
                     "force_draft": {
                         "type": "boolean",
@@ -316,6 +338,14 @@ fn optional_str_vec(args: &Value, key: &str) -> Option<Vec<String>> {
 
 fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value, String> {
     match name {
+        "sevo_bootstrap" => {
+            let project = optional_str(args, "project");
+            let project_path = optional_str(args, "project_path");
+            match store.bootstrap_project(project.as_deref(), project_path.as_deref()) {
+                Ok(pack) => Ok(tool_ok(json!(pack))),
+                Err(err) => Ok(tool_err(err)),
+            }
+        }
         "sevo_search" => {
             let query = optional_str(args, "query");
             let project_raw = optional_str(args, "project");
@@ -347,6 +377,8 @@ fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value
                                 "project": n.project,
                                 "scope": n.scope,
                                 "excerpt": n.excerpt,
+                                "triggerHint": n.trigger_hint,
+                                "pinned": n.pinned,
                                 "filePath": n.file_path,
                                 "version": n.version,
                                 "updatedAt": n.updated_at,
@@ -427,6 +459,7 @@ fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value
                 target_slug: optional_str(args, "target_slug"),
                 before_text: optional_str(args, "before_text"),
                 after_text,
+                trigger_hint: optional_str(args, "trigger_hint"),
                 force_draft: args.get("force_draft").and_then(|v| v.as_bool()),
                 source_clue_ids: optional_str_vec(args, "source_clue_ids"),
             };
@@ -576,7 +609,7 @@ fn process_request(store: &SevoStore, req: &Value) -> Option<Value> {
                         "name": "sevo-mcp",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Sevo 本地知识库与双轨自进化工具集。干活前先调用 sevo_search / sevo_read；一线干活模型踩坑或被纠正时，优先调用 sevo_drop_clue 投递带真实路径/日志锚点的原始线索（不要直接调用 sevo_submit_change，除非用户明确要求）；总编模型可调用 sevo_scan_sessions 增量采集本机四源会话，并用 sevo_list_clues + sevo_prepare_change 核对源码后调用 sevo_submit_change(source_clue_ids) 或 sevo_dismiss_clue；被打回项请用 sevo_resubmit_rejected 重写提交。"
+                    "instructions": "Sevo 本地知识库与自进化协作工具集。进入任意仓库开始开发或排查问题前，首轮先调用 sevo_bootstrap(project_path) 读取该项目的置顶重点与笔记索引，遇到匹配适用场景的条目再用 sevo_read 阅读全文（需要关键词深搜时用 sevo_search）；一线协作中发现问题或被用户纠正时，优先调用 sevo_drop_clue 记录带真实路径/日志锚点的原始线索（除非用户明确要求，否则不要直接调用 sevo_submit_change）；整理模式可调用 sevo_scan_sessions 增量采集本机四源会话，并用 sevo_list_clues + sevo_prepare_change 核对源码后调用 sevo_submit_change(source_clue_ids, trigger_hint) 或 sevo_dismiss_clue；被打回项请用 sevo_resubmit_rejected 重写提交。"
                 }),
             )
         }
@@ -687,12 +720,17 @@ mod tests {
         }
     }
 
+    fn open_test_store(dir: &std::path::Path) -> SevoStore {
+        SevoStore::open_with_skills_dir(dir.to_path_buf(), dir.join("generated_skills"))
+            .expect("open isolated test store")
+    }
+
     #[test]
     fn test_mcp_tools_list_and_clue_to_proposal_workflow() {
         let tmp = TempDirGuard::new("clues-mcp");
-        let store = SevoStore::open(tmp.0.clone()).expect("open store");
+        let store = open_test_store(&tmp.0);
 
-        // 1. tools/list exposes all 9 tools
+        // 1. tools/list exposes all 10 tools
         let list_resp = process_request(
             &store,
             &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
@@ -703,8 +741,9 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         for expected in [
+            "sevo_bootstrap",
             "sevo_search",
             "sevo_read",
             "sevo_prepare_change",
@@ -792,7 +831,7 @@ mod tests {
     #[test]
     fn test_mcp_project_path_auto_resolves_mapped_and_git_projects() {
         let tmp = TempDirGuard::new("mcp-project-path");
-        let store = SevoStore::open(tmp.0.join("sevo-data")).expect("open store");
+        let store = open_test_store(&tmp.0.join("sevo-data"));
 
         let repo_web = tmp.0.join("suite-web");
         let repo_api = tmp.0.join("suite-api");
@@ -892,5 +931,133 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prep_unmapped_val["project"], "solo-tool");
+    }
+
+    #[test]
+    fn test_mcp_sevo_bootstrap_and_trigger_hint_submission() {
+        let tmp = TempDirGuard::new("mcp-bootstrap");
+        let store = open_test_store(&tmp.0.join("sevo-data"));
+
+        let repo_dir = tmp.0.join("order-service");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::create_dir_all(repo_dir.join("src")).unwrap();
+
+        store
+            .add_project_path("订单中心", &repo_dir.to_string_lossy())
+            .expect("bind repo");
+        store.add_habit("结论先行，给出具体字段名").expect("add habit");
+
+        // Submit proposal with trigger_hint via MCP and approve it
+        let submit_resp = process_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_submit_change",
+                    "arguments": {
+                        "project": "订单中心",
+                        "kind": "新增",
+                        "title": "订单状态机约束",
+                        "scene": "修复重复支付回调",
+                        "after_text": "- 所有支付回调必须先校验 `trade_no` 幂等键\n- 禁止直接覆盖终态 `PAID`",
+                        "trigger_hint": "修改支付回调或订单状态流转逻辑时必读"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(submit_resp["result"]["isError"], false);
+        let submit_val: Value =
+            serde_json::from_str(submit_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let prop_id = submit_val["proposal"]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            submit_val["proposal"]["triggerHint"].as_str().unwrap(),
+            "修改支付回调或订单状态流转逻辑时必读"
+        );
+
+        let approved = store.approve_proposal(&prop_id).expect("approve proposal");
+        store
+            .toggle_note_pin(&approved.updated_note.id, true)
+            .expect("pin rule");
+        store
+            .create_note(
+                "订单中心",
+                "导出超时排查",
+                "# 导出超时排查\n\n- 必须带上 7 天时间窗口过滤\n",
+            )
+            .expect("create second note");
+
+        // 1. Call sevo_bootstrap with nested subdirectory under mapped repo
+        let boot_resp = process_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_bootstrap",
+                    "arguments": {
+                        "project_path": repo_dir.join("src").to_string_lossy()
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(boot_resp["result"]["isError"], false);
+        let pack: Value =
+            serde_json::from_str(boot_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(pack["resolvedProject"], "订单中心");
+        assert_eq!(pack["matchedBy"], "mapped_path");
+        assert_eq!(pack["pinnedRules"].as_array().unwrap().len(), 1);
+        assert_eq!(pack["pinnedRules"][0]["title"], "订单状态机约束");
+        assert_eq!(
+            pack["pinnedRules"][0]["triggerHint"],
+            "修改支付回调或订单状态流转逻辑时必读"
+        );
+        assert!(pack["pinnedRules"][0]["digest"]
+            .as_str()
+            .unwrap()
+            .contains("trade_no"));
+        assert_eq!(pack["noteMap"].as_array().unwrap().len(), 2);
+        assert_eq!(pack["noteMap"][0]["pinned"], true);
+        assert_eq!(pack["noteMap"][1]["pinned"], false);
+        assert!(!pack["noteMap"][1]["triggerHint"].as_str().unwrap().is_empty());
+        assert_eq!(pack["habits"][0], "结论先行，给出具体字段名");
+        assert!(pack["allProjects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "订单中心"));
+
+        // 2. Call sevo_bootstrap with no args -> overview with allProjects
+        let overview_resp = process_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_bootstrap",
+                    "arguments": {}
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(overview_resp["result"]["isError"], false);
+        let ov_pack: Value =
+            serde_json::from_str(overview_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ov_pack["resolvedProject"], "");
+        assert_eq!(ov_pack["matchedBy"], "overview");
+        assert!(ov_pack["noteMap"].as_array().unwrap().is_empty());
+        assert!(ov_pack["allProjects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "订单中心"));
     }
 }
