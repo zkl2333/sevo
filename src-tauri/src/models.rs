@@ -431,6 +431,8 @@ pub struct BootstrapPinnedItem {
     pub trigger_hint: String,
     pub digest: String,
     pub file_path: String,
+    #[serde(default)]
+    pub from_global: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -443,6 +445,8 @@ pub struct BootstrapIndexItem {
     pub file_path: String,
     pub pinned: bool,
     pub updated_at: String,
+    #[serde(default)]
+    pub from_global: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,6 +458,10 @@ pub struct BootstrapPack {
     pub note_map: Vec<BootstrapIndexItem>,
     pub habits: Vec<String>,
     pub all_projects: Vec<String>,
+    #[serde(default)]
+    pub detected_tech_tags: Vec<String>,
+    #[serde(default)]
+    pub global_injected_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -695,6 +703,12 @@ pub struct RsiRecurringItem {
     pub project: String,
     pub note_title: String,
     pub reason: String,
+    #[serde(default)]
+    pub recurrence_kind: String,
+    #[serde(default)]
+    pub note_hit_count: u32,
+    #[serde(default)]
+    pub note_pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -714,9 +728,28 @@ pub struct RsiHealthReport {
     pub total_hits: u64,
     pub global_note_count: usize,
     pub dismissal_feedback_count: usize,
+    #[serde(default)]
+    pub dirty_clue_count: usize,
     pub stale_anchors: Vec<RsiStaleAnchorItem>,
     pub recurring_pitfalls: Vec<RsiRecurringItem>,
     pub dormant_notes: Vec<RsiDormantNoteItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizeCluesResult {
+    pub scanned_count: usize,
+    pub cleaned_anchors_count: usize,
+    pub reclassified_projects_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfHealResult {
+    pub proposal_id: String,
+    pub title: String,
+    pub project: String,
+    pub engine_used: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

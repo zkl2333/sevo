@@ -1932,10 +1932,28 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         totalHits,
         globalNoteCount: notesDb.filter((n) => n.project === '通用').length,
         dismissalFeedbackCount: 0,
+        dirtyClueCount: 0,
         staleAnchors: [],
         recurringPitfalls: [],
         dormantNotes: [],
       } satisfies RsiHealthReport
+    }
+    case 'sanitize_existing_clues': {
+      return {
+        scannedCount: cluesDb.filter((c) => c.status === 'pending').length,
+        cleanedAnchorsCount: 0,
+        reclassifiedProjectsCount: 0,
+      }
+    }
+    case 'self_heal_rsi_note': {
+      const noteId = String(args.noteId ?? '')
+      const note = notesDb.find((n) => n.id === noteId)
+      return {
+        proposalId: `prop-heal-${Date.now()}`,
+        title: note ? `修订《${note.title}》` : 'RSI 自愈修订提案',
+        project: note?.project ?? '通用',
+        engineUsed: 'preview-mock',
+      }
     }
     default:
       throw new Error(`Unknown command: ${cmd}`)

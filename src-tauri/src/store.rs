@@ -17,8 +17,8 @@ use crate::models::{
     PersonalSyncSnapshot, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath,
     ProjectMappingRecord, ProjectRuleGroup, ProjectSpaceView, Proposal, PublishResult,
     RejectedProposalHint, ResubmitRejectedResult, RsiDormantNoteItem, RsiHealthReport,
-    RsiRecurringItem, RsiStaleAnchorItem, SelfCheckItem, SelfCheckResult, SkillSyncState,
-    SourceCursor, SubmitChangeInput, SubmitChangeResult, TeamInboxItem, TeamState,
+    RsiRecurringItem, RsiStaleAnchorItem, SanitizeCluesResult, SelfCheckItem, SelfCheckResult,
+    SkillSyncState, SourceCursor, SubmitChangeInput, SubmitChangeResult, TeamInboxItem, TeamState,
     TeamSyncApplyReport, TeamSyncNote, TrustedPeer,
 };
 use crate::rsi;
@@ -408,10 +408,103 @@ pub fn match_longest_mapping(mappings: &[ProjectMappingRecord], path: &str) -> O
     best.map(|(_, proj)| proj.to_string())
 }
 
+fn is_user_home_root(path_norm: &str) -> bool {
+    let trimmed = path_norm.trim().trim_end_matches('/');
+    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    // macOS `/Users/<name>` or Linux `/home/<name>`
+    if segs.len() == 2 && (segs[0].eq_ignore_ascii_case("users") || segs[0].eq_ignore_ascii_case("home")) {
+        return true;
+    }
+    // Windows `C:/Users/<name>`
+    if segs.len() == 3 && segs[0].ends_with(':') && segs[1].eq_ignore_ascii_case("users") {
+        return true;
+    }
+    false
+}
+
+fn is_current_os_username(name: &str) -> bool {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    for key in ["USER", "USERNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && clean.eq_ignore_ascii_case(trimmed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_system_non_project_path(path_norm: &str) -> bool {
+    let lower = path_norm.trim().trim_end_matches('/').to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const SYS_PREFIXES: &[&str] = &[
+        "/opt/homebrew",
+        "/etc",
+        "/usr",
+        "/sbin",
+        "/bin",
+        "/dev",
+        "/system",
+        "/library",
+        "/applications",
+        "/private/etc",
+    ];
+    for prefix in SYS_PREFIXES {
+        if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
+            return true;
+        }
+    }
+    if lower == "/opt" {
+        return true;
+    }
+    const TOOL_SEGMENTS: &[&str] = &[
+        "/.gemini/",
+        "/.canvas-dev/",
+        "/.sevo/",
+        "/.codex/",
+        "/.claude/",
+        "/.nvm/",
+        "/.local/",
+        "/.sdkman/",
+        "/library/android/",
+        "/library/group",
+        "/library/javavirtualmachines/",
+    ];
+    TOOL_SEGMENTS.iter().any(|seg| lower.contains(seg))
+}
+
+fn clue_project_needs_reclassify(clue: &Clue) -> bool {
+    if rsi::is_ephemeral_or_bogus_project_name(&clue.project)
+        || is_current_os_username(&clue.project)
+    {
+        return true;
+    }
+    let raw_project_path = clue.project_path.as_deref().unwrap_or("");
+    if let Some(wt_repo) = rsi::extract_repo_from_worktree_path(raw_project_path) {
+        if !clue.project.eq_ignore_ascii_case(&wt_repo) {
+            return true;
+        }
+    }
+    if is_user_home_root(&normalize_dir_path(raw_project_path)) && clue.project != "通用" {
+        return true;
+    }
+    false
+}
+
 fn dir_name_from_path(raw: &str) -> Option<String> {
     let norm = normalize_dir_path(raw);
-    if norm.is_empty() {
+    if norm.is_empty() || is_system_non_project_path(&norm) {
         return None;
+    }
+    // 优先从 `<repo>.worktrees/<branch>` 恢复主仓库名（即使 worktree 目录已删除）
+    if let Some(repo) = rsi::extract_repo_from_worktree_path(&norm) {
+        return Some(repo);
     }
     let p = Path::new(&norm);
     let dir_str = if p.is_file() {
@@ -421,6 +514,9 @@ fn dir_name_from_path(raw: &str) -> Option<String> {
     } else {
         norm
     };
+    if is_user_home_root(&dir_str) || is_system_non_project_path(&dir_str) {
+        return None;
+    }
     let trimmed = dir_str.trim_end_matches('/');
     let last_seg = trimmed.rsplit('/').next().map(str::trim).unwrap_or("");
     if last_seg.is_empty() || last_seg.ends_with(':') {
@@ -435,7 +531,10 @@ fn dir_name_from_path(raw: &str) -> Option<String> {
         return None;
     }
     let lower = clean_seg.to_ascii_lowercase();
-    if GENERIC_TOP_DIRS.contains(&lower.as_str()) {
+    if GENERIC_TOP_DIRS.contains(&lower.as_str())
+        || rsi::is_ephemeral_or_bogus_project_name(clean_seg)
+        || is_current_os_username(clean_seg)
+    {
         return None;
     }
     Some(clean_seg.to_string())
@@ -500,7 +599,7 @@ pub fn resolve_project_for_paths(
     let clean_candidates: Vec<String> = candidate_paths
         .iter()
         .map(|p| normalize_dir_path(p))
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && !is_system_non_project_path(p))
         .collect();
 
     if clean_candidates.is_empty() {
@@ -518,6 +617,9 @@ pub fn resolve_project_for_paths(
     for cand in &clean_candidates {
         if let Some(git_root) = find_git_root(Path::new(cand)) {
             let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
+            if is_system_non_project_path(&git_root_str) {
+                continue;
+            }
             if let Some(mapped) = match_longest_mapping(mappings, &git_root_str) {
                 return mapped;
             }
@@ -525,10 +627,17 @@ pub fn resolve_project_for_paths(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !rsi::is_ephemeral_or_bogus_project_name(s))
             {
                 return repo_name.to_string();
             }
+        }
+    }
+
+    // Tier 2.5: 已删除 worktree 路径恢复（形如 `<repo>.worktrees/<branch>`）
+    for cand in &clean_candidates {
+        if let Some(repo) = rsi::extract_repo_from_worktree_path(cand) {
+            return repo;
         }
     }
 
@@ -3916,13 +4025,7 @@ impl SevoStore {
         };
         let clean_snippet = truncate_chars(snippet.trim(), 1200);
 
-        let mut clean_anchors = Vec::new();
-        for a in anchors {
-            let trimmed = a.trim();
-            if !trimmed.is_empty() && !clean_anchors.iter().any(|x| x == trimmed) {
-                clean_anchors.push(trimmed.to_string());
-            }
-        }
+        let clean_anchors = rsi::clean_clue_anchors(anchors);
 
         // 1. 跨源按 canonical_thread_id 去重
         if let Some(tid) = canonical_thread_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -4002,13 +4105,7 @@ impl SevoStore {
             return Ok(None);
         }
 
-        let mut clean_anchors = Vec::new();
-        for a in anchors {
-            let trimmed = a.trim();
-            if !trimmed.is_empty() && !clean_anchors.iter().any(|x| x == trimmed) {
-                clean_anchors.push(trimmed.to_string());
-            }
-        }
+        let clean_anchors = rsi::clean_clue_anchors(anchors);
 
         let seq = CLUE_SEQ.fetch_add(1, Ordering::SeqCst);
         let id = format!("clue-{source}-{}-{seq}", Local::now().timestamp_millis());
@@ -4332,7 +4429,71 @@ impl SevoStore {
         self.set_setting("automation_settings", &raw)
     }
 
-    /// 汇总知识库健康与自进化体检报告（锚点失效 / 同类踩坑复发 / 沉睡条目 / 命中统计）
+    /// 规范清洗存量待处理线索中的脏锚点（Markdown 链接/目录/正则噪音）与伪项目名（UUID/BotID/已删 Worktree）
+    pub fn sanitize_existing_clues(&self) -> Result<SanitizeCluesResult, String> {
+        let mappings = self.list_project_mapping_records().unwrap_or_default();
+        let pending = self.list_clues(Some("pending"))?;
+        let scanned_count = pending.len();
+        let mut cleaned_anchors_count = 0usize;
+        let mut reclassified_projects_count = 0usize;
+
+        for clue in pending {
+            let cleaned_anchors = rsi::clean_clue_anchors(&clue.anchors);
+            let anchors_changed = cleaned_anchors != clue.anchors;
+
+            let raw_project_path = clue.project_path.as_deref().unwrap_or("");
+            let need_reclassify = clue_project_needs_reclassify(&clue);
+
+            let mut next_project = clue.project.clone();
+            if need_reclassify {
+                if let Some(repo) = rsi::extract_repo_from_worktree_path(raw_project_path) {
+                    next_project = repo;
+                } else if let Some(repo) = clue
+                    .anchors
+                    .iter()
+                    .find_map(|raw| rsi::extract_repo_from_worktree_path(raw))
+                {
+                    next_project = repo;
+                } else {
+                    next_project = collector::classify_project_with_mappings(
+                        &mappings,
+                        &clue.anchors,
+                        if raw_project_path.trim().is_empty() {
+                            None
+                        } else {
+                            Some(raw_project_path)
+                        },
+                    );
+                }
+            }
+
+            let project_changed = next_project != clue.project;
+            if anchors_changed || project_changed {
+                let anchors_json = serde_json::to_string(&cleaned_anchors)
+                    .map_err(|e| format!("序列化清洗后锚点失败: {e}"))?;
+                self.conn
+                    .execute(
+                        "UPDATE clues SET project = ?1, anchors_json = ?2 WHERE id = ?3",
+                        params![next_project, anchors_json, clue.id],
+                    )
+                    .map_err(|e| format!("更新清洗后线索失败: {e}"))?;
+                if anchors_changed {
+                    cleaned_anchors_count += 1;
+                }
+                if project_changed {
+                    reclassified_projects_count += 1;
+                }
+            }
+        }
+
+        Ok(SanitizeCluesResult {
+            scanned_count,
+            cleaned_anchors_count,
+            reclassified_projects_count,
+        })
+    }
+
+    /// 汇总知识库健康与自进化体检报告（锚点失效 / 同类踩坑复发与命中后质检 / 沉睡条目 / 脏线索统计）
     pub fn get_rsi_health_report(&self) -> Result<RsiHealthReport, String> {
         let summaries = self.search_notes(None, Some("personal"), None)?;
         let total_hits: u64 = summaries.iter().map(|n| n.hit_count as u64).sum();
@@ -4344,6 +4505,12 @@ impl SevoStore {
             })
             .map(|v| v.max(0) as usize)
             .unwrap_or(0);
+
+        // 索引笔记元信息（命中数、最近命中时间、置顶、更新时间），用于区分「召回失败」与「命中后仍复发」
+        let note_meta: HashMap<String, &NoteSummary> = summaries
+            .iter()
+            .map(|n| (n.id.clone(), n))
+            .collect();
 
         // 项目 → 已绑定且存在的本地目录
         let mut project_dirs: HashMap<String, Vec<String>> = HashMap::new();
@@ -4382,14 +4549,23 @@ impl SevoStore {
             }
         }
 
-        // 2. 同类踩坑复发检测（待处理线索 vs 同项目与「通用」笔记）
+        // 2. 同类踩坑复发检测 + 命中后仍复发反向质检 + 存量脏线索计数
         let mut recurring_pitfalls: Vec<RsiRecurringItem> = Vec::new();
+        let mut dirty_clue_count: usize = 0;
         let pending_clues = self.list_clues(Some("pending"))?;
         if !pending_clues.is_empty() {
+            for clue in &pending_clues {
+                let anchors_dirty = rsi::clean_clue_anchors(&clue.anchors) != clue.anchors;
+                let project_dirty = clue_project_needs_reclassify(clue);
+                if anchors_dirty || project_dirty {
+                    dirty_clue_count += 1;
+                }
+            }
+
             let mut note_cache: HashMap<String, Vec<(String, String, String, String)>> =
                 HashMap::new();
             let load_notes = |project: &str,
-                                  cache: &mut HashMap<String, Vec<(String, String, String, String)>>|
+                              cache: &mut HashMap<String, Vec<(String, String, String, String)>>|
              -> Vec<(String, String, String, String)> {
                 let mut out: Vec<(String, String, String, String)> = Vec::new();
                 for scope_project in [project, "通用"] {
@@ -4416,30 +4592,79 @@ impl SevoStore {
                 out
             };
 
-            for clue in pending_clues.iter().take(60) {
-                let notes = load_notes(&clue.project, &mut note_cache);
+            let mut seen_pair: HashSet<(String, String)> = HashSet::new();
+            for clue in pending_clues.iter().take(400) {
+                // 静态外部记忆/规范快照不算「踩坑复发」，仅检测排障与用户纠正类线索
+                if clue.signal_kind == "外部记忆" {
+                    continue;
+                }
+                // 即使线索尚未清洗，若路径属于 `<repo>.worktrees/...` 也先按真实主仓匹配
+                let raw_project_path = clue.project_path.as_deref().unwrap_or("");
+                let effective_project = rsi::extract_repo_from_worktree_path(raw_project_path)
+                    .or_else(|| {
+                        clue.anchors
+                            .iter()
+                            .find_map(|a| rsi::extract_repo_from_worktree_path(a))
+                    })
+                    .unwrap_or_else(|| clue.project.clone());
+
+                let notes = load_notes(&effective_project, &mut note_cache);
                 if notes.is_empty() {
                     continue;
                 }
-                if let Some((note_id, note_title, reason)) = rsi::detect_clue_note_recurrence(
-                    &clue.title,
-                    &clue.summary,
-                    &clue.anchors,
-                    &notes,
-                ) {
+                if let Some((note_id, note_title, reason, matched_by_anchor)) =
+                    rsi::detect_clue_note_recurrence(
+                        &clue.title,
+                        &clue.summary,
+                        &clue.anchors,
+                        &notes,
+                    )
+                {
+                    if !seen_pair.insert((clue.id.clone(), note_id.clone())) {
+                        continue;
+                    }
+                    let meta = note_meta.get(&note_id).copied();
+                    let note_hit_count = meta.map(|m| m.hit_count).unwrap_or(0);
+                    let note_pinned = meta.map(|m| m.pinned).unwrap_or(false);
+                    let post_hit = meta
+                        .map(|m| {
+                            let hit_then_recurred = m.hit_count > 0
+                                && !m.last_hit_at.is_empty()
+                                && clue.created_at.as_str() >= m.last_hit_at.as_str();
+                            let pinned_anchor_recurred = m.pinned
+                                && matched_by_anchor
+                                && clue.created_at.as_str() >= m.updated_at.as_str();
+                            hit_then_recurred || pinned_anchor_recurred
+                        })
+                        .unwrap_or(false);
+
                     recurring_pitfalls.push(RsiRecurringItem {
                         clue_id: clue.id.clone(),
                         clue_title: clue.title.clone(),
                         note_id,
-                        project: clue.project.clone(),
+                        project: effective_project,
                         note_title,
                         reason,
+                        recurrence_kind: if post_hit {
+                            "post_hit_recurrence".to_string()
+                        } else {
+                            "recall_miss".to_string()
+                        },
+                        note_hit_count,
+                        note_pinned,
                     });
                 }
-                if recurring_pitfalls.len() >= 20 {
+                if recurring_pitfalls.len() >= 24 {
                     break;
                 }
             }
+
+            // 命中/置顶后仍复发（疑似内容过时或误导）排在最前
+            recurring_pitfalls.sort_by(|a, b| {
+                let a_sev = if a.recurrence_kind == "post_hit_recurrence" { 0 } else { 1 };
+                let b_sev = if b.recurrence_kind == "post_hit_recurrence" { 0 } else { 1 };
+                a_sev.cmp(&b_sev).then_with(|| b.note_hit_count.cmp(&a.note_hit_count))
+            });
         }
 
         // 3. 沉睡条目（创建超过 14 天且从未被 AI 召回）
@@ -4465,6 +4690,7 @@ impl SevoStore {
             total_hits,
             global_note_count,
             dismissal_feedback_count,
+            dirty_clue_count,
             stale_anchors,
             recurring_pitfalls,
             dormant_notes,
@@ -5253,6 +5479,30 @@ impl SevoStore {
 
         let mut pinned_rules: Vec<BootstrapPinnedItem> = Vec::new();
         let mut note_map: Vec<BootstrapIndexItem> = Vec::new();
+        let mut seen_note_ids: HashSet<String> = HashSet::new();
+
+        // 收集当前仓库目录用于探测技术栈（兼顾显式传入的 project_path 与已绑定的项目目录）
+        let mut probe_dirs: Vec<String> = Vec::new();
+        if let Some(pp) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = Path::new(pp);
+            if p.is_dir() {
+                probe_dirs.push(pp.to_string());
+            } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                probe_dirs.push(parent.to_string_lossy().to_string());
+            }
+        }
+        if !resolved_project.is_empty() {
+            if let Ok(mappings) = self.list_project_mapping_records() {
+                for m in mappings {
+                    if m.project == resolved_project && Path::new(&m.dir_path).is_dir() {
+                        if !probe_dirs.iter().any(|d| d == &m.dir_path) {
+                            probe_dirs.push(m.dir_path);
+                        }
+                    }
+                }
+            }
+        }
+        let detected_tech_tags = rsi::detect_repo_tech_tags(&probe_dirs);
 
         if !resolved_project.is_empty() {
             let mut stmt = self
@@ -5283,6 +5533,7 @@ impl SevoStore {
             for row in rows {
                 let (note_id, scope, title, db_content, file_path, updated_at, raw_hint, pinned) =
                     row.map_err(|e| format!("读取项目引导条目失败: {e}"))?;
+                seen_note_ids.insert(note_id.clone());
                 let content = fs::read_to_string(&file_path).unwrap_or(db_content);
                 let trigger_hint = effective_trigger_hint(&raw_hint, &title, &content);
 
@@ -5293,6 +5544,7 @@ impl SevoStore {
                         trigger_hint: trigger_hint.clone(),
                         digest: build_pinned_digest(&content, 280),
                         file_path: file_path.clone(),
+                        from_global: false,
                     });
                 }
 
@@ -5304,6 +5556,83 @@ impl SevoStore {
                     file_path,
                     pinned,
                     updated_at,
+                    from_global: false,
+                });
+            }
+        }
+
+        // 自动按技术栈注入匹配的「通用」跨项目经验（避免业务仓库里通用规则 0 召回，且按标题去重优先个人版）
+        let mut global_injected_count = 0usize;
+        if resolved_project != "通用" {
+            let mut seen_global_titles: HashSet<String> = note_map
+                .iter()
+                .map(|n| n.title.trim().to_ascii_lowercase())
+                .collect();
+            let mut gstmt = self
+                .conn
+                .prepare(
+                    "SELECT id, scope, title, content, file_path, updated_at, trigger_hint, pinned
+                     FROM notes
+                     WHERE project = '通用'
+                     ORDER BY CASE WHEN scope = 'personal' THEN 0 ELSE 1 END, pinned DESC, hit_count DESC, updated_at DESC, rowid ASC",
+                )
+                .map_err(|e| format!("查询通用跨项目经验失败: {e}"))?;
+
+            let grows = gstmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)? != 0,
+                    ))
+                })
+                .map_err(|e| format!("映射通用跨项目经验失败: {e}"))?;
+
+            for row in grows {
+                if global_injected_count >= 8 {
+                    break;
+                }
+                let (note_id, scope, title, db_content, file_path, updated_at, raw_hint, pinned) =
+                    row.map_err(|e| format!("读取通用跨项目经验失败: {e}"))?;
+                let title_key = title.trim().to_ascii_lowercase();
+                if seen_note_ids.contains(&note_id) || seen_global_titles.contains(&title_key) {
+                    continue;
+                }
+                let content = fs::read_to_string(&file_path).unwrap_or(db_content);
+                let trigger_hint = effective_trigger_hint(&raw_hint, &title, &content);
+                if !rsi::note_matches_tech_tags(&title, &trigger_hint, &content, &detected_tech_tags)
+                {
+                    continue;
+                }
+                seen_note_ids.insert(note_id.clone());
+                seen_global_titles.insert(title_key);
+                global_injected_count += 1;
+
+                if pinned {
+                    pinned_rules.push(BootstrapPinnedItem {
+                        note_id: note_id.clone(),
+                        title: title.clone(),
+                        trigger_hint: trigger_hint.clone(),
+                        digest: build_pinned_digest(&content, 280),
+                        file_path: file_path.clone(),
+                        from_global: true,
+                    });
+                }
+
+                note_map.push(BootstrapIndexItem {
+                    note_id,
+                    scope,
+                    title,
+                    trigger_hint,
+                    file_path,
+                    pinned,
+                    updated_at,
+                    from_global: true,
                 });
             }
         }
@@ -5319,12 +5648,15 @@ impl SevoStore {
             note_map,
             habits,
             all_projects,
+            detected_tech_tags,
+            global_injected_count,
         })
     }
 
     fn collect_skill_project_inputs(&self) -> Result<Vec<SkillProjectInput>, String> {
         let mappings = self.list_project_mapping_records().unwrap_or_default();
         let mut bound_names_by_project: HashMap<String, Vec<String>> = HashMap::new();
+        let mut bound_dirs_by_project: HashMap<String, Vec<String>> = HashMap::new();
         for m in mappings {
             let norm = normalize_dir_path(&m.dir_path);
             let leaf = norm
@@ -5335,9 +5667,15 @@ impl SevoStore {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&norm)
                 .to_string();
-            let list = bound_names_by_project.entry(m.project).or_default();
+            let list = bound_names_by_project.entry(m.project.clone()).or_default();
             if !list.iter().any(|x| x == &leaf) {
                 list.push(leaf);
+            }
+            if Path::new(&m.dir_path).is_dir() {
+                bound_dirs_by_project
+                    .entry(m.project)
+                    .or_default()
+                    .push(m.dir_path);
             }
         }
 
@@ -5347,7 +5685,7 @@ impl SevoStore {
                 "SELECT id, scope, project, title, content, file_path, trigger_hint, pinned
                  FROM notes
                  WHERE TRIM(project) != ''
-                 ORDER BY project ASC, pinned DESC, updated_at DESC, rowid ASC",
+                 ORDER BY project ASC, CASE WHEN scope = 'personal' THEN 0 ELSE 1 END, pinned DESC, updated_at DESC, rowid ASC",
             )
             .map_err(|e| format!("查询待同步技能笔记失败: {e}"))?;
 
@@ -5367,6 +5705,7 @@ impl SevoStore {
             .map_err(|e| format!("映射待同步技能笔记失败: {e}"))?;
 
         let mut by_project: BTreeMap<String, Vec<SkillNoteEntry>> = BTreeMap::new();
+        let mut global_pool: Vec<(SkillNoteEntry, String)> = Vec::new();
         for row in rows {
             let (note_id, scope, project, title, db_content, file_path, raw_hint, pinned) =
                 row.map_err(|e| format!("读取待同步技能笔记失败: {e}"))?;
@@ -5377,26 +5716,65 @@ impl SevoStore {
             } else {
                 String::new()
             };
-            by_project
-                .entry(project.trim().to_string())
-                .or_default()
-                .push(SkillNoteEntry {
-                    note_id,
-                    scope,
-                    title,
-                    trigger_hint,
-                    digest,
-                    file_path,
-                    pinned,
-                });
+            let entry = SkillNoteEntry {
+                note_id,
+                scope,
+                title,
+                trigger_hint,
+                digest,
+                file_path,
+                pinned,
+                from_global: false,
+            };
+            let clean_project = project.trim().to_string();
+            if clean_project == "通用" {
+                global_pool.push((entry.clone(), content));
+            }
+            by_project.entry(clean_project).or_default().push(entry);
         }
 
         let inputs = by_project
             .into_iter()
-            .map(|(project, notes)| {
+            .map(|(project, mut notes)| {
                 let bound_repo_names = bound_names_by_project
                     .remove(&project)
                     .unwrap_or_default();
+                if project != "通用" && !global_pool.is_empty() {
+                    let dirs = bound_dirs_by_project
+                        .remove(&project)
+                        .unwrap_or_default();
+                    let tags = rsi::detect_repo_tech_tags(&dirs);
+                    let mut injected = 0usize;
+                    let existing_ids: HashSet<String> =
+                        notes.iter().map(|n| n.note_id.clone()).collect();
+                    let mut existing_titles: HashSet<String> = notes
+                        .iter()
+                        .map(|n| n.title.trim().to_ascii_lowercase())
+                        .collect();
+                    for (gentry, gcontent) in &global_pool {
+                        if injected >= 6 {
+                            break;
+                        }
+                        let title_key = gentry.title.trim().to_ascii_lowercase();
+                        if existing_ids.contains(&gentry.note_id)
+                            || existing_titles.contains(&title_key)
+                        {
+                            continue;
+                        }
+                        if rsi::note_matches_tech_tags(
+                            &gentry.title,
+                            &gentry.trigger_hint,
+                            gcontent,
+                            &tags,
+                        ) {
+                            let mut cloned = gentry.clone();
+                            cloned.from_global = true;
+                            existing_titles.insert(title_key);
+                            notes.push(cloned);
+                            injected += 1;
+                        }
+                    }
+                }
                 SkillProjectInput {
                     project,
                     bound_repo_names,
@@ -8750,5 +9128,114 @@ mod tests {
             .unwrap_or("")
             .contains("使用 Node 24"));
         assert!(hydrated.existing_version.unwrap_or(0) >= 1);
+    }
+
+    #[test]
+    fn test_rsi_v2_sanitize_global_injection_and_post_hit_recurrence() {
+        let tmp = TempDirGuard::new("rsi-v2-closed-loop");
+        let repo_dir = tmp.path.join("my-rust-app");
+        fs::create_dir_all(repo_dir.join("src")).expect("mkdir repo");
+        fs::write(repo_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("write Cargo.toml");
+        fs::write(repo_dir.join("src/config.rs"), "pub const FOO: u32 = 1;\n").expect("write config.rs");
+
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        store
+            .add_project_path("my-rust-app", &repo_dir.to_string_lossy())
+            .expect("bind repo");
+
+        // 1. Create a Rust-specific global note, a Python-specific global note, and a universal workflow note
+        let g_rust = store
+            .create_note("通用", "Rust 锁粒度规范", "# Rust 锁粒度\n\n- 避免在 Mutex 锁内 await\n")
+            .expect("create rust global");
+        store
+            .update_note_trigger(&g_rust.id, "编写 Rust 异步代码时查阅")
+            .expect("trigger rust");
+        store.toggle_note_pin(&g_rust.id, true).expect("pin rust global");
+
+        let g_py = store
+            .create_note("通用", "Python 虚拟环境规范", "# Python venv\n\n- 使用 uv 管理环境\n")
+            .expect("create py global");
+        store
+            .update_note_trigger(&g_py.id, "配置 Python 项目依赖时查阅")
+            .expect("trigger py");
+
+        let g_any = store
+            .create_note("通用", "Context7 最新文档查询规则", "# Context7\n\n- 先查最新文档再写配置\n")
+            .expect("create any global");
+        store
+            .update_note_trigger(&g_any.id, "查询第三方库文档或迁移版本时查阅")
+            .expect("trigger any");
+
+        // Create a project note with a clean anchor
+        let p_note = store
+            .create_note(
+                "my-rust-app",
+                "配置加载规范",
+                "# 配置加载规范\n\n- 核心配置在 `src/config.rs`\n",
+            )
+            .expect("create proj note");
+
+        // 2. Verify bootstrap_project injects Rust + universal global notes, and skips Python-only note!
+        let pack = store
+            .bootstrap_project(Some("my-rust-app"), Some(&repo_dir.to_string_lossy()))
+            .expect("bootstrap");
+        assert!(pack.detected_tech_tags.contains(&"rust".to_string()));
+        assert_eq!(pack.global_injected_count, 2);
+        assert!(pack.pinned_rules.iter().any(|r| r.note_id == g_rust.id && r.from_global));
+        assert!(pack.note_map.iter().any(|n| n.note_id == g_any.id && n.from_global));
+        assert!(!pack.note_map.iter().any(|n| n.note_id == g_py.id));
+
+        // 3. Insert dirty pending clues (dirty markdown link + deleted worktree + UUID project name)
+        let _ = store.conn.execute(
+            "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+             VALUES (?1, 'tspace', 'th-1', ?2, 'fix-bad-wt', '用户纠正', '配置还是写死了', '之前修改过 src/config.rs', ?3, '', 'pending', NULL, '2099-01-01 00:00:00')",
+            params![
+                "clue-dirty-1",
+                "/tmp/my-rust-app.worktrees/fix-bad-wt",
+                r#"["config.rs](file:///tmp/my-rust-app.worktrees/fix-bad-wt/src/config.rs#L1-L5)","src/","Game\\?\\.shard|typeof"]"#,
+            ],
+        );
+        let _ = store.conn.execute(
+            "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+             VALUES (?1, 'tspace', 'th-2', '/tmp/acd0a035-117c-435e-9978-2c4d93d23b86', 'acd0a035-117c-435e-9978-2c4d93d23b86', '排障排错', '临时目录测试', '测试 UUID', '[\"source:tspace\"]', '', 'pending', NULL, '2026-12-03 10:00:00')",
+            params!["clue-uuid-2"],
+        );
+
+        // Before hit: recurrence_kind should be recall_miss, and dirty_clue_count == 2
+        let r1 = store.get_rsi_health_report().expect("rsi report 1");
+        assert_eq!(r1.dirty_clue_count, 2);
+        let rec1 = r1
+            .recurring_pitfalls
+            .iter()
+            .find(|x| x.clue_id == "clue-dirty-1" && x.note_id == p_note.id)
+            .expect("must detect recurrence even through dirty markdown anchor & worktree");
+        assert_eq!(rec1.recurrence_kind, "recall_miss");
+
+        // Record a hit on p_note -> clue created_at (2099) >= last_hit_at -> must flip to post_hit_recurrence!
+        store.record_note_hits(&[p_note.id.clone()]).expect("record hit");
+        let r2 = store.get_rsi_health_report().expect("rsi report 2");
+        let rec2 = r2
+            .recurring_pitfalls
+            .iter()
+            .find(|x| x.clue_id == "clue-dirty-1" && x.note_id == p_note.id)
+            .expect("must detect post-hit recurrence");
+        assert_eq!(rec2.recurrence_kind, "post_hit_recurrence");
+        assert_eq!(rec2.note_hit_count, 1);
+
+        // 4. Run sanitize_existing_clues -> dirty anchors cleaned, worktree recovered to my-rust-app, UUID -> 通用
+        let san = store.sanitize_existing_clues().expect("sanitize");
+        assert_eq!(san.cleaned_anchors_count, 2);
+        assert_eq!(san.reclassified_projects_count, 2);
+
+        let clues_after = store.list_clues(Some("pending")).expect("list clues after");
+        let c1 = clues_after.iter().find(|c| c.id == "clue-dirty-1").unwrap();
+        assert_eq!(c1.project, "my-rust-app");
+        assert_eq!(c1.anchors, vec!["src/config.rs".to_string()]);
+        let c2 = clues_after.iter().find(|c| c.id == "clue-uuid-2").unwrap();
+        assert_eq!(c2.project, "通用");
+        assert!(c2.anchors.is_empty());
+
+        let r3 = store.get_rsi_health_report().expect("rsi report 3");
+        assert_eq!(r3.dirty_clue_count, 0);
     }
 }

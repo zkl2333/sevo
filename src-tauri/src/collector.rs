@@ -764,10 +764,25 @@ fn extract_anchors_from_texts(texts: &[&str]) -> Vec<String> {
         if anchors.len() >= 8 {
             return;
         }
-        let clean = raw
+        // 先拆解 Markdown 链接 `[label](file:///path#L10)`，保留真实本地路径以便后续项目归类
+        let unwrapped = if let Some(idx) = raw.find("](") {
+            let after = &raw[idx + 2..];
+            let target = after.find(')').map(|c| &after[..c]).unwrap_or(after);
+            decode_file_uri(target).unwrap_or_else(|| target.to_string())
+        } else if raw.starts_with("file://") {
+            decode_file_uri(raw).unwrap_or_else(|| raw.to_string())
+        } else {
+            raw.to_string()
+        };
+        let clean = unwrapped
             .trim()
-            .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '。' | '，' | '；'));
-        if clean.len() >= 3 && clean.len() <= 160 && seen.insert(clean.to_string()) {
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '。' | '，' | '；'
+                )
+            });
+        if clean.len() >= 3 && clean.len() <= 220 && seen.insert(clean.to_string()) {
             anchors.push(clean.to_string());
         }
     };
@@ -787,16 +802,17 @@ fn extract_anchors_from_texts(texts: &[&str]) -> Vec<String> {
             rest = &after[end + 1..];
         }
 
-        // 2. Whitespace-delimited path tokens
+        // 2. Whitespace-delimited path or markdown-link tokens
         for word in text.split_whitespace() {
-            if looks_like_anchor_token(word)
-                && (word.contains('/')
-                    || word.contains('\\')
-                    || word.contains(".rs")
-                    || word.contains(".ts")
-                    || word.contains(".py")
-                    || word.contains(".vue")
-                    || word.contains(".json"))
+            if word.contains("](")
+                || (looks_like_anchor_token(word)
+                    && (word.contains('/')
+                        || word.contains('\\')
+                        || word.contains(".rs")
+                        || word.contains(".ts")
+                        || word.contains(".py")
+                        || word.contains(".vue")
+                        || word.contains(".json")))
             {
                 push_anchor(word);
             }

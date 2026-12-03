@@ -31,6 +31,7 @@ pub struct SkillNoteEntry {
     pub digest: String,
     pub file_path: String,
     pub pinned: bool,
+    pub from_global: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -180,11 +181,20 @@ pub fn render_skill_markdown(skill_name: &str, input: &SkillProjectInput) -> Str
 
     out.push_str("## 二、按需查阅目录\n\n");
     for note in &input.notes {
-        let badge = match (note.pinned, note.scope.as_str()) {
-            (true, "team") => " [已置顶 · 共享]",
-            (true, _) => " [已置顶]",
-            (false, "team") => " [共享]",
-            (false, _) => "",
+        let mut tags: Vec<&str> = Vec::new();
+        if note.pinned {
+            tags.push("已置顶");
+        }
+        if note.from_global {
+            tags.push("通用");
+        }
+        if note.scope == "team" {
+            tags.push("共享");
+        }
+        let badge = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(" · "))
         };
         out.push_str(&format!(
             "- **《{}》**{} — 适用场景：{}\n",

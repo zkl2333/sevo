@@ -289,6 +289,9 @@ export interface RsiRecurringItem {
   project: string
   noteTitle: string
   reason: string
+  recurrenceKind?: 'recall_miss' | 'post_hit_recurrence' | string
+  noteHitCount?: number
+  notePinned?: boolean
 }
 
 export interface RsiDormantNoteItem {
@@ -304,9 +307,23 @@ export interface RsiHealthReport {
   totalHits: number
   globalNoteCount: number
   dismissalFeedbackCount: number
+  dirtyClueCount?: number
   staleAnchors: RsiStaleAnchorItem[]
   recurringPitfalls: RsiRecurringItem[]
   dormantNotes: RsiDormantNoteItem[]
+}
+
+export interface SanitizeCluesResult {
+  scannedCount: number
+  cleanedAnchorsCount: number
+  reclassifiedProjectsCount: number
+}
+
+export interface SelfHealResult {
+  proposalId: string
+  title: string
+  project: string
+  engineUsed: string
 }
 
 export interface ProjectBoundPath {

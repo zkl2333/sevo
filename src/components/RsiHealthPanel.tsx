@@ -8,7 +8,10 @@ import {
   Clock,
   FileWarning,
   Loader2,
+  Pin,
   RefreshCw,
+  Sparkles,
+  Wrench,
 } from 'lucide-react'
 import type { AutomationSettings, RsiHealthReport } from '../types'
 import { Badge } from './ui/badge'
@@ -18,9 +21,14 @@ import { Switch } from './ui/switch'
 interface RsiHealthPanelProps {
   report: RsiHealthReport | null
   loading: boolean
+  sanitizingClues?: boolean
+  healingNoteKey?: string | null
   onRefresh: () => void
-  onOpenNote?: (project: string) => void
+  onOpenNote?: (project: string, noteId?: string) => void
   onOpenPendingClues?: () => void
+  onSanitizeClues?: () => void
+  onPinNote?: (noteId: string, pinned: boolean) => void
+  onSelfHealNote?: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
   automation?: AutomationSettings | null
   savingAutomation?: boolean
   onUpdateAutomation?: (next: AutomationSettings) => void
@@ -31,9 +39,14 @@ type HealthTab = 'recurring' | 'stale' | 'dormant'
 export function RsiHealthPanel({
   report,
   loading,
+  sanitizingClues = false,
+  healingNoteKey = null,
   onRefresh,
   onOpenNote,
   onOpenPendingClues,
+  onSanitizeClues,
+  onPinNote,
+  onSelfHealNote,
   automation,
   savingAutomation = false,
   onUpdateAutomation,
@@ -43,6 +56,9 @@ export function RsiHealthPanel({
   const recurringCount = report?.recurringPitfalls.length ?? 0
   const staleCount = report?.staleAnchors.length ?? 0
   const dormantCount = report?.dormantNotes.length ?? 0
+  const dirtyClueCount = report?.dirtyClueCount ?? 0
+  const postHitCount =
+    report?.recurringPitfalls.filter((i) => i.recurrenceKind === 'post_hit_recurrence').length ?? 0
   const issueTotal = recurringCount + staleCount + dormantCount
 
   const effectiveTab: HealthTab =
@@ -65,8 +81,15 @@ export function RsiHealthPanel({
             <Activity className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.8} />
             <h2 className="text-[14.5px] font-semibold text-foreground">知识库健康与自进化</h2>
             {report && (
-              <Badge tone={issueTotal === 0 ? 'emerald' : 'amber'} className="tabular-nums">
-                {issueTotal === 0 ? '状态良好' : `${issueTotal} 项待关注`}
+              <Badge
+                tone={issueTotal === 0 ? 'emerald' : postHitCount > 0 ? 'red' : 'amber'}
+                className="tabular-nums"
+              >
+                {issueTotal === 0
+                  ? '状态良好'
+                  : postHitCount > 0
+                    ? `${issueTotal} 项待关注 · ${postHitCount} 项命中后复发`
+                    : `${issueTotal} 项待关注`}
               </Badge>
             )}
           </div>
@@ -103,6 +126,27 @@ export function RsiHealthPanel({
           <span>{loading ? '体检中…' : '重新体检'}</span>
         </button>
       </div>
+
+      {/* 历史脏锚点 / 异常项目名一键清洗条 */}
+      {report && dirtyClueCount > 0 && onSanitizeClues && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-amber-500/20 bg-amber-500/8 px-3.5 py-2 text-xs text-amber-800 dark:border-amber-400/20 dark:bg-amber-500/10 dark:text-amber-300">
+          <div className="flex min-w-0 items-center gap-2">
+            <Wrench className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={1.85} />
+            <span className="text-pretty">
+              检测到 <span className="font-semibold tabular-nums">{dirtyClueCount}</span> 条存量线索含脏锚点或临时 Worktree / UUID 项目名，一键清洗可提升复发识别与提炼准确率。
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={sanitizingClues}
+            onClick={onSanitizeClues}
+            className="inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-md bg-primary px-2.5 text-[11.5px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
+          >
+            {sanitizingClues && <Loader2 className="size-3 animate-spin" strokeWidth={2} />}
+            <span>{sanitizingClues ? '清洗中…' : '一键规范清洗'}</span>
+          </button>
+        </div>
+      )}
 
       {/* 体检结果区 */}
       {report && issueTotal === 0 ? (
@@ -144,7 +188,9 @@ export function RsiHealthPanel({
                     className={clsx(
                       'rounded px-1 py-0.5 text-[10.5px] leading-none',
                       item.count > 0 && item.key === 'recurring'
-                        ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                        ? postHitCount > 0
+                          ? 'bg-red-500/15 text-red-700 dark:text-red-300'
+                          : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
                         : item.count > 0 && item.key === 'stale'
                           ? 'bg-red-500/15 text-red-700 dark:text-red-300'
                           : 'bg-secondary text-muted-foreground'
@@ -162,39 +208,108 @@ export function RsiHealthPanel({
               {report.recurringPitfalls.length === 0 ? (
                 <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无复发告警</li>
               ) : (
-                report.recurringPitfalls.slice(0, 6).map((item) => (
-                  <li
-                    key={`${item.clueId}-${item.noteId}`}
-                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
-                  >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <AlertTriangle className="size-3.5 shrink-0 text-amber-500 dark:text-amber-400" strokeWidth={1.9} />
-                        <Badge tone="zinc">{item.project}</Badge>
-                        <span className="truncate text-xs font-medium text-foreground">
-                          {item.clueTitle}
-                        </span>
-                        <span className="text-xs text-muted-foreground">→</span>
-                        <span className="truncate text-xs font-medium text-amber-700 dark:text-amber-300">
-                          《{item.noteTitle}》
-                        </span>
+                report.recurringPitfalls.slice(0, 8).map((item) => {
+                  const isPostHit = item.recurrenceKind === 'post_hit_recurrence'
+                  const healKey = `recurrence:${item.noteId}:${item.clueId}`
+                  const isHealingThis = healingNoteKey === healKey
+                  return (
+                    <li
+                      key={`${item.clueId}-${item.noteId}`}
+                      className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <AlertTriangle
+                            className={clsx(
+                              'size-3.5 shrink-0',
+                              isPostHit
+                                ? 'text-red-500 dark:text-red-400'
+                                : 'text-amber-500 dark:text-amber-400'
+                            )}
+                            strokeWidth={1.9}
+                          />
+                          <Badge tone={isPostHit ? 'red' : 'amber'}>
+                            {isPostHit ? '命中后仍复发' : '召回失败'}
+                          </Badge>
+                          <Badge tone="zinc">{item.project}</Badge>
+                          {(item.noteHitCount ?? 0) > 0 && (
+                            <span className="text-[11px] tabular-nums text-muted-foreground">
+                              已命中 {item.noteHitCount} 次
+                            </span>
+                          )}
+                          <span className="truncate text-xs font-medium text-foreground">
+                            {item.clueTitle}
+                          </span>
+                          <span className="text-xs text-muted-foreground">→</span>
+                          <button
+                            type="button"
+                            onClick={() => onOpenNote?.(item.project, item.noteId)}
+                            className="cursor-pointer truncate text-xs font-medium text-amber-700 hover:underline dark:text-amber-300"
+                            title="直接定位到该篇笔记"
+                          >
+                            《{item.noteTitle}》
+                          </button>
+                        </div>
+                        <p className="text-[11.5px] text-muted-foreground">
+                          {item.reason}（
+                          {isPostHit
+                            ? '笔记已召回或置顶但同类坑复发，疑似内容过时或遗漏关键边界，建议 AI 修订'
+                            : '此前未有效召回，建议一键置顶或优化适用场景'}
+                          ）
+                        </p>
                       </div>
-                      <p className="text-[11.5px] text-muted-foreground">
-                        {item.reason}（建议优化适用场景或置顶）
-                      </p>
-                    </div>
-                    {onOpenPendingClues && (
-                      <button
-                        type="button"
-                        onClick={onOpenPendingClues}
-                        className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
-                      >
-                        <span>查看线索</span>
-                        <ArrowRight className="size-3" strokeWidth={1.8} />
-                      </button>
-                    )}
-                  </li>
-                ))
+
+                      <div className="flex shrink-0 flex-wrap items-center gap-1">
+                        {onPinNote && !item.notePinned && (
+                          <button
+                            type="button"
+                            onClick={() => onPinNote(item.noteId, true)}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                            title="置顶该笔记，进入仓库时优先注入"
+                          >
+                            <Pin className="size-3" strokeWidth={1.8} />
+                            <span>置顶</span>
+                          </button>
+                        )}
+                        {onSelfHealNote && (
+                          <button
+                            type="button"
+                            disabled={healingNoteKey !== null}
+                            onClick={() => onSelfHealNote('recurrence', item.noteId, item.clueId)}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
+                            title="调用本机总编核实源码并基于复发线索生成局部修订提案"
+                          >
+                            {isHealingThis ? (
+                              <Loader2 className="size-3 animate-spin" strokeWidth={2} />
+                            ) : (
+                              <Sparkles className="size-3" strokeWidth={1.8} />
+                            )}
+                            <span>{isHealingThis ? '修订中…' : 'AI 修订'}</span>
+                          </button>
+                        )}
+                        {onOpenNote && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenNote(item.project, item.noteId)}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                          >
+                            <span>定位笔记</span>
+                            <ArrowRight className="size-3" strokeWidth={1.8} />
+                          </button>
+                        )}
+                        {onOpenPendingClues && (
+                          <button
+                            type="button"
+                            onClick={onOpenPendingClues}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                          >
+                            <span>线索</span>
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  )
+                })
               )}
             </ul>
           )}
@@ -204,42 +319,68 @@ export function RsiHealthPanel({
               {report.staleAnchors.length === 0 ? (
                 <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无失效锚点</li>
               ) : (
-                report.staleAnchors.slice(0, 6).map((item) => (
-                  <li
-                    key={item.noteId}
-                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <FileWarning className="size-3.5 shrink-0 text-red-500 dark:text-red-400" strokeWidth={1.9} />
-                        <Badge tone="zinc">{item.project}</Badge>
-                        <span className="truncate text-xs font-medium text-foreground">
-                          {item.title}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap gap-1">
-                        {item.missingAnchors.slice(0, 4).map((anchor) => (
-                          <span
-                            key={anchor}
-                            className="rounded bg-red-500/10 px-1.5 py-0.5 font-mono text-[10.5px] text-red-700 ring-1 ring-red-500/20 dark:text-red-300"
+                report.staleAnchors.slice(0, 8).map((item) => {
+                  const healKey = `stale_anchor:${item.noteId}:`
+                  const isHealingThis = healingNoteKey === healKey
+                  return (
+                    <li
+                      key={item.noteId}
+                      className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <FileWarning className="size-3.5 shrink-0 text-red-500 dark:text-red-400" strokeWidth={1.9} />
+                          <Badge tone="zinc">{item.project}</Badge>
+                          <button
+                            type="button"
+                            onClick={() => onOpenNote?.(item.project, item.noteId)}
+                            className="cursor-pointer truncate text-xs font-medium text-foreground hover:underline"
                           >
-                            {anchor}
-                          </span>
-                        ))}
+                            {item.title}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {item.missingAnchors.slice(0, 4).map((anchor) => (
+                            <span
+                              key={anchor}
+                              className="rounded bg-red-500/10 px-1.5 py-0.5 font-mono text-[10.5px] text-red-700 ring-1 ring-red-500/20 dark:text-red-300"
+                            >
+                              {anchor}
+                            </span>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                    {onOpenNote && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenNote(item.project)}
-                        className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
-                      >
-                        <span>去核对</span>
-                        <ArrowRight className="size-3" strokeWidth={1.8} />
-                      </button>
-                    )}
-                  </li>
-                ))
+                      <div className="flex shrink-0 items-center gap-1">
+                        {onSelfHealNote && (
+                          <button
+                            type="button"
+                            disabled={healingNoteKey !== null}
+                            onClick={() => onSelfHealNote('stale_anchor', item.noteId)}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
+                            title="调用本机总编核实当前仓库路径并生成修正提案"
+                          >
+                            {isHealingThis ? (
+                              <Loader2 className="size-3 animate-spin" strokeWidth={2} />
+                            ) : (
+                              <Sparkles className="size-3" strokeWidth={1.8} />
+                            )}
+                            <span>{isHealingThis ? '修复中…' : 'AI 修复'}</span>
+                          </button>
+                        )}
+                        {onOpenNote && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenNote(item.project, item.noteId)}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                          >
+                            <span>定位笔记</span>
+                            <ArrowRight className="size-3" strokeWidth={1.8} />
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  )
+                })
               )}
             </ul>
           )}
@@ -249,7 +390,7 @@ export function RsiHealthPanel({
               {report.dormantNotes.length === 0 ? (
                 <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无长期未命中条目</li>
               ) : (
-                report.dormantNotes.slice(0, 6).map((item) => (
+                report.dormantNotes.slice(0, 8).map((item) => (
                   <li
                     key={item.noteId}
                     className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
@@ -257,21 +398,39 @@ export function RsiHealthPanel({
                     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                       <Clock className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.8} />
                       <Badge tone="zinc">{item.project}</Badge>
-                      <span className="truncate text-xs font-medium text-foreground">{item.title}</span>
+                      <button
+                        type="button"
+                        onClick={() => onOpenNote?.(item.project, item.noteId)}
+                        className="cursor-pointer truncate text-xs font-medium text-foreground hover:underline"
+                      >
+                        {item.title}
+                      </button>
                       <span className="text-[11px] tabular-nums text-muted-foreground">
                         更新于 {item.updatedAt} · 0 次命中
                       </span>
                     </div>
-                    {onOpenNote && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenNote(item.project)}
-                        className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
-                      >
-                        <span>查看</span>
-                        <ArrowRight className="size-3" strokeWidth={1.8} />
-                      </button>
-                    )}
+                    <div className="flex shrink-0 items-center gap-1">
+                      {onPinNote && (
+                        <button
+                          type="button"
+                          onClick={() => onPinNote(item.noteId, true)}
+                          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                        >
+                          <Pin className="size-3" strokeWidth={1.8} />
+                          <span>置顶</span>
+                        </button>
+                      )}
+                      {onOpenNote && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenNote(item.project, item.noteId)}
+                          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                        >
+                          <span>定位笔记</span>
+                          <ArrowRight className="size-3" strokeWidth={1.8} />
+                        </button>
+                      )}
+                    </div>
                   </li>
                 ))
               )}

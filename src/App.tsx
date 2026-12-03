@@ -51,6 +51,7 @@ export default function App() {
   const [ingestSubTab, setIngestSubTab] = useState<IngestSubTab>('sources')
   const [deliverySubTab, setDeliverySubTab] = useState<DeliverySubTab>('skills')
   const [knowledgeInitialProject, setKnowledgeInitialProject] = useState<string | null>(null)
+  const [knowledgeInitialNoteId, setKnowledgeInitialNoteId] = useState<string | null>(null)
 
   const { toast, showToast, dismissToast } = useToast()
   const updater = useUpdater(showToast)
@@ -72,8 +73,9 @@ export default function App() {
     setTab('ingest')
   }, [])
 
-  const handleOpenKnowledge = useCallback((project?: string) => {
+  const handleOpenKnowledge = useCallback((project?: string, noteId?: string) => {
     setKnowledgeInitialProject(project?.trim() || null)
+    setKnowledgeInitialNoteId(noteId?.trim() || null)
     setTab('knowledge')
   }, [])
 
@@ -341,9 +343,16 @@ export default function App() {
               syncingPeerId={ws.syncingPeerId}
               rsiReport={ws.rsiReport}
               rsiLoading={ws.rsiLoading}
+              sanitizingClues={ws.sanitizingClues}
+              healingNoteKey={ws.healingNoteKey}
               automationSettings={ws.automationSettings}
               savingAutomation={ws.savingAutomation}
               onRefreshRsi={() => void ws.refreshRsiReport()}
+              onSanitizeClues={() => void ws.handleSanitizeClues()}
+              onPinRsiNote={(noteId, pinned) => void ws.handlePinRsiNote(noteId, pinned)}
+              onSelfHealNote={(kind, noteId, clueId) =>
+                void ws.handleSelfHealRsiNote(kind, noteId, clueId)
+              }
               onUpdateAutomation={(next) => void ws.handleUpdateAutomation(next)}
               onScanSessions={() => void ws.handleScanSessions()}
               onSyncAllPeers={() => void ws.handleSyncAllPeers()}
@@ -405,7 +414,9 @@ export default function App() {
               projectVersion={ws.projectVersion}
               pushedNoteIds={ws.pushedNoteIds}
               initialProject={knowledgeInitialProject}
+              initialNoteId={knowledgeInitialNoteId}
               onInitialProjectConsumed={() => setKnowledgeInitialProject(null)}
+              onInitialNoteConsumed={() => setKnowledgeInitialNoteId(null)}
             />
           )}
 

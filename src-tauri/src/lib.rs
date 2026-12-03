@@ -24,8 +24,8 @@ use crate::models::{
     CuratorEngineConfigInput, CuratorEngineInfo, CuratorEngineTestResult, DiscoveredRepo,
     DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
     Overview, P2pState, PairingTicketInfo, ProjectOrganizePlan, ProjectRuleGroup, Proposal,
-    PublishResult, RsiHealthReport, ScanSessionsResult, SelfCheckResult, SkillSyncState,
-    SyncPeerResult, TeamInboxItem, TeamState,
+    PublishResult, RsiHealthReport, SanitizeCluesResult, ScanSessionsResult, SelfCheckResult,
+    SelfHealResult, SkillSyncState, SyncPeerResult, TeamInboxItem, TeamState,
 };
 use crate::p2p::P2pManager;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -329,6 +329,33 @@ fn cancel_curate(state: State<AppState>, run_id: String) -> Result<bool, String>
 #[tauri::command]
 fn clear_processed_clues(state: State<AppState>) -> Result<usize, String> {
     lock_store(&state)?.clear_processed_clues()
+}
+
+#[tauri::command]
+fn sanitize_existing_clues(state: State<AppState>) -> Result<SanitizeCluesResult, String> {
+    lock_store(&state)?.sanitize_existing_clues()
+}
+
+#[tauri::command]
+async fn self_heal_rsi_note(
+    state: State<'_, AppState>,
+    kind: String,
+    note_id: String,
+    clue_id: Option<String>,
+    engine: Option<String>,
+) -> Result<SelfHealResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        curator::self_heal_rsi_note(
+            data_dir,
+            &kind,
+            &note_id,
+            clue_id.as_deref(),
+            engine.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("后台自愈修订任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -929,6 +956,8 @@ pub fn run() {
             curate_clues,
             cancel_curate,
             get_rsi_health_report,
+            sanitize_existing_clues,
+            self_heal_rsi_note,
             get_automation_settings,
             save_automation_settings,
             suggest_project_organization,

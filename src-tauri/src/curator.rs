@@ -17,8 +17,9 @@ use crate::collector::INTERNAL_RUN_MARKER;
 use crate::models::{
     Clue, CurateProgressEvent, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
     CuratorEngineTestResult, DiscoveredRepo, DismissalFeedbackItem, Habit, ProjectOrganizePlan,
-    ProjectOrganizeSuggestion, SubmitChangeInput,
+    ProjectOrganizeSuggestion, SelfHealResult, SubmitChangeInput,
 };
+use crate::rsi;
 use crate::store::{truncate_chars, SevoStore};
 
 /// 提炼进度推送回调（由 Tauri 层注入，用于向前端发送流式事件）
@@ -1592,6 +1593,284 @@ pub fn curate_clues_with_cli(
         engine_used,
         created_proposal_ids,
         warnings,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSelfHealOutput {
+    #[serde(default)]
+    title: String,
+    #[serde(default, alias = "triggerHint")]
+    trigger_hint: String,
+    #[serde(default)]
+    scene: String,
+    #[serde(default, alias = "beforeText")]
+    before_text: String,
+    #[serde(default, alias = "afterText")]
+    after_text: String,
+}
+
+fn self_heal_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "trigger_hint", "scene", "before_text", "after_text"],
+        "properties": {
+            "title": { "type": "string" },
+            "trigger_hint": { "type": "string" },
+            "scene": { "type": "string" },
+            "before_text": { "type": "string" },
+            "after_text": { "type": "string" }
+        }
+    })
+}
+
+fn parse_self_heal_output(raw: &str) -> Result<RawSelfHealOutput, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("AI 引擎返回为空".to_string());
+    }
+    if let Ok(parsed) = serde_json::from_str::<RawSelfHealOutput>(trimmed) {
+        if !parsed.after_text.trim().is_empty() {
+            return Ok(parsed);
+        }
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        for key in ["result", "text", "content", "output", "message"] {
+            if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+                if let Ok(parsed) = parse_self_heal_output(s) {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+    if let Some(slice) = extract_json_object_slice(trimmed) {
+        if slice != trimmed {
+            if let Ok(parsed) = parse_self_heal_output(slice) {
+                return Ok(parsed);
+            }
+        }
+    }
+    Err("未能从 AI 输出中解析出合法的笔记自愈修订 JSON".to_string())
+}
+
+/// RSI 体检闭环自愈：针对失效锚点或同类复发笔记，调用本机总编引擎核实源码/复发线索，生成局部「修正」提案等待人工确认
+pub fn self_heal_rsi_note(
+    data_dir: PathBuf,
+    kind: &str,
+    note_id: &str,
+    clue_id: Option<&str>,
+    preferred_engine: Option<&str>,
+) -> Result<SelfHealResult, String> {
+    let _guard = SingleFlightGuard::acquire()?;
+    let store = SevoStore::open(data_dir.clone())?;
+    let note = store.read_note(note_id.trim())?;
+    if note.scope != "personal" {
+        return Err("共享只读副本不支持直接修订，请在原个人笔记中修订后推送".to_string());
+    }
+
+    let engines = list_curator_engines(&store)?;
+    let chosen_engine = match preferred_engine.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(req_id) => engines
+            .into_iter()
+            .find(|e| e.id.eq_ignore_ascii_case(req_id) && e.available)
+            .ok_or_else(|| format!("指定的总编引擎 `{req_id}` 不可用，请检查配置与本机安装状态"))?,
+        None => engines
+            .into_iter()
+            .find(|e| e.preferred && e.available)
+            .or_else(|| list_curator_engines(&store).ok()?.into_iter().find(|e| e.available))
+            .ok_or_else(|| {
+                "本机未检测到可用的提炼引擎，请在「采集与接入 → 提炼引擎」中配置 ACP 或 CLI"
+                    .to_string()
+            })?,
+    };
+    let habits = store.list_habits().unwrap_or_default();
+
+    // 收集该项目绑定的有效本地目录，便于引擎核对当前真实源码
+    let mut repo_dirs: Vec<String> = Vec::new();
+    if let Ok(groups) = store.list_project_mappings() {
+        for g in groups {
+            if g.project == note.project {
+                for p in g.paths {
+                    if p.exists {
+                        repo_dirs.push(p.dir_path);
+                    }
+                }
+            }
+        }
+    }
+
+    let heal_kind = kind.trim();
+    let mut context_block = String::new();
+    let mut linked_clue_ids: Vec<String> = Vec::new();
+
+    match heal_kind {
+        "stale_anchor" => {
+            let missing = rsi::find_missing_anchors(&note.content, &repo_dirs);
+            context_block.push_str("## 体检问题类型：源码锚点失效\n");
+            if missing.is_empty() {
+                context_block.push_str("请检查笔记中引用的源码路径，将已移动或重命名的路径更新为当前仓库真实路径。\n");
+            } else {
+                context_block.push_str("以下源码路径在绑定目录中已不存在：\n");
+                for m in &missing {
+                    context_block.push_str(&format!("- `{m}`\n"));
+                }
+            }
+        }
+        "recurrence" => {
+            context_block.push_str("## 体检问题类型：同类踩坑复发（请强化防错细节并优化 trigger_hint）\n");
+            if let Some(cid) = clue_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(clues) = store.list_clues(Some("all")) {
+                    if let Some(clue) = clues.into_iter().find(|c| c.id == cid) {
+                        linked_clue_ids.push(clue.id.clone());
+                        context_block.push_str(&format!(
+                            "- 复发线索标题：{}\n- 复发线索摘要：{}\n- 关联锚点：{}\n",
+                            clue.title,
+                            clue.summary,
+                            rsi::clean_clue_anchors(&clue.anchors).join(", ")
+                        ));
+                        if !clue.snippet.trim().is_empty() {
+                            context_block.push_str(&format!(
+                                "- 现场片段：\n```\n{}\n```\n",
+                                truncate_chars(&clue.snippet, 800)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(format!("不支持的自愈类型: {other}（仅支持 stale_anchor / recurrence）"));
+        }
+    }
+
+    let mut prompt = String::new();
+    prompt.push_str(&format!(
+        "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库自愈总编。请根据以下体检问题与现有笔记全文，输出**精准的局部修订 JSON**（只改受影响段落，保持精炼 ≤400 字），严禁返回 JSON 以外的解释文字。\n\n"
+    ));
+    prompt.push_str(&format!(
+        "## 目标笔记\n- note_id: `{}`\n- project: `{}`\n- title: {}\n- 当前 trigger_hint: {}\n- 命中次数: {} · 置顶: {}\n",
+        note.id, note.project, note.title, note.trigger_hint, note.hit_count, note.pinned
+    ));
+    if !repo_dirs.is_empty() {
+        prompt.push_str(&format!("- 绑定本地目录: {}\n", repo_dirs.join(" , ")));
+    }
+    prompt.push_str(&format!(
+        "\n### 现有笔记正文\n```markdown\n{}\n```\n\n",
+        truncate_chars(&note.content, 3200)
+    ));
+    prompt.push_str(&context_block);
+    if !habits.is_empty() {
+        prompt.push_str("\n## 用户整理习惯\n");
+        for h in &habits {
+            prompt.push_str(&format!("- {}\n", h.rule_text));
+        }
+    }
+    prompt.push_str(
+        "\n## 输出要求\n返回严格 JSON：`{\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的适用场景（≤35字）\",\"scene\":\"本次修订背景（1句话）\",\"before_text\":\"从现有正文中逐字摘抄的待替换片段（必须精确匹配原文，若只需补充新节可留空）\",\"after_text\":\"修订或补充后的精炼 Markdown 内容（≤400字）\"}`\n",
+    );
+
+    let schema = self_heal_output_schema();
+    let schema_pretty =
+        serde_json::to_string_pretty(&schema).map_err(|e| format!("序列化 Schema 失败: {e}"))?;
+    let schema_compact =
+        serde_json::to_string(&schema).map_err(|e| format!("序列化紧凑 Schema 失败: {e}"))?;
+
+    let temp_dir = data_dir
+        .join("temp")
+        .join(format!("self-heal-{}", Local::now().timestamp_millis()));
+    fs::create_dir_all(&temp_dir).map_err(|e| format!("创建自愈临时工作目录失败: {e}"))?;
+    let _temp_guard = TempDirGuard {
+        path: temp_dir.clone(),
+    };
+    let schema_path = temp_dir.join("self_heal_schema.json");
+    fs::write(&schema_path, &schema_pretty).map_err(|e| format!("写入 Schema 文件失败: {e}"))?;
+
+    let (raw_stdout, raw_stderr) = invoke_curator_cli(
+        &chosen_engine,
+        &temp_dir,
+        &schema_path,
+        &schema_compact,
+        &prompt,
+        None,
+        None,
+    )
+    .map_err(|err| {
+        save_editor_error_log(&data_dir, &chosen_engine.id, &err);
+        err
+    })?;
+
+    let parsed = parse_self_heal_output(&raw_stdout).map_err(|err| {
+        save_editor_error_log(
+            &data_dir,
+            &chosen_engine.id,
+            &format!("SELF-HEAL ERR: {err}\n--- STDOUT ---\n{raw_stdout}\n--- STDERR ---\n{raw_stderr}"),
+        );
+        format!("{err}（原始输出已保存至 logs/editor_last_error.txt）")
+    })?;
+
+    let title = if parsed.title.trim().is_empty() {
+        format!("修订《{}》", note.title)
+    } else {
+        parsed.title.trim().to_string()
+    };
+    let scene = if parsed.scene.trim().is_empty() {
+        if heal_kind == "stale_anchor" {
+            "RSI 源码锚点失效自愈修订".to_string()
+        } else {
+            "RSI 同类踩坑复发强化修订".to_string()
+        }
+    } else {
+        parsed.scene.trim().to_string()
+    };
+    let before_text = parsed.before_text.trim().to_string();
+    let after_text = parsed.after_text.trim().to_string();
+    if after_text.is_empty() {
+        return Err("AI 引擎未生成有效修订内容，请重试".to_string());
+    }
+
+    let make_input = |force_draft: bool| SubmitChangeInput {
+        project: note.project.clone(),
+        kind: "修正".to_string(),
+        title: title.clone(),
+        scene: scene.clone(),
+        note_id: Some(note.id.clone()),
+        target_slug: None,
+        before_text: if before_text.is_empty() {
+            None
+        } else {
+            Some(before_text.clone())
+        },
+        after_text: after_text.clone(),
+        trigger_hint: if parsed.trigger_hint.trim().is_empty() {
+            None
+        } else {
+            Some(parsed.trigger_hint.trim().to_string())
+        },
+        force_draft: Some(force_draft),
+        source_clue_ids: if linked_clue_ids.is_empty() {
+            None
+        } else {
+            Some(linked_clue_ids.clone())
+        },
+    };
+
+    let submit_res = match store.submit_change(make_input(false)) {
+        Ok(res) => res,
+        Err(_) => store.submit_change(make_input(true))?,
+    };
+
+    let engine_used = if chosen_engine.model.trim().is_empty() {
+        chosen_engine.id
+    } else {
+        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
+    };
+
+    Ok(SelfHealResult {
+        proposal_id: submit_res.proposal.id,
+        title: submit_res.proposal.title,
+        project: note.project,
+        engine_used,
     })
 }
 

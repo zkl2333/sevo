@@ -47,15 +47,20 @@ interface DashboardViewProps {
   syncingPeerId: string | null
   rsiReport: RsiHealthReport | null
   rsiLoading: boolean
+  sanitizingClues: boolean
+  healingNoteKey: string | null
   automationSettings: AutomationSettings | null
   savingAutomation: boolean
   onRefreshRsi: () => void
+  onSanitizeClues: () => void
+  onPinRsiNote: (noteId: string, pinned: boolean) => void
+  onSelfHealNote: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
   onUpdateAutomation: (next: AutomationSettings) => void
   onScanSessions: () => void
   onSyncAllPeers: () => void
   onSyncPeer: (endpointId: string) => void
   onOpenPending: () => void
-  onOpenKnowledge: (project?: string) => void
+  onOpenKnowledge: (project?: string, noteId?: string) => void
   onOpenIngestSources: () => void
   onOpenProjectMapping: () => void
   onOpenCuratorEngines: () => void
@@ -79,9 +84,14 @@ export function DashboardView({
   syncingPeerId,
   rsiReport,
   rsiLoading,
+  sanitizingClues,
+  healingNoteKey,
   automationSettings,
   savingAutomation,
   onRefreshRsi,
+  onSanitizeClues,
+  onPinRsiNote,
+  onSelfHealNote,
   onUpdateAutomation,
   onScanSessions,
   onSyncAllPeers,
@@ -356,9 +366,14 @@ export function DashboardView({
       <RsiHealthPanel
         report={rsiReport}
         loading={rsiLoading}
+        sanitizingClues={sanitizingClues}
+        healingNoteKey={healingNoteKey}
         onRefresh={onRefreshRsi}
-        onOpenNote={(project) => onOpenKnowledge(project)}
+        onOpenNote={(project, noteId) => onOpenKnowledge(project, noteId)}
         onOpenPendingClues={onOpenPending}
+        onSanitizeClues={onSanitizeClues}
+        onPinNote={onPinRsiNote}
+        onSelfHealNote={onSelfHealNote}
         automation={automationSettings}
         savingAutomation={savingAutomation}
         onUpdateAutomation={onUpdateAutomation}

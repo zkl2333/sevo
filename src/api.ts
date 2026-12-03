@@ -28,8 +28,10 @@ import type {
   Proposal,
   PublishResult,
   RsiHealthReport,
+  SanitizeCluesResult,
   ScanSessionsResult,
   SelfCheckResult,
+  SelfHealResult,
   SkillSyncState,
   SyncPeerResult,
   TeamInboxItem,
@@ -170,6 +172,19 @@ export const api = {
   cancelCurate: (runId: string) => callCommand<boolean>('cancel_curate', { runId }),
 
   getRsiHealthReport: () => callCommand<RsiHealthReport>('get_rsi_health_report'),
+  sanitizeExistingClues: () => callCommand<SanitizeCluesResult>('sanitize_existing_clues'),
+  selfHealRsiNote: (
+    kind: 'stale_anchor' | 'recurrence',
+    noteId: string,
+    clueId?: string,
+    engine?: string
+  ) =>
+    callCommand<SelfHealResult>('self_heal_rsi_note', {
+      kind,
+      noteId,
+      clueId: clueId ?? null,
+      engine: engine ?? null,
+    }),
   getAutomationSettings: () => callCommand<AutomationSettings>('get_automation_settings'),
   saveAutomationSettings: (settings: AutomationSettings) =>
     callCommand<AutomationSettings>('save_automation_settings', { settings }),

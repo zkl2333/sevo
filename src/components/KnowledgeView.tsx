@@ -54,7 +54,9 @@ interface KnowledgeViewProps {
   projectVersion?: number
   pushedNoteIds: Record<string, boolean>
   initialProject?: string | null
+  initialNoteId?: string | null
   onInitialProjectConsumed?: () => void
+  onInitialNoteConsumed?: () => void
 }
 
 type SortBy = 'updated' | 'title'
@@ -142,11 +144,14 @@ export function KnowledgeView({
   projectVersion = 0,
   pushedNoteIds,
   initialProject = null,
+  initialNoteId = null,
   onInitialProjectConsumed,
+  onInitialNoteConsumed,
 }: KnowledgeViewProps) {
   const [scope, setScope] = useState<'personal' | 'team'>('personal')
   const [projects, setProjects] = useState<string[]>([])
   const [project, setProject] = useState(ALL_PROJECT)
+  const pendingNoteIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (initialProject && initialProject.trim()) {
@@ -154,6 +159,17 @@ export function KnowledgeView({
       onInitialProjectConsumed?.()
     }
   }, [initialProject, onInitialProjectConsumed])
+
+  useEffect(() => {
+    if (initialNoteId && initialNoteId.trim()) {
+      const target = initialNoteId.trim()
+      pendingNoteIdRef.current = target
+      selectedIdRef.current = target
+      setScope('personal')
+      setQuery('')
+      onInitialNoteConsumed?.()
+    }
+  }, [initialNoteId, onInitialNoteConsumed])
   const [query, setQuery] = useState('')
   const [sortBy, setSortBy] = useState<SortBy>('updated')
 
@@ -273,8 +289,15 @@ export function KnowledgeView({
           return
         }
         const sorted = sortNoteList(rows, sortByRef.current)
-        const targetId = preferredId !== undefined ? preferredId : selectedIdRef.current
-        const keep = (targetId ? sorted.find((r) => r.id === targetId) : undefined) ?? sorted[0]
+        const targetId =
+          preferredId !== undefined
+            ? preferredId
+            : pendingNoteIdRef.current ?? selectedIdRef.current
+        const matched = targetId ? sorted.find((r) => r.id === targetId) : undefined
+        if (matched && pendingNoteIdRef.current === matched.id) {
+          pendingNoteIdRef.current = null
+        }
+        const keep = matched ?? sorted[0]
         await selectNote(keep.id)
       } catch (err) {
         if (seq !== listReqSeqRef.current) return

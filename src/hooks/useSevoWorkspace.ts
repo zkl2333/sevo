@@ -82,6 +82,8 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [cancellingCurate, setCancellingCurate] = useState(false)
   const [rsiReport, setRsiReport] = useState<RsiHealthReport | null>(null)
   const [rsiLoading, setRsiLoading] = useState(false)
+  const [sanitizingClues, setSanitizingClues] = useState(false)
+  const [healingNoteKey, setHealingNoteKey] = useState<string | null>(null)
   const [automationSettings, setAutomationSettings] = useState<AutomationSettings | null>(null)
   const [savingAutomation, setSavingAutomation] = useState(false)
   const [dismissingClueId, setDismissingClueId] = useState<string | null>(null)
@@ -424,6 +426,56 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
       setSavingAutomation(false)
+    }
+  }
+
+  const handleSanitizeClues = async () => {
+    if (sanitizingClues) return
+    setSanitizingClues(true)
+    try {
+      const res = await api.sanitizeExistingClues()
+      const changed = res.cleanedAnchorsCount + res.reclassifiedProjectsCount
+      showToast(
+        changed > 0
+          ? `已规范清洗 ${res.cleanedAnchorsCount} 条锚点、重归类 ${res.reclassifiedProjectsCount} 条异常项目名`
+          : '待处理线索均已规范，无需清洗',
+        changed > 0 ? 'success' : 'info'
+      )
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSanitizingClues(false)
+    }
+  }
+
+  const handlePinRsiNote = async (noteId: string, pinned: boolean) => {
+    try {
+      await api.toggleNotePin(noteId, pinned)
+      showToast(pinned ? '已置顶该笔记，下次进入仓库将优先召回' : '已取消置顶', 'success')
+      await refreshRsiReport(true)
+      setProjectVersion((v) => v + 1)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleSelfHealRsiNote = async (
+    kind: 'stale_anchor' | 'recurrence',
+    noteId: string,
+    clueId?: string
+  ) => {
+    if (healingNoteKey !== null) return
+    const key = `${kind}:${noteId}:${clueId ?? ''}`
+    setHealingNoteKey(key)
+    try {
+      const res = await api.selfHealRsiNote(kind, noteId, clueId)
+      showToast(`已生成修订提案《${res.title}》（${res.engineUsed}），请前往待处理审阅`, 'success')
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setHealingNoteKey(null)
     }
   }
 
@@ -965,6 +1017,8 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     cancellingCurate,
     rsiReport,
     rsiLoading,
+    sanitizingClues,
+    healingNoteKey,
     automationSettings,
     savingAutomation,
     dismissingClueId,
@@ -988,6 +1042,9 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handleCurateClues,
     handleCancelCurate,
     refreshRsiReport,
+    handleSanitizeClues,
+    handlePinRsiNote,
+    handleSelfHealRsiNote,
     handleUpdateAutomation,
     handleDismissClue,
     handleClearProcessedClues,
