@@ -20,6 +20,8 @@ concurrency:
 
 jobs:
   build-and-release:
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -122,3 +124,23 @@ jobs:
             > xattr -cr /Applications/Sevo.app
             > ```
           args: --target ${{ matrix.arch }} --config ${{ matrix.bundle_config }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish draft release once all platforms succeed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build-and-release.outputs.tag }}
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "Error: resolved release tag is empty" >&2
+            exit 1
+          fi
+          if [[ "$TAG" == *-* ]]; then
+            gh release edit "$TAG" --draft=false --prerelease --repo "${{ github.repository }}"
+          else
+            gh release edit "$TAG" --draft=false --latest --repo "${{ github.repository }}"
+          fi
