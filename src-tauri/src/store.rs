@@ -959,7 +959,7 @@ impl SevoStore {
         fs::create_dir_all(data_dir.join("personal"))
             .map_err(|e| format!("创建个人笔记目录失败: {e}"))?;
         fs::create_dir_all(data_dir.join("team"))
-            .map_err(|e| format!("创建团队笔记目录失败: {e}"))?;
+            .map_err(|e| format!("创建协作笔记目录失败: {e}"))?;
 
         let db_path = data_dir.join("sevo.db");
         let conn = Connection::open(&db_path).map_err(|e| format!("打开数据库失败: {e}"))?;
@@ -1504,7 +1504,7 @@ impl SevoStore {
                 [],
                 |row| row.get(0),
             )
-            .map_err(|e| format!("统计团队笔记失败: {e}"))?;
+            .map_err(|e| format!("统计协作笔记失败: {e}"))?;
         let habit_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM habits", [], |row| row.get(0))
@@ -1694,7 +1694,7 @@ impl SevoStore {
         let mut reg_issues: Vec<String> = Vec::new();
         if let Some(note) = &target_note {
             if note.scope != "personal" {
-                reg_issues.push("团队镜像为只读文件，不能直接修改".to_string());
+                reg_issues.push("协作只读副本为只读文件，不能直接修改".to_string());
             }
             if !before_text.is_empty() && !note.content.contains(before_text) {
                 reg_issues.push("目标笔记中未找到待替换原文".to_string());
@@ -1820,7 +1820,7 @@ impl SevoStore {
 
         let note = self.read_note(&proposal.target_note_id)?;
         if note.scope != "personal" {
-            return Err("团队镜像为只读文件，请先在个人笔记修改后推送".to_string());
+            return Err("协作只读副本为只读文件，请先在个人笔记修改后推送".to_string());
         }
         let updated_content = if proposal.before_text.is_empty() {
             if proposal.after_text.trim().is_empty() {
@@ -2161,7 +2161,7 @@ impl SevoStore {
     ) -> Result<NoteDetail, String> {
         let existing = self.read_note(note_id)?;
         if existing.scope != "personal" {
-            return Err("团队镜像为只读文件，请先在个人笔记修改后推送".to_string());
+            return Err("协作只读副本为只读文件，请先在个人笔记修改后推送".to_string());
         }
         let clean_title = title.trim();
         if clean_title.is_empty() {
@@ -2622,7 +2622,7 @@ impl SevoStore {
     pub fn rollback_note(&self, note_id: &str, revision_id: i64) -> Result<NoteDetail, String> {
         let existing = self.read_note(note_id)?;
         if existing.scope != "personal" {
-            return Err("团队只读镜像不支持直接回滚".to_string());
+            return Err("协作只读副本不支持直接回滚".to_string());
         }
 
         let (rev_version, rev_content): (u32, String) = self
@@ -3333,7 +3333,7 @@ impl SevoStore {
     pub fn delete_note(&self, note_id: &str) -> Result<(), String> {
         let note = self.read_note(note_id)?;
         if note.scope != "personal" {
-            return Err("团队镜像为只读笔记，不能直接删除".to_string());
+            return Err("协作只读副本为只读笔记，不能直接删除".to_string());
         }
 
         let disk_path = Path::new(&note.file_path);
@@ -3354,7 +3354,7 @@ impl SevoStore {
                 "DELETE FROM team_inbox WHERE note_id = ?1",
                 params![note.id],
             )
-            .map_err(|e| format!("清理团队待发布队列失败: {e}"))?;
+            .map_err(|e| format!("清理协作待发布队列失败: {e}"))?;
         self.conn
             .execute("DELETE FROM notes WHERE id = ?1", params![note.id])
             .map_err(|e| format!("删除笔记记录失败: {e}"))?;
@@ -3366,7 +3366,7 @@ impl SevoStore {
     pub fn move_note_project(&self, note_id: &str, project: &str) -> Result<NoteDetail, String> {
         let existing = self.read_note(note_id)?;
         if existing.scope != "personal" {
-            return Err("团队镜像为只读笔记，不能调整项目分类".to_string());
+            return Err("协作只读副本为只读笔记，不能调整项目分类".to_string());
         }
         let clean_project = project.trim();
         if clean_project.is_empty() {
@@ -7529,11 +7529,11 @@ mod tests {
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
         store.seed_demo_data().expect("seed demo data");
 
-        // 1. 禁止删除团队只读笔记
+        // 1. 禁止删除协作只读笔记
         let team_err = store
             .delete_note("team-desktop-client-ws-error-codes")
             .expect_err("team note must not be deleted");
-        assert!(team_err.contains("团队"));
+        assert!(team_err.contains("协作"));
         assert!(store.read_note("team-desktop-client-ws-error-codes").is_ok());
         assert!(tmp
             .path
@@ -7577,11 +7577,11 @@ mod tests {
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
         store.seed_demo_data().expect("seed demo data");
 
-        // 禁止移动团队只读笔记
+        // 禁止移动协作只读笔记
         let team_err = store
             .move_note_project("team-desktop-client-ws-error-codes", "云端控制台")
             .expect_err("team note cannot be moved");
-        assert!(team_err.contains("团队"));
+        assert!(team_err.contains("协作"));
 
         // 禁止空分类
         let empty_err = store

@@ -852,7 +852,7 @@ export function PendingView({
                   <div className="text-sm font-semibold text-zinc-700">当前没有待确认提案</div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
                     线索池中有 <span className="font-medium tabular-nums text-zinc-700">{pendingClueCount}</span> 条新采集的踩坑线索待提炼
-                    {approvedCount > 0 ? `，另有 ${approvedCount} 条已采纳记录可查看或分享给团队。` : '。'}
+                    {approvedCount > 0 ? `，另有 ${approvedCount} 条已采纳记录可查看或分享到项目协作。` : '。'}
                   </p>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
@@ -899,7 +899,7 @@ export function PendingView({
                   <div className="text-sm font-semibold text-zinc-700">当前没有待确认建议</div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
                     所有建议均已处理完成，当前还有{' '}
-                    <span className="tabular-nums">{approvedCount}</span> 条已采纳记录可查看或分享给团队。
+                    <span className="tabular-nums">{approvedCount}</span> 条已采纳记录可查看或分享到项目协作。
                   </p>
                   <div className="mt-4">
                     <Button outline onClick={() => setFilter('approved')}>
@@ -911,7 +911,7 @@ export function PendingView({
                 <>
                   <div className="text-sm font-semibold text-zinc-700">暂无已采纳记录</div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500">
-                    采纳待确认建议后，会在这里保留落盘记录并支持分享给团队。
+                    采纳待确认建议后，会在这里保留落盘记录并支持分享到项目协作。
                   </p>
                   {pendingCount > 0 && (
                     <div className="mt-4">

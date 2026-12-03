@@ -708,7 +708,7 @@ export function KnowledgeView({
                 : 'text-zinc-500 hover:text-zinc-800'
             )}
           >
-            团队 · 已同步 · {lastSyncedAt}
+            协作 · 已同步 · {lastSyncedAt}
           </button>
         </div>
 
@@ -800,7 +800,7 @@ export function KnowledgeView({
                 {query.trim() === '' && project === ALL_PROJECT
                   ? scope === 'personal'
                     ? '还没有个人笔记，可点击右上角「导入 Markdown」或接入 AI 自动沉淀'
-                    : '还没有团队共享笔记'
+                    : '还没有协作共享笔记'
                   : '未找到匹配的笔记'}
               </div>
             ) : (
@@ -880,7 +880,7 @@ export function KnowledgeView({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge color={detail.scope === 'team' ? 'sky' : 'zinc'} className="tabular-nums">
                       {detail.scope === 'team'
-                        ? `团队只读副本 · 已同步 · ${lastSyncedAt}`
+                        ? `协作只读副本 · 已同步 · ${lastSyncedAt}`
                         : `个人 · v${detail.version}`}
                     </Badge>
                     <Badge color="zinc">{detail.project}</Badge>
@@ -943,7 +943,7 @@ export function KnowledgeView({
                           className="inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium text-zinc-600 transition-colors duration-150 hover:bg-zinc-900/[0.045] hover:text-zinc-900 disabled:pointer-events-none disabled:opacity-45"
                         >
                           <Share2 className="size-3.5 shrink-0" strokeWidth={1.75} />
-                          <span>{pushedNoteIds[detail.id] ? '已分享给团队' : '分享给团队'}</span>
+                          <span>{pushedNoteIds[detail.id] ? '已分享到项目协作' : '分享到项目协作'}</span>
                         </button>
                         <button
                           type="button"
@@ -1213,7 +1213,7 @@ export function KnowledgeView({
               {sortedNotes.length === 0
                 ? scope === 'personal'
                   ? '暂无个人笔记，点击右上角「导入 Markdown」或接入 AI 自动沉淀知识'
-                  : '暂无团队只读副本，开启团队同步或分享笔记后将在此展示'
+                  : '暂无协作只读副本，开启项目协作同步或分享笔记后将在此展示'
                 : '从左侧选择一条笔记查看详情'}
             </div>
           )}

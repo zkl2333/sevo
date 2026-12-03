@@ -81,7 +81,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sevo_search",
-            "description": "搜索 Sevo 本地个人与团队知识库笔记，返回命中笔记的 id、title、project、scope、excerpt 与 filePath。开始排障或写文档前优先检索。",
+            "description": "搜索 Sevo 本地个人与协作共享笔记，返回命中笔记的 id、title、project、scope、excerpt 与 filePath。开始排障或写文档前优先检索。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -100,7 +100,7 @@ fn tool_definitions() -> Value {
                     "scope": {
                         "type": "string",
                         "enum": ["personal", "team"],
-                        "description": "笔记范围：personal（个人笔记）或 team（团队镜像），不传则搜全部"
+                        "description": "笔记范围：personal（个人笔记）或 team（协作共享副本），不传则搜全部"
                     }
                 },
                 "additionalProperties": false

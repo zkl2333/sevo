@@ -620,7 +620,7 @@ export function DeliveryView({
         <div className="min-w-0 space-y-0.5">
           <Heading>分发与同步</Heading>
           <p className="text-[13px] leading-5 text-pretty text-zinc-500">
-            将沉淀的项目知识同步至本机全局 Skills、个人多设备或团队共享副本。
+            将沉淀的项目知识同步至本机全局 Skills、个人多设备或项目协作共享副本。
           </p>
         </div>
 
@@ -1203,7 +1203,7 @@ export function DeliveryView({
                                 }
                                 options={[
                                   { value: 'review', label: '审稿发布（维护者合入）' },
-                                  { value: 'peer', label: '平等互信（小团队免主节点）' },
+                                  { value: 'peer', label: '平等互信（免主节点）' },
                                 ]}
                               />
                             </div>
@@ -1365,7 +1365,7 @@ export function DeliveryView({
         </div>
       )}
 
-      {/* 子面板 3：按项目隔离的多团队协作 */}
+      {/* 子面板 3：按项目隔离的协作共享 */}
       {activeSubTab === 'team' && teamState && (
         <div className="space-y-4">
           <section className="rounded-xl border border-zinc-200/65 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">

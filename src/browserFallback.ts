@@ -1035,7 +1035,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         throw new Error(`未找到笔记: ${noteId}`)
       }
       if (notesDb[idx].scope !== 'personal') {
-        throw new Error('团队镜像为只读笔记，不能直接删除')
+        throw new Error('协作只读副本为只读笔记，不能直接删除')
       }
       notesDb.splice(idx, 1)
       for (let i = revisionsDb.length - 1; i >= 0; i -= 1) {
@@ -1058,7 +1058,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         throw new Error(`未找到笔记: ${noteId}`)
       }
       if (note.scope !== 'personal') {
-        throw new Error('团队镜像为只读笔记，不能调整项目分类')
+        throw new Error('协作只读副本为只读笔记，不能调整项目分类')
       }
       if (!cleanProject) {
         throw new Error('目标分类不能为空')
