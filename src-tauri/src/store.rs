@@ -4989,6 +4989,7 @@ impl SevoStore {
         let mut cleaned_anchors_count = 0usize;
         let mut reclassified_projects_count = 0usize;
 
+        let mut updates: Vec<(String, String, String, bool, bool)> = Vec::new();
         for clue in pending {
             let cleaned_anchors = rsi::clean_clue_anchors(&clue.anchors);
             let anchors_changed = cleaned_anchors != clue.anchors;
@@ -5027,25 +5028,49 @@ impl SevoStore {
                         },
                     );
                 }
+                if rsi::is_ephemeral_or_bogus_project_name(&next_project)
+                    || is_current_os_username(&next_project)
+                {
+                    next_project = "通用".to_string();
+                }
             }
 
             let project_changed = next_project != clue.project;
             if anchors_changed || project_changed {
                 let anchors_json = serde_json::to_string(&cleaned_anchors)
                     .map_err(|e| format!("序列化清洗后锚点失败: {e}"))?;
-                self.conn
-                    .execute(
-                        "UPDATE clues SET project = ?1, anchors_json = ?2 WHERE id = ?3",
-                        params![next_project, anchors_json, clue.id],
-                    )
-                    .map_err(|e| format!("更新清洗后线索失败: {e}"))?;
-                if anchors_changed {
-                    cleaned_anchors_count += 1;
-                }
-                if project_changed {
-                    reclassified_projects_count += 1;
+                updates.push((
+                    clue.id,
+                    next_project,
+                    anchors_json,
+                    anchors_changed,
+                    project_changed,
+                ));
+            }
+        }
+
+        if !updates.is_empty() {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启线索清洗事务失败: {e}"))?;
+            {
+                let mut stmt = tx
+                    .prepare("UPDATE clues SET project = ?1, anchors_json = ?2 WHERE id = ?3")
+                    .map_err(|e| format!("准备线索清洗语句失败: {e}"))?;
+                for (id, next_project, anchors_json, anchors_changed, project_changed) in updates {
+                    stmt.execute(params![next_project, anchors_json, id])
+                        .map_err(|e| format!("更新清洗后线索失败: {e}"))?;
+                    if anchors_changed {
+                        cleaned_anchors_count += 1;
+                    }
+                    if project_changed {
+                        reclassified_projects_count += 1;
+                    }
                 }
             }
+            tx.commit()
+                .map_err(|e| format!("提交线索清洗事务失败: {e}"))?;
         }
 
         Ok(SanitizeCluesResult {

@@ -516,7 +516,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
           : '待处理线索均已规范，无需清洗',
         changed > 0 ? 'success' : 'info'
       )
-      await refreshAll()
+      await Promise.all([refreshAll(), refreshRsiReport(true)])
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -546,7 +546,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     try {
       const res = await api.selfHealRsiNote(kind, noteId, clueId)
       showToast(`已生成修订提案《${res.title}》（${res.engineUsed}），请前往待处理审阅`, 'success')
-      await refreshAll()
+      await Promise.all([refreshAll(), refreshRsiReport(true)])
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -567,7 +567,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
         `已生成工作流 Skill 修订提案《${res.title}》（${res.engineUsed}），请前往待处理审阅`,
         'success'
       )
-      await refreshAll()
+      await Promise.all([refreshAll(), refreshRsiReport(true)])
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {

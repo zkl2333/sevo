@@ -1197,31 +1197,58 @@ fn tokenize_for_overlap(text: &str) -> BTreeSet<String> {
 pub fn compute_skill_rsi_issues(
     data_dir: &Path,
     home: &Path,
-    store: &SevoStore,
+    _store: &SevoStore,
     repo_dirs: &[String],
     recent_clues: &[Clue],
 ) -> Vec<RsiSkillIssueItem> {
-    let Ok(hub_state) = get_skill_hub_state_with_home(data_dir, home, store) else {
-        return Vec::new();
-    };
-    if hub_state.workflow_skills.is_empty() {
+    // 快路径：仅检查 `~/.sevo/skills` 下的已托管工作流 Skills，绝不触发全机 26+ Agent 未托管目录扫描
+    let croot = canonical_root(data_dir);
+    if !croot.is_dir() {
         return Vec::new();
     }
+    let Ok(entries) = fs::read_dir(&croot) else {
+        return Vec::new();
+    };
+    let mut managed_dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let slug = entry.file_name().to_string_lossy().to_string();
+        if slug.starts_with('.') || !p.join("SKILL.md").is_file() {
+            continue;
+        }
+        managed_dirs.push((slug, p));
+    }
+    if managed_dirs.is_empty() {
+        return Vec::new();
+    }
+    managed_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let meta = load_meta(data_dir);
+    let specs = resolve_all_agents(data_dir, home);
+    let spec_by_id: BTreeMap<&str, &ResolvedAgentSpec> =
+        specs.iter().map(|s| (s.id.as_str(), s)).collect();
 
     let mut issues = Vec::new();
     let mut skill_contents: Vec<(String, String, String, String, BTreeSet<String>)> = Vec::new();
 
-    for wf in &hub_state.workflow_skills {
-        let skill_md = PathBuf::from(&wf.canonical_path).join("SKILL.md");
+    for (slug, cdir) in managed_dirs {
+        let skill_md = cdir.join("SKILL.md");
         let content = fs::read_to_string(&skill_md).unwrap_or_default();
+        let (name, description) = parse_skill_frontmatter(&content, &slug);
+        let smeta = meta.workflow_skills.get(&slug);
+        let enabled = smeta.map(|m| m.enabled).unwrap_or(true);
+        let target_agents = smeta.map(|m| m.target_agents.as_slice()).unwrap_or(&[]);
 
         // 1. 锚点失效检测（复用 rsi::find_missing_anchors）
         if !repo_dirs.is_empty() {
             let missing = rsi::find_missing_anchors(&content, repo_dirs);
             if !missing.is_empty() {
                 issues.push(RsiSkillIssueItem {
-                    slug: wf.slug.clone(),
-                    name: wf.name.clone(),
+                    slug: slug.clone(),
+                    name: name.clone(),
                     issue_kind: "stale_anchor".to_string(),
                     reason: format!("Skill 引用的 {} 处源码或脚本路径在绑定仓库中已失效", missing.len()),
                     detail: format!("失效路径：{}", missing.iter().take(4).cloned().collect::<Vec<_>>().join("、")),
@@ -1233,31 +1260,43 @@ pub fn compute_skill_rsi_issues(
             }
         }
 
-        // 2. 跨端镜像漂移
-        if wf.has_drift {
-            let drifted_labels: Vec<String> = wf
-                .target_statuses
-                .iter()
-                .filter(|t| t.status != "synced")
-                .map(|t| format!("{}({})", t.agent_label, t.status))
-                .collect();
-            issues.push(RsiSkillIssueItem {
-                slug: wf.slug.clone(),
-                name: wf.name.clone(),
-                issue_kind: "drift".to_string(),
-                reason: "多端 Agent 镜像与 Sevo 真源不一致或缺失".to_string(),
-                detail: drifted_labels.join(" · "),
-                missing_anchors: Vec::new(),
-                related_clue_id: String::new(),
-                related_clue_title: String::new(),
-                overlap_slug: String::new(),
-            });
+        // 2. 跨端镜像漂移（仅比对已勾选的目标 Agent，不扫未托管目录）
+        if enabled && !target_agents.is_empty() {
+            let (canonical_hash, _) = fnv1a_64_dir(&cdir);
+            let mut drifted_labels: Vec<String> = Vec::new();
+            for aid in target_agents {
+                let Some(spec) = spec_by_id.get(aid.as_str()) else {
+                    continue;
+                };
+                let tdir = spec.skills_dir.join(&slug);
+                if !tdir.join("SKILL.md").is_file() {
+                    drifted_labels.push(format!("{}(missing)", spec.label));
+                } else {
+                    let (thash, _) = fnv1a_64_dir(&tdir);
+                    if thash != canonical_hash {
+                        drifted_labels.push(format!("{}(drifted)", spec.label));
+                    }
+                }
+            }
+            if !drifted_labels.is_empty() {
+                issues.push(RsiSkillIssueItem {
+                    slug: slug.clone(),
+                    name: name.clone(),
+                    issue_kind: "drift".to_string(),
+                    reason: "多端 Agent 镜像与 Sevo 真源不一致或缺失".to_string(),
+                    detail: drifted_labels.join(" · "),
+                    missing_anchors: Vec::new(),
+                    related_clue_id: String::new(),
+                    related_clue_title: String::new(),
+                    overlap_slug: String::new(),
+                });
+            }
         }
 
         // 3. 流程踩坑复发（反向纠正信号）
-        let tokens = tokenize_for_overlap(&format!("{} {} {}", wf.slug, wf.name, wf.description));
-        let slug_lower = wf.slug.to_ascii_lowercase();
-        let name_lower = wf.name.to_ascii_lowercase();
+        let tokens = tokenize_for_overlap(&format!("{slug} {name} {description}"));
+        let slug_lower = slug.to_ascii_lowercase();
+        let name_lower = name.to_ascii_lowercase();
         for clue in recent_clues.iter().take(60) {
             if clue.status == "dismissed" {
                 continue;
@@ -1283,8 +1322,8 @@ pub fn compute_skill_rsi_issues(
             let shared: Vec<&String> = tokens.intersection(&clue_tokens).collect();
             if direct_mention || shared.len() >= 3 {
                 issues.push(RsiSkillIssueItem {
-                    slug: wf.slug.clone(),
-                    name: wf.name.clone(),
+                    slug: slug.clone(),
+                    name: name.clone(),
                     issue_kind: "post_use_correction".to_string(),
                     reason: if direct_mention {
                         "近期会话直接提及该 Skill 后仍出现纠正/报错线索，疑似 SOP 缺步或命令过时".to_string()
@@ -1302,11 +1341,11 @@ pub fn compute_skill_rsi_issues(
         }
 
         skill_contents.push((
-            wf.slug.clone(),
-            wf.name.clone(),
-            wf.description.clone(),
+            slug,
+            name.clone(),
+            description.clone(),
             content,
-            tokenize_for_overlap(&format!("{} {}", wf.name, wf.description)),
+            tokenize_for_overlap(&format!("{name} {description}")),
         ));
     }
 

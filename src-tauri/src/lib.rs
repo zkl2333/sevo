@@ -413,8 +413,14 @@ fn dismiss_clue(state: State<AppState>, clue_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_rsi_health_report(state: State<AppState>) -> Result<RsiHealthReport, String> {
-    lock_store(&state)?.get_rsi_health_report()
+async fn get_rsi_health_report(state: State<'_, AppState>) -> Result<RsiHealthReport, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.get_rsi_health_report()
+    })
+    .await
+    .map_err(|e| format!("后台体检任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -472,8 +478,14 @@ fn clear_processed_clues(state: State<AppState>) -> Result<usize, String> {
 }
 
 #[tauri::command]
-fn sanitize_existing_clues(state: State<AppState>) -> Result<SanitizeCluesResult, String> {
-    lock_store(&state)?.sanitize_existing_clues()
+async fn sanitize_existing_clues(state: State<'_, AppState>) -> Result<SanitizeCluesResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.sanitize_existing_clues()
+    })
+    .await
+    .map_err(|e| format!("后台清洗线索任务异常: {e}"))?
 }
 
 #[tauri::command]
