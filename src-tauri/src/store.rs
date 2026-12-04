@@ -6256,7 +6256,7 @@ impl SevoStore {
         })
     }
 
-    fn collect_skill_project_inputs(&self) -> Result<Vec<SkillProjectInput>, String> {
+    pub fn collect_skill_project_inputs(&self) -> Result<Vec<SkillProjectInput>, String> {
         let mappings = self.list_project_mapping_records().unwrap_or_default();
         let mut bound_names_by_project: HashMap<String, Vec<String>> = HashMap::new();
         let mut bound_dirs_by_project: HashMap<String, Vec<String>> = HashMap::new();

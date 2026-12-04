@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import {
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Search,
   Server,
   ShieldCheck,
   Sparkles,
@@ -20,6 +21,7 @@ import { api } from '../api'
 import type {
   AgentHubState,
   AgentIntegrationStatus,
+  CustomAgentInput,
   McpServerConfigInput,
   McpServerRecord,
 } from '../types'
@@ -37,14 +39,6 @@ import { Switch } from './ui/switch'
 
 interface AgentHubPanelProps {
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
-}
-
-const AGENT_SHORT_LABELS: Record<string, string> = {
-  claude: 'Claude',
-  codex: 'Codex',
-  antigravity: 'Antigravity',
-  cursor: 'Cursor',
-  opencode: 'OpenCode',
 }
 
 function kvToText(map: Record<string, string>): string {
@@ -74,8 +68,10 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
   const [importing, setImporting] = useState(false)
   const [syncingAll, setSyncingAll] = useState(false)
   const [expandedAgentId, setExpandedAgentId] = useState<string | null>(null)
+  const [showAllAgents, setShowAllAgents] = useState(false)
+  const [agentQuery, setAgentQuery] = useState('')
 
-  // MCP 新增 / 编辑弹窗状态
+  // MCP 弹窗状态
   const [mcpModalOpen, setMcpModalOpen] = useState(false)
   const [editingBuiltin, setEditingBuiltin] = useState(false)
   const [mcpId, setMcpId] = useState('')
@@ -87,6 +83,16 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
   const [mcpDesc, setMcpDesc] = useState('')
   const [mcpTargets, setMcpTargets] = useState<string[]>([])
   const [savingMcp, setSavingMcp] = useState(false)
+
+  // 自定义 Agent 弹窗状态
+  const [customModalOpen, setCustomModalOpen] = useState(false)
+  const [customId, setCustomId] = useState('')
+  const [customLabel, setCustomLabel] = useState('')
+  const [customSkillsDir, setCustomSkillsDir] = useState('')
+  const [customMcpPath, setCustomMcpPath] = useState('')
+  const [customRulePath, setCustomRulePath] = useState('')
+  const [customNotes, setCustomNotes] = useState('')
+  const [savingCustom, setSavingCustom] = useState(false)
 
   const refreshHub = useCallback(async () => {
     try {
@@ -104,15 +110,52 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     void refreshHub()
   }, [refreshHub])
 
+  const agents = hub?.agents ?? []
+  const servers = hub?.mcpServers ?? []
+
+  const agentLabelMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const a of agents) map.set(a.id, a.label)
+    return map
+  }, [agents])
+
+  const primaryAgents = useMemo(
+    () =>
+      agents.filter(
+        (a) =>
+          a.installed ||
+          a.isCustom ||
+          a.hookInstalled ||
+          a.memoryTakeoverInstalled ||
+          a.sevoMcpConnected
+      ),
+    [agents]
+  )
+
+  const extraAgents = useMemo(() => {
+    const primarySet = new Set(primaryAgents.map((a) => a.id))
+    const q = agentQuery.trim().toLowerCase()
+    return agents
+      .filter((a) => !primarySet.has(a.id))
+      .filter(
+        (a) =>
+          !q ||
+          a.label.toLowerCase().includes(q) ||
+          a.id.toLowerCase().includes(q) ||
+          a.skillsDir.toLowerCase().includes(q)
+      )
+  }, [agents, primaryAgents, agentQuery])
+
+  const mcpCapableAgents = useMemo(() => agents.filter((a) => a.supportsMcp), [agents])
+
   const handleToggleHook = async (agent: AgentIntegrationStatus, enabled: boolean) => {
-    const key = `hook:${agent.id}`
-    setBusyKey(key)
+    setBusyKey(`hook:${agent.id}`)
     try {
       const next = await api.toggleAgentHooks(agent.id, enabled)
       setHub(next)
       onNotify(
         enabled
-          ? `已为 ${agent.label} 开启 Sevo 生命周期 Hook（不改动原有钩子）`
+          ? `已为 ${agent.label} 开启 Sevo 生命周期 Hook（保留原有钩子）`
           : `已卸载 ${agent.label} 的 Sevo Hook`,
         'success'
       )
@@ -128,8 +171,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     enabled: boolean,
     disableNative?: boolean
   ) => {
-    const key = `mem:${agent.id}`
-    setBusyKey(key)
+    setBusyKey(`mem:${agent.id}`)
     try {
       const next = await api.toggleAgentMemoryTakeover(agent.id, enabled, disableNative)
       setHub(next)
@@ -147,8 +189,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
   }
 
   const handleToggleSevoMcp = async (agent: AgentIntegrationStatus, enabled: boolean) => {
-    const key = `mcp:${agent.id}`
-    setBusyKey(key)
+    setBusyKey(`mcp:${agent.id}`)
     try {
       const next = await api.toggleAgentSevoMcp(agent.id, enabled)
       setHub(next)
@@ -165,13 +206,54 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     }
   }
 
+  const handleDeleteCustomAgent = async (agent: AgentIntegrationStatus) => {
+    setBusyKey(`del-agent:${agent.id}`)
+    try {
+      const next = await api.deleteCustomAgent(agent.id)
+      setHub(next)
+      onNotify(`已移除自定义 Agent「${agent.label}」`, 'info')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const handleSaveCustomAgent = async () => {
+    const input: CustomAgentInput = {
+      id: customId.trim(),
+      label: customLabel.trim(),
+      skillsDir: customSkillsDir.trim(),
+      mcpConfigPath: customMcpPath.trim(),
+      memoryRulePath: customRulePath.trim(),
+      notes: customNotes.trim(),
+    }
+    setSavingCustom(true)
+    try {
+      const next = await api.saveCustomAgent(input)
+      setHub(next)
+      setCustomModalOpen(false)
+      setCustomId('')
+      setCustomLabel('')
+      setCustomSkillsDir('')
+      setCustomMcpPath('')
+      setCustomRulePath('')
+      setCustomNotes('')
+      onNotify(`已添加自定义 Agent「${input.label}」，在 MCP 与 Skills 中心均可同步`, 'success')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSavingCustom(false)
+    }
+  }
+
   const handleImportMcps = async () => {
     setImporting(true)
     try {
       const res = await api.importExistingMcps()
       setHub(res.state)
       if (res.importedCount === 0 && res.mergedCount === 0) {
-        onNotify('已扫描本机 5 家 Agent，没有发现尚未导入的新 MCP', 'info')
+        onNotify(`已扫描全生态 ${mcpCapableAgents.length} 家支持 MCP 的 Agent，未发现新服务`, 'info')
       } else {
         onNotify(
           `导入完成：新增 ${res.importedCount} 个 MCP，合并 ${res.mergedCount} 处目标关联`,
@@ -206,7 +288,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
   }
 
   const openCreateMcp = () => {
-    const installedIds = (hub?.agents ?? []).filter((a) => a.installed).map((a) => a.id)
+    const installedMcpIds = mcpCapableAgents.filter((a) => a.installed).map((a) => a.id)
     setEditingBuiltin(false)
     setMcpId('')
     setMcpTransport('stdio')
@@ -215,7 +297,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     setMcpUrl('')
     setMcpKvText('')
     setMcpDesc('')
-    setMcpTargets(installedIds.length > 0 ? installedIds : ['claude', 'codex'])
+    setMcpTargets(installedMcpIds.length > 0 ? installedMcpIds : ['claude', 'codex'])
     setMcpModalOpen(true)
   }
 
@@ -274,7 +356,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     try {
       const next = await api.deleteMcpServer(rec.id)
       setHub(next)
-      onNotify(`已从注册表移除「${rec.id}」，如需同步清理各 Agent 请点「全部同步 MCP」`, 'info')
+      onNotify(`已从注册表移除「${rec.id}」，点「全部同步 MCP」可清理已托管副本`, 'info')
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -282,17 +364,198 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     }
   }
 
-  if (loading && !hub) {
+  const renderAgentCard = (agent: AgentIntegrationStatus) => {
+    const expanded = expandedAgentId === agent.id
+    const hookBusy = busyKey === `hook:${agent.id}`
+    const memBusy = busyKey === `mem:${agent.id}`
+    const mcpBusy = busyKey === `mcp:${agent.id}`
+    const hasAnyInteractiveSwitch =
+      agent.supportsHooks || agent.supportsMemoryTakeover || agent.supportsMcp
+
     return (
-      <div className="flex items-center gap-2 rounded-xl border border-border/70 bg-card px-4 py-8 text-xs text-muted-foreground">
-        <Loader2 className="size-4 animate-spin" />
-        <span>正在检测本机 Agent 配置与 MCP 环境…</span>
+      <div
+        key={agent.id}
+        className="flex flex-col justify-between rounded-xl border border-border/70 bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+      >
+        <div className="space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[13.5px] font-semibold text-foreground">{agent.label}</span>
+                <Badge color={agent.installed ? 'emerald' : 'zinc'}>
+                  {agent.installed ? '已检测到' : '未发现配置'}
+                </Badge>
+                {agent.isCustom && <Badge color="zinc">自定义</Badge>}
+                {agent.supportsMcp && (
+                  <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
+                    {agent.mcpFormat}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11.5px] leading-snug text-muted-foreground">{agent.notes}</p>
+            </div>
+            {agent.isCustom && (
+              <button
+                type="button"
+                disabled={busyKey === `del-agent:${agent.id}`}
+                onClick={() => void handleDeleteCustomAgent(agent)}
+                title="移除自定义 Agent"
+                className="cursor-pointer rounded-md p-1 text-muted-foreground transition-colors hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+              >
+                <Trash2 className="size-3.5" />
+              </button>
+            )}
+          </div>
+
+          {hasAnyInteractiveSwitch ? (
+            <div className="divide-y divide-border/50 rounded-lg border border-border/60 bg-muted/15 px-3">
+              {agent.supportsHooks && (
+                <div className="flex items-center justify-between gap-3 py-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+                      <Zap className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
+                      <span>生命周期 Hook</span>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      启动自动注入记忆 · 结束/压缩实时唤醒采集
+                    </div>
+                  </div>
+                  <Switch
+                    checked={agent.hookInstalled}
+                    disabled={hookBusy}
+                    color="emerald"
+                    onCheckedChange={(checked) => void handleToggleHook(agent, checked)}
+                  />
+                </div>
+              )}
+
+              {agent.supportsMemoryTakeover && (
+                <div className="flex items-center justify-between gap-3 py-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+                      <Sparkles className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
+                      <span>记忆接管协议块</span>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      引导停用零散局部记忆，统一走 Sevo 提炼
+                    </div>
+                  </div>
+                  <Switch
+                    checked={agent.memoryTakeoverInstalled}
+                    disabled={memBusy}
+                    color="emerald"
+                    onCheckedChange={(checked) =>
+                      void handleToggleMemory(
+                        agent,
+                        checked,
+                        agent.supportsNativeAutoMemoryToggle
+                          ? checked
+                            ? agent.nativeAutoMemoryDisabled
+                            : false
+                          : undefined
+                      )
+                    }
+                  />
+                </div>
+              )}
+
+              {agent.supportsNativeAutoMemoryToggle && (
+                <div className="flex items-center justify-between gap-3 py-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+                      <ShieldCheck className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
+                      <span>关闭原生 Auto Memory</span>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      写入 autoMemoryEnabled=false，避免重复消耗 Token
+                    </div>
+                  </div>
+                  <Switch
+                    checked={agent.nativeAutoMemoryDisabled}
+                    disabled={memBusy}
+                    onCheckedChange={(checked) =>
+                      void handleToggleMemory(agent, agent.memoryTakeoverInstalled, checked)
+                    }
+                  />
+                </div>
+              )}
+
+              {agent.supportsMcp && (
+                <div className="flex items-center justify-between gap-3 py-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+                      <Plug className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
+                      <span>接入 Sevo 知识库 MCP</span>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      {agent.existingMcpNames.length > 0
+                        ? `当前已配 ${agent.existingMcpNames.length} 个：${agent.existingMcpNames.slice(0, 3).join('、')}`
+                        : '尚未配置任何 MCP 服务'}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={agent.sevoMcpConnected}
+                    disabled={mcpBusy}
+                    color="emerald"
+                    onCheckedChange={(checked) => void handleToggleSevoMcp(agent, checked)}
+                  />
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-lg border border-border/50 bg-muted/15 px-3 py-2 text-[11.5px] text-muted-foreground">
+              该工具已纳入「Skills 中心」全生态盘点与镜像分发（目录：
+              <code className="ml-1 font-mono text-[10.5px]">{agent.skillsDir}</code>）
+            </div>
+          )}
+        </div>
+
+        <div className="mt-2.5">
+          <button
+            type="button"
+            onClick={() => setExpandedAgentId(expanded ? null : agent.id)}
+            className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+          >
+            {expanded ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
+            <span>{expanded ? '收起路径详情' : '查看路径详情'}</span>
+          </button>
+          {expanded && (
+            <div className="mt-2 space-y-1 rounded-lg bg-muted/35 px-2.5 py-2 font-mono text-[10.5px] text-muted-foreground">
+              <div className="truncate" title={agent.skillsDir}>
+                Skills: {agent.skillsDir}
+                {agent.canonicalSkillsShared ? ' (通用共享)' : ''}
+              </div>
+              {agent.hookConfigPath && (
+                <div className="truncate" title={agent.hookConfigPath}>
+                  Hook: {agent.hookConfigPath}
+                </div>
+              )}
+              {agent.memoryConfigPath && (
+                <div className="truncate" title={agent.memoryConfigPath}>
+                  规则: {agent.memoryConfigPath}
+                </div>
+              )}
+              {agent.mcpConfigPath && (
+                <div className="truncate" title={agent.mcpConfigPath}>
+                  MCP: {agent.mcpConfigPath}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
     )
   }
 
-  const agents = hub?.agents ?? []
-  const servers = hub?.mcpServers ?? []
+  if (loading && !hub) {
+    return (
+      <div className="flex items-center gap-2 rounded-xl border border-border/70 bg-card px-4 py-8 text-xs text-muted-foreground">
+        <Loader2 className="size-4 animate-spin" />
+        <span>正在探测全生态 Agent 配置与 MCP 环境…</span>
+      </div>
+    )
+  }
+
   const installedCount = agents.filter((a) => a.installed).length
   const hookEnabledCount = agents.filter((a) => a.hookInstalled).length
 
@@ -304,20 +567,25 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[14px] font-semibold text-foreground">
-                统一 Agent 接入与配置同步
+                全生态 Agent 接入与配置同步
               </span>
-              <Badge color="zinc">已检测 {installedCount} / {agents.length} 家</Badge>
+              <Badge color="emerald">本机已检测 {installedCount} 家</Badge>
+              <Badge color="zinc">内置 + 自定义共 {agents.length} 家</Badge>
               <Badge color={hookEnabledCount > 0 ? 'emerald' : 'zinc'}>
                 Hook 已接入 {hookEnabledCount}
               </Badge>
-              <Badge color="zinc">托管 MCP {servers.length}</Badge>
             </div>
             <p className="text-[12px] leading-relaxed text-muted-foreground">
-              一处维护本机各 Coding Agent 的生命周期 Hook、记忆接管块与 MCP 配置；写入时自动跳过并保留你原有的 TSpace 钩子、手写规则与私有 MCP。
+              对齐 npx skills 生态目录，自动置顶本机已安装工具，并支持自由添加自定义 Agent；写入时始终保留原有 TSpace 钩子、手写规则与私有 MCP。
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => setCustomModalOpen(true)}>
+              <Plus className="size-3.5" strokeWidth={1.8} />
+              <span>自定义 Agent</span>
+            </Button>
+
             <Button
               variant="outline"
               size="sm"
@@ -329,7 +597,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
               ) : (
                 <Download className="size-3.5" strokeWidth={1.8} />
               )}
-              <span>导入本机已有 MCP</span>
+              <span>导入本机 MCP</span>
             </Button>
 
             <Button
@@ -347,7 +615,6 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
           </div>
         </div>
 
-        {/* Hook 原生执行器与最近事件条 */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-[11.5px] text-muted-foreground">
           <div className="flex min-w-0 items-center gap-1.5">
             <Zap
@@ -368,179 +635,76 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
         </div>
       </section>
 
-      {/* 分区一：5 家 Agent 接管矩阵 */}
+      {/* 分区一：本机已检测 / 已启用 Agent */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="space-y-0.5">
-            <h3 className="text-[13.5px] font-semibold text-foreground">本机 Agent 接入状态</h3>
+            <h3 className="text-[13.5px] font-semibold text-foreground">
+              本机已检测到与已接入的 Agent（{primaryAgents.length}）
+            </h3>
             <p className="text-[12px] text-muted-foreground">
-              所有开关均可随时关闭并精准还原，绝不覆盖你在各工具里手写的配置。
+              所有开关均独立可逆，未安装的生态工具折叠在下方目录库中按需展开。
             </p>
           </div>
           <Button variant="ghost" size="sm" onClick={() => void refreshHub()}>
             <RefreshCw className="size-3.5" strokeWidth={1.8} />
-            <span>刷新检测</span>
+            <span>重新探测</span>
           </Button>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {agents.map((agent) => {
-            const expanded = expandedAgentId === agent.id
-            const hookBusy = busyKey === `hook:${agent.id}`
-            const memBusy = busyKey === `mem:${agent.id}`
-            const mcpBusy = busyKey === `mcp:${agent.id}`
+        {primaryAgents.length === 0 ? (
+          <div className="rounded-xl border border-border/70 bg-card px-4 py-6 text-center text-xs text-muted-foreground">
+            暂未在默认目录检测到已安装的 Coding Agent，可展开下方全部生态库或点击「自定义 Agent」手动接入。
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {primaryAgents.map(renderAgentCard)}
+          </div>
+        )}
 
-            return (
-              <div
-                key={agent.id}
-                className="flex flex-col justify-between rounded-xl border border-border/70 bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
-              >
-                <div className="space-y-3">
-                  {/* 卡片头部 */}
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[13.5px] font-semibold text-foreground">
-                          {agent.label}
-                        </span>
-                        <Badge color={agent.installed ? 'emerald' : 'zinc'}>
-                          {agent.installed ? '已检测到' : '未发现配置'}
-                        </Badge>
-                        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
-                          {agent.mcpFormat}
-                        </span>
-                      </div>
-                      <p className="text-[11.5px] leading-snug text-muted-foreground">
-                        {agent.notes}
-                      </p>
-                    </div>
-                  </div>
+        {/* 折叠生态目录（支持搜索全部 26+ 内置 Agent） */}
+        <div className="rounded-xl border border-border/70 bg-muted/15 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAllAgents((v) => !v)}
+              className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-foreground"
+            >
+              {showAllAgents ? (
+                <ChevronUp className="size-3.5" />
+              ) : (
+                <ChevronDown className="size-3.5" />
+              )}
+              <span>
+                {showAllAgents
+                  ? '收起更多支持的 Agent 生态库'
+                  : `展开更多内置 Agent 生态库（还有 ${agents.length - primaryAgents.length} 家未安装工具）`}
+              </span>
+            </button>
 
-                  {/* 3 项核心接管开关 */}
-                  <div className="divide-y divide-border/50 rounded-lg border border-border/60 bg-muted/15 px-3">
-                    <div className="flex items-center justify-between gap-3 py-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
-                          <Zap className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
-                          <span>生命周期 Hook</span>
-                        </div>
-                        <div className="text-[11px] text-muted-foreground">
-                          启动自动注入记忆 · 结束/压缩实时唤醒采集
-                        </div>
-                      </div>
-                      <Switch
-                        checked={agent.hookInstalled}
-                        disabled={hookBusy}
-                        color="emerald"
-                        onCheckedChange={(checked) => void handleToggleHook(agent, checked)}
-                      />
-                    </div>
-
-                    <div className="flex items-center justify-between gap-3 py-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
-                          <Sparkles className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
-                          <span>记忆接管协议块</span>
-                        </div>
-                        <div className="text-[11px] text-muted-foreground">
-                          引导停用零散局部记忆，统一走 Sevo 提炼
-                        </div>
-                      </div>
-                      <Switch
-                        checked={agent.memoryTakeoverInstalled}
-                        disabled={memBusy}
-                        color="emerald"
-                        onCheckedChange={(checked) =>
-                          void handleToggleMemory(
-                            agent,
-                            checked,
-                            agent.supportsNativeAutoMemoryToggle
-                              ? checked
-                                ? agent.nativeAutoMemoryDisabled
-                                : false
-                              : undefined
-                          )
-                        }
-                      />
-                    </div>
-
-                    {agent.supportsNativeAutoMemoryToggle && (
-                      <div className="flex items-center justify-between gap-3 py-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
-                            <ShieldCheck
-                              className="size-3.5 text-muted-foreground"
-                              strokeWidth={1.75}
-                            />
-                            <span>关闭原生 Auto Memory</span>
-                          </div>
-                          <div className="text-[11px] text-muted-foreground">
-                            写入 autoMemoryEnabled=false，避免重复消耗 Token
-                          </div>
-                        </div>
-                        <Switch
-                          checked={agent.nativeAutoMemoryDisabled}
-                          disabled={memBusy}
-                          onCheckedChange={(checked) =>
-                            void handleToggleMemory(agent, agent.memoryTakeoverInstalled, checked)
-                          }
-                        />
-                      </div>
-                    )}
-
-                    <div className="flex items-center justify-between gap-3 py-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
-                          <Plug className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
-                          <span>接入 Sevo 知识库 MCP</span>
-                        </div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {agent.existingMcpNames.length > 0
-                            ? `当前已配 ${agent.existingMcpNames.length} 个：${agent.existingMcpNames.slice(0, 3).join('、')}`
-                            : '尚未配置任何 MCP 服务'}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={agent.sevoMcpConnected}
-                        disabled={mcpBusy}
-                        color="emerald"
-                        onCheckedChange={(checked) => void handleToggleSevoMcp(agent, checked)}
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* 折叠查看落盘路径 */}
-                <div className="mt-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setExpandedAgentId(expanded ? null : agent.id)}
-                    className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-                  >
-                    {expanded ? (
-                      <ChevronUp className="size-3" />
-                    ) : (
-                      <ChevronDown className="size-3" />
-                    )}
-                    <span>{expanded ? '收起配置文件路径' : '查看配置文件路径'}</span>
-                  </button>
-                  {expanded && (
-                    <div className="mt-2 space-y-1 rounded-lg bg-muted/35 px-2.5 py-2 font-mono text-[10.5px] text-muted-foreground">
-                      <div className="truncate" title={agent.hookConfigPath}>
-                        Hook: {agent.hookConfigPath}
-                      </div>
-                      <div className="truncate" title={agent.memoryConfigPath}>
-                        规则: {agent.memoryConfigPath}
-                      </div>
-                      <div className="truncate" title={agent.mcpConfigPath}>
-                        MCP: {agent.mcpConfigPath}
-                      </div>
-                    </div>
-                  )}
-                </div>
+            {showAllAgents && (
+              <div className="relative w-56">
+                <Search className="pointer-events-none absolute top-2 left-2.5 size-3.5 text-muted-foreground" />
+                <Input
+                  value={agentQuery}
+                  onChange={(e) => setAgentQuery(e.target.value)}
+                  placeholder="搜索 Cursor / Windsurf / Trae…"
+                  className="h-7 pl-8 text-xs"
+                />
               </div>
-            )
-          })}
+            )}
+          </div>
+
+          {showAllAgents && (
+            <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+              {extraAgents.map(renderAgentCard)}
+              {extraAgents.length === 0 && (
+                <div className="col-span-full py-4 text-center text-xs text-muted-foreground">
+                  没有匹配「{agentQuery}」的内置 Agent，可点右上角「自定义 Agent」自由添加。
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </section>
 
@@ -552,7 +716,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
               统一 MCP 注册表（跨 Agent 单真源）
             </h3>
             <p className="text-[12px] text-muted-foreground">
-              在此维护一份服务定义，自动转换为各工具的 JSON 或 TOML 格式并分发，支持 `${'{ENV_VAR}'}` 环境变量引用。
+              一处维护并自动转为各工具原生 JSON / TOML / Windsurf serverUrl 格式分发，支持 `${'{ENV_VAR}'}` 占位符。
             </p>
           </div>
           <Button variant="outline" size="sm" onClick={openCreateMcp}>
@@ -564,7 +728,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
         <div className="overflow-hidden rounded-xl border border-border/70 bg-card shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
           {servers.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs text-muted-foreground">
-              暂无 MCP 配置，点击上方「导入本机已有 MCP」或「添加 MCP 服务」开始统一管理。
+              暂无 MCP 配置，点击上方「导入本机 MCP」或「添加 MCP 服务」开始统一管理。
             </div>
           ) : (
             <ul className="divide-y divide-border/60">
@@ -591,7 +755,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                               className="inline-flex items-center gap-0.5 rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-400"
                             >
                               <CheckCircle2 className="size-2.5" />
-                              {AGENT_SHORT_LABELS[aid] ?? aid}
+                              {agentLabelMap.get(aid) ?? aid}
                             </span>
                           ))}
                         </div>
@@ -637,9 +801,11 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
 
       {/* 新增 / 编辑 MCP 弹窗 */}
       <Dialog open={mcpModalOpen} onClose={() => !savingMcp && setMcpModalOpen(false)} size="md">
-        <DialogTitle>{editingBuiltin ? '编辑内置 Sevo MCP' : mcpId ? `编辑 MCP · ${mcpId}` : '添加 MCP 服务'}</DialogTitle>
+        <DialogTitle>
+          {editingBuiltin ? '编辑内置 Sevo MCP' : mcpId ? `编辑 MCP · ${mcpId}` : '添加 MCP 服务'}
+        </DialogTitle>
         <DialogDescription>
-          保存后点击「全部同步 MCP」，Sevo 会按各工具原生格式写入（自动保留非托管配置）。
+          保存后点击「全部同步 MCP」，Sevo 会按各工具原生格式写入并保留非托管配置。
         </DialogDescription>
 
         <DialogBody className="space-y-3.5">
@@ -746,9 +912,11 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">同步分发目标 Agent</label>
-            <div className="flex flex-wrap gap-2">
-              {agents.map((a) => {
+            <label className="text-xs font-medium text-foreground">
+              同步分发目标 Agent（支持 MCP 的 {mcpCapableAgents.length} 家）
+            </label>
+            <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-border/50 bg-muted/15 p-2">
+              {mcpCapableAgents.map((a) => {
                 const selected = mcpTargets.includes(a.id)
                 return (
                   <button
@@ -756,13 +924,16 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                     type="button"
                     onClick={() => handleToggleTargetAgent(a.id)}
                     className={clsx(
-                      'inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors',
+                      'inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition-colors',
                       selected
                         ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                        : 'border-border/70 bg-muted/20 text-muted-foreground hover:text-foreground'
+                        : 'border-border/70 bg-card text-muted-foreground hover:text-foreground'
                     )}
                   >
                     <span>{a.label}</span>
+                    {a.installed && (
+                      <span className="size-1.5 rounded-full bg-emerald-500" title="本机已安装" />
+                    )}
                   </button>
                 )
               })}
@@ -777,6 +948,98 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
           <Button variant="default" disabled={savingMcp} onClick={() => void handleSaveMcp()}>
             {savingMcp && <Loader2 className="size-3.5 animate-spin" />}
             <span>保存配置</span>
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* 添加自定义 Agent 弹窗 */}
+      <Dialog
+        open={customModalOpen}
+        onClose={() => !savingCustom && setCustomModalOpen(false)}
+        size="md"
+      >
+        <DialogTitle>添加自定义 Agent</DialogTitle>
+        <DialogDescription>
+          为任意新出或企业内部 Coding Agent 配置目录路径，立刻纳入 Sevo 的 Skills 盘点分发与 MCP / 规则同步。
+        </DialogDescription>
+
+        <DialogBody className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-foreground">Agent 标识（英文小写）</label>
+              <Input
+                value={customId}
+                onChange={(e) => setCustomId(e.target.value)}
+                placeholder="例如 my-agent"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-foreground">显示名称</label>
+              <Input
+                value={customLabel}
+                onChange={(e) => setCustomLabel(e.target.value)}
+                placeholder="例如 My Coding Agent"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">
+              全局 Skills 目录路径（必填，支持 ~）
+            </label>
+            <Input
+              value={customSkillsDir}
+              onChange={(e) => setCustomSkillsDir(e.target.value)}
+              placeholder="例如 ~/.my-agent/skills"
+              className="font-mono text-xs"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">
+              MCP JSON 配置文件路径（可选，标准 mcpServers 格式）
+            </label>
+            <Input
+              value={customMcpPath}
+              onChange={(e) => setCustomMcpPath(e.target.value)}
+              placeholder="例如 ~/.my-agent/mcp.json"
+              className="font-mono text-xs"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">
+              全局规则 Markdown 文件路径（可选，用于围栏记忆接管）
+            </label>
+            <Input
+              value={customRulePath}
+              onChange={(e) => setCustomRulePath(e.target.value)}
+              placeholder="例如 ~/.my-agent/AGENTS.md"
+              className="font-mono text-xs"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">备注（可选）</label>
+            <Input
+              value={customNotes}
+              onChange={(e) => setCustomNotes(e.target.value)}
+              placeholder="说明工具用途或特殊目录约定"
+            />
+          </div>
+        </DialogBody>
+
+        <DialogActions>
+          <Button variant="ghost" disabled={savingCustom} onClick={() => setCustomModalOpen(false)}>
+            取消
+          </Button>
+          <Button
+            variant="default"
+            disabled={savingCustom}
+            onClick={() => void handleSaveCustomAgent()}
+          >
+            {savingCustom && <Loader2 className="size-3.5 animate-spin" />}
+            <span>保存并接入</span>
           </Button>
         </DialogActions>
       </Dialog>

@@ -601,17 +601,33 @@ export interface McpServerConfigInput {
 export interface AgentIntegrationStatus {
   id: string
   label: string
+  tier: number
+  isCustom: boolean
   installed: boolean
+  supportsHooks: boolean
+  supportsMemoryTakeover: boolean
+  supportsMcp: boolean
   hookInstalled: boolean
   memoryTakeoverInstalled: boolean
   supportsNativeAutoMemoryToggle: boolean
   nativeAutoMemoryDisabled: boolean
   sevoMcpConnected: boolean
   existingMcpNames: string[]
+  skillsDir: string
+  canonicalSkillsShared: boolean
   hookConfigPath: string
   memoryConfigPath: string
   mcpConfigPath: string
-  mcpFormat: 'json' | 'toml' | string
+  mcpFormat: 'json' | 'toml' | 'none' | string
+  notes: string
+}
+
+export interface CustomAgentInput {
+  id: string
+  label: string
+  skillsDir: string
+  mcpConfigPath: string
+  memoryRulePath: string
   notes: string
 }
 
@@ -636,4 +652,105 @@ export interface SyncMcpsResult {
   removedEntries: number
   warnings: string[]
   state: AgentHubState
+}
+
+export interface AgentSkillTargetInfo {
+  id: string
+  label: string
+  tier: number
+  isCustom: boolean
+  installed: boolean
+  skillsDir: string
+  canonicalSkillsShared: boolean
+  managedWorkflowCount: number
+  projectIndexCount: number
+  unmanagedCount: number
+}
+
+export interface SkillTargetSyncStatus {
+  agentId: string
+  agentLabel: string
+  skillsDir: string
+  status: 'synced' | 'drifted' | 'missing' | 'conflict' | string
+}
+
+export interface ManagedWorkflowSkill {
+  slug: string
+  name: string
+  description: string
+  canonicalPath: string
+  contentHash: string
+  lineCount: number
+  extraFilesCount: number
+  enabled: boolean
+  targetAgents: string[]
+  adoptedFrom: string[]
+  updatedAt: string
+  hasDrift: boolean
+  targetStatuses: SkillTargetSyncStatus[]
+}
+
+export interface DiscoveredSkillLocation {
+  agentIds: string[]
+  agentLabels: string[]
+  dirPath: string
+  skillFilePath: string
+  contentHash: string
+  lineCount: number
+  extraFilesCount: number
+  description: string
+}
+
+export interface DiscoveredSkillGroup {
+  slug: string
+  name: string
+  description: string
+  hasDuplicate: boolean
+  hasDrift: boolean
+  locations: DiscoveredSkillLocation[]
+}
+
+export interface SkillHubState {
+  canonicalDir: string
+  projectIndexEnabled: boolean
+  projectIndexTargetAgents: string[]
+  lastSyncedAt: string
+  agentTargets: AgentSkillTargetInfo[]
+  workflowSkills: ManagedWorkflowSkill[]
+  unmanagedSkills: DiscoveredSkillGroup[]
+  projectIndexSkills: SyncedSkillSummary[]
+}
+
+export interface WorkflowSkillDetail {
+  slug: string
+  name: string
+  description: string
+  content: string
+  canonicalPath: string
+  extraFiles: string[]
+  targetAgents: string[]
+  enabled: boolean
+}
+
+export interface SaveWorkflowSkillInput {
+  slug: string
+  name: string
+  description: string
+  content: string
+  enabled: boolean
+  targetAgents: string[]
+}
+
+export interface AdoptSkillInput {
+  slug: string
+  sourceDirPath: string
+  targetAgents: string[]
+}
+
+export interface SkillSyncMultiResult {
+  syncedDirs: string[]
+  workflowMirrorsWritten: number
+  projectIndexSynced: number
+  warnings: string[]
+  state: SkillHubState
 }

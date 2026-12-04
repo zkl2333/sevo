@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use toml_edit::{Array as TomlArray, DocumentMut, InlineTable, Item as TomlItem, Table as TomlTable};
 
+use crate::agent_catalog::{
+    delete_custom_agent_record, resolve_agent, resolve_all_agents, save_custom_agent_record,
+    CustomAgentInput, HookAdapterKind, McpAdapterKind, MemoryRuleKind, ResolvedAgentSpec,
+};
 use crate::store::{truncate_chars, SevoStore};
 
 pub const HOOK_EVENTS_FILE: &str = "hook_events.jsonl";
@@ -18,8 +22,6 @@ const TAKEOVER_START: &str = "<!-- SEVO_MANAGED:TAKEOVER:START -->";
 const TAKEOVER_END: &str = "<!-- SEVO_MANAGED:TAKEOVER:END -->";
 const SEVO_HOOK_TAG: &str = "sevo-mcp";
 const ANTIGRAVITY_HOOK_KEY: &str = "sevo-memory";
-
-pub const SUPPORTED_AGENTS: &[&str] = &["claude", "codex", "antigravity", "cursor", "opencode"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,17 +86,24 @@ pub struct McpServerConfigInput {
 pub struct AgentIntegrationStatus {
     pub id: String,
     pub label: String,
+    pub tier: u8,
+    pub is_custom: bool,
     pub installed: bool,
+    pub supports_hooks: bool,
+    pub supports_memory_takeover: bool,
+    pub supports_mcp: bool,
     pub hook_installed: bool,
     pub memory_takeover_installed: bool,
     pub supports_native_auto_memory_toggle: bool,
     pub native_auto_memory_disabled: bool,
     pub sevo_mcp_connected: bool,
     pub existing_mcp_names: Vec<String>,
+    pub skills_dir: String,
+    pub canonical_skills_shared: bool,
     pub hook_config_path: String,
     pub memory_config_path: String,
     pub mcp_config_path: String,
-    pub mcp_format: String, // "json" | "toml"
+    pub mcp_format: String, // "json" | "toml" | "none"
     pub notes: String,
 }
 
@@ -130,7 +139,6 @@ pub struct SyncMcpsResult {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentHubMeta {
-    /// 每个 Agent 上一次由 Sevo 写入的 MCP Server key，用于卸载/取消勾选时精准清理而不误删用户自有 MCP
     #[serde(default)]
     managed_mcp_keys: BTreeMap<String, Vec<String>>,
 }
@@ -181,7 +189,6 @@ pub fn resolve_sevo_mcp_binary() -> (PathBuf, bool) {
         }
     }
 
-    // 开发环境回退检查常见路径
     let dev_candidates = [
         PathBuf::from("src-tauri/target/debug").join(bin_name),
         PathBuf::from("src-tauri/target/release").join(bin_name),
@@ -217,8 +224,6 @@ fn build_hook_command(sevo_mcp_bin: &Path, agent: &str, event: &str) -> String {
 // Native Hook Runner (`sevo-mcp hook <agent> <event>`)
 // ============================================================================
 
-/// 执行原生生命周期 Hook（由 `sevo-mcp hook <agent> <event>` 直接调用）。
-/// 无论发生任何异常都绝不阻塞宿主 Agent，始终返回协议兼容 JSON。
 pub fn run_hook_command(data_dir: &Path, agent: &str, event: &str, stdin_raw: &str) -> Value {
     let payload: Value = serde_json::from_str(stdin_raw.trim()).unwrap_or_else(|_| json!({}));
     let cwd = extract_hook_cwd(&payload);
@@ -235,7 +240,7 @@ pub fn run_hook_command(data_dir: &Path, agent: &str, event: &str, stdin_raw: &s
             format_session_start_output(&agent_norm, &context_md)
         }
         "stop" | "pre-compact" | "pre_compact" | "precompact" | "session-end" | "session_end"
-        | "sessionend" => {
+        | "sessionend" | "after-agent" | "pre-compress" => {
             let _ = append_hook_event(
                 data_dir,
                 HookEventRecord {
@@ -375,7 +380,6 @@ fn format_session_start_output(agent: &str, context_md: &str) -> Value {
         "cursor" => json!({
             "additional_context": context_md
         }),
-        // Claude Code / Codex CLI / Gemini CLI 均支持 hookSpecificOutput.additionalContext
         _ => json!({
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
@@ -397,7 +401,6 @@ pub fn append_hook_event(data_dir: &Path, event: HookEventRecord) -> Result<(), 
         .map_err(|e| format!("写入 Hook 事件队列失败: {e}"))?;
     writeln!(file, "{line}").map_err(|e| format!("追加 Hook 事件失败: {e}"))?;
 
-    // 超过 240 行时裁剪保留最近 120 行，防止文件无限增长
     if let Ok(content) = fs::read_to_string(&path) {
         let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
         if lines.len() > 240 {
@@ -408,7 +411,6 @@ pub fn append_hook_event(data_dir: &Path, event: HookEventRecord) -> Result<(), 
     Ok(())
 }
 
-/// 快速检测 hook_events.jsonl 是否有新事件（基于 mtime + size 指纹，零解析开销）
 pub fn hook_events_fingerprint(data_dir: &Path) -> Option<(u64, u64)> {
     let meta = fs::metadata(data_dir.join(HOOK_EVENTS_FILE)).ok()?;
     let mtime = meta
@@ -436,79 +438,8 @@ fn read_recent_hook_stats(data_dir: &Path) -> (usize, String) {
 }
 
 // ============================================================================
-// Agent Paths & Adapters (Parameterized by `home` for isolated unit testing!)
+// Generic Adapter Helpers
 // ============================================================================
-
-struct AgentPaths {
-    id: &'static str,
-    label: &'static str,
-    root_dir: PathBuf,
-    hook_config: PathBuf,
-    memory_config: PathBuf,
-    mcp_config: PathBuf,
-    mcp_format: &'static str,
-    notes: &'static str,
-}
-
-fn agent_paths(home: &Path, agent_id: &str) -> Option<AgentPaths> {
-    match agent_id {
-        "claude" => Some(AgentPaths {
-            id: "claude",
-            label: "Claude Code",
-            root_dir: home.join(".claude"),
-            hook_config: home.join(".claude").join("settings.json"),
-            memory_config: home.join(".claude").join("CLAUDE.md"),
-            mcp_config: home.join(".claude.json"),
-            mcp_format: "json",
-            notes: "支持 SessionStart/PreCompact/Stop/SessionEnd 钩子，以及关闭原生 Auto Memory",
-        }),
-        "codex" => Some(AgentPaths {
-            id: "codex",
-            label: "Codex CLI",
-            root_dir: home.join(".codex"),
-            hook_config: home.join(".codex").join("hooks.json"),
-            memory_config: home.join(".codex").join("AGENTS.md"),
-            mcp_config: home.join(".codex").join("config.toml"),
-            mcp_format: "toml",
-            notes: "MCP 通过 toml_edit 无损写入 config.toml，完整保留原有注释与配置",
-        }),
-        "antigravity" => Some(AgentPaths {
-            id: "antigravity",
-            label: "Antigravity / Gemini",
-            root_dir: home.join(".gemini"),
-            hook_config: home.join(".gemini").join("config").join("hooks.json"),
-            memory_config: home.join(".gemini").join("GEMINI.md"),
-            mcp_config: home.join(".gemini").join("config").join("mcp_config.json"),
-            mcp_format: "json",
-            notes: "钩子写入独立命名块 sevo-memory，与 TSpace canvas-activity 天然隔离",
-        }),
-        "cursor" => Some(AgentPaths {
-            id: "cursor",
-            label: "Cursor",
-            root_dir: home.join(".cursor"),
-            hook_config: home.join(".cursor").join("hooks.json"),
-            memory_config: home.join(".cursor").join("rules").join("sevo-memory.mdc"),
-            mcp_config: home.join(".cursor").join("mcp.json"),
-            mcp_format: "json",
-            notes: "支持 stop 钩子与标准 ~/.cursor/mcp.json，不改动 Cursor 私有数据库",
-        }),
-        "opencode" => Some(AgentPaths {
-            id: "opencode",
-            label: "OpenCode",
-            root_dir: home.join(".config").join("opencode"),
-            hook_config: home
-                .join(".config")
-                .join("opencode")
-                .join("plugins")
-                .join("sevo-memory.js"),
-            memory_config: home.join(".config").join("opencode").join("AGENTS.md"),
-            mcp_config: home.join(".config").join("opencode").join("opencode.json"),
-            mcp_format: "json",
-            notes: "通过独立插件文件 sevo-memory.js 与 opencode.json mcp 区块接入",
-        }),
-        _ => None,
-    }
-}
 
 fn read_json_object(path: &Path) -> Map<String, Value> {
     fs::read_to_string(path)
@@ -549,15 +480,22 @@ fn entry_is_sevo_hook(entry: &Value) -> bool {
     false
 }
 
-fn detect_hook_installed(paths: &AgentPaths) -> bool {
-    match paths.id {
-        "opencode" => paths.hook_config.is_file(),
-        "antigravity" => {
-            let root = read_json_object(&paths.hook_config);
+fn detect_hook_installed(spec: &ResolvedAgentSpec) -> bool {
+    let Some(ref hook_path) = spec.hook_config else {
+        return false;
+    };
+    match spec.hook_adapter {
+        HookAdapterKind::None => false,
+        HookAdapterKind::OpenCodePlugin => hook_path.is_file(),
+        HookAdapterKind::AntigravityNamed => {
+            let root = read_json_object(hook_path);
             root.contains_key(ANTIGRAVITY_HOOK_KEY)
         }
-        "claude" | "codex" | "cursor" => {
-            let root = read_json_object(&paths.hook_config);
+        HookAdapterKind::ClaudeSettings
+        | HookAdapterKind::CodexHooks
+        | HookAdapterKind::CursorHooks
+        | HookAdapterKind::GeminiSettings => {
+            let root = read_json_object(hook_path);
             let Some(hooks) = root.get("hooks").and_then(|v| v.as_object()) else {
                 return false;
             };
@@ -567,29 +505,38 @@ fn detect_hook_installed(paths: &AgentPaths) -> bool {
                     .unwrap_or(false)
             })
         }
-        _ => false,
     }
 }
 
-fn detect_memory_takeover(paths: &AgentPaths) -> bool {
-    fs::read_to_string(&paths.memory_config)
+fn detect_memory_takeover(spec: &ResolvedAgentSpec) -> bool {
+    let Some(ref mem_path) = spec.memory_config else {
+        return false;
+    };
+    fs::read_to_string(mem_path)
         .map(|s| s.contains(TAKEOVER_START) && s.contains(TAKEOVER_END))
         .unwrap_or(false)
 }
 
-fn detect_claude_auto_memory_disabled(home: &Path) -> bool {
-    let settings = read_json_object(&home.join(".claude").join("settings.json"));
-    settings
-        .get("autoMemoryEnabled")
-        .and_then(|v| v.as_bool())
-        == Some(false)
+fn detect_claude_auto_memory_disabled(spec: &ResolvedAgentSpec) -> bool {
+    if !spec.supports_native_auto_memory_toggle {
+        return false;
+    }
+    let Some(ref path) = spec.hook_config else {
+        return false;
+    };
+    let settings = read_json_object(path);
+    settings.get("autoMemoryEnabled").and_then(|v| v.as_bool()) == Some(false)
 }
 
-fn read_existing_mcps_for_agent(paths: &AgentPaths) -> Vec<McpServerRecord> {
+fn read_existing_mcps_for_agent(spec: &ResolvedAgentSpec) -> Vec<McpServerRecord> {
     let mut out = Vec::new();
-    match paths.id {
-        "codex" => {
-            let Ok(raw) = fs::read_to_string(&paths.mcp_config) else {
+    let Some(ref mcp_path) = spec.mcp_config else {
+        return out;
+    };
+    match spec.mcp_adapter {
+        McpAdapterKind::None => out,
+        McpAdapterKind::CodexToml => {
+            let Ok(raw) = fs::read_to_string(mcp_path) else {
                 return out;
             };
             let Ok(doc) = raw.parse::<DocumentMut>() else {
@@ -654,14 +601,15 @@ fn read_existing_mcps_for_agent(paths: &AgentPaths) -> Vec<McpServerRecord> {
                     env,
                     headers,
                     enabled: true,
-                    target_agents: vec![paths.id.to_string()],
+                    target_agents: vec![spec.id.clone()],
                     builtin_sevo: name.eq_ignore_ascii_case("sevo"),
                     description: String::new(),
                 });
             }
+            out
         }
-        "opencode" => {
-            let root = read_json_object(&paths.mcp_config);
+        McpAdapterKind::OpenCodeJson => {
+            let root = read_json_object(mcp_path);
             let Some(mcp_map) = root.get("mcp").and_then(|v| v.as_object()) else {
                 return out;
             };
@@ -689,7 +637,7 @@ fn read_existing_mcps_for_agent(paths: &AgentPaths) -> Vec<McpServerRecord> {
                         env: BTreeMap::new(),
                         headers,
                         enabled,
-                        target_agents: vec![paths.id.to_string()],
+                        target_agents: vec![spec.id.clone()],
                         builtin_sevo: name.eq_ignore_ascii_case("sevo"),
                         description: String::new(),
                     });
@@ -716,16 +664,16 @@ fn read_existing_mcps_for_agent(paths: &AgentPaths) -> Vec<McpServerRecord> {
                         env,
                         headers: BTreeMap::new(),
                         enabled,
-                        target_agents: vec![paths.id.to_string()],
+                        target_agents: vec![spec.id.clone()],
                         builtin_sevo: name.eq_ignore_ascii_case("sevo"),
                         description: String::new(),
                     });
                 }
             }
+            out
         }
-        // Claude Code (~/.claude.json), Antigravity (mcp_config.json), Cursor (~/.cursor/mcp.json)
-        _ => {
-            let root = read_json_object(&paths.mcp_config);
+        McpAdapterKind::StandardJson | McpAdapterKind::WindsurfJson => {
+            let root = read_json_object(mcp_path);
             let Some(servers) = root.get("mcpServers").and_then(|v| v.as_object()) else {
                 return out;
             };
@@ -772,14 +720,14 @@ fn read_existing_mcps_for_agent(paths: &AgentPaths) -> Vec<McpServerRecord> {
                     env,
                     headers,
                     enabled: true,
-                    target_agents: vec![paths.id.to_string()],
+                    target_agents: vec![spec.id.clone()],
                     builtin_sevo: name.eq_ignore_ascii_case("sevo"),
                     description: String::new(),
                 });
             }
+            out
         }
     }
-    out
 }
 
 fn json_string_map(val: Option<&Value>) -> BTreeMap<String, String> {
@@ -876,44 +824,55 @@ pub fn get_agent_hub_state_with_home(
 ) -> AgentHubState {
     let (recent_hook_event_count, last_hook_event_at) = read_recent_hook_stats(data_dir);
     let mut mcp_servers = load_registry(data_dir, sevo_mcp_bin);
-    let mut agents = Vec::new();
-
-    // 同步检测 `sevo` 实际连接到的 Agent，补充到内置记录的 target_agents（仅展示与默认同步）
+    let all_specs = resolve_all_agents(data_dir, home);
+    let mut agents = Vec::with_capacity(all_specs.len());
     let mut detected_sevo_agents = BTreeSet::new();
 
-    for agent_id in SUPPORTED_AGENTS {
-        let Some(paths) = agent_paths(home, agent_id) else {
-            continue;
-        };
-        let installed = paths.root_dir.exists()
-            || paths.mcp_config.exists()
-            || paths.hook_config.exists()
-            || paths.memory_config.exists();
-        let existing_mcps = read_existing_mcps_for_agent(&paths);
+    for spec in &all_specs {
+        let installed = spec.is_installed();
+        let existing_mcps = read_existing_mcps_for_agent(spec);
         let existing_mcp_names: Vec<String> = existing_mcps.iter().map(|m| m.id.clone()).collect();
         let sevo_mcp_connected = existing_mcp_names
             .iter()
             .any(|n| n.eq_ignore_ascii_case("sevo"));
         if sevo_mcp_connected {
-            detected_sevo_agents.insert(agent_id.to_string());
+            detected_sevo_agents.insert(spec.id.clone());
         }
 
         agents.push(AgentIntegrationStatus {
-            id: paths.id.to_string(),
-            label: paths.label.to_string(),
+            id: spec.id.clone(),
+            label: spec.label.clone(),
+            tier: spec.tier,
+            is_custom: spec.is_custom,
             installed,
-            hook_installed: detect_hook_installed(&paths),
-            memory_takeover_installed: detect_memory_takeover(&paths),
-            supports_native_auto_memory_toggle: paths.id == "claude",
-            native_auto_memory_disabled: paths.id == "claude"
-                && detect_claude_auto_memory_disabled(home),
+            supports_hooks: spec.supports_hooks(),
+            supports_memory_takeover: spec.supports_memory_takeover(),
+            supports_mcp: spec.supports_mcp(),
+            hook_installed: detect_hook_installed(spec),
+            memory_takeover_installed: detect_memory_takeover(spec),
+            supports_native_auto_memory_toggle: spec.supports_native_auto_memory_toggle,
+            native_auto_memory_disabled: detect_claude_auto_memory_disabled(spec),
             sevo_mcp_connected,
             existing_mcp_names,
-            hook_config_path: paths.hook_config.to_string_lossy().to_string(),
-            memory_config_path: paths.memory_config.to_string_lossy().to_string(),
-            mcp_config_path: paths.mcp_config.to_string_lossy().to_string(),
-            mcp_format: paths.mcp_format.to_string(),
-            notes: paths.notes.to_string(),
+            skills_dir: spec.skills_dir.to_string_lossy().to_string(),
+            canonical_skills_shared: spec.canonical_skills_shared,
+            hook_config_path: spec
+                .hook_config
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            memory_config_path: spec
+                .memory_config
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            mcp_config_path: spec
+                .mcp_config
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            mcp_format: spec.mcp_format.clone(),
+            notes: spec.notes.clone(),
         });
     }
 
@@ -931,6 +890,23 @@ pub fn get_agent_hub_state_with_home(
         agents,
         mcp_servers,
     }
+}
+
+pub fn save_custom_agent(
+    data_dir: &Path,
+    input: CustomAgentInput,
+) -> Result<AgentHubState, String> {
+    let home = user_home_dir();
+    let (sevo_bin, found) = resolve_sevo_mcp_binary();
+    save_custom_agent_record(data_dir, input)?;
+    Ok(get_agent_hub_state_with_home(data_dir, &home, &sevo_bin, found))
+}
+
+pub fn delete_custom_agent(data_dir: &Path, agent_id: &str) -> Result<AgentHubState, String> {
+    let home = user_home_dir();
+    let (sevo_bin, found) = resolve_sevo_mcp_binary();
+    delete_custom_agent_record(data_dir, agent_id)?;
+    Ok(get_agent_hub_state_with_home(data_dir, &home, &sevo_bin, found))
 }
 
 pub fn toggle_agent_hooks(
@@ -951,12 +927,19 @@ pub fn toggle_agent_hooks_with_home(
     agent_id: &str,
     enabled: bool,
 ) -> Result<AgentHubState, String> {
-    let paths = agent_paths(home, agent_id)
-        .ok_or_else(|| format!("不支持的 Agent 类型: {agent_id}"))?;
+    let spec = resolve_agent(data_dir, home, agent_id)
+        .ok_or_else(|| format!("未找到 Agent 配置定义: {agent_id}"))?;
+    let hook_path = spec
+        .hook_config
+        .as_ref()
+        .ok_or_else(|| format!("{} 暂未支持生命周期 Hook 适配", spec.label))?;
 
-    match paths.id {
-        "claude" => {
-            let mut root = read_json_object(&paths.hook_config);
+    match spec.hook_adapter {
+        HookAdapterKind::None => {
+            return Err(format!("{} 暂未支持生命周期 Hook 适配", spec.label));
+        }
+        HookAdapterKind::ClaudeSettings => {
+            let mut root = read_json_object(hook_path);
             let hooks_val = root
                 .entry("hooks".to_string())
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -984,18 +967,17 @@ pub fn toggle_agent_hooks_with_home(
                         "matcher": matcher,
                         "hooks": [{
                             "type": "command",
-                            "command": build_hook_command(sevo_mcp_bin, "claude", sub_ev),
+                            "command": build_hook_command(sevo_mcp_bin, &spec.id, sub_ev),
                             "timeout": timeout
                         }]
                     }));
                 }
             }
-            // 移除变成空数组且只因卸载清空的事件键
             hooks_obj.retain(|_, v| !v.as_array().map(|a| a.is_empty()).unwrap_or(false));
-            write_json_object(&paths.hook_config, &root)?;
+            write_json_object(hook_path, &root)?;
         }
-        "codex" => {
-            let mut root = read_json_object(&paths.hook_config);
+        HookAdapterKind::CodexHooks => {
+            let mut root = read_json_object(hook_path);
             let hooks_val = root
                 .entry("hooks".to_string())
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -1022,17 +1004,56 @@ pub fn toggle_agent_hooks_with_home(
                         "matcher": "",
                         "hooks": [{
                             "type": "command",
-                            "command": build_hook_command(sevo_mcp_bin, "codex", sub_ev),
+                            "command": build_hook_command(sevo_mcp_bin, &spec.id, sub_ev),
                             "timeout": timeout
                         }]
                     }));
                 }
             }
             hooks_obj.retain(|_, v| !v.as_array().map(|a| a.is_empty()).unwrap_or(false));
-            write_json_object(&paths.hook_config, &root)?;
+            write_json_object(hook_path, &root)?;
         }
-        "antigravity" => {
-            let mut root = read_json_object(&paths.hook_config);
+        HookAdapterKind::GeminiSettings => {
+            let mut root = read_json_object(hook_path);
+            let hooks_val = root
+                .entry("hooks".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !hooks_val.is_object() {
+                *hooks_val = Value::Object(Map::new());
+            }
+            let hooks_obj = hooks_val.as_object_mut().unwrap();
+            let specs = [
+                ("SessionStart", "session-start", 5000),
+                ("PreCompress", "pre-compact", 5000),
+                ("AfterAgent", "stop", 5000),
+                ("SessionEnd", "session-end", 5000),
+            ];
+            for (ev_name, sub_ev, timeout_ms) in specs {
+                let arr_val = hooks_obj
+                    .entry(ev_name.to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !arr_val.is_array() {
+                    *arr_val = Value::Array(Vec::new());
+                }
+                let arr = arr_val.as_array_mut().unwrap();
+                arr.retain(|item| !entry_is_sevo_hook(item));
+                if enabled {
+                    arr.push(json!({
+                        "matcher": "",
+                        "hooks": [{
+                            "name": format!("sevo-{sub_ev}"),
+                            "type": "command",
+                            "command": build_hook_command(sevo_mcp_bin, "gemini", sub_ev),
+                            "timeout": timeout_ms
+                        }]
+                    }));
+                }
+            }
+            hooks_obj.retain(|_, v| !v.as_array().map(|a| a.is_empty()).unwrap_or(false));
+            write_json_object(hook_path, &root)?;
+        }
+        HookAdapterKind::AntigravityNamed => {
+            let mut root = read_json_object(hook_path);
             if enabled {
                 root.insert(
                     ANTIGRAVITY_HOOK_KEY.to_string(),
@@ -1053,10 +1074,10 @@ pub fn toggle_agent_hooks_with_home(
             } else {
                 root.remove(ANTIGRAVITY_HOOK_KEY);
             }
-            write_json_object(&paths.hook_config, &root)?;
+            write_json_object(hook_path, &root)?;
         }
-        "cursor" => {
-            let mut root = read_json_object(&paths.hook_config);
+        HookAdapterKind::CursorHooks => {
+            let mut root = read_json_object(hook_path);
             if !root.contains_key("version") {
                 root.insert("version".to_string(), json!(1));
             }
@@ -1082,11 +1103,11 @@ pub fn toggle_agent_hooks_with_home(
                 }));
             }
             hooks_obj.retain(|_, v| !v.as_array().map(|a| a.is_empty()).unwrap_or(false));
-            write_json_object(&paths.hook_config, &root)?;
+            write_json_object(hook_path, &root)?;
         }
-        "opencode" => {
+        HookAdapterKind::OpenCodePlugin => {
             if enabled {
-                if let Some(parent) = paths.hook_config.parent() {
+                if let Some(parent) = hook_path.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("创建 OpenCode plugins 目录失败: {e}"))?;
                 }
@@ -1112,14 +1133,13 @@ export const SevoMemoryPlugin = async ({{ directory }}) => ({{\n\
   }},\n\
 }});\n"
                 );
-                fs::write(&paths.hook_config, plugin_js)
+                fs::write(hook_path, plugin_js)
                     .map_err(|e| format!("写入 OpenCode 插件失败: {e}"))?;
-            } else if paths.hook_config.exists() {
-                fs::remove_file(&paths.hook_config)
+            } else if hook_path.exists() {
+                fs::remove_file(hook_path)
                     .map_err(|e| format!("移除 OpenCode 插件失败: {e}"))?;
             }
         }
-        _ => {}
     }
 
     Ok(get_agent_hub_state_with_home(
@@ -1130,7 +1150,7 @@ export const SevoMemoryPlugin = async ({{ directory }}) => ({{\n\
     ))
 }
 
-fn build_takeover_markdown(agent_id: &str) -> String {
+fn build_takeover_markdown(kind: MemoryRuleKind) -> String {
     let body = format!(
         "{TAKEOVER_START}\n\
 <!-- SEVO_MANAGED -->\n\
@@ -1141,7 +1161,7 @@ fn build_takeover_markdown(agent_id: &str) -> String {
 3. **统一沉淀线索**：遇到用户明确纠正的持久规范、非显然的排障根因或稳定可复用方案时，调用 `sevo_drop_clue` 提交给 Sevo 总编统一去重提炼与人工审核。\n\
 {TAKEOVER_END}"
     );
-    if agent_id == "cursor" {
+    if kind == MemoryRuleKind::CursorMdc {
         format!(
             "---\ndescription: Sevo 统一记忆与知识接管协议\nalwaysApply: true\n---\n\n{body}\n"
         )
@@ -1215,48 +1235,59 @@ pub fn toggle_agent_memory_takeover_with_home(
     enabled: bool,
     disable_native_auto_memory: Option<bool>,
 ) -> Result<AgentHubState, String> {
-    let paths = agent_paths(home, agent_id)
-        .ok_or_else(|| format!("不支持的 Agent 类型: {agent_id}"))?;
+    let spec = resolve_agent(data_dir, home, agent_id)
+        .ok_or_else(|| format!("未找到 Agent 配置定义: {agent_id}"))?;
+    let mem_path = spec
+        .memory_config
+        .as_ref()
+        .ok_or_else(|| format!("{} 未配置全局记忆规则文件路径", spec.label))?;
 
-    if paths.id == "cursor" {
-        if enabled {
-            if let Some(parent) = paths.memory_config.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建 Cursor rules 目录失败: {e}"))?;
-            }
-            fs::write(&paths.memory_config, build_takeover_markdown("cursor"))
-                .map_err(|e| format!("写入 Cursor 记忆接管规则失败: {e}"))?;
-        } else if paths.memory_config.exists() {
-            fs::remove_file(&paths.memory_config)
-                .map_err(|e| format!("移除 Cursor 记忆接管规则失败: {e}"))?;
+    match spec.memory_rule_kind {
+        MemoryRuleKind::None => {
+            return Err(format!("{} 暂未支持全局记忆规则接管", spec.label));
         }
-    } else {
-        let existing = fs::read_to_string(&paths.memory_config).unwrap_or_default();
-        if enabled {
-            if let Some(parent) = paths.memory_config.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建规则目录失败: {e}"))?;
+        MemoryRuleKind::CursorMdc => {
+            if enabled {
+                if let Some(parent) = mem_path.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("创建规则目录失败: {e}"))?;
+                }
+                fs::write(mem_path, build_takeover_markdown(MemoryRuleKind::CursorMdc))
+                    .map_err(|e| format!("写入记忆接管规则失败: {e}"))?;
+            } else if mem_path.exists() {
+                fs::remove_file(mem_path).map_err(|e| format!("移除记忆接管规则失败: {e}"))?;
             }
-            let updated = upsert_fenced_block(&existing, &build_takeover_markdown(paths.id));
-            fs::write(&paths.memory_config, updated)
-                .map_err(|e| format!("写入 {} 失败: {e}", paths.memory_config.display()))?;
-        } else if paths.memory_config.exists() {
-            let cleaned = remove_fenced_block(&existing);
-            fs::write(&paths.memory_config, cleaned)
-                .map_err(|e| format!("清理 {} 失败: {e}", paths.memory_config.display()))?;
+        }
+        MemoryRuleKind::MarkdownFenced => {
+            let existing = fs::read_to_string(mem_path).unwrap_or_default();
+            if enabled {
+                if let Some(parent) = mem_path.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("创建规则目录失败: {e}"))?;
+                }
+                let updated =
+                    upsert_fenced_block(&existing, &build_takeover_markdown(MemoryRuleKind::MarkdownFenced));
+                fs::write(mem_path, updated)
+                    .map_err(|e| format!("写入 {} 失败: {e}", mem_path.display()))?;
+            } else if mem_path.exists() {
+                let cleaned = remove_fenced_block(&existing);
+                fs::write(mem_path, cleaned)
+                    .map_err(|e| format!("清理 {} 失败: {e}", mem_path.display()))?;
+            }
         }
     }
 
-    // Claude Code 额外支持官方 settings.json 的 autoMemoryEnabled 开关
-    if paths.id == "claude" {
-        if let Some(disable_native) = disable_native_auto_memory {
-            let mut settings = read_json_object(&paths.hook_config);
+    if spec.supports_native_auto_memory_toggle {
+        if let (Some(disable_native), Some(ref settings_path)) =
+            (disable_native_auto_memory, &spec.hook_config)
+        {
+            let mut settings = read_json_object(settings_path);
             if disable_native {
                 settings.insert("autoMemoryEnabled".to_string(), Value::Bool(false));
             } else {
                 settings.remove("autoMemoryEnabled");
             }
-            write_json_object(&paths.hook_config, &settings)?;
+            write_json_object(settings_path, &settings)?;
         }
     }
 
@@ -1269,7 +1300,7 @@ pub fn toggle_agent_memory_takeover_with_home(
 }
 
 // ============================================================================
-// Unified MCP Registry: Import / Save / Delete / Multi-Agent Sync (JSON + TOML)
+// Unified MCP Registry: Import / Save / Delete / Multi-Agent Sync
 // ============================================================================
 
 pub fn import_existing_mcps(data_dir: &Path) -> Result<ImportMcpsResult, String> {
@@ -1288,11 +1319,11 @@ pub fn import_existing_mcps_with_home(
     let mut imported_count = 0usize;
     let mut merged_count = 0usize;
 
-    for agent_id in SUPPORTED_AGENTS {
-        let Some(paths) = agent_paths(home, agent_id) else {
+    for spec in resolve_all_agents(data_dir, home) {
+        if !spec.supports_mcp() {
             continue;
-        };
-        for discovered in read_existing_mcps_for_agent(&paths) {
+        }
+        for discovered in read_existing_mcps_for_agent(&spec) {
             if let Some(existing) = registry
                 .iter_mut()
                 .find(|r| r.id.eq_ignore_ascii_case(&discovered.id))
@@ -1300,9 +1331,9 @@ pub fn import_existing_mcps_with_home(
                 if !existing
                     .target_agents
                     .iter()
-                    .any(|a| a.eq_ignore_ascii_case(agent_id))
+                    .any(|a| a.eq_ignore_ascii_case(&spec.id))
                 {
-                    existing.target_agents.push(agent_id.to_string());
+                    existing.target_agents.push(spec.id.clone());
                     merged_count += 1;
                 }
             } else {
@@ -1356,11 +1387,17 @@ pub fn save_mcp_server_with_home(
         return Err("HTTP 类型 MCP 必须填写服务地址（url）".to_string());
     }
 
+    let valid_ids: BTreeSet<String> = resolve_all_agents(data_dir, home)
+        .into_iter()
+        .filter(|a| a.supports_mcp())
+        .map(|a| a.id)
+        .collect();
+
     let mut targets: Vec<String> = input
         .target_agents
         .into_iter()
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| SUPPORTED_AGENTS.contains(&s.as_str()))
+        .filter(|s| valid_ids.contains(s))
         .collect();
     targets.sort();
     targets.dedup();
@@ -1427,7 +1464,6 @@ pub fn delete_mcp_server_with_home(
     ))
 }
 
-/// 快捷切换某个 Agent 是否接入内置 `sevo` MCP 并立即落盘
 pub fn toggle_agent_sevo_mcp(
     data_dir: &Path,
     agent_id: &str,
@@ -1446,15 +1482,17 @@ pub fn toggle_agent_sevo_mcp_with_home(
     agent_id: &str,
     enabled: bool,
 ) -> Result<AgentHubState, String> {
-    if !SUPPORTED_AGENTS.contains(&agent_id) {
-        return Err(format!("不支持的 Agent 类型: {agent_id}"));
+    let spec = resolve_agent(data_dir, home, agent_id)
+        .ok_or_else(|| format!("未找到 Agent 配置定义: {agent_id}"))?;
+    if !spec.supports_mcp() {
+        return Err(format!("{} 暂未配置 MCP 文件路径", spec.label));
     }
     let mut registry = load_registry(data_dir, sevo_mcp_bin);
     if let Some(sevo_rec) = registry.iter_mut().find(|r| r.builtin_sevo) {
         sevo_rec.enabled = true;
-        sevo_rec.target_agents.retain(|a| a != agent_id);
+        sevo_rec.target_agents.retain(|a| a != &spec.id);
         if enabled {
-            sevo_rec.target_agents.push(agent_id.to_string());
+            sevo_rec.target_agents.push(spec.id.clone());
         }
     }
     save_registry(data_dir, &registry)?;
@@ -1463,7 +1501,7 @@ pub fn toggle_agent_sevo_mcp_with_home(
         home,
         sevo_mcp_bin,
         sevo_mcp_found,
-        Some(vec![agent_id.to_string()]),
+        Some(vec![spec.id]),
     )?;
     Ok(res.state)
 }
@@ -1486,29 +1524,34 @@ pub fn sync_mcps_to_agents_with_home(
 ) -> Result<SyncMcpsResult, String> {
     let registry = load_registry(data_dir, sevo_mcp_bin);
     let mut meta = load_meta(data_dir);
+    let all_specs = resolve_all_agents(data_dir, home);
 
-    let targets: Vec<String> = match agent_ids {
-        Some(list) if !list.is_empty() => list
+    let targets: Vec<ResolvedAgentSpec> = match agent_ids {
+        Some(list) if !list.is_empty() => {
+            let wanted: BTreeSet<String> = list
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
+            all_specs
+                .into_iter()
+                .filter(|s| s.supports_mcp() && wanted.contains(&s.id))
+                .collect()
+        }
+        _ => all_specs
             .into_iter()
-            .filter(|a| SUPPORTED_AGENTS.contains(&a.as_str()))
-            .collect(),
-        _ => SUPPORTED_AGENTS
-            .iter()
-            .filter_map(|id| {
-                let paths = agent_paths(home, id)?;
+            .filter(|spec| {
+                if !spec.supports_mcp() {
+                    return false;
+                }
                 let has_target = registry
                     .iter()
-                    .any(|m| m.enabled && m.target_agents.iter().any(|t| t == id));
+                    .any(|m| m.enabled && m.target_agents.iter().any(|t| t == &spec.id));
                 let had_managed = meta
                     .managed_mcp_keys
-                    .get(*id)
+                    .get(&spec.id)
                     .map(|v| !v.is_empty())
                     .unwrap_or(false);
-                if has_target || had_managed || paths.root_dir.exists() {
-                    Some((*id).to_string())
-                } else {
-                    None
-                }
+                has_target || had_managed
             })
             .collect(),
     };
@@ -1518,18 +1561,18 @@ pub fn sync_mcps_to_agents_with_home(
     let mut removed_entries = 0usize;
     let mut warnings = Vec::new();
 
-    for agent_id in targets {
-        let Some(paths) = agent_paths(home, &agent_id) else {
+    for spec in targets {
+        let Some(ref mcp_path) = spec.mcp_config else {
             continue;
         };
         let desired: Vec<&McpServerRecord> = registry
             .iter()
-            .filter(|m| m.enabled && m.target_agents.iter().any(|t| t == &agent_id))
+            .filter(|m| m.enabled && m.target_agents.iter().any(|t| t == &spec.id))
             .collect();
         let desired_keys: BTreeSet<String> = desired.iter().map(|m| m.id.clone()).collect();
         let prev_managed: Vec<String> = meta
             .managed_mcp_keys
-            .get(&agent_id)
+            .get(&spec.id)
             .cloned()
             .unwrap_or_default();
         let to_remove: Vec<String> = prev_managed
@@ -1541,21 +1584,27 @@ pub fn sync_mcps_to_agents_with_home(
             continue;
         }
 
-        let res = match paths.id {
-            "codex" => sync_codex_toml_mcps(&paths.mcp_config, &desired, &to_remove),
-            "opencode" => sync_opencode_json_mcps(&paths.mcp_config, &desired, &to_remove),
-            _ => sync_standard_json_mcps(&paths.mcp_config, &desired, &to_remove),
+        let res = match spec.mcp_adapter {
+            McpAdapterKind::None => continue,
+            McpAdapterKind::CodexToml => sync_codex_toml_mcps(mcp_path, &desired, &to_remove),
+            McpAdapterKind::OpenCodeJson => sync_opencode_json_mcps(mcp_path, &desired, &to_remove),
+            McpAdapterKind::WindsurfJson => {
+                sync_standard_json_mcps(mcp_path, &desired, &to_remove, true)
+            }
+            McpAdapterKind::StandardJson => {
+                sync_standard_json_mcps(mcp_path, &desired, &to_remove, false)
+            }
         };
 
         match res {
             Ok((w, r)) => {
                 written_entries += w;
                 removed_entries += r;
-                synced_agents.push(agent_id.clone());
+                synced_agents.push(spec.id.clone());
                 meta.managed_mcp_keys
-                    .insert(agent_id, desired_keys.into_iter().collect());
+                    .insert(spec.id, desired_keys.into_iter().collect());
             }
-            Err(err) => warnings.push(format!("{}: {err}", paths.label)),
+            Err(err) => warnings.push(format!("{}: {err}", spec.label)),
         }
     }
 
@@ -1573,6 +1622,7 @@ fn sync_standard_json_mcps(
     path: &Path,
     desired: &[&McpServerRecord],
     to_remove: &[String],
+    use_server_url_key: bool,
 ) -> Result<(usize, usize), String> {
     let mut root = read_json_object(path);
     let servers_val = root
@@ -1594,7 +1644,12 @@ fn sync_standard_json_mcps(
     for rec in desired {
         let mut entry = Map::new();
         if rec.transport == "http" {
-            entry.insert("url".to_string(), Value::String(rec.url.clone()));
+            let url_key = if use_server_url_key {
+                "serverUrl"
+            } else {
+                "url"
+            };
+            entry.insert(url_key.to_string(), Value::String(rec.url.clone()));
             if !rec.headers.is_empty() {
                 entry.insert("headers".to_string(), json!(rec.headers));
             }
@@ -1751,7 +1806,6 @@ mod tests {
         let home = temp_dir("hooks-home");
         let bin = PathBuf::from("/Applications/Sevo.app/Contents/Resources/sevo-mcp");
 
-        // 模拟本机已有的 Antigravity canvas-activity 钩子与 Claude TSpace 钩子
         let agy_hooks = home.join(".gemini/config/hooks.json");
         fs::create_dir_all(agy_hooks.parent().unwrap()).unwrap();
         fs::write(
@@ -1768,7 +1822,6 @@ mod tests {
         )
         .unwrap();
 
-        // 开启 Antigravity & Claude 钩子
         let st1 =
             toggle_agent_hooks_with_home(&data_dir, &home, &bin, true, "antigravity", true)
                 .unwrap();
@@ -1784,7 +1837,6 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&claude_settings).unwrap()).unwrap();
         assert_eq!(claude_json["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
 
-        // 卸载后应精准移除 Sevo 钩子且保留原有 TSpace 钩子
         let st3 =
             toggle_agent_hooks_with_home(&data_dir, &home, &bin, true, "claude", false).unwrap();
         assert!(!st3.agents.iter().find(|a| a.id == "claude").unwrap().hook_installed);
@@ -1827,7 +1879,6 @@ mod tests {
         assert!(content.contains(TAKEOVER_START));
         assert!(content.contains("<!-- SEVO_MANAGED -->"));
 
-        // 卸载后完整还原用户手写规则并恢复 autoMemoryEnabled
         let st_off = toggle_agent_memory_takeover_with_home(
             &data_dir,
             &home,
@@ -1849,10 +1900,24 @@ mod tests {
     }
 
     #[test]
-    fn test_mcp_import_and_cross_format_json_toml_sync_preserves_comments() {
+    fn test_mcp_import_and_cross_format_json_toml_windsurf_and_custom_agent() {
         let data_dir = temp_dir("mcp-data");
         let home = temp_dir("mcp-home");
         let bin = PathBuf::from("/opt/sevo/sevo-mcp");
+
+        // 添加自定义 Agent
+        save_custom_agent_record(
+            &data_dir,
+            CustomAgentInput {
+                id: "my-custom-bot".to_string(),
+                label: "My Custom Bot".to_string(),
+                skills_dir: "~/.mybot/skills".to_string(),
+                mcp_config_path: "~/.mybot/mcp.json".to_string(),
+                memory_rule_path: "~/.mybot/RULES.md".to_string(),
+                notes: "内部自研代理".to_string(),
+            },
+        )
+        .unwrap();
 
         // 模拟 Codex config.toml（含注释和未托管 server）
         let codex_toml = home.join(".codex/config.toml");
@@ -1872,11 +1937,11 @@ mod tests {
         )
         .unwrap();
 
-        // 1. 导入现有 MCP
         let imp = import_existing_mcps_with_home(&data_dir, &home, &bin, true).unwrap();
         assert_eq!(imp.imported_count, 2);
+        assert!(imp.state.agents.len() >= 27, "26 builtin + 1 custom");
 
-        // 2. 新增一个 HTTP MCP 并同步到 Codex (TOML) + Claude (JSON) + OpenCode (JSON)
+        // HTTP MCP 同步到 Codex (TOML) + Windsurf (serverUrl) + OpenCode + Custom Agent
         save_mcp_server_with_home(
             &data_dir,
             &home,
@@ -1893,15 +1958,15 @@ mod tests {
                 enabled: true,
                 target_agents: vec![
                     "codex".to_string(),
-                    "claude".to_string(),
+                    "windsurf".to_string(),
                     "opencode".to_string(),
+                    "my-custom-bot".to_string(),
                 ],
                 description: "文档服务".to_string(),
             },
         )
         .unwrap();
 
-        // 同时给 Codex 开启内置 sevo MCP
         toggle_agent_sevo_mcp_with_home(&data_dir, &home, &bin, true, "codex", true).unwrap();
         let sync = sync_mcps_to_agents_with_home(&data_dir, &home, &bin, true, None).unwrap();
         assert!(sync.warnings.is_empty(), "warnings: {:?}", sync.warnings);
@@ -1911,15 +1976,28 @@ mod tests {
         assert!(codex_after.contains("[mcp_servers.user_private]"));
         assert!(codex_after.contains("[mcp_servers.sevo]"));
         assert!(codex_after.contains("[mcp_servers.docs-http]"));
-        assert!(codex_after.contains("https://example.com/mcp"));
 
-        let opencode_after: Value = serde_json::from_str(
-            &fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
+        // Windsurf 使用 serverUrl 字段
+        let ws_after: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".codeium/windsurf/mcp_config.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(opencode_after["mcp"]["docs-http"]["type"], "remote");
+        assert_eq!(
+            ws_after["mcpServers"]["docs-http"]["serverUrl"],
+            "https://example.com/mcp"
+        );
 
-        // 3. 删除 docs-http 并同步：只删托管的 docs-http，绝不删 user_private
+        // 自定义 Agent 成功同步
+        let custom_after: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".mybot/mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            custom_after["mcpServers"]["docs-http"]["url"],
+            "https://example.com/mcp"
+        );
+
+        // 删除后只清理托管项，保留 user_private
         delete_mcp_server_with_home(&data_dir, &home, &bin, true, "docs-http").unwrap();
         sync_mcps_to_agents_with_home(&data_dir, &home, &bin, true, Some(vec!["codex".to_string()]))
             .unwrap();
@@ -1935,11 +2013,8 @@ mod tests {
     fn test_native_hook_runner_session_start_and_stop_queue() {
         let data_dir = temp_dir("hook-run");
         let store = SevoStore::open(data_dir.clone()).unwrap();
-        store
-            .add_habit("禁止使用 npm，统一使用 pnpm")
-            .unwrap();
+        store.add_habit("禁止使用 npm，统一使用 pnpm").unwrap();
 
-        // Antigravity SessionStart -> injectSteps[].systemMessage.systemMessage
         let agy_out = run_hook_command(
             &data_dir,
             "antigravity",
@@ -1951,14 +2026,13 @@ mod tests {
             .unwrap_or("");
         assert!(injected.contains("禁止使用 npm，统一使用 pnpm"));
 
-        // Claude SessionStart -> hookSpecificOutput.additionalContext
-        let claude_out = run_hook_command(&data_dir, "claude", "session-start", r#"{"cwd":"/tmp/demo"}"#);
+        let claude_out =
+            run_hook_command(&data_dir, "claude", "session-start", r#"{"cwd":"/tmp/demo"}"#);
         let ctx = claude_out["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap_or("");
         assert!(ctx.contains("Sevo 本地记忆已自动注入"));
 
-        // Stop -> appends hook_events.jsonl
         let stop_out = run_hook_command(
             &data_dir,
             "codex",

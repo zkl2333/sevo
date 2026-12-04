@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { runBrowserFallback } from './browserFallback'
 import type {
+  AdoptSkillInput,
   AgentHubState,
   ApproveResult,
   AutomationRuntimeState,
@@ -11,6 +12,7 @@ import type {
   CuratorEngineConfigInput,
   CuratorEngineInfo,
   CuratorEngineTestResult,
+  CustomAgentInput,
   DiscoveredRepo,
   DropClueInput,
   Habit,
@@ -33,9 +35,12 @@ import type {
   PublishResult,
   RsiHealthReport,
   SanitizeCluesResult,
+  SaveWorkflowSkillInput,
   ScanSessionsResult,
   SelfCheckResult,
   SelfHealResult,
+  SkillHubState,
+  SkillSyncMultiResult,
   SkillSyncState,
   SyncMcpsResult,
   SyncPeerResult,
@@ -43,6 +48,7 @@ import type {
   TeamState,
   TriageResult,
   UpdateStateSnapshot,
+  WorkflowSkillDetail,
 } from './types'
 
 export function isTauriRuntime(): boolean {
@@ -279,4 +285,29 @@ export const api = {
 
   syncMcpsToAgents: (agentIds?: string[]) =>
     callCommand<SyncMcpsResult>('sync_mcps_to_agents', { agentIds }),
+
+  saveCustomAgent: (input: CustomAgentInput) =>
+    callCommand<AgentHubState>('save_custom_agent', { input }),
+
+  deleteCustomAgent: (agentId: string) =>
+    callCommand<AgentHubState>('delete_custom_agent', { agentId }),
+
+  getSkillHubState: () => callCommand<SkillHubState>('get_skill_hub_state'),
+
+  readWorkflowSkill: (slug: string) =>
+    callCommand<WorkflowSkillDetail>('read_workflow_skill', { slug }),
+
+  adoptSkill: (input: AdoptSkillInput) =>
+    callCommand<SkillHubState>('adopt_skill', { input }),
+
+  saveWorkflowSkill: (input: SaveWorkflowSkillInput) =>
+    callCommand<SkillHubState>('save_workflow_skill', { input }),
+
+  releaseWorkflowSkill: (slug: string, deleteCanonical = false) =>
+    callCommand<SkillHubState>('release_workflow_skill', { slug, deleteCanonical }),
+
+  syncAllSkillsMultiAgent: (projectIndexTargetAgents?: string[]) =>
+    callCommand<SkillSyncMultiResult>('sync_all_skills_multi_agent', {
+      projectIndexTargetAgents,
+    }),
 }

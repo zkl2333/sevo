@@ -11,7 +11,6 @@ import {
   Eye,
   FileDiff,
   FileText,
-  FolderOpen,
   Globe,
   KeyRound,
   Layers,
@@ -19,7 +18,6 @@ import {
   Loader2,
   LogOut,
   Pencil,
-  Pin,
   Plug,
   Plus,
   RefreshCw,
@@ -31,7 +29,6 @@ import {
   Wifi,
   X,
 } from 'lucide-react'
-import { api } from '../api'
 import { computeLineDiff } from '../lib/lineDiff'
 import type {
   P2pState,
@@ -48,6 +45,7 @@ import type {
 } from '../types'
 import { MarkdownViewer } from './MarkdownViewer'
 import { AgentHubPanel } from './AgentHubPanel'
+import { SkillHubPanel } from './SkillHubPanel'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import {
@@ -152,7 +150,7 @@ export function DeliveryView({
   syncingAllPeers,
   removingPeerId,
   onToggleSkillSync,
-  onSyncAllSkills,
+  onSyncAllSkills: _onSyncAllSkills,
   onUpsertProjectSpace,
   onRemoveProjectSpace,
   onDismissInboxItem,
@@ -167,7 +165,6 @@ export function DeliveryView({
   onOpenKnowledge,
   onNotify,
 }: DeliveryViewProps) {
-  const [copiedSkillsDir, setCopiedSkillsDir] = useState(false)
   const [copiedEndpointId, setCopiedEndpointId] = useState(false)
   const [copiedTicket, setCopiedTicket] = useState(false)
   const [editingName, setEditingName] = useState(false)
@@ -183,14 +180,12 @@ export function DeliveryView({
   const [reviewingInboxId, setReviewingInboxId] = useState<string | null>(null)
   const [reviewViewMode, setReviewViewMode] = useState<'diff' | 'preview'>('diff')
 
-  const skillsCopyTimerRef = useRef<number | null>(null)
   const endpointCopyTimerRef = useRef<number | null>(null)
   const ticketCopyTimerRef = useRef<number | null>(null)
   const nameInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     return () => {
-      if (skillsCopyTimerRef.current !== null) window.clearTimeout(skillsCopyTimerRef.current)
       if (endpointCopyTimerRef.current !== null) window.clearTimeout(endpointCopyTimerRef.current)
       if (ticketCopyTimerRef.current !== null) window.clearTimeout(ticketCopyTimerRef.current)
     }
@@ -205,7 +200,6 @@ export function DeliveryView({
 
   const skillsEnabled = skillSyncState?.enabled ?? true
   const syncedSkillCount = skillSyncState?.syncedCount ?? 0
-  const skillItems = skillSyncState?.items ?? []
   const spaces = teamState?.spaces ?? []
   const queuedItems = teamState?.inbox.filter((item) => item.status === 'queued') ?? []
 
@@ -313,29 +307,6 @@ export function DeliveryView({
       await onRemovePeer(member.endpointId)
     } else {
       await onUpdatePeerProjects(member.endpointId, remaining)
-    }
-  }
-
-  const handleOpenSkillsDir = async () => {
-    const targetDir = skillSyncState?.skillsDir?.trim()
-    if (!targetDir) return
-    try {
-      await api.revealInExplorer(targetDir)
-    } catch {
-      const ok = await copyPlainText(targetDir)
-      if (ok) {
-        setCopiedSkillsDir(true)
-        if (skillsCopyTimerRef.current !== null) {
-          window.clearTimeout(skillsCopyTimerRef.current)
-        }
-        skillsCopyTimerRef.current = window.setTimeout(() => {
-          setCopiedSkillsDir(false)
-          skillsCopyTimerRef.current = null
-        }, 2000)
-        onNotify('目录尚未创建或无法直接定位，已复制目录路径', 'info')
-      } else {
-        onNotify('无法打开 Skills 目录，请检查目录是否已生成', 'error')
-      }
     }
   }
 
@@ -568,7 +539,7 @@ export function DeliveryView({
             )}
           >
             <Layers className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>本机全局 Skills</span>
+            <span>Skills 中心</span>
             {syncedSkillCount > 0 && (
               <span className="inline-flex items-center justify-center rounded bg-secondary px-1 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
                 {syncedSkillCount}
@@ -633,138 +604,15 @@ export function DeliveryView({
       {/* 子面板 0：统一 Agent 接入中心（Hook + 记忆接管 + MCP 注册表） */}
       {activeSubTab === 'agents' && <AgentHubPanel onNotify={onNotify} />}
 
-      {/* 子面板 1：本机全局 Skills */}
+      {/* 子面板 1：全生态 Skills 中心（盘点收编 + 真源编辑 + 多端镜像分发） */}
       {activeSubTab === 'skills' && (
-        <section className="rounded-xl border border-border bg-card p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="min-w-0 flex-1 space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <Subheading className="text-[14.5px]">本机全局 Skills</Subheading>
-                {skillsEnabled ? (
-                  <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-500/12 px-2 py-[3.5px] text-[11.5px] leading-none font-medium tabular-nums text-emerald-700 dark:text-emerald-400">
-                    <span
-                      className="size-1.5 shrink-0 rounded-full bg-emerald-500"
-                      aria-hidden="true"
-                    />
-                    <span>自动同步中 · {syncedSkillCount} 项</span>
-                  </span>
-                ) : (
-                  <Badge tone="zinc">已暂停</Badge>
-                )}
-              </div>
-
-              <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
-                为每个有笔记的项目自动生成标准{' '}
-                <code className="font-mono text-[12px] text-foreground/85">SKILL.md</code> 到{' '}
-                <code className="font-mono text-[12px] text-foreground/85">~/.agents/skills/</code>
-                ，各 AI 编程工具进入对应仓库时可自动识别加载，不污染业务代码仓。
-              </p>
-
-              {(skillSyncState?.skillsDir || skillSyncState?.lastSyncedAt) && (
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5 text-[11.5px] leading-4 text-muted-foreground">
-                  {skillSyncState?.skillsDir && (
-                    <span className="truncate font-mono" title={skillSyncState.skillsDir}>
-                      输出目录：{skillSyncState.skillsDir}
-                    </span>
-                  )}
-                  {skillSyncState?.lastSyncedAt && (
-                    <span className="shrink-0 tabular-nums">
-                      上次同步：{skillSyncState.lastSyncedAt}
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                disabled={skillSyncBusy}
-                onClick={onSyncAllSkills}
-                className="inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <RefreshCw
-                  className={clsx('size-3.5 shrink-0', skillSyncBusy && 'animate-spin')}
-                  strokeWidth={1.75}
-                />
-                <span>{skillSyncBusy ? '同步中…' : '立即同步'}</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={!skillSyncState?.skillsDir}
-                onClick={() => void handleOpenSkillsDir()}
-                className="inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                {copiedSkillsDir ? (
-                  <>
-                    <Check className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
-                    <span>已复制路径</span>
-                  </>
-                ) : (
-                  <>
-                    <FolderOpen className="size-3.5 shrink-0" strokeWidth={1.75} />
-                    <span>打开目录</span>
-                  </>
-                )}
-              </button>
-
-              <div className="pl-1.5">
-                <Switch
-                  aria-label="自动同步本机全局 Skills"
-                  color="dark/zinc"
-                  checked={skillsEnabled}
-                  disabled={skillSyncBusy}
-                  onChange={onToggleSkillSync}
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="mt-4">
-            {skillItems.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-border bg-muted/60 px-4 py-7 text-center text-xs text-muted-foreground">
-                暂无已生成的本机全局 Skills，新增或导入项目笔记后将自动生成对应目录。
-              </div>
-            ) : (
-              <ul className="divide-y divide-border rounded-xl bg-muted/60">
-                {skillItems.map((item) => (
-                  <li
-                    key={`${item.project}-${item.skillName}`}
-                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate text-[13px] leading-5 font-medium text-foreground">
-                        {item.project}
-                      </div>
-                      <div
-                        className="truncate font-mono text-[11px] leading-4 text-muted-foreground"
-                        title={item.skillFilePath}
-                      >
-                        {item.skillName}
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-2.5">
-                      {item.pinnedCount > 0 && (
-                        <span className="inline-flex items-center justify-center gap-1.5 rounded-md bg-amber-500/12 px-1.5 py-[3px] text-[11px] leading-none font-medium tabular-nums text-amber-800 dark:text-amber-300">
-                          <Pin
-                            className="size-2.5 shrink-0 fill-amber-600/25 text-amber-700 dark:text-amber-400"
-                            strokeWidth={2}
-                          />
-                          <span>{item.pinnedCount} 置顶</span>
-                        </span>
-                      )}
-                      <span className="text-xs leading-none tabular-nums text-muted-foreground">
-                        {item.noteCount} 篇笔记
-                      </span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </section>
+        <SkillHubPanel
+          projectIndexEnabled={skillsEnabled}
+          projectIndexBusy={skillSyncBusy}
+          onToggleProjectIndex={onToggleSkillSync}
+          onOpenKnowledge={onOpenKnowledge}
+          onNotify={onNotify}
+        />
       )}
 
       {/* 子面板 2：我的设备（专注个人多设备加密直连） */}

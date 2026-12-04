@@ -34,6 +34,8 @@ import type {
   RsiHealthReport,
   ScanSessionsResult,
   SelfCheckResult,
+  SkillHubState,
+  SkillSyncMultiResult,
   SkillSyncState,
   SyncMcpsResult,
   SyncedSkillSummary,
@@ -43,6 +45,10 @@ import type {
   TriageResult,
   TrustedPeerView,
   UpdateStateSnapshot,
+  WorkflowSkillDetail,
+  CustomAgentInput,
+  SaveWorkflowSkillInput,
+  AdoptSkillInput,
 } from './types'
 
 let mockUpdateState: UpdateStateSnapshot = {
@@ -79,82 +85,140 @@ let mockAgentHubState: AgentHubState = {
     {
       id: 'claude',
       label: 'Claude Code',
+      tier: 1,
+      isCustom: false,
       installed: true,
+      supportsHooks: true,
+      supportsMemoryTakeover: true,
+      supportsMcp: true,
       hookInstalled: false,
       memoryTakeoverInstalled: false,
       supportsNativeAutoMemoryToggle: true,
       nativeAutoMemoryDisabled: false,
       sevoMcpConnected: false,
       existingMcpNames: [],
+      skillsDir: '~/.claude/skills',
+      canonicalSkillsShared: false,
       hookConfigPath: '~/.claude/settings.json',
       memoryConfigPath: '~/.claude/CLAUDE.md',
       mcpConfigPath: '~/.claude.json',
       mcpFormat: 'json',
-      notes: '支持 SessionStart/PreCompact/Stop/SessionEnd 钩子，以及关闭原生 Auto Memory',
+      notes: '支持 SessionStart/PreCompact/Stop/SessionEnd 钩子与关闭原生 Auto Memory',
     },
     {
       id: 'codex',
       label: 'Codex CLI',
+      tier: 1,
+      isCustom: false,
       installed: true,
+      supportsHooks: true,
+      supportsMemoryTakeover: true,
+      supportsMcp: true,
       hookInstalled: true,
       memoryTakeoverInstalled: true,
       supportsNativeAutoMemoryToggle: false,
       nativeAutoMemoryDisabled: false,
       sevoMcpConnected: true,
       existingMcpNames: ['sevo'],
+      skillsDir: '~/.agents/skills',
+      canonicalSkillsShared: true,
       hookConfigPath: '~/.codex/hooks.json',
       memoryConfigPath: '~/.codex/AGENTS.md',
       mcpConfigPath: '~/.codex/config.toml',
       mcpFormat: 'toml',
-      notes: 'MCP 通过 toml_edit 无损写入 config.toml，完整保留原有注释与配置',
+      notes: 'MCP 用 toml_edit 无损更新 config.toml；共享 ~/.agents/skills',
     },
     {
       id: 'antigravity',
-      label: 'Antigravity / Gemini',
+      label: 'Antigravity',
+      tier: 1,
+      isCustom: false,
       installed: true,
+      supportsHooks: true,
+      supportsMemoryTakeover: true,
+      supportsMcp: true,
       hookInstalled: false,
       memoryTakeoverInstalled: false,
       supportsNativeAutoMemoryToggle: false,
       nativeAutoMemoryDisabled: false,
       sevoMcpConnected: false,
       existingMcpNames: ['screeps-assistant'],
+      skillsDir: '~/.gemini/config/skills',
+      canonicalSkillsShared: false,
       hookConfigPath: '~/.gemini/config/hooks.json',
       memoryConfigPath: '~/.gemini/GEMINI.md',
       mcpConfigPath: '~/.gemini/config/mcp_config.json',
       mcpFormat: 'json',
-      notes: '钩子写入独立命名块 sevo-memory，与 TSpace canvas-activity 天然隔离',
+      notes: '全局 Skills 读取 ~/.gemini/config/skills；钩子写独立命名块 sevo-memory',
     },
     {
       id: 'cursor',
       label: 'Cursor',
+      tier: 1,
+      isCustom: false,
       installed: false,
+      supportsHooks: true,
+      supportsMemoryTakeover: true,
+      supportsMcp: true,
       hookInstalled: false,
       memoryTakeoverInstalled: false,
       supportsNativeAutoMemoryToggle: false,
       nativeAutoMemoryDisabled: false,
       sevoMcpConnected: false,
       existingMcpNames: [],
+      skillsDir: '~/.cursor/skills',
+      canonicalSkillsShared: false,
       hookConfigPath: '~/.cursor/hooks.json',
       memoryConfigPath: '~/.cursor/rules/sevo-memory.mdc',
       mcpConfigPath: '~/.cursor/mcp.json',
       mcpFormat: 'json',
-      notes: '支持 stop 钩子与标准 ~/.cursor/mcp.json，不改动 Cursor 私有数据库',
+      notes: '支持 stop 钩子、~/.cursor/skills 与 ~/.cursor/mcp.json',
     },
     {
-      id: 'opencode',
-      label: 'OpenCode',
-      installed: true,
+      id: 'windsurf',
+      label: 'Windsurf',
+      tier: 1,
+      isCustom: false,
+      installed: false,
+      supportsHooks: false,
+      supportsMemoryTakeover: true,
+      supportsMcp: true,
       hookInstalled: false,
       memoryTakeoverInstalled: false,
       supportsNativeAutoMemoryToggle: false,
       nativeAutoMemoryDisabled: false,
       sevoMcpConnected: false,
       existingMcpNames: [],
+      skillsDir: '~/.codeium/windsurf/skills',
+      canonicalSkillsShared: false,
+      hookConfigPath: '',
+      memoryConfigPath: '~/.codeium/windsurf/memories/global_rules.md',
+      mcpConfigPath: '~/.codeium/windsurf/mcp_config.json',
+      mcpFormat: 'json',
+      notes: '支持 Windsurf global_rules.md 围栏接管与 mcp_config.json',
+    },
+    {
+      id: 'opencode',
+      label: 'OpenCode',
+      tier: 1,
+      isCustom: false,
+      installed: true,
+      supportsHooks: true,
+      supportsMemoryTakeover: true,
+      supportsMcp: true,
+      hookInstalled: false,
+      memoryTakeoverInstalled: false,
+      supportsNativeAutoMemoryToggle: false,
+      nativeAutoMemoryDisabled: false,
+      sevoMcpConnected: false,
+      existingMcpNames: [],
+      skillsDir: '~/.config/opencode/skills',
+      canonicalSkillsShared: false,
       hookConfigPath: '~/.config/opencode/plugins/sevo-memory.js',
       memoryConfigPath: '~/.config/opencode/AGENTS.md',
       mcpConfigPath: '~/.config/opencode/opencode.json',
       mcpFormat: 'json',
-      notes: '通过独立插件文件 sevo-memory.js 与 opencode.json mcp 区块接入',
+      notes: '通过独立插件 sevo-memory.js 与 opencode.json mcp 区块接入',
     },
   ],
   mcpServers: [
@@ -172,6 +236,48 @@ let mockAgentHubState: AgentHubState = {
       description: 'Sevo 本地知识工作台只读检索、线索沉淀与提案提交服务',
     },
   ],
+}
+
+let mockSkillHubState: SkillHubState = {
+  canonicalDir: '~/.sevo/skills',
+  projectIndexEnabled: true,
+  projectIndexTargetAgents: ['codex', 'antigravity', 'claude'],
+  lastSyncedAt: '2026-12-04 10:50:00',
+  agentTargets: mockAgentHubState.agents.map((a) => ({
+    id: a.id,
+    label: a.label,
+    tier: a.tier,
+    isCustom: a.isCustom,
+    installed: a.installed,
+    skillsDir: a.skillsDir,
+    canonicalSkillsShared: a.canonicalSkillsShared,
+    managedWorkflowCount: 0,
+    projectIndexCount: a.installed ? 2 : 0,
+    unmanagedCount: a.id === 'codex' ? 1 : 0,
+  })),
+  workflowSkills: [],
+  unmanagedSkills: [
+    {
+      slug: 'tscli-workbench',
+      name: 'tscli-workbench',
+      description: '示例：在 ~/.codex/skills 中发现的未托管 Skill',
+      hasDuplicate: false,
+      hasDrift: false,
+      locations: [
+        {
+          agentIds: ['codex'],
+          agentLabels: ['Codex CLI'],
+          dirPath: '~/.codex/skills/tscli-workbench',
+          skillFilePath: '~/.codex/skills/tscli-workbench/SKILL.md',
+          contentHash: 'demo1234567890ab',
+          lineCount: 42,
+          extraFilesCount: 1,
+          description: '示例：在 ~/.codex/skills 中发现的未托管 Skill',
+        },
+      ],
+    },
+  ],
+  projectIndexSkills: [],
 }
 
 let automationSettingsDb: AutomationSettings = {
@@ -2327,6 +2433,130 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         warnings: [],
         state: structuredClone(mockAgentHubState),
       } satisfies SyncMcpsResult
+    }
+    case 'save_custom_agent': {
+      const input = args.input as CustomAgentInput
+      mockAgentHubState.agents = mockAgentHubState.agents.filter((a) => a.id !== input.id)
+      mockAgentHubState.agents.push({
+        id: input.id,
+        label: input.label,
+        tier: 3,
+        isCustom: true,
+        installed: true,
+        supportsHooks: false,
+        supportsMemoryTakeover: Boolean(input.memoryRulePath),
+        supportsMcp: Boolean(input.mcpConfigPath),
+        hookInstalled: false,
+        memoryTakeoverInstalled: false,
+        supportsNativeAutoMemoryToggle: false,
+        nativeAutoMemoryDisabled: false,
+        sevoMcpConnected: false,
+        existingMcpNames: [],
+        skillsDir: input.skillsDir,
+        canonicalSkillsShared: false,
+        hookConfigPath: '',
+        memoryConfigPath: input.memoryRulePath,
+        mcpConfigPath: input.mcpConfigPath,
+        mcpFormat: input.mcpConfigPath ? 'json' : 'none',
+        notes: input.notes || '自定义扩展 Agent',
+      })
+      return structuredClone(mockAgentHubState)
+    }
+    case 'delete_custom_agent': {
+      const aid = String(args.agentId ?? '')
+      mockAgentHubState.agents = mockAgentHubState.agents.filter((a) => a.id !== aid)
+      return structuredClone(mockAgentHubState)
+    }
+    case 'get_skill_hub_state': {
+      return structuredClone(mockSkillHubState)
+    }
+    case 'read_workflow_skill': {
+      const slug = String(args.slug ?? '')
+      const wf = mockSkillHubState.workflowSkills.find((s) => s.slug === slug)
+      return {
+        slug,
+        name: wf?.name ?? slug,
+        description: wf?.description ?? '',
+        content: `---\nname: ${slug}\ndescription: "${wf?.description ?? ''}"\n---\n\n# ${slug}\n`,
+        canonicalPath: wf?.canonicalPath ?? `~/.sevo/skills/${slug}`,
+        extraFiles: [],
+        targetAgents: wf?.targetAgents ?? ['codex', 'claude'],
+        enabled: wf?.enabled ?? true,
+      } satisfies WorkflowSkillDetail
+    }
+    case 'adopt_skill': {
+      const input = args.input as AdoptSkillInput
+      mockSkillHubState.unmanagedSkills = mockSkillHubState.unmanagedSkills.filter(
+        (g) => g.slug !== input.slug
+      )
+      mockSkillHubState.workflowSkills.push({
+        slug: input.slug,
+        name: input.slug,
+        description: '已收编进 Sevo 统一真源',
+        canonicalPath: `~/.sevo/skills/${input.slug}`,
+        contentHash: 'adopted123456789',
+        lineCount: 40,
+        extraFilesCount: 0,
+        enabled: true,
+        targetAgents: input.targetAgents,
+        adoptedFrom: [input.sourceDirPath],
+        updatedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+        hasDrift: false,
+        targetStatuses: input.targetAgents.map((aid) => ({
+          agentId: aid,
+          agentLabel: aid,
+          skillsDir: '~/.agents/skills',
+          status: 'synced',
+        })),
+      })
+      return structuredClone(mockSkillHubState)
+    }
+    case 'save_workflow_skill': {
+      const input = args.input as SaveWorkflowSkillInput
+      mockSkillHubState.workflowSkills = mockSkillHubState.workflowSkills.filter(
+        (w) => w.slug !== input.slug
+      )
+      mockSkillHubState.workflowSkills.push({
+        slug: input.slug,
+        name: input.name || input.slug,
+        description: input.description,
+        canonicalPath: `~/.sevo/skills/${input.slug}`,
+        contentHash: 'saved1234567890a',
+        lineCount: input.content.split('\n').length,
+        extraFilesCount: 0,
+        enabled: input.enabled,
+        targetAgents: input.targetAgents,
+        adoptedFrom: [],
+        updatedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+        hasDrift: false,
+        targetStatuses: input.targetAgents.map((aid) => ({
+          agentId: aid,
+          agentLabel: aid,
+          skillsDir: '~/.agents/skills',
+          status: 'synced',
+        })),
+      })
+      return structuredClone(mockSkillHubState)
+    }
+    case 'release_workflow_skill': {
+      const slug = String(args.slug ?? '')
+      mockSkillHubState.workflowSkills = mockSkillHubState.workflowSkills.filter(
+        (w) => w.slug !== slug
+      )
+      return structuredClone(mockSkillHubState)
+    }
+    case 'sync_all_skills_multi_agent': {
+      if (Array.isArray(args.projectIndexTargetAgents)) {
+        mockSkillHubState.projectIndexTargetAgents = args.projectIndexTargetAgents as string[]
+      }
+      mockSkillHubState.lastSyncedAt = new Date().toLocaleString('zh-CN', { hour12: false })
+      return {
+        syncedDirs: ['~/.agents/skills', '~/.gemini/config/skills', '~/.claude/skills'],
+        workflowMirrorsWritten: mockSkillHubState.workflowSkills.length,
+        projectIndexSynced: mockSkillHubState.projectIndexSkills.length,
+        warnings: [],
+        state: structuredClone(mockSkillHubState),
+      } satisfies SkillSyncMultiResult
     }
     default:
       throw new Error(`Unknown command: ${cmd}`)

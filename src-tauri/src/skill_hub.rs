@@ -1,0 +1,1236 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+
+use crate::agent_catalog::{resolve_all_agents, ResolvedAgentSpec};
+use crate::agent_hub::user_home_dir;
+use crate::models::SyncedSkillSummary;
+use crate::skill_sync::{self, MANAGED_MARKER_FILE};
+use crate::store::SevoStore;
+
+const CANONICAL_SKILLS_DIR: &str = "skills";
+const SKILL_HUB_META_FILE: &str = "skill_hub_meta.json";
+const WORKFLOW_KIND: &str = "workflow";
+const MANAGED_BY_SEVO: &str = "sevo";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowSkillMarker {
+    managed_by: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    source_slug: String,
+    #[serde(default)]
+    content_hash: String,
+    #[serde(default)]
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowSkillMeta {
+    #[serde(default)]
+    target_agents: Vec<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    adopted_from: Vec<String>,
+    #[serde(default)]
+    updated_at: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillHubMeta {
+    #[serde(default)]
+    project_index_target_agents: Vec<String>,
+    #[serde(default)]
+    project_index_targets_initialized: bool,
+    #[serde(default)]
+    workflow_skills: BTreeMap<String, WorkflowSkillMeta>,
+    #[serde(default)]
+    last_synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkillTargetInfo {
+    pub id: String,
+    pub label: String,
+    pub tier: u8,
+    pub is_custom: bool,
+    pub installed: bool,
+    pub skills_dir: String,
+    pub canonical_skills_shared: bool,
+    pub managed_workflow_count: usize,
+    pub project_index_count: usize,
+    pub unmanaged_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillTargetSyncStatus {
+    pub agent_id: String,
+    pub agent_label: String,
+    pub skills_dir: String,
+    /// synced | drifted | missing | conflict
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedWorkflowSkill {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub canonical_path: String,
+    pub content_hash: String,
+    pub line_count: usize,
+    pub extra_files_count: usize,
+    pub enabled: bool,
+    pub target_agents: Vec<String>,
+    pub adopted_from: Vec<String>,
+    pub updated_at: String,
+    pub has_drift: bool,
+    pub target_statuses: Vec<SkillTargetSyncStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredSkillLocation {
+    pub agent_ids: Vec<String>,
+    pub agent_labels: Vec<String>,
+    pub dir_path: String,
+    pub skill_file_path: String,
+    pub content_hash: String,
+    pub line_count: usize,
+    pub extra_files_count: usize,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredSkillGroup {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub has_duplicate: bool,
+    pub has_drift: bool,
+    pub locations: Vec<DiscoveredSkillLocation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillHubState {
+    pub canonical_dir: String,
+    pub project_index_enabled: bool,
+    pub project_index_target_agents: Vec<String>,
+    pub last_synced_at: String,
+    pub agent_targets: Vec<AgentSkillTargetInfo>,
+    pub workflow_skills: Vec<ManagedWorkflowSkill>,
+    pub unmanaged_skills: Vec<DiscoveredSkillGroup>,
+    pub project_index_skills: Vec<SyncedSkillSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowSkillDetail {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub content: String,
+    pub canonical_path: String,
+    pub extra_files: Vec<String>,
+    pub target_agents: Vec<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveWorkflowSkillInput {
+    pub slug: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub content: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub target_agents: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptSkillInput {
+    pub slug: String,
+    pub source_dir_path: String,
+    #[serde(default)]
+    pub target_agents: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSyncMultiResult {
+    pub synced_dirs: Vec<String>,
+    pub workflow_mirrors_written: usize,
+    pub project_index_synced: usize,
+    pub warnings: Vec<String>,
+    pub state: SkillHubState,
+}
+
+fn canonical_root(data_dir: &Path) -> PathBuf {
+    data_dir.join(CANONICAL_SKILLS_DIR)
+}
+
+fn load_meta(data_dir: &Path) -> SkillHubMeta {
+    fs::read_to_string(data_dir.join(SKILL_HUB_META_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str::<SkillHubMeta>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_meta(data_dir: &Path, meta: &SkillHubMeta) -> Result<(), String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let text = serde_json::to_string_pretty(meta)
+        .map_err(|e| format!("序列化 Skills Hub 元数据失败: {e}"))?;
+    fs::write(data_dir.join(SKILL_HUB_META_FILE), format!("{text}\n"))
+        .map_err(|e| format!("保存 Skills Hub 元数据失败: {e}"))
+}
+
+fn normalize_slug(raw: &str) -> Result<String, String> {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if matches!(ch, '-' | '_' | ' ' | '.') && !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let clean = slug.trim_matches('-').to_string();
+    if clean.is_empty() {
+        return Err("Skill 标识（slug）必须包含英文字母或数字（例如 deploy-release）".to_string());
+    }
+    if clean.starts_with("sevo-") {
+        return Err("`sevo-` 前缀保留给自动编译的项目知识索引，请换一个工作流 Skill 标识".to_string());
+    }
+    Ok(clean)
+}
+
+fn fnv1a_64_dir(dir: &Path) -> (String, usize) {
+    let mut files = Vec::new();
+    collect_relative_files(dir, dir, &mut files);
+    files.sort();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut extra_count = 0usize;
+    for rel in &files {
+        let rel_str = rel.to_string_lossy();
+        if rel_str != "SKILL.md" {
+            extra_count += 1;
+        }
+        for b in rel_str.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        if let Ok(bytes) = fs::read(dir.join(rel)) {
+            for b in bytes {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    (format!("{hash:016x}"), extra_count)
+}
+
+fn collect_relative_files(base: &Path, cur: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(cur) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == MANAGED_MARKER_FILE || name == ".DS_Store" || name == ".git" {
+            continue;
+        }
+        if p.is_dir() {
+            collect_relative_files(base, &p, out);
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(base) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+}
+
+fn parse_skill_frontmatter(content: &str, fallback_slug: &str) -> (String, String) {
+    let mut name = fallback_slug.to_string();
+    let mut description = String::new();
+    let trimmed = content.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end_idx) = rest.find("\n---") {
+            let fm = &rest[..end_idx];
+            let lines: Vec<&str> = fm.lines().collect();
+            let mut i = 0usize;
+            while i < lines.len() {
+                let line = lines[i].trim();
+                if let Some(val) = line.strip_prefix("name:") {
+                    let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !cleaned.is_empty() {
+                        name = cleaned.to_string();
+                    }
+                } else if let Some(val) = line.strip_prefix("description:") {
+                    let v = val.trim();
+                    if v == ">-" || v == ">" || v == "|" || v == "|-" {
+                        let mut block = Vec::new();
+                        let mut j = i + 1;
+                        while j < lines.len()
+                            && (lines[j].starts_with(' ') || lines[j].starts_with('\t'))
+                        {
+                            let seg = lines[j].trim();
+                            if !seg.is_empty() {
+                                block.push(seg);
+                            }
+                            j += 1;
+                        }
+                        description = block.join(" ");
+                        i = j.saturating_sub(1);
+                    } else {
+                        description = v.trim_matches('"').trim_matches('\'').trim().to_string();
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    if description.is_empty() {
+        for line in content.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("---") || t.starts_with('#') || t.starts_with("name:")
+            {
+                continue;
+            }
+            description = t.chars().take(120).collect();
+            break;
+        }
+    }
+    (name, description)
+}
+
+fn read_sevo_marker(dir: &Path) -> Option<WorkflowSkillMarker> {
+    let raw = fs::read_to_string(dir.join(MANAGED_MARKER_FILE)).ok()?;
+    let m: WorkflowSkillMarker = serde_json::from_str(&raw).ok()?;
+    if m.managed_by == MANAGED_BY_SEVO {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+fn is_project_index_dir(dir_name: &str, dir: &Path) -> bool {
+    if !dir_name.starts_with("sevo-") {
+        return false;
+    }
+    match read_sevo_marker(dir) {
+        Some(m) => m.kind != WORKFLOW_KIND,
+        None => false,
+    }
+}
+
+fn copy_skill_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("创建目标技能目录失败 ({}): {e}", dst.display()))?;
+
+    // 清理目标目录里除 .sevo-managed.json 外的旧文件，保证与真源完全一致
+    if let Ok(entries) = fs::read_dir(dst) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == MANAGED_MARKER_FILE {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    copy_dir_recursive_excluding_marker(src, dst)
+}
+
+fn copy_dir_recursive_excluding_marker(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("创建目录失败 ({}): {e}", dst.display()))?;
+    let entries =
+        fs::read_dir(src).map_err(|e| format!("读取技能目录失败 ({}): {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == MANAGED_MARKER_FILE || name == ".DS_Store" || name == ".git" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_dir_recursive_excluding_marker(&from, &to)?;
+        } else if from.is_file() {
+            fs::copy(&from, &to)
+                .map_err(|e| format!("复制文件 {} -> {} 失败: {e}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn default_project_index_targets(specs: &[ResolvedAgentSpec]) -> Vec<String> {
+    let mut selected = Vec::new();
+    let mut seen_dirs = BTreeSet::new();
+    // 始终优先纳入已安装的 Agent（含 Antigravity、Claude、Codex 等）
+    for s in specs {
+        if s.is_installed() {
+            let key = normalize_dir_key(&s.skills_dir);
+            if seen_dirs.insert(key) {
+                selected.push(s.id.clone());
+            }
+        }
+    }
+    // 兜底确保通用标准 ~/.agents/skills 在内
+    if !selected.iter().any(|id| id == "codex" || id == "pi") {
+        selected.push("pi".to_string());
+    }
+    selected
+}
+
+fn normalize_dir_key(p: &Path) -> String {
+    let raw = p.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_end_matches('/');
+    if cfg!(target_os = "windows") || cfg!(target_os = "macos") {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn ensure_frontmatter(slug: &str, name: &str, description: &str, content: &str) -> String {
+    let trimmed = content.trim_start();
+    if trimmed.starts_with("---") {
+        return format!("{}\n", content.trim_end());
+    }
+    let final_name = if name.trim().is_empty() {
+        slug
+    } else {
+        name.trim()
+    };
+    let final_desc = description
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ");
+    format!(
+        "---\nname: {final_name}\ndescription: \"{final_desc}\"\n---\n\n{}\n",
+        content.trim()
+    )
+}
+
+// ============================================================================
+// Public Skills Center Operations
+// ============================================================================
+
+pub fn get_skill_hub_state(data_dir: &Path, store: &SevoStore) -> Result<SkillHubState, String> {
+    let home = user_home_dir();
+    get_skill_hub_state_with_home(data_dir, &home, store)
+}
+
+pub fn get_skill_hub_state_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+) -> Result<SkillHubState, String> {
+    let specs = resolve_all_agents(data_dir, home);
+    let meta = load_meta(data_dir);
+    let project_targets = if meta.project_index_targets_initialized {
+        meta.project_index_target_agents.clone()
+    } else {
+        default_project_index_targets(&specs)
+    };
+
+    let croot = canonical_root(data_dir);
+    let mut canonical_slugs = BTreeSet::new();
+    let mut canonical_hashes: BTreeMap<String, (String, usize, usize, String, String, PathBuf)> =
+        BTreeMap::new();
+
+    if croot.is_dir() {
+        if let Ok(entries) = fs::read_dir(&croot) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let skill_md = p.join("SKILL.md");
+                if !p.is_dir() || !skill_md.is_file() {
+                    continue;
+                }
+                let slug = entry.file_name().to_string_lossy().to_string();
+                let raw = fs::read_to_string(&skill_md).unwrap_or_default();
+                let (name, desc) = parse_skill_frontmatter(&raw, &slug);
+                let line_count = raw.lines().count();
+                let (hash, extra) = fnv1a_64_dir(&p);
+                canonical_slugs.insert(slug.clone());
+                canonical_hashes.insert(slug, (hash, line_count, extra, name, desc, p));
+            }
+        }
+    }
+
+    // 汇总每个物理目录对应的 Agent 列表（避免 ~/.agents/skills 等共享目录重复扫）
+    struct DirOwners {
+        dir: PathBuf,
+        agent_ids: Vec<String>,
+        agent_labels: Vec<String>,
+    }
+    let mut scan_dirs: BTreeMap<String, DirOwners> = BTreeMap::new();
+    for spec in &specs {
+        let mut dirs = vec![spec.skills_dir.clone()];
+        dirs.extend(spec.extra_scan_skills_dirs.iter().cloned());
+        for d in dirs {
+            let key = normalize_dir_key(&d);
+            let entry = scan_dirs.entry(key).or_insert_with(|| DirOwners {
+                dir: d.clone(),
+                agent_ids: Vec::new(),
+                agent_labels: Vec::new(),
+            });
+            if !entry.agent_ids.contains(&spec.id) {
+                entry.agent_ids.push(spec.id.clone());
+                entry.agent_labels.push(spec.label.clone());
+            }
+        }
+    }
+
+    // 扫描每个物理目录，统计各 Agent 计数 & 归集未托管 Skills
+    let mut dir_counts: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new(); // (wf, proj, unmanaged)
+    let mut unmanaged_by_slug: BTreeMap<String, Vec<DiscoveredSkillLocation>> = BTreeMap::new();
+    let mut slug_display: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+    for (dir_key, owners) in &scan_dirs {
+        let mut wf_cnt = 0usize;
+        let mut proj_cnt = 0usize;
+        let mut unm_cnt = 0usize;
+
+        if owners.dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&owners.dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let skill_md = p.join("SKILL.md");
+                    if !p.is_dir() || !skill_md.is_file() {
+                        continue;
+                    }
+                    let slug = entry.file_name().to_string_lossy().to_string();
+                    if is_project_index_dir(&slug, &p) {
+                        proj_cnt += 1;
+                        continue;
+                    }
+                    let marker = read_sevo_marker(&p);
+                    if marker.as_ref().map(|m| m.kind == WORKFLOW_KIND).unwrap_or(false)
+                        || canonical_slugs.contains(&slug)
+                    {
+                        wf_cnt += 1;
+                        continue;
+                    }
+                    // 第三方/散落未托管 Skill
+                    unm_cnt += 1;
+                    let raw = fs::read_to_string(&skill_md).unwrap_or_default();
+                    let (name, desc) = parse_skill_frontmatter(&raw, &slug);
+                    let line_count = raw.lines().count();
+                    let (hash, extra) = fnv1a_64_dir(&p);
+                    slug_display
+                        .entry(slug.clone())
+                        .or_insert_with(|| (name, desc.clone()));
+                    unmanaged_by_slug
+                        .entry(slug)
+                        .or_default()
+                        .push(DiscoveredSkillLocation {
+                            agent_ids: owners.agent_ids.clone(),
+                            agent_labels: owners.agent_labels.clone(),
+                            dir_path: p.to_string_lossy().to_string(),
+                            skill_file_path: skill_md.to_string_lossy().to_string(),
+                            content_hash: hash,
+                            line_count,
+                            extra_files_count: extra,
+                            description: desc,
+                        });
+                }
+            }
+        }
+        dir_counts.insert(dir_key.clone(), (wf_cnt, proj_cnt, unm_cnt));
+    }
+
+    // 组装 ManagedWorkflowSkill 列表及每个目标 Agent 的实时对齐状态
+    let spec_by_id: BTreeMap<&str, &ResolvedAgentSpec> =
+        specs.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut workflow_skills = Vec::new();
+    for (slug, (hash, line_count, extra, name, desc, path)) in &canonical_hashes {
+        let smeta = meta.workflow_skills.get(slug).cloned().unwrap_or_default();
+        let mut target_statuses = Vec::new();
+        let mut has_drift = false;
+
+        for aid in &smeta.target_agents {
+            let Some(spec) = spec_by_id.get(aid.as_str()) else {
+                continue;
+            };
+            let mirror_dir = spec.skills_dir.join(slug);
+            let status = if !mirror_dir.join("SKILL.md").is_file() {
+                has_drift = true;
+                "missing"
+            } else if read_sevo_marker(&mirror_dir).is_none() {
+                has_drift = true;
+                "conflict"
+            } else {
+                let (mhash, _) = fnv1a_64_dir(&mirror_dir);
+                if &mhash == hash {
+                    "synced"
+                } else {
+                    has_drift = true;
+                    "drifted"
+                }
+            };
+            target_statuses.push(SkillTargetSyncStatus {
+                agent_id: spec.id.clone(),
+                agent_label: spec.label.clone(),
+                skills_dir: spec.skills_dir.to_string_lossy().to_string(),
+                status: status.to_string(),
+            });
+        }
+
+        workflow_skills.push(ManagedWorkflowSkill {
+            slug: slug.clone(),
+            name: name.clone(),
+            description: desc.clone(),
+            canonical_path: path.to_string_lossy().to_string(),
+            content_hash: hash.clone(),
+            line_count: *line_count,
+            extra_files_count: *extra,
+            enabled: smeta.enabled,
+            target_agents: smeta.target_agents,
+            adopted_from: smeta.adopted_from,
+            updated_at: smeta.updated_at,
+            has_drift,
+            target_statuses,
+        });
+    }
+
+    // 组装未托管 Skill 分组（标记重复与内容漂移）
+    let mut unmanaged_skills = Vec::new();
+    for (slug, locations) in unmanaged_by_slug {
+        let hashes: BTreeSet<&str> = locations.iter().map(|l| l.content_hash.as_str()).collect();
+        let has_duplicate = locations.len() > 1;
+        let has_drift = hashes.len() > 1;
+        let (name, desc) = slug_display
+            .remove(&slug)
+            .unwrap_or_else(|| (slug.clone(), String::new()));
+        unmanaged_skills.push(DiscoveredSkillGroup {
+            slug,
+            name,
+            description: desc,
+            has_duplicate,
+            has_drift,
+            locations,
+        });
+    }
+    unmanaged_skills.sort_by(|a, b| {
+        b.has_drift
+            .cmp(&a.has_drift)
+            .then_with(|| b.has_duplicate.cmp(&a.has_duplicate))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+
+    // 组装 Agent 目标列表
+    let mut agent_targets = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let key = normalize_dir_key(&spec.skills_dir);
+        let (wf, proj, mut unm) = dir_counts.get(&key).copied().unwrap_or((0, 0, 0));
+        for extra_dir in &spec.extra_scan_skills_dirs {
+            let ek = normalize_dir_key(extra_dir);
+            if ek != key {
+                if let Some((_, _, eu)) = dir_counts.get(&ek) {
+                    unm += *eu;
+                }
+            }
+        }
+        agent_targets.push(AgentSkillTargetInfo {
+            id: spec.id.clone(),
+            label: spec.label.clone(),
+            tier: spec.tier,
+            is_custom: spec.is_custom,
+            installed: spec.is_installed(),
+            skills_dir: spec.skills_dir.to_string_lossy().to_string(),
+            canonical_skills_shared: spec.canonical_skills_shared,
+            managed_workflow_count: wf,
+            project_index_count: proj,
+            unmanaged_count: unm,
+        });
+    }
+
+    let legacy_sync_state = store.get_skill_sync_state()?;
+    let last_synced_at = if !meta.last_synced_at.is_empty() {
+        meta.last_synced_at
+    } else {
+        legacy_sync_state.last_synced_at
+    };
+
+    Ok(SkillHubState {
+        canonical_dir: croot.to_string_lossy().to_string(),
+        project_index_enabled: legacy_sync_state.enabled,
+        project_index_target_agents: project_targets,
+        last_synced_at,
+        agent_targets,
+        workflow_skills,
+        unmanaged_skills,
+        project_index_skills: legacy_sync_state.items,
+    })
+}
+
+pub fn read_workflow_skill(data_dir: &Path, slug: &str) -> Result<WorkflowSkillDetail, String> {
+    let clean = normalize_slug(slug)?;
+    let dir = canonical_root(data_dir).join(&clean);
+    let skill_md = dir.join("SKILL.md");
+    if !skill_md.is_file() {
+        return Err(format!("未找到托管工作流 Skill: {clean}"));
+    }
+    let content =
+        fs::read_to_string(&skill_md).map_err(|e| format!("读取 SKILL.md 失败: {e}"))?;
+    let (name, description) = parse_skill_frontmatter(&content, &clean);
+    let mut files = Vec::new();
+    collect_relative_files(&dir, &dir, &mut files);
+    let extra_files: Vec<String> = files
+        .into_iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|s| s != "SKILL.md")
+        .collect();
+    let meta = load_meta(data_dir);
+    let smeta = meta.workflow_skills.get(&clean).cloned().unwrap_or_default();
+
+    Ok(WorkflowSkillDetail {
+        slug: clean,
+        name,
+        description,
+        content,
+        canonical_path: dir.to_string_lossy().to_string(),
+        extra_files,
+        target_agents: smeta.target_agents,
+        enabled: smeta.enabled,
+    })
+}
+
+/// 一键收编本机散落 Skill 进 `~/.sevo/skills/<slug>/`（先备份，不删原文件，原地打标接管并同步多端）
+pub fn adopt_skill(
+    data_dir: &Path,
+    store: &SevoStore,
+    input: AdoptSkillInput,
+) -> Result<SkillHubState, String> {
+    let home = user_home_dir();
+    adopt_skill_with_home(data_dir, &home, store, input)
+}
+
+pub fn adopt_skill_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    input: AdoptSkillInput,
+) -> Result<SkillHubState, String> {
+    let clean_slug = normalize_slug(&input.slug)?;
+    let src_dir = PathBuf::from(input.source_dir_path.trim());
+    if !src_dir.is_dir() || !src_dir.join("SKILL.md").is_file() {
+        return Err(format!("源技能目录无效或缺少 SKILL.md: {}", src_dir.display()));
+    }
+
+    // 1. 留一份收编前安全快照，防止意外
+    let ts = Local::now().format("%Y%m%d-%H%M%S");
+    let backup_dir = data_dir
+        .join("backups")
+        .join("adopted-skills")
+        .join(format!("{clean_slug}-{ts}"));
+    let _ = copy_dir_recursive_excluding_marker(&src_dir, &backup_dir);
+
+    // 2. 复制进唯一真源 ~/.sevo/skills/<slug>/
+    let canonical_dir = canonical_root(data_dir).join(&clean_slug);
+    copy_skill_dir_contents(&src_dir, &canonical_dir)?;
+
+    let (hash, _) = fnv1a_64_dir(&canonical_dir);
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+    // 3. 给原位置原地补写 .sevo-managed.json（不删原文件，转交托管！）
+    let marker = WorkflowSkillMarker {
+        managed_by: MANAGED_BY_SEVO.to_string(),
+        kind: WORKFLOW_KIND.to_string(),
+        source_slug: clean_slug.clone(),
+        content_hash: hash.clone(),
+        updated_at: now.clone(),
+    };
+    if let Ok(mj) = serde_json::to_string_pretty(&marker) {
+        let _ = fs::write(src_dir.join(MANAGED_MARKER_FILE), format!("{mj}\n"));
+    }
+
+    // 4. 登记元数据：自动把原本所在目录归属的 Agent 纳入同步目标
+    let specs = resolve_all_agents(data_dir, home);
+    let mut targets: BTreeSet<String> = input
+        .target_agents
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|id| specs.iter().any(|s| s.id == *id))
+        .collect();
+    if let Some(parent) = src_dir.parent() {
+        let pkey = normalize_dir_key(parent);
+        for s in &specs {
+            if normalize_dir_key(&s.skills_dir) == pkey
+                || s.extra_scan_skills_dirs
+                    .iter()
+                    .any(|e| normalize_dir_key(e) == pkey)
+            {
+                targets.insert(s.id.clone());
+            }
+        }
+    }
+    if targets.is_empty() {
+        for id in default_project_index_targets(&specs) {
+            targets.insert(id);
+        }
+    }
+
+    let mut meta = load_meta(data_dir);
+    let entry = meta
+        .workflow_skills
+        .entry(clean_slug.clone())
+        .or_default();
+    entry.enabled = true;
+    entry.target_agents = targets.into_iter().collect();
+    let src_str = src_dir.to_string_lossy().to_string();
+    if !entry.adopted_from.contains(&src_str) {
+        entry.adopted_from.push(src_str);
+    }
+    entry.updated_at = now;
+    save_meta(data_dir, &meta)?;
+
+    // 5. 立即镜像同步到所有勾选的目标 Agent
+    let res = sync_all_skills_multi_agent_with_home(data_dir, home, store, None)?;
+    Ok(res.state)
+}
+
+pub fn save_workflow_skill(
+    data_dir: &Path,
+    store: &SevoStore,
+    input: SaveWorkflowSkillInput,
+) -> Result<SkillHubState, String> {
+    let home = user_home_dir();
+    save_workflow_skill_with_home(data_dir, &home, store, input)
+}
+
+pub fn save_workflow_skill_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    input: SaveWorkflowSkillInput,
+) -> Result<SkillHubState, String> {
+    let clean_slug = normalize_slug(&input.slug)?;
+    if input.content.trim().is_empty() {
+        return Err("SKILL.md 内容不能为空".to_string());
+    }
+
+    let canonical_dir = canonical_root(data_dir).join(&clean_slug);
+    fs::create_dir_all(&canonical_dir)
+        .map_err(|e| format!("创建真源技能目录失败: {e}"))?;
+    let formatted = ensure_frontmatter(&clean_slug, &input.name, &input.description, &input.content);
+    fs::write(canonical_dir.join("SKILL.md"), formatted)
+        .map_err(|e| format!("写入 SKILL.md 失败: {e}"))?;
+
+    let specs = resolve_all_agents(data_dir, home);
+    let valid_ids: BTreeSet<String> = specs.iter().map(|s| s.id.clone()).collect();
+    let mut targets: Vec<String> = input
+        .target_agents
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| valid_ids.contains(s))
+        .collect();
+    targets.sort();
+    targets.dedup();
+
+    let mut meta = load_meta(data_dir);
+    let entry = meta.workflow_skills.entry(clean_slug).or_default();
+    entry.enabled = input.enabled;
+    entry.target_agents = targets;
+    entry.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    save_meta(data_dir, &meta)?;
+
+    let res = sync_all_skills_multi_agent_with_home(data_dir, home, store, None)?;
+    Ok(res.state)
+}
+
+/// 安全解除托管：仅移除各目标目录的 `.sevo-managed.json` 标记，保留原 Skill 文件不误删
+pub fn release_workflow_skill(
+    data_dir: &Path,
+    store: &SevoStore,
+    slug: &str,
+    delete_canonical: bool,
+) -> Result<SkillHubState, String> {
+    let home = user_home_dir();
+    release_workflow_skill_with_home(data_dir, &home, store, slug, delete_canonical)
+}
+
+pub fn release_workflow_skill_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    slug: &str,
+    delete_canonical: bool,
+) -> Result<SkillHubState, String> {
+    let clean_slug = normalize_slug(slug)?;
+    let specs = resolve_all_agents(data_dir, home);
+
+    for spec in &specs {
+        let mut dirs = vec![spec.skills_dir.join(&clean_slug)];
+        for e in &spec.extra_scan_skills_dirs {
+            dirs.push(e.join(&clean_slug));
+        }
+        for d in dirs {
+            if let Some(m) = read_sevo_marker(&d) {
+                if m.kind == WORKFLOW_KIND {
+                    let _ = fs::remove_file(d.join(MANAGED_MARKER_FILE));
+                }
+            }
+        }
+    }
+
+    let mut meta = load_meta(data_dir);
+    meta.workflow_skills.remove(&clean_slug);
+    save_meta(data_dir, &meta)?;
+
+    if delete_canonical {
+        let cdir = canonical_root(data_dir).join(&clean_slug);
+        if cdir.is_dir() {
+            let _ = fs::remove_dir_all(&cdir);
+        }
+    }
+
+    get_skill_hub_state_with_home(data_dir, home, store)
+}
+
+/// 一键多端同步：同时镜像工作流 Skills 与 `sevo-*` 项目知识索引到全部勾选的 Agent 目录
+pub fn sync_all_skills_multi_agent(
+    data_dir: &Path,
+    store: &SevoStore,
+    project_index_target_agents: Option<Vec<String>>,
+) -> Result<SkillSyncMultiResult, String> {
+    let home = user_home_dir();
+    sync_all_skills_multi_agent_with_home(data_dir, &home, store, project_index_target_agents)
+}
+
+pub fn sync_all_skills_multi_agent_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    project_index_target_agents: Option<Vec<String>>,
+) -> Result<SkillSyncMultiResult, String> {
+    let specs = resolve_all_agents(data_dir, home);
+    let valid_ids: BTreeSet<String> = specs.iter().map(|s| s.id.clone()).collect();
+    let spec_by_id: BTreeMap<&str, &ResolvedAgentSpec> =
+        specs.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    let mut meta = load_meta(data_dir);
+    if let Some(custom_targets) = project_index_target_agents {
+        let mut clean: Vec<String> = custom_targets
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| valid_ids.contains(s))
+            .collect();
+        clean.sort();
+        clean.dedup();
+        meta.project_index_target_agents = clean;
+        meta.project_index_targets_initialized = true;
+    } else if !meta.project_index_targets_initialized {
+        meta.project_index_target_agents = default_project_index_targets(&specs);
+        meta.project_index_targets_initialized = true;
+    }
+
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut synced_dirs = BTreeSet::new();
+    let mut warnings = Vec::new();
+    let mut workflow_mirrors_written = 0usize;
+
+    // 1. 镜像同步工作流 Skills（按物理目录去重，防止共享 ~/.agents/skills 重复写）
+    let croot = canonical_root(data_dir);
+    // 记录每个物理目录当前期望保留哪些托管工作流 slug
+    let mut desired_wf_by_dir: BTreeMap<String, (PathBuf, BTreeSet<String>)> = BTreeMap::new();
+    // 把所有已知目标目录先登记，便于清理取消勾选后残留的托管副本
+    for spec in &specs {
+        let key = normalize_dir_key(&spec.skills_dir);
+        desired_wf_by_dir
+            .entry(key)
+            .or_insert_with(|| (spec.skills_dir.clone(), BTreeSet::new()));
+    }
+
+    for (slug, smeta) in &meta.workflow_skills {
+        if !smeta.enabled {
+            continue;
+        }
+        let src_dir = croot.join(slug);
+        if !src_dir.join("SKILL.md").is_file() {
+            continue;
+        }
+        let (hash, _) = fnv1a_64_dir(&src_dir);
+        let mut written_dir_keys = BTreeSet::new();
+
+        for aid in &smeta.target_agents {
+            let Some(spec) = spec_by_id.get(aid.as_str()) else {
+                continue;
+            };
+            let dkey = normalize_dir_key(&spec.skills_dir);
+            if let Some((_, set)) = desired_wf_by_dir.get_mut(&dkey) {
+                set.insert(slug.clone());
+            }
+            if !written_dir_keys.insert(dkey) {
+                continue;
+            }
+            let target_dir = spec.skills_dir.join(slug);
+            // 安全护栏：若目标目录已存在且没有 Sevo 标记，跳过不暴力覆盖
+            if target_dir.exists() && read_sevo_marker(&target_dir).is_none() {
+                warnings.push(format!(
+                    "{} 中已存在未托管的 `{slug}`，已跳过覆盖（可先盘点收编）",
+                    spec.label
+                ));
+                continue;
+            }
+            if let Err(err) = copy_skill_dir_contents(&src_dir, &target_dir) {
+                warnings.push(format!("{} 同步 `{slug}` 失败: {err}", spec.label));
+                continue;
+            }
+            let marker = WorkflowSkillMarker {
+                managed_by: MANAGED_BY_SEVO.to_string(),
+                kind: WORKFLOW_KIND.to_string(),
+                source_slug: slug.clone(),
+                content_hash: hash.clone(),
+                updated_at: now.clone(),
+            };
+            if let Ok(mj) = serde_json::to_string_pretty(&marker) {
+                let _ = fs::write(target_dir.join(MANAGED_MARKER_FILE), format!("{mj}\n"));
+            }
+            synced_dirs.insert(spec.skills_dir.to_string_lossy().to_string());
+            workflow_mirrors_written += 1;
+        }
+    }
+
+    // 清理已取消勾选/停用的 Sevo 托管工作流副本（严格要求 .sevo-managed.json kind == "workflow"）
+    for (_, (dir_path, keep_slugs)) in &desired_wf_by_dir {
+        if !dir_path.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(dir_path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let slug = entry.file_name().to_string_lossy().to_string();
+                if keep_slugs.contains(&slug) {
+                    continue;
+                }
+                if let Some(m) = read_sevo_marker(&p) {
+                    if m.kind == WORKFLOW_KIND {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 同步 `sevo-*` 项目知识索引到所有勾选的目标 Agent 目录
+    let mut project_index_synced = 0usize;
+    let project_enabled = store.get_skill_sync_state()?.enabled;
+    let project_inputs = if project_enabled {
+        store.collect_skill_project_inputs()?
+    } else {
+        Vec::new()
+    };
+
+    let mut active_proj_dirs = BTreeSet::new();
+    for aid in &meta.project_index_target_agents {
+        if let Some(spec) = spec_by_id.get(aid.as_str()) {
+            let dkey = normalize_dir_key(&spec.skills_dir);
+            if active_proj_dirs.insert(dkey) {
+                match skill_sync::sync_skills_to_dir(&spec.skills_dir, &project_inputs, &now) {
+                    Ok(items) => {
+                        project_index_synced = project_index_synced.max(items.len());
+                        synced_dirs.insert(spec.skills_dir.to_string_lossy().to_string());
+                    }
+                    Err(err) => warnings.push(format!("{} 同步项目索引失败: {err}", spec.label)),
+                }
+            }
+        }
+    }
+    // 对取消勾选项目索引的 Agent 目录，清理其中 Sevo 自动生成的 sevo-* 索引（不动第三方与 workflow）
+    for spec in &specs {
+        let dkey = normalize_dir_key(&spec.skills_dir);
+        if !active_proj_dirs.contains(&dkey) && spec.skills_dir.is_dir() {
+            let _ = skill_sync::sync_skills_to_dir(&spec.skills_dir, &[], &now);
+        }
+    }
+
+    // 保持旧 store 默认状态同步刷新
+    if project_enabled {
+        let _ = store.sync_all_skills();
+    }
+
+    meta.last_synced_at = now;
+    save_meta(data_dir, &meta)?;
+
+    let state = get_skill_hub_state_with_home(data_dir, home, store)?;
+    Ok(SkillSyncMultiResult {
+        synced_dirs: synced_dirs.into_iter().collect(),
+        workflow_mirrors_written,
+        project_index_synced,
+        warnings,
+        state,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-skill-hub-{name}-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_inventory_drift_adopt_multi_agent_mirror_and_safe_release() {
+        let data_dir = temp_dir("data");
+        let home = temp_dir("home");
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+
+        // 模拟 2 处散落同名 Skill 且内容不同（版本漂移），以及 1 处带 scripts/ 的独有 Skill
+        let codex_skill = home.join(".codex/skills/tscli-workbench");
+        fs::create_dir_all(codex_skill.join("scripts")).unwrap();
+        fs::write(
+            codex_skill.join("SKILL.md"),
+            "---\nname: tscli-workbench\ndescription: \"Run tscli workbench tasks\"\n---\n\n# Steps\n1. Run script\n",
+        )
+        .unwrap();
+        fs::write(codex_skill.join("scripts/run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+
+        let claude_dup = home.join(".claude/skills/deploy-app");
+        let cursor_dup = home.join(".cursor/skills/deploy-app");
+        fs::create_dir_all(&claude_dup).unwrap();
+        fs::create_dir_all(&cursor_dup).unwrap();
+        fs::write(
+            claude_dup.join("SKILL.md"),
+            "---\nname: deploy-app\ndescription: \"Deploy v2\"\n---\nNew version\n",
+        )
+        .unwrap();
+        fs::write(
+            cursor_dup.join("SKILL.md"),
+            "---\nname: deploy-app\ndescription: \"Deploy v1\"\n---\nOld version\n",
+        )
+        .unwrap();
+
+        // 1. 全机盘点应识别出 tscli-workbench 与漂移的 deploy-app
+        let state0 = get_skill_hub_state_with_home(&data_dir, &home, &store).unwrap();
+        assert_eq!(state0.unmanaged_skills.len(), 2);
+        let deploy_grp = state0
+            .unmanaged_skills
+            .iter()
+            .find(|g| g.slug == "deploy-app")
+            .unwrap();
+        assert!(deploy_grp.has_duplicate);
+        assert!(deploy_grp.has_drift);
+
+        // 2. 一键收编 tscli-workbench 并分发到 Claude + Antigravity + Codex（~/.agents/skills）
+        let state1 = adopt_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            AdoptSkillInput {
+                slug: "tscli-workbench".to_string(),
+                source_dir_path: codex_skill.to_string_lossy().to_string(),
+                target_agents: vec![
+                    "claude".to_string(),
+                    "antigravity".to_string(),
+                    "codex".to_string(),
+                ],
+            },
+        )
+        .unwrap();
+
+        // 真源 + 附属脚本 + 备份均存在
+        assert!(data_dir
+            .join("skills/tscli-workbench/scripts/run.sh")
+            .is_file());
+        // 原位置不删，且写入了托管标记
+        assert!(codex_skill.join("SKILL.md").is_file());
+        assert!(codex_skill.join(MANAGED_MARKER_FILE).is_file());
+        // 多端同步成功（含 Antigravity ~/.gemini/config/skills 与 Claude ~/.claude/skills）
+        assert!(home
+            .join(".claude/skills/tscli-workbench/scripts/run.sh")
+            .is_file());
+        assert!(home
+            .join(".gemini/config/skills/tscli-workbench/SKILL.md")
+            .is_file());
+        assert!(home
+            .join(".agents/skills/tscli-workbench/SKILL.md")
+            .is_file());
+        assert_eq!(state1.workflow_skills.len(), 1);
+        assert!(!state1.workflow_skills[0].has_drift);
+
+        // 3. 修改真源后自动同步并覆盖所有托管镜像
+        let state2 = save_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            SaveWorkflowSkillInput {
+                slug: "tscli-workbench".to_string(),
+                name: "tscli-workbench".to_string(),
+                description: "Updated desc".to_string(),
+                content: "---\nname: tscli-workbench\ndescription: \"Updated desc\"\n---\n\n# Updated\n".to_string(),
+                enabled: true,
+                target_agents: vec!["claude".to_string(), "antigravity".to_string()],
+            },
+        )
+        .unwrap();
+        assert!(fs::read_to_string(home.join(".claude/skills/tscli-workbench/SKILL.md"))
+            .unwrap()
+            .contains("# Updated"));
+        // 取消勾选 codex 后，~/.agents/skills 中的托管副本被安全清理，而 ~/.claude/skills 中未托管的 deploy-app 毫发无损
+        assert!(!home.join(".agents/skills/tscli-workbench").exists());
+        assert!(claude_dup.join("SKILL.md").is_file());
+        assert!(!state2.workflow_skills[0].has_drift);
+
+        // 4. 安全解除托管：仅删标记，保留文件
+        let state3 = release_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            "tscli-workbench",
+            false,
+        )
+        .unwrap();
+        assert!(home.join(".claude/skills/tscli-workbench/SKILL.md").is_file());
+        assert!(!home
+            .join(".claude/skills/tscli-workbench")
+            .join(MANAGED_MARKER_FILE)
+            .exists());
+        assert_eq!(state3.workflow_skills.len(), 1); // canonical kept when delete_canonical=false
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&home);
+    }
+}

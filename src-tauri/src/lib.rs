@@ -1,4 +1,5 @@
 pub mod acp;
+pub mod agent_catalog;
 pub mod agent_hub;
 pub mod collector;
 pub mod curator;
@@ -8,6 +9,7 @@ pub mod rsi;
 #[cfg(test)]
 #[cfg(test)]
 mod seed;
+pub mod skill_hub;
 pub mod skill_sync;
 pub mod store;
 pub mod updater;
@@ -1042,6 +1044,78 @@ fn sync_mcps_to_agents(
     agent_hub::sync_mcps_to_agents(&state.data_dir, agent_ids)
 }
 
+#[tauri::command]
+fn save_custom_agent(
+    state: State<'_, AppState>,
+    input: agent_catalog::CustomAgentInput,
+) -> Result<agent_hub::AgentHubState, String> {
+    agent_hub::save_custom_agent(&state.data_dir, input)
+}
+
+#[tauri::command]
+fn delete_custom_agent(
+    state: State<'_, AppState>,
+    agent_id: String,
+) -> Result<agent_hub::AgentHubState, String> {
+    agent_hub::delete_custom_agent(&state.data_dir, &agent_id)
+}
+
+#[tauri::command]
+fn get_skill_hub_state(state: State<'_, AppState>) -> Result<skill_hub::SkillHubState, String> {
+    let store = lock_store(&state)?;
+    skill_hub::get_skill_hub_state(&state.data_dir, &store)
+}
+
+#[tauri::command]
+fn read_workflow_skill(
+    state: State<'_, AppState>,
+    slug: String,
+) -> Result<skill_hub::WorkflowSkillDetail, String> {
+    skill_hub::read_workflow_skill(&state.data_dir, &slug)
+}
+
+#[tauri::command]
+fn adopt_skill(
+    state: State<'_, AppState>,
+    input: skill_hub::AdoptSkillInput,
+) -> Result<skill_hub::SkillHubState, String> {
+    let store = lock_store(&state)?;
+    skill_hub::adopt_skill(&state.data_dir, &store, input)
+}
+
+#[tauri::command]
+fn save_workflow_skill(
+    state: State<'_, AppState>,
+    input: skill_hub::SaveWorkflowSkillInput,
+) -> Result<skill_hub::SkillHubState, String> {
+    let store = lock_store(&state)?;
+    skill_hub::save_workflow_skill(&state.data_dir, &store, input)
+}
+
+#[tauri::command]
+fn release_workflow_skill(
+    state: State<'_, AppState>,
+    slug: String,
+    delete_canonical: Option<bool>,
+) -> Result<skill_hub::SkillHubState, String> {
+    let store = lock_store(&state)?;
+    skill_hub::release_workflow_skill(
+        &state.data_dir,
+        &store,
+        &slug,
+        delete_canonical.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+fn sync_all_skills_multi_agent(
+    state: State<'_, AppState>,
+    project_index_target_agents: Option<Vec<String>>,
+) -> Result<skill_hub::SkillSyncMultiResult, String> {
+    let store = lock_store(&state)?;
+    skill_hub::sync_all_skills_multi_agent(&state.data_dir, &store, project_index_target_agents)
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         state.updater.set_window_visible(true);
@@ -1814,6 +1888,14 @@ pub fn run() {
             save_mcp_server,
             delete_mcp_server,
             sync_mcps_to_agents,
+            save_custom_agent,
+            delete_custom_agent,
+            get_skill_hub_state,
+            read_workflow_skill,
+            adopt_skill,
+            save_workflow_skill,
+            release_workflow_skill,
+            sync_all_skills_multi_agent,
         ])
         .build(tauri::generate_context!())
         .expect("构建 Sevo 桌面应用失败");
