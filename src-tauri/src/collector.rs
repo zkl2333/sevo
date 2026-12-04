@@ -87,6 +87,13 @@ const INGEST_SOURCE_CATALOG: &[IngestSourceDef] = &[
         location_hint: "~/.zcode/cli/db/db.sqlite",
     },
     IngestSourceDef {
+        id: "dsh",
+        category: "session",
+        label: "DeepSeek Harness 会话",
+        description: "增量解压读取 DeepSeek Harness (dsh) 本地会话日志中的用户纠正与排障修复线索",
+        location_hint: "~/.dsh/sessions",
+    },
+    IngestSourceDef {
         id: "codex_memory",
         category: "memory",
         label: "Codex 长期记忆",
@@ -170,6 +177,7 @@ pub struct CollectorRoots {
     pub opencode_root: Option<PathBuf>,
     pub pi_root: Option<PathBuf>,
     pub zcode_root: Option<PathBuf>,
+    pub dsh_root: Option<PathBuf>,
 }
 
 impl CollectorRoots {
@@ -234,6 +242,7 @@ impl CollectorRoots {
                 .map(|h| h.join(".config").join("opencode")),
             pi_root: home.as_ref().map(|h| h.join(".pi")),
             zcode_root: home.as_ref().map(|h| h.join(".zcode")),
+            dsh_root: home.as_ref().map(|h| h.join(".dsh")),
         }
     }
 }
@@ -273,6 +282,11 @@ fn detect_ingest_source(
             .zcode_root
             .as_ref()
             .map(|r| r.join("cli").join("db").join("db.sqlite").is_file())
+            .unwrap_or(false),
+        "dsh" => roots
+            .dsh_root
+            .as_ref()
+            .map(|r| r.join("sessions").is_dir())
             .unwrap_or(false),
         "codex_memory" => roots
             .codex_root
@@ -444,7 +458,15 @@ pub fn scan_sessions_with_roots(
     } else {
         HashMap::new()
     };
-    let ordered_session_sources = ["antigravity", "codex", "claude", "cursor", "zcode", "tspace"];
+    let ordered_session_sources = [
+        "antigravity",
+        "codex",
+        "claude",
+        "cursor",
+        "zcode",
+        "dsh",
+        "tspace",
+    ];
     let ordered_memory_sources = [
         "codex_memory",
         "tspace_memory",
@@ -500,6 +522,14 @@ pub fn scan_sessions_with_roots(
                 store,
                 &mappings,
                 roots.zcode_root.as_deref(),
+                now_ms,
+                allow_zero_backfill,
+                &mut session_budget,
+            ),
+            "dsh" => scan_dsh(
+                store,
+                &mappings,
+                roots.dsh_root.as_deref(),
                 now_ms,
                 allow_zero_backfill,
                 &mut session_budget,
@@ -3055,6 +3085,381 @@ fn scan_zcode(
         extra_json: "{}".to_string(),
         updated_at: String::new(),
     });
+
+    stat
+}
+
+// ==================== 4.6 DeepSeek Harness (dsh) Collector ====================
+
+fn collect_dsh_session_files(dir: &Path, depth: usize, out: &mut Vec<(i64, i64, PathBuf)>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_dsh_session_files(&p, depth + 1, out);
+        } else if p.is_file() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let is_dsh_session = name.starts_with("session.")
+                && (name.ends_with(".jsonl.zstd") || name.ends_with(".jsonl"));
+            if is_dsh_session {
+                if let Some((mtime_ms, size)) = file_mtime_and_size(&p) {
+                    out.push((mtime_ms, size, p));
+                }
+            }
+        }
+    }
+}
+
+fn decode_multiframe_zstd(bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    let is_zstd_magic = bytes.len() >= 4
+        && (bytes[0..4] == [0x28, 0xB5, 0x2F, 0xFD]
+            || ((bytes[0] & 0xF0) == 0x50 && bytes[1..4] == [0x2A, 0x4D, 0x18]));
+    if !is_zstd_magic {
+        return Ok(String::from_utf8_lossy(bytes).to_string());
+    }
+
+    let mut input = bytes;
+    let mut frame_dec = ruzstd::FrameDecoder::new();
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(3).min(8 * 1024 * 1024));
+    let mut frame_count = 0usize;
+
+    while !input.is_empty() {
+        match ruzstd::StreamingDecoder::new_with_decoder(&mut input, &mut frame_dec) {
+            Ok(mut dec) => {
+                if let Err(err) = std::io::Read::read_to_end(&mut dec, &mut out) {
+                    if frame_count > 0 {
+                        // Tolerate partially flushed trailing frame in an active session
+                        break;
+                    }
+                    return Err(format!("Zstd 帧解压失败: {err}"));
+                }
+                frame_count += 1;
+            }
+            Err(ruzstd::frame_decoder::FrameDecoderError::ReadFrameHeaderError(
+                ruzstd::frame::ReadFrameHeaderError::SkipFrame { length, .. },
+            )) => {
+                let skip = length as usize;
+                if input.len() < skip {
+                    break;
+                }
+                input = &input[skip..];
+            }
+            Err(err) => {
+                if frame_count > 0 {
+                    break;
+                }
+                return Err(format!("Zstd 帧头解析失败: {err}"));
+            }
+        }
+    }
+
+    Ok(String::from_utf8_lossy(&out).to_string())
+}
+
+fn extract_dsh_text_blocks(content: Option<&Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.trim().to_string();
+    }
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in arr {
+        let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+        if item_type == "text" {
+            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed);
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn scan_dsh(
+    store: &SevoStore,
+    mappings: &[ProjectMappingRecord],
+    root: Option<&Path>,
+    now_ms: i64,
+    allow_zero_backfill: bool,
+    remaining_budget: &mut usize,
+) -> ScanSourceStat {
+    let mut stat = ScanSourceStat {
+        source: "dsh".to_string(),
+        scanned_files: 0,
+        added_clues: 0,
+        skipped_reason: None,
+    };
+    let Some(root) = root.filter(|p| p.exists()) else {
+        stat.skipped_reason = Some("未检测到 DeepSeek Harness 本地目录".to_string());
+        return stat;
+    };
+
+    let sessions_dir = root.join("sessions");
+    if !sessions_dir.is_dir() {
+        stat.skipped_reason = Some("未找到 DeepSeek Harness sessions 目录".to_string());
+        return stat;
+    }
+
+    let is_cold_start = store.count_source_cursors("dsh").unwrap_or(0) == 0;
+    let window_ms = if allow_zero_backfill {
+        SINGLE_SOURCE_BACKFILL_WINDOW_MS
+    } else {
+        COLD_START_WINDOW_MS
+    };
+    let cutoff_ms = now_ms - window_ms;
+
+    let mut candidates = Vec::new();
+    collect_dsh_session_files(&sessions_dir, 0, &mut candidates);
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (mtime_ms, size, session_path) in candidates {
+        let locator = session_path.to_string_lossy().to_string();
+        let prev_cursor = store.get_source_cursor("dsh", &locator).ok().flatten();
+        let prev_extra: Value = prev_cursor
+            .as_ref()
+            .and_then(|c| serde_json::from_str(&c.extra_json).ok())
+            .unwrap_or_else(|| json!({}));
+        let was_cold_skipped = prev_extra
+            .get("cold_skipped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let should_backfill_cold = allow_zero_backfill && was_cold_skipped && mtime_ms >= cutoff_ms;
+
+        if let Some(ref cur) = prev_cursor {
+            if !should_backfill_cold && mtime_ms <= cur.mtime_ms && size == cur.byte_offset {
+                continue;
+            }
+        }
+
+        if is_cold_start && mtime_ms < cutoff_ms {
+            let _ = store.upsert_source_cursor(&SourceCursor {
+                source: "dsh".to_string(),
+                locator,
+                mtime_ms,
+                byte_offset: size,
+                last_seq: 0,
+                extra_json: json!({ "cold_skipped": true }).to_string(),
+                updated_at: String::new(),
+            });
+            continue;
+        }
+
+        if *remaining_budget == 0 {
+            break;
+        }
+
+        let Ok(raw_bytes) = fs::read(&session_path) else {
+            continue;
+        };
+        let Ok(decoded_text) = decode_multiframe_zstd(&raw_bytes) else {
+            continue;
+        };
+
+        stat.scanned_files += 1;
+
+        let mut cached_cwd = prev_extra
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let mut cached_session_id = prev_extra
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let mut is_internal = prev_extra
+            .get("internal_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut prev_line_count = if should_backfill_cold {
+            0usize
+        } else {
+            prev_cursor
+                .as_ref()
+                .map(|c| c.last_seq.max(0) as usize)
+                .unwrap_or(0)
+        };
+        if prev_cursor
+            .as_ref()
+            .is_some_and(|c| !should_backfill_cold && size < c.byte_offset)
+        {
+            prev_line_count = 0;
+            is_internal = false;
+        }
+
+        let mut turns = Vec::new();
+        let mut tool_names: HashMap<String, String> = HashMap::new();
+        let mut parsed_lines = 0usize;
+        let mut real_user_seen = 0usize;
+
+        for raw_line in decoded_text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                // Stop before incomplete trailing line
+                break;
+            };
+            parsed_lines += 1;
+
+            let rec_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if rec_type == "session" {
+                if let Some(sid) = val
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    cached_session_id = Some(sid.to_string());
+                }
+                if let Some(cwd) = val
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    cached_cwd = Some(cwd.to_string());
+                }
+                continue;
+            }
+
+            if rec_type == "tool/call" {
+                if let Some(data) = val.get("data") {
+                    if let (Some(cid), Some(name)) = (
+                        data.get("callId").and_then(|v| v.as_str()),
+                        data.get("name").and_then(|v| v.as_str()),
+                    ) {
+                        tool_names.insert(cid.to_string(), name.to_string());
+                    }
+                }
+                continue;
+            }
+
+            if parsed_lines <= prev_line_count || is_internal {
+                continue;
+            }
+
+            let Some(data) = val.get("data") else {
+                continue;
+            };
+
+            match rec_type {
+                "user/message" => {
+                    // Only capture real user input; drop runtime/context/skill-catalog/model-selection injections
+                    let source_kind = data
+                        .get("source")
+                        .and_then(|s| s.get("kind"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if source_kind != "user" {
+                        continue;
+                    }
+                    let text = extract_dsh_text_blocks(data.get("content"));
+                    if text.is_empty() {
+                        continue;
+                    }
+                    real_user_seen += 1;
+                    if real_user_seen <= 3 && is_internal_run_text(&text) {
+                        is_internal = true;
+                        turns.clear();
+                        continue;
+                    }
+                    turns.push(TurnEvent::User { text });
+                }
+                "assistant/message" => {
+                    let msg = data.get("message").unwrap_or(data);
+                    let text = extract_dsh_text_blocks(msg.get("content"));
+                    if !text.is_empty() {
+                        turns.push(TurnEvent::Assistant { text });
+                    }
+                }
+                "tool/result" => {
+                    let msg = data.get("message").unwrap_or(data);
+                    let call_id = msg
+                        .get("toolCallId")
+                        .or_else(|| data.get("callId"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let tool_name = tool_names
+                        .get(call_id)
+                        .cloned()
+                        .unwrap_or_else(|| "dsh_tool".to_string());
+                    let text = extract_dsh_text_blocks(msg.get("content"));
+                    let is_err_flag = msg
+                        .get("isError")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let err_obj = data.get("error").filter(|v| !v.is_null());
+                    if is_err_flag || err_obj.is_some() || has_nonzero_exit_code(&text) {
+                        let err_prefix = err_obj
+                            .map(|e| {
+                                let name = e.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let code = e.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                                let msg_s = e.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                                [name, code, msg_s]
+                                    .into_iter()
+                                    .filter(|s| !s.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                            .unwrap_or_default();
+                        let detail = match (err_prefix.is_empty(), text.is_empty()) {
+                            (false, false) => format!("{err_prefix}\n{text}"),
+                            (false, true) => err_prefix,
+                            (true, _) => text,
+                        };
+                        turns.push(TurnEvent::ToolError {
+                            tool: tool_name,
+                            detail,
+                        });
+                    } else {
+                        turns.push(TurnEvent::ToolOk);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !is_internal && !turns.is_empty() {
+            let signals = extract_signals_from_turns(&turns);
+            stat.added_clues += persist_signals(
+                store,
+                mappings,
+                "dsh",
+                cached_session_id.as_deref(),
+                cached_cwd.as_deref(),
+                signals,
+                remaining_budget,
+            );
+        }
+
+        let _ = store.upsert_source_cursor(&SourceCursor {
+            source: "dsh".to_string(),
+            locator,
+            mtime_ms,
+            byte_offset: size,
+            last_seq: parsed_lines as i64,
+            extra_json: json!({
+                "cwd": cached_cwd,
+                "session_id": cached_session_id,
+                "internal_run": is_internal
+            })
+            .to_string(),
+            updated_at: String::new(),
+        });
+    }
 
     stat
 }
@@ -6623,16 +7028,16 @@ pnpm test
             ..Default::default()
         };
 
-        // 1. Default ingest state has 13 sources (6 session + 7 memory), all enabled
+        // 1. Default ingest state has 14 sources (7 session + 7 memory), all enabled
         let initial = build_ingest_state(&store, &roots).expect("initial ingest state");
-        assert_eq!(initial.sources.len(), 13);
+        assert_eq!(initial.sources.len(), 14);
         assert_eq!(
             initial
                 .sources
                 .iter()
                 .filter(|s| s.category == "session")
                 .count(),
-            6
+            7
         );
         assert_eq!(
             initial
@@ -6901,5 +7306,193 @@ pnpm test
         assert!(clues.iter().all(|c| !c.title.contains("内部注入消息")));
         assert!(clues.iter().any(|c| c.source == "zcode" && c.project == "my-zcode-app"));
         assert!(clues.iter().any(|c| c.source == "zcode_memory" && c.project == "my-zcode-app"));
+    }
+
+    fn make_raw_zstd_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(payload.len() + 9);
+        // RFC 8878 Zstd magic number
+        frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+        // Frame_Header_Descriptor = 0x00 (Single_Segment=0, no checksum, no dict, no FCS)
+        frame.push(0x00);
+        // Window_Descriptor = 0x00 (1 KB window)
+        frame.push(0x00);
+        // Block_Header (24-bit LE): Last_Block=1, Block_Type=0 (Raw), Block_Size=payload.len()
+        let block_hdr: u32 = ((payload.len() as u32) << 3) | 1;
+        frame.push((block_hdr & 0xFF) as u8);
+        frame.push(((block_hdr >> 8) & 0xFF) as u8);
+        frame.push(((block_hdr >> 16) & 0xFF) as u8);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn test_dsh_multiframe_zstd_session_collection_and_filtering() {
+        let tmp = TestTempDir::new("dsh-e2e");
+        let data_dir = tmp.path.join("sevo-data");
+        let dsh_root = tmp.path.join(".dsh");
+        let repo_dir = tmp.path.join("my-dsh-app");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let repo_dir_str = repo_dir.to_string_lossy().to_string();
+
+        let sess_dir = dsh_root
+            .join("sessions")
+            .join("encoded-cwd")
+            .join("019d0000-0000-7000-8000-000000000001");
+        fs::create_dir_all(&sess_dir).unwrap();
+        let sess_file = sess_dir.join("session.v4.jsonl.zstd");
+
+        // Frame 1: session header + injected non-user messages (must be filtered) + real user correction
+        let frame1_lines = [
+            json!({
+                "type": "session",
+                "id": "019d0000-0000-7000-8000-000000000001",
+                "cwd": &repo_dir_str,
+                "createdAt": 1_796_369_990_000_i64,
+                "version": 4,
+                "agentPreset": "default"
+            })
+            .to_string(),
+            json!({
+                "type": "user/message",
+                "data": {
+                    "role": "user",
+                    "source": { "kind": "agent-instructions" },
+                    "content": [{ "type": "text", "text": "不对，不要用这个，这是系统注入的指令" }]
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "user/message",
+                "data": {
+                    "role": "user",
+                    "source": { "kind": "skill-catalog" },
+                    "content": [{ "type": "text", "text": "错了，这是技能目录注入" }]
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "user/message",
+                "data": {
+                    "role": "user",
+                    "source": { "kind": "user" },
+                    "content": [{ "type": "text", "text": "不对，不要用 npm install，这个项目统一用 pnpm install 管理 src/App.tsx 依赖" }]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        // Frame 2: 2 consecutive tool errors + recovery + assistant fix summary
+        let frame2_lines = [
+            json!({
+                "type": "tool/call",
+                "data": { "callId": "call_1", "name": "shell", "arguments": "{\"cmd\":\"cargo test\"}" }
+            })
+            .to_string(),
+            json!({
+                "type": "tool/result",
+                "data": {
+                    "message": {
+                        "role": "tool",
+                        "toolCallId": "call_1",
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "error[E0433]: failed to resolve in src/lib.rs" }]
+                    },
+                    "error": { "name": "ShellError", "code": "EXIT_1" }
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "tool/call",
+                "data": { "callId": "call_2", "name": "shell", "arguments": "{\"cmd\":\"cargo test\"}" }
+            })
+            .to_string(),
+            json!({
+                "type": "tool/result",
+                "data": {
+                    "message": {
+                        "role": "tool",
+                        "toolCallId": "call_2",
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "missing feature flag in Cargo.toml" }]
+                    }
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "tool/call",
+                "data": { "callId": "call_3", "name": "shell", "arguments": "{\"cmd\":\"cargo test --all-features\"}" }
+            })
+            .to_string(),
+            json!({
+                "type": "tool/result",
+                "data": {
+                    "message": {
+                        "role": "tool",
+                        "toolCallId": "call_3",
+                        "isError": false,
+                        "content": [{ "type": "text", "text": "test result: ok. 12 passed" }]
+                    }
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "assistant/message",
+                "data": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            { "type": "reasoning", "text": "internal thought" },
+                            { "type": "text", "text": "已修复 Cargo.toml 特性开关问题，补充 --all-features 后全部测试通过。" }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let mut multi_frame = make_raw_zstd_frame(frame1_lines.as_bytes());
+        multi_frame.extend_from_slice(&make_raw_zstd_frame(frame2_lines.as_bytes()));
+        fs::write(&sess_file, &multi_frame).unwrap();
+
+        let (file_mtime_ms, _) = file_mtime_and_size(&sess_file).unwrap();
+        let now_ms = file_mtime_ms + 5_000;
+
+        let store = SevoStore::open(data_dir).unwrap();
+        let roots = CollectorRoots {
+            dsh_root: Some(dsh_root),
+            ..Default::default()
+        };
+
+        let res = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["dsh".to_string()]),
+            now_ms,
+        )
+        .expect("dsh scan");
+        let dsh_stat = res.sources.iter().find(|s| s.source == "dsh").unwrap();
+        assert_eq!(dsh_stat.scanned_files, 1);
+        assert_eq!(dsh_stat.added_clues, 2, "dsh_stat={:?}", dsh_stat);
+
+        let clues = store.list_clues(Some("pending")).unwrap();
+        assert!(clues.iter().all(|c| !c.title.contains("系统注入")));
+        assert!(clues.iter().all(|c| !c.title.contains("技能目录")));
+        assert!(clues.iter().any(|c| c.source == "dsh" && c.project == "my-dsh-app" && c.signal_kind == "用户纠正"));
+        assert!(clues.iter().any(|c| c.source == "dsh" && c.project == "my-dsh-app" && c.signal_kind == "踩坑排障"));
+
+        // Second scan without file change must be a no-op (incremental cursor hit)
+        let res2 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["dsh".to_string()]),
+            now_ms + 1_000,
+        )
+        .expect("dsh rescan");
+        assert_eq!(res2.total_added, 0);
+        assert_eq!(res2.sources[0].scanned_files, 0);
     }
 }

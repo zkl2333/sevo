@@ -60,6 +60,7 @@ const HARNESS_INGEST_SOURCE_MAP: Record<string, string[]> = {
   opencode: ['opencode_memory'],
   pi: ['opencode_memory'],
   zcode: ['zcode', 'zcode_memory'],
+  dsh: ['dsh'],
 }
 
 const ADE_SOURCE_IDS = new Set(['tspace', 'tspace_memory'])

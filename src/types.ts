@@ -151,6 +151,7 @@ export type ClueSource =
   | 'claude'
   | 'cursor'
   | 'zcode'
+  | 'dsh'
   | 'codex_memory'
   | 'tspace_memory'
   | 'claude_memory'

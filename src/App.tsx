@@ -450,7 +450,6 @@ export default function App() {
               proposals={ws.proposals}
               clues={ws.clues}
               curatorEngines={ws.curatorEngines}
-              automationSettings={ws.automationSettings}
               habits={ws.habits}
               pushedNoteIds={ws.pushedNoteIds}
               busyId={ws.busyId}

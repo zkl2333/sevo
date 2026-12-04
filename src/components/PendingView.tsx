@@ -27,7 +27,6 @@ import { Separator } from './ui/separator'
 import { Heading, Subheading } from './ui/heading'
 import { Input } from './ui/input'
 import type {
-  AutomationSettings,
   Clue,
   ClueSignalKind,
   ClueSource,
@@ -49,7 +48,6 @@ interface PendingViewProps {
   proposals: Proposal[]
   clues: Clue[]
   curatorEngines: CuratorEngineInfo[]
-  automationSettings?: AutomationSettings | null
   habits: Habit[]
   pushedNoteIds: Record<string, boolean>
   busyId: string | null
@@ -105,6 +103,8 @@ function clueSourceLabel(source: ClueSource): string {
       return 'Cursor'
     case 'zcode':
       return 'ZCode'
+    case 'dsh':
+      return 'DeepSeek Harness'
     case 'codex_memory':
       return 'Codex 记忆'
     case 'tspace_memory':
@@ -132,10 +132,6 @@ function clueSignalBadgeColor(kind: ClueSignalKind): 'amber' | 'sky' | 'indigo' 
   return 'zinc'
 }
 
-function formatEngineLabel(label: string): string {
-  return label.replace(/\s*\([^)]*\)\s*$/, '').trim() || label
-}
-
 function countTextLines(text: string): number {
   if (!text.trim()) return 0
   return text.split('\n').length
@@ -145,7 +141,6 @@ export function PendingView({
   proposals,
   clues,
   curatorEngines,
-  automationSettings,
   habits,
   pushedNoteIds,
   busyId,
@@ -259,43 +254,6 @@ export function PendingView({
     () => curatorEngines.filter((engine) => engine.available),
     [curatorEngines]
   )
-
-  const preferredEngine = useMemo(
-    () => availableEngines.find((engine) => engine.preferred) ?? availableEngines[0] ?? null,
-    [availableEngines]
-  )
-
-  const qualitySlotSummary = useMemo(() => {
-    const qId = automationSettings?.qualityEngineId?.trim() || ''
-    const eng = (qId ? availableEngines.find((e) => e.id === qId) : null) ?? preferredEngine
-    if (!eng) return '未配置'
-    const m = automationSettings?.qualityModel?.trim() || eng.model
-    const shortModel = m ? m.split('/').pop() : ''
-    return shortModel ? `${formatEngineLabel(eng.label)} · ${shortModel}` : formatEngineLabel(eng.label)
-  }, [automationSettings?.qualityEngineId, automationSettings?.qualityModel, availableEngines, preferredEngine])
-
-  const fastSlotSummary = useMemo(() => {
-    const fId = automationSettings?.fastEngineId?.trim() || ''
-    const qId = automationSettings?.qualityEngineId?.trim() || ''
-    const eng =
-      (fId ? availableEngines.find((e) => e.id === fId) : null) ??
-      (qId ? availableEngines.find((e) => e.id === qId) : null) ??
-      preferredEngine
-    if (!eng) return '未配置'
-    const m =
-      automationSettings?.fastModel?.trim() ||
-      (!fId ? automationSettings?.qualityModel?.trim() : '') ||
-      eng.model
-    const shortModel = m ? m.split('/').pop() : ''
-    return shortModel ? `${formatEngineLabel(eng.label)} · ${shortModel}` : formatEngineLabel(eng.label)
-  }, [
-    automationSettings?.fastEngineId,
-    automationSettings?.fastModel,
-    automationSettings?.qualityEngineId,
-    automationSettings?.qualityModel,
-    availableEngines,
-    preferredEngine,
-  ])
 
   const isAnyCurating = curatingTarget !== null
   const isCuratingBatch =
@@ -411,63 +369,34 @@ export function PendingView({
     <div className="space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 space-y-0.5">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <Heading>待处理</Heading>
-            {filter === 'clues' ? (
-              <Badge
-                tone={pendingClueCount > 0 ? 'amber' : 'zinc'}
-                className="tabular-nums"
-              >
-                {pendingClueCount > 0 ? `${pendingClueCount} 条待提炼` : '线索池已清空'}
-              </Badge>
-            ) : (
-              <Badge
-                tone={
-                  pendingCount > 0
-                    ? 'amber'
-                    : scopedProposals.length > 0
-                      ? 'green'
-                      : 'zinc'
-                }
-                className="tabular-nums"
-              >
-                {pendingCount > 0
-                  ? `${pendingCount} 条待确认`
-                  : scopedProposals.length > 0
-                    ? '已全部处理'
-                    : pendingClueCount > 0
-                      ? `${pendingClueCount} 条线索待提炼`
-                      : '暂无待处理'}
-              </Badge>
-            )}
-          </div>
-          <p className="text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
-            {filter === 'clues'
-              ? '自动捕获的排障与纠偏线索，经总编核实真实源码后提炼为局部改动提案。'
-              : '日常排障后沉淀的笔记改动建议，确认后写入本地文件并更新搜索索引。'}
+          <Heading>待处理</Heading>
+          <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
+            审阅笔记与 Skill 改动提案，并从捕获的排障与纠偏线索中初筛提炼经验。
           </p>
         </div>
 
-        {/* 项目筛选、状态筛选与已采纳清理操作栏 */}
-        <div className="flex flex-wrap items-center gap-2">
-          {projectOptions.length > 0 && (
-            <UiSelect
-              ariaLabel="按项目筛选待处理内容"
-              size="sm"
-              value={effectiveProjectFilter}
-              onValueChange={(val) => setProjectFilter(val)}
-              className="h-8 min-w-[128px] bg-white dark:bg-zinc-900"
-              options={[
-                { value: '', label: '全部项目' },
-                ...projectOptions,
-              ]}
-            />
-          )}
+        {projectOptions.length > 0 && (
+          <UiSelect
+            ariaLabel="按项目筛选待处理内容"
+            size="sm"
+            value={effectiveProjectFilter}
+            onValueChange={(val) => setProjectFilter(val)}
+            className="h-8 min-w-[136px] bg-card"
+            options={[
+              { value: '', label: '全部项目' },
+              ...projectOptions,
+            ]}
+          />
+        )}
+      </header>
 
+      {/* 统一二级标签与上下文操作栏（四个 Tab 切换零跳动、卡片起始高度一致） */}
+      <div className="flex min-h-8 flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
             aria-label="待处理队列状态筛选"
-            className="inline-flex items-center rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] p-0.5"
+            className="inline-flex h-8 items-center rounded-lg bg-muted p-0.5"
           >
             {(
               [
@@ -487,8 +416,8 @@ export function PendingView({
                   onClick={() => setFilter(item.key)}
                   className={
                     active
-                      ? 'inline-flex items-center justify-center gap-1.5 rounded-md bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs leading-none font-medium tabular-nums text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)] transition-[background-color,color,box-shadow] duration-150'
-                      : 'inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:text-zinc-800 dark:hover:text-zinc-200'
+                      ? 'inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md bg-card px-3 text-xs leading-none font-medium tabular-nums text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)] transition-[background-color,color,box-shadow] duration-150'
+                      : 'inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium tabular-nums text-muted-foreground transition-colors duration-150 hover:text-foreground'
                   }
                 >
                   <span>{item.label}</span>
@@ -500,10 +429,49 @@ export function PendingView({
             })}
           </div>
 
+          {filter === 'clues' && (
+            <>
+              <span className="hidden h-4 w-px bg-border sm:inline-block" aria-hidden="true" />
+              <div
+                role="tablist"
+                aria-label="线索处理状态"
+                className="inline-flex h-8 items-center rounded-lg bg-muted p-0.5"
+              >
+                {(
+                  [
+                    { key: 'pending', label: `待提炼 (${pendingClueCount})` },
+                    { key: 'processed', label: `已处理 (${processedClueCount})` },
+                  ] as const
+                ).map((item) => {
+                  const active = clueSubFilter === item.key
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setClueSubFilter(item.key)}
+                      className={
+                        active
+                          ? 'inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md bg-card px-2.5 text-xs leading-none font-medium tabular-nums text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)] transition-[background-color,color,box-shadow] duration-150'
+                          : 'inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium tabular-nums text-muted-foreground transition-colors duration-150 hover:text-foreground'
+                      }
+                    >
+                      {item.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
           {filter !== 'clues' && approvedCount > 0 && (
             <Button
               variant="ghost"
               size="sm"
+              className="h-8"
               disabled={clearingApproved}
               onClick={() => void handleClearApprovedClick()}
             >
@@ -511,8 +479,96 @@ export function PendingView({
               <span>{clearingApproved ? '清理中…' : '清理已采纳'}</span>
             </Button>
           )}
+
+          {filter === 'clues' && (
+            <>
+              {clueSubFilter === 'processed' && processedClueCount > 0 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-8"
+                  disabled={clearingProcessedClues}
+                  onClick={() => void onClearProcessedClues()}
+                >
+                  <Trash2 data-slot="icon" strokeWidth={1.75} />
+                  <span>{clearingProcessedClues ? '清理中…' : '清理已处理'}</span>
+                </Button>
+              )}
+
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8"
+                disabled={scanningSessions || isAnyCurating}
+                onClick={() => void onScanSessions()}
+              >
+                <RefreshCw
+                  className={`size-3.5 shrink-0 text-muted-foreground ${scanningSessions ? 'animate-spin' : ''}`}
+                  strokeWidth={1.75}
+                />
+                <span>{scanningSessions ? '扫描中…' : '扫描已启用源'}</span>
+              </Button>
+
+              {availableEngines.length === 0 && onOpenCuratorEngines && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8"
+                  onClick={onOpenCuratorEngines}
+                >
+                  <Settings2 className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.75} />
+                  <span>配置模型</span>
+                </Button>
+              )}
+
+              {onTriageClues && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8"
+                  disabled={!canTriage}
+                  onClick={() => void onTriageClues(effectiveProjectFilter || undefined)}
+                  title="使用快模型每批初筛最多 25 条未筛选线索，静音归档过程态噪音并按价值分级"
+                >
+                  {triagingClues ? (
+                    <Loader2 className="size-3.5 shrink-0 animate-spin text-emerald-500" strokeWidth={1.85} />
+                  ) : (
+                    <Zap className="size-3.5 shrink-0 text-emerald-500" strokeWidth={1.85} />
+                  )}
+                  <span>
+                    {triagingClues
+                      ? '快模型初筛中…'
+                      : untriagedClueCount > 0
+                        ? `快模型初筛 (${untriagedClueCount})`
+                        : '已全部初筛'}
+                  </span>
+                </Button>
+              )}
+
+              <Button
+                variant="default"
+                size="sm"
+                className="h-8"
+                disabled={!canCurate}
+                onClick={() => void handleCurateAction()}
+              >
+                {isCuratingBatch ? (
+                  <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
+                ) : (
+                  <Sparkles className="size-3.5 shrink-0" strokeWidth={1.75} />
+                )}
+                <span>
+                  {isCuratingBatch
+                    ? '总编核实提炼中…'
+                    : effectiveProjectFilter
+                      ? '提炼当前项目'
+                      : '一键提炼提案'}
+                </span>
+              </Button>
+            </>
+          )}
         </div>
-      </header>
+      </div>
 
       {/* 总编流式进度横幅 */}
       <CurateStreamBanner
@@ -578,139 +634,6 @@ export function PendingView({
 
       {filter === 'clues' ? (
         <div className="space-y-3.5">
-          {/* 线索池顶部紧凑操作栏 */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 px-3.5 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.025)]">
-            <div className="flex flex-wrap items-center gap-2">
-              <div
-                role="tablist"
-                aria-label="线索处理状态"
-                className="inline-flex h-8 items-center rounded-lg bg-zinc-900/[0.04] dark:bg-white/[0.04] p-0.5"
-              >
-                {(
-                  [
-                    { key: 'pending', label: `待提炼 (${pendingClueCount})` },
-                    { key: 'processed', label: `已处理 (${processedClueCount})` },
-                  ] as const
-                ).map((item) => {
-                  const active = clueSubFilter === item.key
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setClueSubFilter(item.key)}
-                      className={
-                        active
-                          ? 'inline-flex h-7 items-center justify-center gap-1.5 rounded-md bg-white dark:bg-zinc-900 px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-900 dark:text-zinc-100 shadow-[0_1px_2px_rgba(15,23,42,0.05)] transition-[background-color,color,box-shadow] duration-150'
-                          : 'inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-colors duration-150 hover:text-zinc-800 dark:hover:text-zinc-200'
-                      }
-                    >
-                      {item.label}
-                    </button>
-                  )
-                })}
-              </div>
-
-              {clueSubFilter === 'processed' && processedClueCount > 0 && (
-                <button
-                  type="button"
-                  disabled={clearingProcessedClues}
-                  onClick={() => void onClearProcessedClues()}
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200 disabled:opacity-45"
-                >
-                  <Trash2 className="size-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{clearingProcessedClues ? '清理中…' : '清理已处理'}</span>
-                </button>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={scanningSessions || isAnyCurating}
-                onClick={() => void onScanSessions()}
-                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50/90 dark:hover:bg-zinc-800/90 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
-              >
-                <RefreshCw
-                  className={`size-3.5 shrink-0 text-zinc-500 dark:text-zinc-400 ${scanningSessions ? 'animate-spin' : ''}`}
-                  strokeWidth={1.75}
-                />
-                <span>{scanningSessions ? '扫描中…' : '扫描已启用源'}</span>
-              </button>
-
-              {availableEngines.length > 0 && onOpenCuratorEngines ? (
-                <button
-                  type="button"
-                  onClick={onOpenCuratorEngines}
-                  title={`点击调整双模型配置（快模型：${fastSlotSummary} · 高质量模型：${qualitySlotSummary}）`}
-                  className="inline-flex h-8 max-w-[260px] items-center gap-1.5 rounded-lg border border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/75 dark:bg-zinc-800/60 px-2.5 text-[11.5px] leading-none text-zinc-600 dark:text-zinc-300 transition-colors hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-900 dark:hover:text-zinc-100"
-                >
-                  <Settings2 className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
-                  <span className="truncate font-mono">
-                    快:{fastSlotSummary} · 主:{qualitySlotSummary}
-                  </span>
-                </button>
-              ) : onOpenCuratorEngines ? (
-                <button
-                  type="button"
-                  onClick={onOpenCuratorEngines}
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.045] dark:bg-white/[0.04] px-2.5 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100"
-                >
-                  <Settings2 className="size-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>配置模型连接</span>
-                </button>
-              ) : (
-                <span className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-zinc-900/[0.035] dark:bg-white/[0.04] px-2.5 text-xs leading-none text-zinc-500 dark:text-zinc-400">
-                  未检测到可用模型连接
-                </span>
-              )}
-
-              {onTriageClues && (
-                <button
-                  type="button"
-                  disabled={!canTriage}
-                  onClick={() => void onTriageClues(effectiveProjectFilter || undefined)}
-                  title="使用快模型每批初筛最多 25 条未筛选线索，静音归档过程态噪音并按价值分级"
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50/90 dark:hover:bg-zinc-800/90 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  {triagingClues ? (
-                    <Loader2 className="size-3.5 shrink-0 animate-spin text-emerald-500" strokeWidth={1.85} />
-                  ) : (
-                    <Zap className="size-3.5 shrink-0 text-emerald-500" strokeWidth={1.85} />
-                  )}
-                  <span>
-                    {triagingClues
-                      ? '快模型初筛中…'
-                      : untriagedClueCount > 0
-                        ? `快模型初筛 (${untriagedClueCount})`
-                        : '已全部初筛'}
-                  </span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                disabled={!canCurate}
-                onClick={() => void handleCurateAction()}
-                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-primary px-3 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                {isCuratingBatch ? (
-                  <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
-                ) : (
-                  <Sparkles className="size-3.5 shrink-0" strokeWidth={1.75} />
-                )}
-                <span>
-                  {isCuratingBatch
-                    ? '总编核实提炼中…'
-                    : effectiveProjectFilter
-                      ? '提炼当前项目'
-                      : '一键提炼提案'}
-                </span>
-              </button>
-            </div>
-          </div>
-
           {/* 线索列表 */}
           {visibleClues.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-300/80 dark:border-zinc-700/80 bg-white/75 dark:bg-zinc-900/75 px-6 py-10 text-center">

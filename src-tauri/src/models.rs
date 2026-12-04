@@ -981,3 +981,28 @@ pub struct TriageProgressEvent {
     /// 0..=100 百分比
     pub percent: u8,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallMemoryItem {
+    pub id: String,
+    /// "note" | "habit"
+    pub kind: String,
+    pub title: String,
+    pub project: String,
+    pub scope: String,
+    pub trigger_hint: String,
+    pub digest: String,
+    pub score: f64,
+    pub pinned: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallResult {
+    pub query: String,
+    pub resolved_project: String,
+    pub items: Vec<RecallMemoryItem>,
+    pub matched_habits: Vec<String>,
+}

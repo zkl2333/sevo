@@ -80,6 +80,40 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "sevo_recall",
+            "description": "按自然语言问题或当前任务意图做动态相关性召回（融合项目归属加权、置顶规则、关键词覆盖与 BM25 排序），并返回匹配的用户协作习惯。适合根据当前用户提问快速补全跨项目经验与历史坑点。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "当前用户问题、任务描述或排障上下文（支持中英文自然语言）"
+                    },
+                    "project": {
+                        "type": "string",
+                        "description": "可选，显式指定当前项目名称用于相关性加权"
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "可选，当前工作目录路径；传入后自动解析规范项目名并提升该项目经验权重"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["personal", "team"],
+                        "description": "可选，限定 personal 或 team 范围"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "description": "返回条目上限，默认 5"
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "sevo_search",
             "description": "搜索 Sevo 本地个人与项目共享笔记，返回命中笔记的 id、title、project、scope、excerpt 与 filePath。开始排障或写文档前优先检索。",
             "inputSchema": {
@@ -352,6 +386,36 @@ fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value
                     let _ = store.record_note_hits(&hit_ids);
                     Ok(tool_ok(json!(pack)))
                 }
+                Err(err) => Ok(tool_err(err)),
+            }
+        }
+        "sevo_recall" => {
+            let query = match required_str(args, "query") {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_err(e)),
+            };
+            let project = optional_str(args, "project");
+            let project_path = optional_str(args, "project_path");
+            let scope = optional_str(args, "scope");
+            if let Some(ref s) = scope {
+                if !s.is_empty() && s != "personal" && s != "team" {
+                    return Ok(tool_err("scope 参数只支持 personal 或 team"));
+                }
+            }
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(5);
+            match store.recall_memories(
+                query,
+                project.as_deref(),
+                project_path.as_deref(),
+                scope.as_deref(),
+                limit,
+                true,
+            ) {
+                Ok(res) => Ok(tool_ok(json!(res))),
                 Err(err) => Ok(tool_err(err)),
             }
         }
@@ -672,6 +736,29 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(|s| s.as_str()) == Some("call") {
+        let tool_name = args.get(2).map(|s| s.as_str()).unwrap_or("");
+        let mut stdin_buf = String::new();
+        let _ = io::Read::read_to_string(&mut io::stdin(), &mut stdin_buf);
+        let call_args: Value = if stdin_buf.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(stdin_buf.trim()).unwrap_or_else(|_| json!({}))
+        };
+        let data_dir = resolve_data_dir();
+        let out_val = match SevoStore::open(data_dir) {
+            Ok(store) => match handle_tool_call(&store, tool_name, &call_args) {
+                Ok(result) => json!({ "ok": true, "result": result }),
+                Err(err) => json!({ "ok": false, "error": err }),
+            },
+            Err(err) => json!({ "ok": false, "error": err }),
+        };
+        let stdout = io::stdout();
+        let mut out = BufWriter::new(stdout.lock());
+        let _ = write_json_line(&mut out, &out_val);
+        return;
+    }
+
     let data_dir = resolve_data_dir();
     let store = match SevoStore::open(data_dir) {
         Ok(s) => s,
@@ -768,9 +855,10 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 11);
         for expected in [
             "sevo_bootstrap",
+            "sevo_recall",
             "sevo_search",
             "sevo_read",
             "sevo_prepare_change",
@@ -1086,5 +1174,35 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "订单中心"));
+
+        // 3. Call sevo_recall with natural language prompt
+        let recall_resp = process_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_recall",
+                    "arguments": {
+                        "query": "帮我排查订单支付回调里 trade_no 重复的问题",
+                        "project_path": repo_dir.to_string_lossy(),
+                        "limit": 3
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(recall_resp["result"]["isError"], false);
+        let recall_val: Value = serde_json::from_str(
+            recall_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recall_val["resolvedProject"], "订单中心");
+        let items = recall_val["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        assert_eq!(items[0]["title"], "订单状态机约束");
     }
 }

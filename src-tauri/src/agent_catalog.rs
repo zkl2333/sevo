@@ -15,6 +15,7 @@ pub enum HookAdapterKind {
     CursorHooks,
     OpenCodePlugin,
     GeminiSettings,
+    DshCordisPlugin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,7 +210,7 @@ const BUILTIN_AGENTS: &[BuiltinAgentDef] = &[
         supports_native_auto_memory_toggle: true,
         mcp_adapter: McpAdapterKind::StandardJson,
         mcp_rel: Some(".claude.json"),
-        notes: "支持 SessionStart/PreCompact/Stop/SessionEnd 钩子与关闭原生 Auto Memory",
+        notes: "支持 SessionStart/UserPromptSubmit/PreCompact/Stop/SessionEnd 钩子与关闭原生 Auto Memory",
     },
     BuiltinAgentDef {
         id: "codex",
@@ -363,6 +364,23 @@ const BUILTIN_AGENTS: &[BuiltinAgentDef] = &[
         mcp_adapter: McpAdapterKind::ZCodeJson,
         mcp_rel: Some(".zcode/cli/config.json"),
         notes: "支持 ~/.zcode/cli/config.json (mcp.servers) 同步、~/.zcode/AGENTS.md 全局规则与 ~/.zcode/skills",
+    },
+    BuiltinAgentDef {
+        id: "dsh",
+        label: "DeepSeek Harness",
+        tier: 1,
+        detect_rels: &[".dsh/profiles", ".dsh/sessions", ".dsh/storages"],
+        skills_rel: ".dsh/skills",
+        extra_scan_skills_rels: &[],
+        canonical_skills_shared: false,
+        hook_adapter: HookAdapterKind::DshCordisPlugin,
+        hook_rel: Some(".dsh/plugins/sevo-memory.mjs"),
+        memory_rule_kind: MemoryRuleKind::MarkdownFenced,
+        memory_rel: Some(".dsh/prompt-inject.md"),
+        supports_native_auto_memory_toggle: false,
+        mcp_adapter: McpAdapterKind::None,
+        mcp_rel: None,
+        notes: "通过 Cordis 插件 sevo-memory.mjs 挂载自动记忆注入与采集唤醒，支持 ~/.dsh/skills 与 ~/.dsh/prompt-inject.md",
     },
     BuiltinAgentDef {
         id: "droid",

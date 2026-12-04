@@ -264,6 +264,17 @@ pub fn run_hook_command(data_dir: &Path, agent: &str, event: &str, stdin_raw: &s
             }
             format_session_start_output(&agent_norm, &context_md)
         }
+        "prompt" | "user-prompt-submit" | "user_prompt_submit" | "userpromptsubmit" | "recall" => {
+            let prompt_text = extract_hook_prompt(&payload);
+            if prompt_text.chars().count() < 4 {
+                return json!({});
+            }
+            let context_md = build_prompt_recall_context(data_dir, &cwd, &prompt_text);
+            if context_md.trim().is_empty() {
+                return json!({});
+            }
+            format_prompt_recall_output(&agent_norm, &context_md)
+        }
         "stop" | "pre-compact" | "pre_compact" | "precompact" | "session-end" | "session_end"
         | "sessionend" | "after-agent" | "pre-compress" => {
             let _ = append_hook_event(
@@ -312,6 +323,18 @@ fn extract_hook_transcript(payload: &Value) -> String {
         if let Some(s) = payload.get(key).and_then(|v| v.as_str()) {
             if !s.trim().is_empty() {
                 return s.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_hook_prompt(payload: &Value) -> String {
+    for key in ["prompt", "userPrompt", "user_prompt", "query", "message", "input"] {
+        if let Some(s) = payload.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
             }
         }
     }
@@ -408,6 +431,65 @@ fn format_session_start_output(agent: &str, context_md: &str) -> Value {
         _ => json!({
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
+                "additionalContext": context_md
+            }
+        }),
+    }
+}
+
+fn build_prompt_recall_context(data_dir: &Path, cwd: &str, prompt: &str) -> String {
+    let Ok(store) = SevoStore::open(data_dir.to_path_buf()) else {
+        return String::new();
+    };
+    let cwd_opt = if cwd.trim().is_empty() {
+        None
+    } else {
+        Some(cwd.trim())
+    };
+    let Ok(res) = store.recall_memories(prompt, None, cwd_opt, None, 3, true) else {
+        return String::new();
+    };
+    if res.items.is_empty() && res.matched_habits.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(1200);
+    out.push_str("## Sevo 相关记忆动态召回\n");
+    for item in &res.items {
+        out.push_str(&format!(
+            "- **{}**（项目：{}，`{}`）：{}\n",
+            item.title.trim(),
+            item.project.trim(),
+            item.id,
+            truncate_chars(item.digest.trim(), 180).replace('\n', " ")
+        ));
+    }
+    if !res.matched_habits.is_empty() {
+        out.push_str("\n### 命中协作习惯\n");
+        for h in &res.matched_habits {
+            out.push_str(&format!("- {}\n", truncate_chars(h.trim(), 120)));
+        }
+    }
+    truncate_chars(&out, 1600)
+}
+
+fn format_prompt_recall_output(agent: &str, context_md: &str) -> Value {
+    match agent {
+        "antigravity" => json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": context_md
+                    }
+                }
+            ]
+        }),
+        "cursor" => json!({
+            "additional_context": context_md
+        }),
+        _ => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
                 "additionalContext": context_md
             }
         }),
@@ -512,6 +594,12 @@ fn detect_hook_installed(spec: &ResolvedAgentSpec) -> bool {
     match spec.hook_adapter {
         HookAdapterKind::None => false,
         HookAdapterKind::OpenCodePlugin => hook_path.is_file(),
+        HookAdapterKind::DshCordisPlugin => {
+            hook_path.is_file()
+                && fs::read_to_string(hook_path)
+                    .map(|s| s.contains("SEVO_MANAGED_DSH_PLUGIN"))
+                    .unwrap_or(false)
+        }
         HookAdapterKind::AntigravityNamed => {
             let root = read_json_object(hook_path);
             root.contains_key(ANTIGRAVITY_HOOK_KEY)
@@ -981,6 +1069,7 @@ pub fn toggle_agent_hooks_with_home(
             let hooks_obj = hooks_val.as_object_mut().unwrap();
             let specs = [
                 ("SessionStart", "startup|resume|compact", "session-start", 5),
+                ("UserPromptSubmit", "", "prompt", 3),
                 ("PreCompact", "", "pre-compact", 5),
                 ("Stop", "", "stop", 5),
                 ("SessionEnd", "", "session-end", 5),
@@ -1172,6 +1261,9 @@ export const SevoMemoryPlugin = async ({{ directory }}) => ({{\n\
                     .map_err(|e| format!("移除 OpenCode 插件失败: {e}"))?;
             }
         }
+        HookAdapterKind::DshCordisPlugin => {
+            toggle_dsh_cordis_plugin(home, hook_path, &spec.skills_dir, sevo_mcp_bin, enabled)?;
+        }
     }
 
     Ok(get_agent_hub_state_with_home(
@@ -1182,13 +1274,219 @@ export const SevoMemoryPlugin = async ({{ directory }}) => ({{\n\
     ))
 }
 
+const DSH_PLUGIN_BEGIN: &str = "# >>> SEVO_DSH_PLUGIN_BEGIN >>>";
+const DSH_PLUGIN_END: &str = "# <<< SEVO_DSH_PLUGIN_END <<<";
+
+fn normalize_yaml_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn strip_dsh_fenced_block(raw: &str) -> String {
+    if let (Some(start), Some(end_rel)) = (raw.find(DSH_PLUGIN_BEGIN), raw.find(DSH_PLUGIN_END)) {
+        if end_rel >= start {
+            let end = end_rel + DSH_PLUGIN_END.len();
+            let before = raw[..start].trim_end_matches(['\r', '\n']);
+            let after = raw[end..].trim_start_matches(['\r', '\n']);
+            return match (before.is_empty(), after.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => format!("{before}\n"),
+                (true, false) => format!("{after}\n"),
+                (false, false) => format!("{before}\n\n{after}\n"),
+            };
+        }
+    }
+    raw.to_string()
+}
+
+fn toggle_dsh_cordis_plugin(
+    home: &Path,
+    plugin_path: &Path,
+    skills_dir: &Path,
+    sevo_mcp_bin: &Path,
+    enabled: bool,
+) -> Result<(), String> {
+    let profiles_root = home.join(".dsh").join("profiles");
+    let mut patch_files: Vec<PathBuf> = Vec::new();
+    for profile in ["desktop", "web", "acp", "headless"] {
+        let dir = profiles_root.join(profile);
+        if dir.is_dir() {
+            patch_files.push(dir.join("cordis.patch.yml"));
+        }
+    }
+    if enabled && patch_files.is_empty() {
+        let default_dir = profiles_root.join("desktop");
+        fs::create_dir_all(&default_dir)
+            .map_err(|e| format!("创建 DeepSeek Harness profile 目录失败: {e}"))?;
+        patch_files.push(default_dir.join("cordis.patch.yml"));
+    }
+
+    if enabled {
+        if let Some(parent) = plugin_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建 DeepSeek Harness plugins 目录失败: {e}"))?;
+        }
+        let bin_json = serde_json::to_string(&sevo_mcp_bin.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "\"sevo-mcp\"".to_string());
+        let plugin_mjs = format!(
+            "// SEVO_MANAGED_DSH_PLUGIN (safe to remove via Sevo Tools Hub)\n\
+import {{ execFileSync, spawn }} from 'node:child_process';\n\n\
+export const name = 'sevo-memory';\n\
+export const inject = ['systemPrompt'];\n\n\
+const DEFAULT_SEVO_BIN = {bin_json};\n\
+const recallCache = new Map();\n\n\
+function resolveCwd(context, session) {{\n\
+  return (\n\
+    session?.cwd ||\n\
+    context?.agent?.session?.cwd ||\n\
+    context?.agent?.cwd ||\n\
+    process.cwd()\n\
+  );\n\
+}}\n\n\
+function extractLatestUserPrompt(input, context) {{\n\
+  if (typeof input === 'string' && input.trim()) return input.trim();\n\
+  for (const k of ['prompt', 'query', 'userPrompt', 'message', 'text']) {{\n\
+    if (typeof input?.[k] === 'string' && input[k].trim()) return input[k].trim();\n\
+  }}\n\
+  const msgs = context?.messages || context?.agent?.session?.messages || context?.session?.messages;\n\
+  if (Array.isArray(msgs)) {{\n\
+    for (let i = msgs.length - 1; i >= 0; i--) {{\n\
+      const m = msgs[i];\n\
+      if (m?.role === 'user' || m?.type === 'user/message') {{\n\
+        if (typeof m?.content === 'string' && m.content.trim()) return m.content.trim();\n\
+        if (Array.isArray(m?.content)) {{\n\
+          const txt = m.content.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('\\n').trim();\n\
+          if (txt) return txt;\n\
+        }}\n\
+      }}\n\
+    }}\n\
+  }}\n\
+  return '';\n\
+}}\n\n\
+function runSevoHook(bin, eventName, payload) {{\n\
+  try {{\n\
+    const out = execFileSync(bin, ['hook', 'dsh', eventName], {{\n\
+      input: JSON.stringify(payload),\n\
+      encoding: 'utf8',\n\
+      timeout: 2500,\n\
+      stdio: ['pipe', 'pipe', 'ignore'],\n\
+    }});\n\
+    const parsed = JSON.parse(out || '{{}}');\n\
+    return parsed?.hookSpecificOutput?.additionalContext || '';\n\
+  }} catch {{\n\
+    return '';\n\
+  }}\n\
+}}\n\n\
+function fetchSevoContext(bin, cwd, prompt) {{\n\
+  const key = cwd || '';\n\
+  const now = Date.now();\n\
+  let cached = recallCache.get(key);\n\
+  if (!cached || now - cached.ts >= 60_000) {{\n\
+    cached = {{ ts: now, text: runSevoHook(bin, 'session-start', {{ cwd: key }}) }};\n\
+    recallCache.set(key, cached);\n\
+  }}\n\
+  const dynamic =\n\
+    typeof prompt === 'string' && prompt.trim().length >= 4\n\
+      ? runSevoHook(bin, 'prompt', {{ cwd: key, prompt: prompt.trim() }})\n\
+      : '';\n\
+  return [cached.text, dynamic].filter(Boolean).join('\\n\\n');\n\
+}}\n\n\
+function notifySevoStop(bin, cwd) {{\n\
+  try {{\n\
+    const child = spawn(bin, ['hook', 'dsh', 'stop'], {{\n\
+      stdio: ['pipe', 'ignore', 'ignore'],\n\
+      detached: false,\n\
+    }});\n\
+    child.stdin.end(JSON.stringify({{ cwd: cwd || process.cwd() }}));\n\
+  }} catch {{}}\n\
+}}\n\n\
+export function apply(ctx, config = {{}}) {{\n\
+  const sevoBin = (typeof config?.sevoMcpBin === 'string' && config.sevoMcpBin.trim()) || DEFAULT_SEVO_BIN;\n\
+  ctx.on('system-prompt/assemble', async (input, context, next) => {{\n\
+    const assembly = await next();\n\
+    const cwd = resolveCwd(context, context?.agent?.session);\n\
+    const prompt = extractLatestUserPrompt(input, context);\n\
+    const text = fetchSevoContext(sevoBin, cwd, prompt);\n\
+    if (!text) return assembly;\n\
+    const prev = Array.isArray(assembly?.contexts) ? assembly.contexts : [];\n\
+    return {{\n\
+      ...assembly,\n\
+      contexts: [...prev, {{ name: 'sevo:recall', text }}],\n\
+    }};\n\
+  }});\n\
+  ctx.on('session/event', (session, event) => {{\n\
+    if (event?.type === 'turn/end') {{\n\
+      notifySevoStop(sevoBin, resolveCwd(null, session));\n\
+    }}\n\
+  }});\n\
+}}\n"
+        );
+        fs::write(plugin_path, plugin_mjs)
+            .map_err(|e| format!("写入 DeepSeek Harness Cordis 插件失败: {e}"))?;
+
+        let plugin_yaml_path = serde_json::to_string(&normalize_yaml_path(plugin_path))
+            .unwrap_or_else(|_| "\"sevo-memory.mjs\"".to_string());
+        let bin_yaml_path = serde_json::to_string(&normalize_yaml_path(sevo_mcp_bin))
+            .unwrap_or_else(|_| "\"sevo-mcp\"".to_string());
+        let skills_yaml_path = serde_json::to_string(&normalize_yaml_path(skills_dir))
+            .unwrap_or_else(|_| "\"skills\"".to_string());
+
+        for patch_file in &patch_files {
+            let existing = fs::read_to_string(patch_file).unwrap_or_default();
+            let base = strip_dsh_fenced_block(&existing);
+            let has_skill_override = base.contains("id: skill-filesystem")
+                || base.contains("@deepseek-ai/dsh-skill-filesystem");
+            let mut block = String::new();
+            block.push_str(DSH_PLUGIN_BEGIN);
+            block.push('\n');
+            if !has_skill_override {
+                block.push_str("- id: skill-filesystem\n");
+                block.push_str("  name: \"@deepseek-ai/dsh-skill-filesystem\"\n");
+                block.push_str("  config:\n");
+                block.push_str(&format!("    customSkillDirs: [{skills_yaml_path}]\n"));
+            }
+            block.push_str("- insert:\n");
+            block.push_str("    - id: sevo-memory\n");
+            block.push_str(&format!("      name: {plugin_yaml_path}\n"));
+            block.push_str("      config:\n");
+            block.push_str(&format!("        sevoMcpBin: {bin_yaml_path}\n"));
+            block.push_str(DSH_PLUGIN_END);
+            block.push('\n');
+
+            let next_content = if base.trim().is_empty() {
+                block
+            } else {
+                format!("{}\n\n{}", base.trim_end_matches(['\r', '\n']), block)
+            };
+            fs::write(patch_file, next_content)
+                .map_err(|e| format!("更新 {} 失败: {e}", patch_file.display()))?;
+        }
+    } else {
+        if plugin_path.exists() {
+            fs::remove_file(plugin_path)
+                .map_err(|e| format!("移除 DeepSeek Harness Cordis 插件失败: {e}"))?;
+        }
+        for patch_file in &patch_files {
+            if !patch_file.is_file() {
+                continue;
+            }
+            if let Ok(existing) = fs::read_to_string(patch_file) {
+                let cleaned = strip_dsh_fenced_block(&existing);
+                if cleaned != existing {
+                    let _ = fs::write(patch_file, cleaned);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_takeover_markdown(kind: MemoryRuleKind) -> String {
     let body = format!(
         "{TAKEOVER_START}\n\
 <!-- SEVO_MANAGED -->\n\
 ## Sevo 统一记忆与知识接管协议\n\n\
 本机已由 **Sevo 本地知识工作台** 统一托管长期记忆与跨会话经验，请遵守以下约定：\n\n\
-1. **启动先查 Sevo**：进入仓库开发、排障或做架构修改前，优先参考已自动注入的 Sevo 上下文，或调用 `sevo_bootstrap(project_path)` 与 `sevo_search`；命中适用场景时再调 `sevo_read` 读全文。\n\
+1. **启动先查 Sevo**：进入仓库开发、排障或做架构修改前，优先参考已自动注入的 Sevo 上下文，或调用 `sevo_bootstrap(project_path)`、`sevo_recall` 与 `sevo_search`；命中适用场景时再调 `sevo_read` 读全文。\n\
 2. **停用重复零散记忆**：请勿在本工具自带的局部 MEMORY 文件中重复记述长期规则、项目架构红线或用户习惯。\n\
 3. **统一沉淀线索**：遇到用户明确纠正的持久规范、非显然的排障根因或稳定可复用方案时，调用 `sevo_drop_clue` 提交给 Sevo 总编统一去重提炼与人工审核。\n\
 {TAKEOVER_END}"
@@ -2187,5 +2485,115 @@ mod tests {
 
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn test_dsh_cordis_plugin_install_preserves_mem0_and_uninstall_cleanly() {
+        let home = std::env::temp_dir().join(format!(
+            "sevo_dsh_home_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = home.join(".sevo");
+        let desktop_dir = home.join(".dsh").join("profiles").join("desktop");
+        fs::create_dir_all(&desktop_dir).unwrap();
+        let patch_path = desktop_dir.join("cordis.patch.yml");
+        let original_yaml = "- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n- insert:\n    - id: mem0\n      name: \"C:/Users/demo/mem0/dist/index.js\"\n";
+        fs::write(&patch_path, original_yaml).unwrap();
+
+        let state = toggle_agent_hooks_with_home(
+            &data_dir,
+            &home,
+            Path::new("/usr/local/bin/sevo-mcp"),
+            true,
+            "dsh",
+            true,
+        )
+        .unwrap();
+        let dsh = state.agents.iter().find(|a| a.id == "dsh").expect("dsh harness");
+        assert!(dsh.installed);
+        assert!(dsh.hook_installed);
+        assert!(home.join(".dsh/plugins/sevo-memory.mjs").is_file());
+
+        let patched = fs::read_to_string(&patch_path).unwrap();
+        assert!(patched.contains("id: mem0"));
+        assert!(patched.contains("id: sevo-memory"));
+        assert!(patched.contains("customSkillDirs"));
+
+        let state_off = toggle_agent_hooks_with_home(
+            &data_dir,
+            &home,
+            Path::new("/usr/local/bin/sevo-mcp"),
+            true,
+            "dsh",
+            false,
+        )
+        .unwrap();
+        let dsh_off = state_off.agents.iter().find(|a| a.id == "dsh").expect("dsh harness");
+        assert!(!dsh_off.hook_installed);
+        assert!(!home.join(".dsh/plugins/sevo-memory.mjs").exists());
+
+        let restored = fs::read_to_string(&patch_path).unwrap();
+        assert!(restored.contains("id: mem0"));
+        assert!(!restored.contains("sevo-memory"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_prompt_recall_hook_and_claude_user_prompt_submit() {
+        let data_dir = temp_dir("prompt-hook-data");
+        let home = temp_dir("prompt-hook-home");
+        let bin = PathBuf::from("/usr/local/bin/sevo-mcp");
+
+        let store = SevoStore::open(data_dir.clone()).unwrap();
+        store
+            .create_note(
+                "Sevo",
+                "自动更新签名规范",
+                "# 自动更新签名规范\n\n发版必须配置 TAURI_SIGNING_PRIVATE_KEY 才能生成 latest.json 签名。\n",
+            )
+            .unwrap();
+        drop(store);
+
+        // 1. Claude hook installation registers UserPromptSubmit alongside SessionStart
+        toggle_agent_hooks_with_home(&data_dir, &home, &bin, true, "claude", true).unwrap();
+        let claude_json: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            claude_json["hooks"]["UserPromptSubmit"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
+            "Claude hooks must include UserPromptSubmit"
+        );
+
+        // 2. Prompt recall hook returns matched memory for relevant prompt
+        let hit_out = run_hook_command(
+            &data_dir,
+            "claude",
+            "prompt",
+            r#"{"cwd":"/tmp/sevo","prompt":"帮我检查一下 TAURI_SIGNING_PRIVATE_KEY 发版签名失败的原因"}"#,
+        );
+        let ctx = hit_out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(ctx.contains("自动更新签名规范"), "hit_out={hit_out}");
+
+        // 3. Unrelated filler prompt stays completely silent
+        let silent_out = run_hook_command(
+            &data_dir,
+            "claude",
+            "prompt",
+            r#"{"cwd":"/tmp/sevo","prompt":"好的谢谢继续"}"#,
+        );
+        assert_eq!(silent_out, json!({}));
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&home);
     }
 }

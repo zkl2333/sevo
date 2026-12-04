@@ -16,6 +16,7 @@ use crate::models::{
     Overview, P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncHabit, PersonalSyncNote,
     PersonalSyncSnapshot, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath,
     ProjectMappingRecord, ProjectRuleGroup, ProjectSpaceView, Proposal, PublishResult,
+    RecallMemoryItem, RecallResult,
     RejectedProposalHint, ResubmitRejectedResult, RsiDormantNoteItem, RsiHealthReport,
     RsiRecurringItem, RsiStaleAnchorItem, SanitizeCluesResult, SelfCheckItem, SelfCheckResult,
     SkillSyncState, SourceCursor, SubmitChangeInput, SubmitChangeResult, SyncProjectIdentity,
@@ -956,6 +957,202 @@ fn build_fts_query(raw: &str) -> Option<String> {
     } else {
         Some(parts.join(" AND "))
     }
+}
+
+#[derive(Debug, Clone)]
+struct RecallToken {
+    raw: String,
+    is_ascii: bool,
+}
+
+fn is_recall_ascii_stopword(s: &str) -> bool {
+    matches!(
+        s,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "this"
+            | "that"
+            | "from"
+            | "have"
+            | "into"
+            | "your"
+            | "can"
+            | "please"
+            | "help"
+            | "how"
+            | "what"
+            | "why"
+            | "when"
+            | "where"
+            | "are"
+            | "was"
+            | "were"
+            | "been"
+            | "will"
+            | "would"
+            | "should"
+            | "could"
+            | "just"
+            | "make"
+            | "use"
+            | "not"
+            | "but"
+            | "all"
+            | "any"
+            | "out"
+            | "now"
+            | "get"
+            | "set"
+            | "try"
+            | "add"
+            | "fix"
+            | "ok"
+            | "yes"
+            | "no"
+            | "hi"
+            | "hello"
+            | "thanks"
+            | "thank"
+    )
+}
+
+fn is_recall_cjk_stopword(s: &str) -> bool {
+    matches!(
+        s,
+        "帮我"
+            | "一下"
+            | "怎么"
+            | "什么"
+            | "可以"
+            | "这个"
+            | "那个"
+            | "需要"
+            | "请问"
+            | "现在"
+            | "已经"
+            | "一个"
+            | "一些"
+            | "问题"
+            | "看看"
+            | "这里"
+            | "那里"
+            | "没有"
+            | "不是"
+            | "还是"
+            | "然后"
+            | "因为"
+            | "所以"
+            | "如果"
+            | "但是"
+            | "或者"
+            | "以及"
+            | "相关"
+            | "处理"
+            | "修改"
+            | "检查"
+            | "好的"
+            | "谢谢"
+            | "继续"
+            | "我们"
+            | "你们"
+            | "他们"
+            | "自己"
+            | "直接"
+            | "先看"
+            | "顺便"
+            | "有点"
+            | "比较"
+    )
+}
+
+fn extract_recall_tokens(raw: &str) -> Vec<RecallToken> {
+    let mut ascii_tokens: Vec<RecallToken> = Vec::new();
+    let mut cjk_tokens: Vec<RecallToken> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut ascii_buf = String::new();
+    let mut cjk_chars: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut Vec<RecallToken>, seen: &mut HashSet<String>| {
+        if !buf.is_empty() {
+            let low = buf.replace('"', "").to_ascii_lowercase();
+            let trimmed = low.trim_matches(|c| c == '.' || c == '-' || c == '_');
+            let is_tiny_num = trimmed.len() <= 2 && trimmed.chars().all(|c| c.is_ascii_digit());
+            if trimmed.len() >= 2
+                && !is_tiny_num
+                && !is_recall_ascii_stopword(trimmed)
+                && seen.insert(trimmed.to_string())
+            {
+                out.push(RecallToken {
+                    raw: trimmed.to_string(),
+                    is_ascii: true,
+                });
+            }
+            buf.clear();
+        }
+    };
+
+    let flush_cjk = |chars: &mut Vec<char>, out: &mut Vec<RecallToken>, seen: &mut HashSet<String>| {
+        if chars.len() >= 2 {
+            for pair in chars.windows(2) {
+                let bigram: String = pair.iter().collect();
+                if !is_recall_cjk_stopword(&bigram) && seen.insert(bigram.clone()) {
+                    out.push(RecallToken {
+                        raw: bigram,
+                        is_ascii: false,
+                    });
+                }
+            }
+        }
+        chars.clear();
+    };
+
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            flush_cjk(&mut cjk_chars, &mut cjk_tokens, &mut seen);
+            ascii_buf.push(ch);
+        } else if is_cjk(ch) {
+            flush_ascii(&mut ascii_buf, &mut ascii_tokens, &mut seen);
+            cjk_chars.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut ascii_tokens, &mut seen);
+            flush_cjk(&mut cjk_chars, &mut cjk_tokens, &mut seen);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut ascii_tokens, &mut seen);
+    flush_cjk(&mut cjk_chars, &mut cjk_tokens, &mut seen);
+
+    // Prioritize high-signal ASCII identifiers/symbols first, then CJK bigrams, capped at 24
+    let mut combined = Vec::with_capacity(24);
+    for t in ascii_tokens.into_iter().take(12) {
+        combined.push(t);
+    }
+    for t in cjk_tokens {
+        if combined.len() >= 24 {
+            break;
+        }
+        combined.push(t);
+    }
+    combined
+}
+
+fn build_fts_recall_query(tokens: &[RecallToken]) -> Option<String> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let exprs: Vec<String> = tokens
+        .iter()
+        .map(|t| {
+            if t.is_ascii {
+                format!("\"{}\"*", t.raw)
+            } else {
+                format!("\"{}\"", t.raw)
+            }
+        })
+        .collect();
+    Some(exprs.join(" OR "))
 }
 
 fn make_excerpt(content: &str) -> String {
@@ -6498,6 +6695,197 @@ impl SevoStore {
         })
     }
 
+    pub fn recall_memories(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        project_path: Option<&str>,
+        scope: Option<&str>,
+        limit: usize,
+        track_hits: bool,
+    ) -> Result<RecallResult, String> {
+        let q_trimmed = query.trim();
+        let all_projects = self.list_projects().unwrap_or_default();
+        let (resolved_project, _) =
+            self.resolve_project_for_bootstrap(project, project_path, &all_projects);
+        let limit = limit.clamp(1, 20);
+
+        let tokens = extract_recall_tokens(q_trimmed);
+        let Some(fts_expr) = build_fts_recall_query(&tokens) else {
+            return Ok(RecallResult {
+                query: q_trimmed.to_string(),
+                resolved_project,
+                items: Vec::new(),
+                matched_habits: Vec::new(),
+            });
+        };
+
+        let scope_filter = scope.filter(|s| !s.is_empty() && *s != "all");
+        let fetch_limit = (limit * 5).clamp(15, 40) as i64;
+
+        let mut sql = String::from(
+            "SELECT n.id, n.scope, n.project, n.title, n.content, n.file_path, n.updated_at, n.trigger_hint, n.pinned, bm25(notes_fts) AS rank
+             FROM notes_fts f
+             JOIN notes n ON n.id = f.note_id
+             WHERE notes_fts MATCH ?1",
+        );
+        let mut param_values: Vec<String> = vec![fts_expr];
+        let mut idx = 2;
+        if let Some(s) = scope_filter {
+            sql.push_str(&format!(" AND n.scope = ?{idx}"));
+            param_values.push(s.to_string());
+            idx += 1;
+        }
+        sql.push_str(&format!(" ORDER BY rank ASC, n.pinned DESC, n.updated_at DESC LIMIT ?{idx}"));
+
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("准备动态召回查询失败: {e}"))?;
+
+        let mut params_refs: Vec<&dyn rusqlite::ToSql> = param_values
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
+        params_refs.push(&fetch_limit);
+
+        let rows = stmt
+            .query_map(params_refs.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)? != 0,
+                    row.get::<_, f64>(9).unwrap_or(0.0),
+                ))
+            })
+            .map_err(|e| format!("执行动态召回查询失败: {e}"))?;
+
+        let mut scored: Vec<RecallMemoryItem> = Vec::new();
+        for row in rows {
+            let (id, item_scope, item_project, title, db_content, file_path, updated_at, raw_hint, pinned, bm25_raw) =
+                row.map_err(|e| format!("读取动态召回结果失败: {e}"))?;
+            let content = fs::read_to_string(&file_path).unwrap_or(db_content);
+            let trigger_hint = effective_trigger_hint(&raw_hint, &title, &content);
+
+            let title_hay = format!("{} {}", title, trigger_hint).to_ascii_lowercase();
+            let full_hay = format!("{} {} {}", title_hay, item_project.to_ascii_lowercase(), content.to_ascii_lowercase());
+
+            let mut matched_tokens = 0usize;
+            let mut title_hits = 0usize;
+            let mut matched_ascii = 0usize;
+            for tok in &tokens {
+                if full_hay.contains(&tok.raw) {
+                    matched_tokens += 1;
+                    if tok.is_ascii {
+                        matched_ascii += 1;
+                    }
+                    if title_hay.contains(&tok.raw) {
+                        title_hits += 1;
+                    }
+                }
+            }
+            if matched_tokens == 0 {
+                continue;
+            }
+
+            let bm25_pos = (-bm25_raw).max(0.0);
+            let bm25_norm = bm25_pos / (bm25_pos + 5.0);
+            let denom = (tokens.len().min(6) as f64).max(1.0);
+            let coverage = ((matched_tokens as f64) / denom).min(1.0);
+
+            let project_boost = if !resolved_project.is_empty() && item_project == resolved_project {
+                0.22
+            } else if item_project == "通用" {
+                0.08
+            } else {
+                0.0
+            };
+            let pinned_boost = if pinned { 0.08 } else { 0.0 };
+            let title_boost = (title_hits.min(3) as f64) * 0.07;
+
+            // Noise floor for multi-token conversational queries
+            if tokens.len() >= 3 && matched_tokens < 2 && title_hits == 0 && matched_ascii == 0 {
+                continue;
+            }
+
+            let score = (0.42 * bm25_norm + 0.36 * coverage + project_boost + pinned_boost + title_boost)
+                .clamp(0.0, 1.0);
+            if score < 0.24 {
+                continue;
+            }
+
+            scored.push(RecallMemoryItem {
+                id,
+                kind: "note".to_string(),
+                title,
+                project: item_project,
+                scope: item_scope,
+                trigger_hint,
+                digest: build_pinned_digest(&content, 280),
+                score: (score * 1000.0).round() / 1000.0,
+                pinned,
+                updated_at,
+            });
+        }
+
+        scored.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.pinned.cmp(&a.pinned))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        scored.truncate(limit);
+
+        if track_hits && !scored.is_empty() {
+            let now = now_str();
+            for item in &scored {
+                let _ = self.conn.execute(
+                    "UPDATE notes SET hit_count = hit_count + 1, last_hit_at = ?2 WHERE id = ?1",
+                    params![item.id, now],
+                );
+            }
+        }
+
+        // Match user habits that overlap with salient query tokens
+        let mut matched_habits = Vec::new();
+        if let Ok(habits) = self.list_habits() {
+            for h in habits {
+                let hay = h.rule_text.to_ascii_lowercase();
+                let mut ascii_hits = 0usize;
+                let mut cjk_hits = 0usize;
+                for tok in &tokens {
+                    if hay.contains(&tok.raw) {
+                        if tok.is_ascii {
+                            ascii_hits += 1;
+                        } else {
+                            cjk_hits += 1;
+                        }
+                    }
+                }
+                if ascii_hits >= 1 || cjk_hits >= 2 || (tokens.len() == 1 && cjk_hits >= 1) {
+                    matched_habits.push(h.rule_text);
+                    if matched_habits.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(RecallResult {
+            query: q_trimmed.to_string(),
+            resolved_project,
+            items: scored,
+            matched_habits,
+        })
+    }
+
     pub fn collect_skill_project_inputs(&self) -> Result<Vec<SkillProjectInput>, String> {
         let mappings = self.list_project_mapping_records().unwrap_or_default();
         let mut bound_names_by_project: HashMap<String, Vec<String>> = HashMap::new();
@@ -10413,5 +10801,64 @@ mod tests {
         assert_eq!(reloaded.max_pending_proposals, 12);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_natural_language_recall_memories_ranking_and_noise_floor() {
+        let tmp = TempDirGuard::new("recall-engine");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).unwrap();
+
+        let n_pay = store
+            .create_note(
+                "支付中心",
+                "回调幂等锁红线",
+                "# 回调幂等锁红线\n\n处理支付回调必须先按 trade_no 加分布式锁，严禁覆盖 PAID 终态。\n",
+            )
+            .unwrap();
+        store.toggle_note_pin(&n_pay.id, true).unwrap();
+        store
+            .create_note(
+                "前端工具",
+                "样式构建说明",
+                "# 样式构建说明\n\n使用 Tailwind CSS v4 构建组件样式。\n",
+            )
+            .unwrap();
+        store
+            .add_habit("禁止使用 npm install，统一改用 pnpm install")
+            .unwrap();
+
+        // 1. Natural language conversational query with filler words still hits high-signal note
+        let res = store
+            .recall_memories(
+                "帮我看一下支付中心回调里 trade_no 幂等锁为什么报错了",
+                Some("支付中心"),
+                None,
+                None,
+                5,
+                true,
+            )
+            .unwrap();
+        assert!(!res.items.is_empty());
+        assert_eq!(res.items[0].id, n_pay.id);
+        assert!(res.items[0].score >= 0.5);
+
+        // Hit counter incremented
+        let after_read = store.read_note(&n_pay.id).unwrap();
+        assert_eq!(after_read.hit_count, 1);
+
+        // 2. Habit matching works on natural language query
+        let res_habit = store
+            .recall_memories("请帮我把脚本里的 npm 依赖命令统一一下", None, None, None, 5, false)
+            .unwrap();
+        assert!(res_habit
+            .matched_habits
+            .iter()
+            .any(|h| h.contains("pnpm install")));
+
+        // 3. Unrelated short chatter returns empty (noise floor)
+        let res_noise = store
+            .recall_memories("好的谢谢继续", None, None, None, 5, false)
+            .unwrap();
+        assert!(res_noise.items.is_empty());
     }
 }
