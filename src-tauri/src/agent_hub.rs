@@ -155,10 +155,25 @@ pub struct HookEventRecord {
 }
 
 pub fn user_home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(p) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return PathBuf::from(p);
+        }
+        if let Some(p) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(p);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(p) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(p);
+        }
+        if let Some(p) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return PathBuf::from(p);
+        }
+    }
+    PathBuf::from(".")
 }
 
 pub fn resolve_sevo_mcp_binary() -> (PathBuf, bool) {

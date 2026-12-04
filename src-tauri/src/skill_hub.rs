@@ -229,48 +229,156 @@ fn normalize_slug(raw: &str) -> Result<String, String> {
     Ok(clean)
 }
 
+const MAX_SKILL_HASH_DEPTH: usize = 4;
+const MAX_SKILL_HASH_FILES: usize = 200;
+
+fn is_skipped_skill_subdir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".git"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".nuxt"
+            | ".cache"
+            | ".pytest_cache"
+            | "vendor"
+            | ".idea"
+            | ".vscode"
+    )
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+fn fnv1a_feed(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= b as u64;
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+/// 快速且安全地计算 Skill 目录内容指纹：
+/// 1. 跳过 `node_modules` / `.git` / `.venv` / Windows 保留设备名（如 `nul`）；
+/// 2. 递归子目录绝不跟随嵌套 Symlink / NTFS Junction，且限制深度与文件数上限；
+/// 3. 对 `SKILL.md` 全量哈希正文内容，对附属文件仅哈希 `(相对路径, 字节长度)`，
+///    彻底避免 Windows Defender 扫描几百个附属脚本或 26MB 二进制文件导致卡顿。
 fn fnv1a_64_dir(dir: &Path) -> (String, usize) {
-    let mut files = Vec::new();
-    collect_relative_files(dir, dir, &mut files);
-    files.sort();
+    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    collect_relative_files(dir, dir, 0, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut extra_count = 0usize;
-    for rel in &files {
-        let rel_str = rel.to_string_lossy();
+    for (rel, len) in &files {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
         if rel_str != "SKILL.md" {
             extra_count += 1;
         }
-        for b in rel_str.as_bytes() {
-            hash ^= *b as u64;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-        if let Ok(bytes) = fs::read(dir.join(rel)) {
-            for b in bytes {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
+        fnv1a_feed(&mut hash, rel_str.as_bytes());
+        fnv1a_feed(&mut hash, &[0xff]);
+
+        if rel_str == "SKILL.md" {
+            if let Ok(bytes) = fs::read(dir.join(rel)) {
+                fnv1a_feed(&mut hash, &bytes);
+            } else {
+                fnv1a_feed(&mut hash, &len.to_le_bytes());
             }
+        } else {
+            fnv1a_feed(&mut hash, b"META:");
+            fnv1a_feed(&mut hash, &len.to_le_bytes());
         }
     }
     (format!("{hash:016x}"), extra_count)
 }
 
-fn collect_relative_files(base: &Path, cur: &Path, out: &mut Vec<PathBuf>) {
+fn fnv1a_64_dir_cached(
+    dir: &Path,
+    cache: &mut BTreeMap<String, (String, usize)>,
+) -> (String, usize) {
+    let phys_key = fs::canonicalize(dir)
+        .map(|p| normalize_dir_key(&p))
+        .unwrap_or_else(|_| normalize_dir_key(dir));
+    if let Some(hit) = cache.get(&phys_key) {
+        return hit.clone();
+    }
+    let val = fnv1a_64_dir(dir);
+    cache.insert(phys_key, val.clone());
+    val
+}
+
+fn collect_relative_files(
+    base: &Path,
+    cur: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, u64)>,
+) {
+    if depth > MAX_SKILL_HASH_DEPTH || out.len() >= MAX_SKILL_HASH_FILES {
+        return;
+    }
     let Ok(entries) = fs::read_dir(cur) else {
         return;
     };
     for entry in entries.flatten() {
-        let p = entry.path();
+        if out.len() >= MAX_SKILL_HASH_FILES {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == MANAGED_MARKER_FILE || name == ".DS_Store" || name == ".git" {
+        if name == MANAGED_MARKER_FILE
+            || name == ".DS_Store"
+            || name == "Thumbs.db"
+            || is_windows_reserved_name(&name)
+        {
             continue;
         }
-        if p.is_dir() {
-            collect_relative_files(base, &p, out);
-        } else if p.is_file() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        // 子目录内绝不跟随 Symlink / NTFS Junction，彻底防循环与 18x 重复膨胀
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            if is_skipped_skill_subdir(&name) {
+                continue;
+            }
+            collect_relative_files(base, &p, depth + 1, out);
+        } else if ft.is_file() {
             if let Ok(rel) = p.strip_prefix(base) {
-                out.push(rel.to_path_buf());
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push((rel.to_path_buf(), len));
             }
         }
     }
@@ -378,14 +486,25 @@ fn copy_dir_recursive_excluding_marker(src: &Path, dst: &Path) -> Result<(), Str
         fs::read_dir(src).map_err(|e| format!("读取技能目录失败 ({}): {e}", src.display()))?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == MANAGED_MARKER_FILE || name == ".DS_Store" || name == ".git" {
+        if name == MANAGED_MARKER_FILE
+            || name == ".DS_Store"
+            || name == "Thumbs.db"
+            || is_skipped_skill_subdir(&name)
+            || is_windows_reserved_name(&name)
+        {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
             continue;
         }
         let from = entry.path();
         let to = dst.join(&name);
-        if from.is_dir() {
+        if ft.is_dir() {
             copy_dir_recursive_excluding_marker(&from, &to)?;
-        } else if from.is_file() {
+        } else if ft.is_file() {
             fs::copy(&from, &to)
                 .map_err(|e| format!("复制文件 {} -> {} 失败: {e}", from.display(), to.display()))?;
         }
@@ -512,10 +631,12 @@ pub fn get_skill_hub_state_with_home(
         }
     }
 
-    // 扫描每个物理目录，统计各 Agent 计数 & 归集未托管 Skills
+    // 扫描每个物理目录，统计各 Agent 计数 & 归集未托管 Skills（带物理目标去重缓存，消灭 NTFS Junction 18x 重复扫描）
     let mut dir_counts: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new(); // (wf, proj, unmanaged)
     let mut unmanaged_by_slug: BTreeMap<String, Vec<DiscoveredSkillLocation>> = BTreeMap::new();
     let mut slug_display: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut hash_cache: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    let mut frontmatter_cache: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
 
     for (dir_key, owners) in &scan_dirs {
         let mut wf_cnt = 0usize;
@@ -525,12 +646,15 @@ pub fn get_skill_hub_state_with_home(
         if owners.dir.is_dir() {
             if let Ok(entries) = fs::read_dir(&owners.dir) {
                 for entry in entries.flatten() {
+                    let slug = entry.file_name().to_string_lossy().to_string();
+                    if is_windows_reserved_name(&slug) || is_skipped_skill_subdir(&slug) {
+                        continue;
+                    }
                     let p = entry.path();
                     let skill_md = p.join("SKILL.md");
                     if !p.is_dir() || !skill_md.is_file() {
                         continue;
                     }
-                    let slug = entry.file_name().to_string_lossy().to_string();
                     if is_project_index_dir(&slug, &p) {
                         proj_cnt += 1;
                         continue;
@@ -542,12 +666,23 @@ pub fn get_skill_hub_state_with_home(
                         wf_cnt += 1;
                         continue;
                     }
-                    // 第三方/散落未托管 Skill
+                    // 第三方/散落未托管 Skill（按 canonicalize 真实物理路径缓存 frontmatter 与目录指纹）
                     unm_cnt += 1;
-                    let raw = fs::read_to_string(&skill_md).unwrap_or_default();
-                    let (name, desc) = parse_skill_frontmatter(&raw, &slug);
-                    let line_count = raw.lines().count();
-                    let (hash, extra) = fnv1a_64_dir(&p);
+                    let phys_key = fs::canonicalize(&p)
+                        .map(|cp| normalize_dir_key(&cp))
+                        .unwrap_or_else(|_| normalize_dir_key(&p));
+                    let (name, desc, line_count) =
+                        if let Some(cached) = frontmatter_cache.get(&phys_key) {
+                            cached.clone()
+                        } else {
+                            let raw = fs::read_to_string(&skill_md).unwrap_or_default();
+                            let (n, d) = parse_skill_frontmatter(&raw, &slug);
+                            let lc = raw.lines().count();
+                            let val = (n, d, lc);
+                            frontmatter_cache.insert(phys_key, val.clone());
+                            val
+                        };
+                    let (hash, extra) = fnv1a_64_dir_cached(&p, &mut hash_cache);
                     slug_display
                         .entry(slug.clone())
                         .or_insert_with(|| (name, desc.clone()));
@@ -591,7 +726,7 @@ pub fn get_skill_hub_state_with_home(
                 has_drift = true;
                 "conflict"
             } else {
-                let (mhash, _) = fnv1a_64_dir(&mirror_dir);
+                let (mhash, _) = fnv1a_64_dir_cached(&mirror_dir, &mut hash_cache);
                 if &mhash == hash {
                     "synced"
                 } else {
@@ -706,10 +841,10 @@ pub fn read_workflow_skill(data_dir: &Path, slug: &str) -> Result<WorkflowSkillD
         fs::read_to_string(&skill_md).map_err(|e| format!("读取 SKILL.md 失败: {e}"))?;
     let (name, description) = parse_skill_frontmatter(&content, &clean);
     let mut files = Vec::new();
-    collect_relative_files(&dir, &dir, &mut files);
+    collect_relative_files(&dir, &dir, 0, &mut files);
     let extra_files: Vec<String> = files
         .into_iter()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .map(|(p, _)| p.to_string_lossy().replace('\\', "/"))
         .filter(|s| s != "SKILL.md")
         .collect();
     let meta = load_meta(data_dir);

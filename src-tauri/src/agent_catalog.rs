@@ -238,9 +238,9 @@ const BUILTIN_AGENTS: &[BuiltinAgentDef] = &[
         id: "opencode",
         label: "OpenCode",
         tier: 1,
-        detect_rels: &[".config/opencode"],
+        detect_rels: &[".config/opencode", ".opencode"],
         skills_rel: ".config/opencode/skills",
-        extra_scan_skills_rels: &[],
+        extra_scan_skills_rels: &[".config/opencode/skill"],
         canonical_skills_shared: false,
         hook_adapter: HookAdapterKind::OpenCodePlugin,
         hook_rel: Some(".config/opencode/plugins/sevo-memory.js"),
@@ -249,7 +249,7 @@ const BUILTIN_AGENTS: &[BuiltinAgentDef] = &[
         supports_native_auto_memory_toggle: false,
         mcp_adapter: McpAdapterKind::OpenCodeJson,
         mcp_rel: Some(".config/opencode/opencode.json"),
-        notes: "通过独立插件 sevo-memory.js 与 opencode.json mcp 区块接入",
+        notes: "通过独立插件 sevo-memory.js 与 opencode.json mcp 区块接入（兼容 skill/skills 目录）",
     },
     BuiltinAgentDef {
         id: "trae",
@@ -577,19 +577,37 @@ const BUILTIN_AGENTS: &[BuiltinAgentDef] = &[
     },
 ];
 
+/// 按跨平台原生路径分隔符安全拼接相对路径（避免 Windows 下产出 `C:\Users\foo\.claude/skills` 这类混拼斜杠）
+pub fn join_rel_path(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.split(['/', '\\']) {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        out.push(s);
+    }
+    out
+}
+
 pub fn expand_user_path(home: &Path, raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {
         return home.to_path_buf();
     }
     if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
-        return home.join(rest);
+        return join_rel_path(home, rest);
     }
-    let p = PathBuf::from(trimmed);
+    let normalized = if cfg!(target_os = "windows") {
+        trimmed.replace('/', "\\")
+    } else {
+        trimmed.to_string()
+    };
+    let p = PathBuf::from(&normalized);
     if p.is_absolute() {
         p
     } else {
-        home.join(p)
+        join_rel_path(home, trimmed)
     }
 }
 
@@ -686,21 +704,25 @@ pub fn resolve_all_agents(data_dir: &Path, home: &Path) -> Vec<ResolvedAgentSpec
             label: def.label.to_string(),
             tier: def.tier,
             is_custom: false,
-            detect_paths: def.detect_rels.iter().map(|r| home.join(r)).collect(),
-            skills_dir: home.join(def.skills_rel),
+            detect_paths: def
+                .detect_rels
+                .iter()
+                .map(|r| join_rel_path(home, r))
+                .collect(),
+            skills_dir: join_rel_path(home, def.skills_rel),
             extra_scan_skills_dirs: def
                 .extra_scan_skills_rels
                 .iter()
-                .map(|r| home.join(r))
+                .map(|r| join_rel_path(home, r))
                 .collect(),
             canonical_skills_shared: def.canonical_skills_shared,
             hook_adapter: def.hook_adapter,
-            hook_config: def.hook_rel.map(|r| home.join(r)),
+            hook_config: def.hook_rel.map(|r| join_rel_path(home, r)),
             memory_rule_kind: def.memory_rule_kind,
-            memory_config: def.memory_rel.map(|r| home.join(r)),
+            memory_config: def.memory_rel.map(|r| join_rel_path(home, r)),
             supports_native_auto_memory_toggle: def.supports_native_auto_memory_toggle,
             mcp_adapter: def.mcp_adapter,
-            mcp_config: def.mcp_rel.map(|r| home.join(r)),
+            mcp_config: def.mcp_rel.map(|r| join_rel_path(home, r)),
             mcp_format: mcp_format_label(def.mcp_adapter).to_string(),
             notes: def.notes.to_string(),
         });

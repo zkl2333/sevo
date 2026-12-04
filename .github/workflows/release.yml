@@ -28,6 +28,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -84,6 +86,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -96,7 +100,7 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - name: Resolve release tag
+      - name: Resolve release tag & changelog
         id: meta
         shell: bash
         env:
@@ -115,6 +119,36 @@ jobs:
           ')
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: $TAG"
+
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            CHANGES=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s" | grep -vE '^- chore\(release\):' | head -n 20 || true)
+          else
+            CHANGES=$(git log -n 10 --no-merges --pretty=format:"- %s" | grep -vE '^- chore\(release\):' || true)
+          fi
+          if [ -z "$CHANGES" ]; then
+            CHANGES="- 日常体验与稳定性优化"
+          fi
+
+          {
+            echo "body<<SEVO_RELEASE_BODY_EOF"
+            echo "### Sevo ${TAG}"
+            echo ""
+            echo "#### 本次更新"
+            echo "${CHANGES}"
+            echo ""
+            echo "---"
+            echo ""
+            echo "#### 📦 安装与升级说明"
+            echo "- **Windows (x64)**：下载 \`.exe\`（NSIS 安装包）直接覆盖安装即可。"
+            echo "- **macOS (Apple Silicon)**：下载 \`.dmg\` 拖入「应用程序」文件夹。"
+            echo ""
+            echo "> **macOS 首次打开提示**：当前版本暂未配置 Apple 开发者签名公证，如首次启动提示「无法验证开发者」或「已损坏」，请在终端执行以下命令放行隔离属性："
+            echo "> \`\`\`bash"
+            echo "> xattr -cr /Applications/Sevo.app"
+            echo "> \`\`\`"
+            echo "SEVO_RELEASE_BODY_EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -161,16 +195,7 @@ jobs:
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
-          releaseBody: |
-            ### Sevo ${{ steps.meta.outputs.tag }}
-
-            - **Windows (x64)**：下载 `.exe`（NSIS 安装包）直接覆盖安装即可。
-            - **macOS (Apple Silicon)**：下载 `.dmg` 拖入「应用程序」文件夹。
-
-            > **macOS 首次打开提示**：当前版本暂未配置 Apple 开发者签名公证，如首次启动提示「无法验证开发者」或「已损坏」，请在终端执行以下命令放行隔离属性：
-            > ```bash
-            > xattr -cr /Applications/Sevo.app
-            > ```
+          releaseBody: ${{ steps.meta.outputs.body }}
           args: --target ${{ matrix.arch }} --config ${{ matrix.bundle_config }}
 
   publish-release:

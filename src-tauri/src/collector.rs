@@ -301,6 +301,27 @@ fn detect_ingest_source(
     }
 }
 
+fn format_platform_location_hint(raw: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        raw.split(" · ")
+            .map(|seg| {
+                let s = seg.trim();
+                if let Some(rest) = s.strip_prefix("~/") {
+                    format!("%USERPROFILE%\\{}", rest.replace('/', "\\"))
+                } else {
+                    s.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw.to_string()
+    }
+}
+
 pub fn build_ingest_state(store: &SevoStore, roots: &CollectorRoots) -> Result<IngestState, String> {
     let disabled = store.get_disabled_ingest_sources()?;
     let counts = store.count_clues_by_source()?;
@@ -314,7 +335,7 @@ pub fn build_ingest_state(store: &SevoStore, roots: &CollectorRoots) -> Result<I
             category: def.category.to_string(),
             label: def.label.to_string(),
             description: def.description.to_string(),
-            location_hint: def.location_hint.to_string(),
+            location_hint: format_platform_location_hint(def.location_hint),
             detected: detect_ingest_source(def.id, roots, &mappings),
             enabled: !disabled.contains(def.id),
             captured_count: counts.get(def.id).copied().unwrap_or(0),

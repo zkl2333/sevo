@@ -185,8 +185,17 @@ fn run_self_check(
 }
 
 #[tauri::command]
-fn approve_proposal(state: State<AppState>, proposal_id: String) -> Result<ApproveResult, String> {
-    lock_store(&state)?.approve_proposal(&proposal_id)
+async fn approve_proposal(
+    state: State<'_, AppState>,
+    proposal_id: String,
+) -> Result<ApproveResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.approve_proposal(&proposal_id)
+    })
+    .await
+    .map_err(|e| format!("后台审批提案异常: {e}"))?
 }
 
 #[tauri::command]
@@ -257,8 +266,14 @@ fn toggle_skill_sync(state: State<AppState>, enabled: bool) -> Result<SkillSyncS
 }
 
 #[tauri::command]
-fn sync_all_skills(state: State<AppState>) -> Result<SkillSyncState, String> {
-    lock_store(&state)?.sync_all_skills()
+async fn sync_all_skills(state: State<'_, AppState>) -> Result<SkillSyncState, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.sync_all_skills()
+    })
+    .await
+    .map_err(|e| format!("后台同步项目索引异常: {e}"))?
 }
 
 #[tauri::command]
@@ -555,8 +570,14 @@ async fn synthesize_workflow_skill(
 }
 
 #[tauri::command]
-fn get_ingest_state(state: State<AppState>) -> Result<IngestState, String> {
-    lock_store(&state)?.get_ingest_state()
+async fn get_ingest_state(state: State<'_, AppState>) -> Result<IngestState, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.get_ingest_state()
+    })
+    .await
+    .map_err(|e| format!("后台读取采集源状态异常: {e}"))?
 }
 
 #[tauri::command]
@@ -675,8 +696,14 @@ async fn test_model_slot(
 }
 
 #[tauri::command]
-fn list_project_mappings(state: State<AppState>) -> Result<Vec<ProjectRuleGroup>, String> {
-    lock_store(&state)?.list_project_mappings()
+async fn list_project_mappings(state: State<'_, AppState>) -> Result<Vec<ProjectRuleGroup>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.list_project_mappings()
+    })
+    .await
+    .map_err(|e| format!("后台读取项目映射异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1034,142 +1061,212 @@ fn set_update_preferences(
 }
 
 #[tauri::command]
-fn get_agent_hub_state(state: State<'_, AppState>) -> agent_hub::AgentHubState {
-    agent_hub::get_agent_hub_state(&state.data_dir)
+async fn get_agent_hub_state(
+    state: State<'_, AppState>,
+) -> Result<agent_hub::AgentHubState, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || agent_hub::get_agent_hub_state(&data_dir))
+        .await
+        .map_err(|e| format!("后台读取 Agent 接入状态异常: {e}"))
 }
 
 #[tauri::command]
-fn toggle_agent_hooks(
+async fn toggle_agent_hooks(
     state: State<'_, AppState>,
     agent_id: String,
     enabled: bool,
 ) -> Result<agent_hub::AgentHubState, String> {
-    agent_hub::toggle_agent_hooks(&state.data_dir, &agent_id, enabled)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_hub::toggle_agent_hooks(&data_dir, &agent_id, enabled)
+    })
+    .await
+    .map_err(|e| format!("后台切换 Agent Hook 异常: {e}"))?
 }
 
 #[tauri::command]
-fn toggle_agent_memory_takeover(
+async fn toggle_agent_memory_takeover(
     state: State<'_, AppState>,
     agent_id: String,
     enabled: bool,
     disable_native_auto_memory: Option<bool>,
 ) -> Result<agent_hub::AgentHubState, String> {
-    agent_hub::toggle_agent_memory_takeover(
-        &state.data_dir,
-        &agent_id,
-        enabled,
-        disable_native_auto_memory,
-    )
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_hub::toggle_agent_memory_takeover(
+            &data_dir,
+            &agent_id,
+            enabled,
+            disable_native_auto_memory,
+        )
+    })
+    .await
+    .map_err(|e| format!("后台切换记忆接管异常: {e}"))?
 }
 
 #[tauri::command]
-fn toggle_agent_sevo_mcp(
+async fn toggle_agent_sevo_mcp(
     state: State<'_, AppState>,
     agent_id: String,
     enabled: bool,
 ) -> Result<agent_hub::AgentHubState, String> {
-    agent_hub::toggle_agent_sevo_mcp(&state.data_dir, &agent_id, enabled)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_hub::toggle_agent_sevo_mcp(&data_dir, &agent_id, enabled)
+    })
+    .await
+    .map_err(|e| format!("后台切换 Sevo MCP 异常: {e}"))?
 }
 
 #[tauri::command]
-fn import_existing_mcps(state: State<'_, AppState>) -> Result<agent_hub::ImportMcpsResult, String> {
-    agent_hub::import_existing_mcps(&state.data_dir)
+async fn import_existing_mcps(
+    state: State<'_, AppState>,
+) -> Result<agent_hub::ImportMcpsResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || agent_hub::import_existing_mcps(&data_dir))
+        .await
+        .map_err(|e| format!("后台导入 MCP 配置异常: {e}"))?
 }
 
 #[tauri::command]
-fn save_mcp_server(
+async fn save_mcp_server(
     state: State<'_, AppState>,
     input: agent_hub::McpServerConfigInput,
 ) -> Result<agent_hub::AgentHubState, String> {
-    agent_hub::save_mcp_server(&state.data_dir, input)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || agent_hub::save_mcp_server(&data_dir, input))
+        .await
+        .map_err(|e| format!("后台保存 MCP 服务异常: {e}"))?
 }
 
 #[tauri::command]
-fn delete_mcp_server(
+async fn delete_mcp_server(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<agent_hub::AgentHubState, String> {
-    agent_hub::delete_mcp_server(&state.data_dir, &server_id)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || agent_hub::delete_mcp_server(&data_dir, &server_id))
+        .await
+        .map_err(|e| format!("后台删除 MCP 服务异常: {e}"))?
 }
 
 #[tauri::command]
-fn sync_mcps_to_agents(
+async fn sync_mcps_to_agents(
     state: State<'_, AppState>,
     agent_ids: Option<Vec<String>>,
 ) -> Result<agent_hub::SyncMcpsResult, String> {
-    agent_hub::sync_mcps_to_agents(&state.data_dir, agent_ids)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || agent_hub::sync_mcps_to_agents(&data_dir, agent_ids))
+        .await
+        .map_err(|e| format!("后台同步 MCP 到 Agent 异常: {e}"))?
 }
 
 #[tauri::command]
-fn save_custom_agent(
+async fn save_custom_agent(
     state: State<'_, AppState>,
     input: agent_catalog::CustomAgentInput,
 ) -> Result<agent_hub::AgentHubState, String> {
-    agent_hub::save_custom_agent(&state.data_dir, input)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || agent_hub::save_custom_agent(&data_dir, input))
+        .await
+        .map_err(|e| format!("后台保存自定义 Agent 异常: {e}"))?
 }
 
 #[tauri::command]
-fn delete_custom_agent(
+async fn delete_custom_agent(
     state: State<'_, AppState>,
     agent_id: String,
 ) -> Result<agent_hub::AgentHubState, String> {
-    agent_hub::delete_custom_agent(&state.data_dir, &agent_id)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || agent_hub::delete_custom_agent(&data_dir, &agent_id))
+        .await
+        .map_err(|e| format!("后台删除自定义 Agent 异常: {e}"))?
 }
 
 #[tauri::command]
-fn get_skill_hub_state(state: State<'_, AppState>) -> Result<skill_hub::SkillHubState, String> {
-    let store = lock_store(&state)?;
-    skill_hub::get_skill_hub_state(&state.data_dir, &store)
+async fn get_skill_hub_state(
+    state: State<'_, AppState>,
+) -> Result<skill_hub::SkillHubState, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir.clone())?;
+        skill_hub::get_skill_hub_state(&data_dir, &store)
+    })
+    .await
+    .map_err(|e| format!("后台盘点 Skills 中心异常: {e}"))?
 }
 
 #[tauri::command]
-fn read_workflow_skill(
+async fn read_workflow_skill(
     state: State<'_, AppState>,
     slug: String,
 ) -> Result<skill_hub::WorkflowSkillDetail, String> {
-    skill_hub::read_workflow_skill(&state.data_dir, &slug)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || skill_hub::read_workflow_skill(&data_dir, &slug))
+        .await
+        .map_err(|e| format!("后台读取工作流 Skill 异常: {e}"))?
 }
 
 #[tauri::command]
-fn adopt_skill(
+async fn adopt_skill(
     state: State<'_, AppState>,
     input: skill_hub::AdoptSkillInput,
 ) -> Result<skill_hub::SkillHubState, String> {
-    let store = lock_store(&state)?;
-    skill_hub::adopt_skill(&state.data_dir, &store, input)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir.clone())?;
+        skill_hub::adopt_skill(&data_dir, &store, input)
+    })
+    .await
+    .map_err(|e| format!("后台收编工作流 Skill 异常: {e}"))?
 }
 
 #[tauri::command]
-fn save_workflow_skill(
+async fn save_workflow_skill(
     state: State<'_, AppState>,
     input: skill_hub::SaveWorkflowSkillInput,
 ) -> Result<skill_hub::SkillHubState, String> {
-    let store = lock_store(&state)?;
-    skill_hub::save_workflow_skill(&state.data_dir, &store, input)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir.clone())?;
+        skill_hub::save_workflow_skill(&data_dir, &store, input)
+    })
+    .await
+    .map_err(|e| format!("后台保存工作流 Skill 异常: {e}"))?
 }
 
 #[tauri::command]
-fn release_workflow_skill(
+async fn release_workflow_skill(
     state: State<'_, AppState>,
     slug: String,
     delete_canonical: Option<bool>,
 ) -> Result<skill_hub::SkillHubState, String> {
-    let store = lock_store(&state)?;
-    skill_hub::release_workflow_skill(
-        &state.data_dir,
-        &store,
-        &slug,
-        delete_canonical.unwrap_or(false),
-    )
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir.clone())?;
+        skill_hub::release_workflow_skill(
+            &data_dir,
+            &store,
+            &slug,
+            delete_canonical.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("后台解除托管 Skill 异常: {e}"))?
 }
 
 #[tauri::command]
-fn sync_all_skills_multi_agent(
+async fn sync_all_skills_multi_agent(
     state: State<'_, AppState>,
     project_index_target_agents: Option<Vec<String>>,
 ) -> Result<skill_hub::SkillSyncMultiResult, String> {
-    let store = lock_store(&state)?;
-    skill_hub::sync_all_skills_multi_agent(&state.data_dir, &store, project_index_target_agents)
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir.clone())?;
+        skill_hub::sync_all_skills_multi_agent(&data_dir, &store, project_index_target_agents)
+    })
+    .await
+    .map_err(|e| format!("后台多端同步 Skills 异常: {e}"))?
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
