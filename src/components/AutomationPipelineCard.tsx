@@ -25,6 +25,7 @@ import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { UiSelect } from './ui/select'
 import { Switch } from './ui/switch'
+import { HelpTip } from './ui/tooltip'
 import { cleanRunErrorText, formatRunDuration, triggerDisplay } from './RunHistoryView'
 
 interface AutomationPipelineCardProps {
@@ -187,7 +188,7 @@ export function AutomationPipelineCard({
               size="xs"
               disabled={!qualityEngine}
               onClick={onRunNow}
-              title="立即触发一轮流水线（采集 → 快模型清仓初筛 → 提炼）"
+              title="立即执行一轮采集、初筛与提炼"
             >
               <Play className="size-3 fill-current" strokeWidth={2} />
               <span>立即跑一轮</span>
@@ -393,10 +394,10 @@ export function AutomationPipelineCard({
               }
               className="w-full bg-card"
               options={[
-                { value: '2', label: '最多 2 批（50 条）' },
-                { value: '4', label: '最多 4 批（100 条）' },
-                { value: '8', label: '最多 8 批（200 条）' },
-                { value: '16', label: '最多 16 批（400 条）' },
+                { value: '2', label: '2 批 · 50 条' },
+                { value: '4', label: '4 批 · 100 条' },
+                { value: '8', label: '8 批 · 200 条' },
+                { value: '16', label: '16 批 · 400 条' },
               ]}
             />
           </div>
@@ -422,7 +423,10 @@ export function AutomationPipelineCard({
           </div>
 
           <div className="space-y-1">
-            <span className="block text-[11px] text-muted-foreground">待审提案上限（防打扰）</span>
+            <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
+              <span>待审提案上限</span>
+              <HelpTip content="待审提案达到该数量时自动暂停后台提炼，避免积压打扰。" />
+            </span>
             <UiSelect
               ariaLabel="待确认提案上限"
               size="xs"

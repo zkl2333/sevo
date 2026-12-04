@@ -3,17 +3,15 @@ import clsx from 'clsx'
 import {
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Download,
   Loader2,
   Pencil,
-  Plug,
   Plus,
   RefreshCw,
   Search,
   Server,
-  ShieldCheck,
-  Sparkles,
   Trash2,
   Zap,
 } from 'lucide-react'
@@ -36,6 +34,7 @@ import {
 } from './ui/dialog'
 import { Input } from './ui/input'
 import { Switch } from './ui/switch'
+import { HelpTip, SimpleTooltip } from './ui/tooltip'
 
 interface AgentHubPanelProps {
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
@@ -61,6 +60,9 @@ function textToKv(raw: string): Record<string, string> {
   return out
 }
 
+const MATRIX_GRID =
+  'md:grid md:grid-cols-[minmax(190px,1.65fr)_84px_92px_102px_106px_32px] md:items-center md:gap-2'
+
 export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
   const [hub, setHub] = useState<AgentHubState | null>(null)
   const [loading, setLoading] = useState(true)
@@ -84,7 +86,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
   const [mcpTargets, setMcpTargets] = useState<string[]>([])
   const [savingMcp, setSavingMcp] = useState(false)
 
-  // 自定义 Agent 弹窗状态
+  // 自定义 Harness 弹窗状态
   const [customModalOpen, setCustomModalOpen] = useState(false)
   const [customId, setCustomId] = useState('')
   const [customLabel, setCustomLabel] = useState('')
@@ -100,7 +102,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
       setHub(next)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      onNotify(`读取 Agent 接入状态失败：${msg}`, 'error')
+      onNotify(`读取 Harness 接入状态失败：${msg}`, 'error')
     } finally {
       setLoading(false)
     }
@@ -154,9 +156,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
       const next = await api.toggleAgentHooks(agent.id, enabled)
       setHub(next)
       onNotify(
-        enabled
-          ? `已为 ${agent.label} 开启 Sevo 生命周期 Hook（保留原有钩子）`
-          : `已卸载 ${agent.label} 的 Sevo Hook`,
+        enabled ? `已为 ${agent.label} 开启 Sevo Hook` : `已关闭 ${agent.label} 的 Sevo Hook`,
         'success'
       )
     } catch (err) {
@@ -176,9 +176,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
       const next = await api.toggleAgentMemoryTakeover(agent.id, enabled, disableNative)
       setHub(next)
       onNotify(
-        enabled
-          ? `已向 ${agent.label} 写入 Sevo 记忆接管块（保留手写规则）`
-          : `已移除 ${agent.label} 的 Sevo 记忆接管块`,
+        enabled ? `已更新 ${agent.label} 的记忆接管配置` : `已关闭 ${agent.label} 的记忆接管`,
         'success'
       )
     } catch (err) {
@@ -195,7 +193,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
       setHub(next)
       onNotify(
         enabled
-          ? `已将 Sevo 知识库 MCP 同步写入 ${agent.label}`
+          ? `已将 Sevo 知识库 MCP 写入 ${agent.label}`
           : `已从 ${agent.label} 断开 Sevo 知识库 MCP`,
         'success'
       )
@@ -211,7 +209,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     try {
       const next = await api.deleteCustomAgent(agent.id)
       setHub(next)
-      onNotify(`已移除自定义 Agent「${agent.label}」`, 'info')
+      onNotify(`已移除自定义 Harness「${agent.label}」`, 'info')
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -239,7 +237,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
       setCustomMcpPath('')
       setCustomRulePath('')
       setCustomNotes('')
-      onNotify(`已添加自定义 Agent「${input.label}」，在 MCP 与 Skills 中心均可同步`, 'success')
+      onNotify(`已添加自定义 Harness「${input.label}」`, 'success')
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -253,7 +251,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
       const res = await api.importExistingMcps()
       setHub(res.state)
       if (res.importedCount === 0 && res.mergedCount === 0) {
-        onNotify(`已扫描全生态 ${mcpCapableAgents.length} 家支持 MCP 的 Agent，未发现新服务`, 'info')
+        onNotify(`已扫描 ${mcpCapableAgents.length} 个 Harness，未发现新增 MCP 服务`, 'info')
       } else {
         onNotify(
           `导入完成：新增 ${res.importedCount} 个 MCP，合并 ${res.mergedCount} 处目标关联`,
@@ -276,7 +274,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
         onNotify(`同步完成但有告警：${res.warnings[0]}`, 'info')
       } else {
         onNotify(
-          `已同步至 ${res.syncedAgents.length} 个 Agent（写入 ${res.writtenEntries} 项，清理 ${res.removedEntries} 项）`,
+          `已同步至 ${res.syncedAgents.length} 个 Harness · 写入 ${res.writtenEntries} 项、清理 ${res.removedEntries} 项`,
           'success'
         )
       }
@@ -343,7 +341,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
       const next = await api.saveMcpServer(input)
       setHub(next)
       setMcpModalOpen(false)
-      onNotify(`已保存 MCP「${input.id}」，点击「全部同步 MCP」即可分发到目标 Agent`, 'success')
+      onNotify(`已保存 MCP「${input.id}」，点击「同步 MCP」即可分发`, 'success')
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -356,7 +354,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     try {
       const next = await api.deleteMcpServer(rec.id)
       setHub(next)
-      onNotify(`已从注册表移除「${rec.id}」，点「全部同步 MCP」可清理已托管副本`, 'info')
+      onNotify(`已移除 MCP「${rec.id}」`, 'info')
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -364,186 +362,274 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     }
   }
 
-  const renderAgentCard = (agent: AgentIntegrationStatus) => {
+  const renderMatrixHeader = () => (
+    <div
+      className={clsx(
+        'hidden border-b border-border/70 bg-muted/35 px-4 py-2 text-[11.5px] font-medium text-muted-foreground',
+        MATRIX_GRID
+      )}
+    >
+      <div>Harness</div>
+      <div className="flex items-center justify-center gap-1">
+        <span>Hook</span>
+        <HelpTip content="会话启动时自动注入相关经验，结束或压缩前实时唤醒采集，保留原有钩子。" />
+      </div>
+      <div className="flex items-center justify-center gap-1">
+        <span>记忆接管</span>
+        <HelpTip content="在全局规则中写入 Sevo 托管块，统一沉淀经验，不改动原有手写规则。" />
+      </div>
+      <div className="flex items-center justify-center gap-1">
+        <span>知识库 MCP</span>
+        <HelpTip content="自动将本地 sevo-mcp 写入该 Harness 的 MCP 配置。" />
+      </div>
+      <div className="flex items-center justify-center gap-1">
+        <span>关闭原生记忆</span>
+        <HelpTip content="停用客户端自带的零散 Auto Memory，避免与 Sevo 重复消耗上下文。" />
+      </div>
+      <div />
+    </div>
+  )
+
+  const renderHarnessRow = (agent: AgentIntegrationStatus) => {
     const expanded = expandedAgentId === agent.id
     const hookBusy = busyKey === `hook:${agent.id}`
     const memBusy = busyKey === `mem:${agent.id}`
     const mcpBusy = busyKey === `mcp:${agent.id}`
-    const hasAnyInteractiveSwitch =
-      agent.supportsHooks || agent.supportsMemoryTakeover || agent.supportsMcp
 
     return (
-      <div
-        key={agent.id}
-        className="flex flex-col justify-between rounded-xl border border-border/70 bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
-      >
-        <div className="space-y-3">
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0 space-y-0.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[13.5px] font-semibold text-foreground">{agent.label}</span>
-                <Badge color={agent.installed ? 'emerald' : 'zinc'}>
-                  {agent.installed ? '已检测到' : '未发现配置'}
-                </Badge>
-                {agent.isCustom && <Badge color="zinc">自定义</Badge>}
-                {agent.supportsMcp && (
-                  <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
-                    {agent.mcpFormat}
-                  </span>
+      <li key={agent.id} className="transition-colors hover:bg-muted/25">
+        <div className={clsx('px-4 py-2.5', MATRIX_GRID)}>
+          {/* 列 1：Harness 名称与状态 */}
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={clsx(
+                  'size-2 shrink-0 rounded-full',
+                  agent.installed ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
                 )}
-              </div>
-              <p className="text-[11.5px] leading-snug text-muted-foreground">{agent.notes}</p>
+                title={agent.installed ? '本机已检测到' : '未发现本地配置'}
+              />
+              <span className="truncate text-[13px] font-medium text-foreground">{agent.label}</span>
+              {agent.isCustom && <Badge color="zinc">自定义</Badge>}
+              {agent.existingMcpNames.length > 0 && (
+                <SimpleTooltip
+                  content={`当前已配 MCP：${agent.existingMcpNames.join('、')}`}
+                >
+                  <span className="shrink-0 cursor-default rounded bg-muted px-1.5 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
+                    {agent.existingMcpNames.length} MCP
+                  </span>
+                </SimpleTooltip>
+              )}
+              {agent.isCustom && (
+                <button
+                  type="button"
+                  disabled={busyKey === `del-agent:${agent.id}`}
+                  onClick={() => void handleDeleteCustomAgent(agent)}
+                  title="移除自定义 Harness"
+                  className="cursor-pointer rounded p-0.5 text-muted-foreground transition-colors hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+                >
+                  <Trash2 className="size-3.5" />
+                </button>
+              )}
             </div>
-            {agent.isCustom && (
-              <button
-                type="button"
-                disabled={busyKey === `del-agent:${agent.id}`}
-                onClick={() => void handleDeleteCustomAgent(agent)}
-                title="移除自定义 Agent"
-                className="cursor-pointer rounded-md p-1 text-muted-foreground transition-colors hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
-              >
-                <Trash2 className="size-3.5" />
-              </button>
+
+            {/* 窄屏折叠按钮 */}
+            <button
+              type="button"
+              onClick={() => setExpandedAgentId(expanded ? null : agent.id)}
+              aria-label="查看配置路径"
+              className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground md:hidden"
+            >
+              {expanded ? (
+                <ChevronDown className="size-3.5" strokeWidth={1.85} />
+              ) : (
+                <ChevronRight className="size-3.5" strokeWidth={1.85} />
+              )}
+            </button>
+          </div>
+
+          {/* 宽屏矩阵开关列 */}
+          <div className="hidden justify-center md:flex">
+            {agent.supportsHooks ? (
+              <Switch
+                aria-label={`${agent.label} Hook`}
+                checked={agent.hookInstalled}
+                disabled={hookBusy}
+                color="emerald"
+                onCheckedChange={(checked) => void handleToggleHook(agent, checked)}
+              />
+            ) : (
+              <span className="text-xs text-muted-foreground/35">—</span>
             )}
           </div>
 
-          {hasAnyInteractiveSwitch ? (
-            <div className="divide-y divide-border/50 rounded-lg border border-border/60 bg-muted/15 px-3">
-              {agent.supportsHooks && (
-                <div className="flex items-center justify-between gap-3 py-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
-                      <Zap className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
-                      <span>生命周期 Hook</span>
-                    </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      启动自动注入记忆 · 结束/压缩实时唤醒采集
-                    </div>
-                  </div>
-                  <Switch
-                    checked={agent.hookInstalled}
-                    disabled={hookBusy}
-                    color="emerald"
-                    onCheckedChange={(checked) => void handleToggleHook(agent, checked)}
-                  />
-                </div>
-              )}
+          <div className="hidden justify-center md:flex">
+            {agent.supportsMemoryTakeover ? (
+              <Switch
+                aria-label={`${agent.label} 记忆接管`}
+                checked={agent.memoryTakeoverInstalled}
+                disabled={memBusy}
+                color="emerald"
+                onCheckedChange={(checked) =>
+                  void handleToggleMemory(
+                    agent,
+                    checked,
+                    agent.supportsNativeAutoMemoryToggle
+                      ? checked
+                        ? agent.nativeAutoMemoryDisabled
+                        : false
+                      : undefined
+                  )
+                }
+              />
+            ) : (
+              <span className="text-xs text-muted-foreground/35">—</span>
+            )}
+          </div>
 
-              {agent.supportsMemoryTakeover && (
-                <div className="flex items-center justify-between gap-3 py-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
-                      <Sparkles className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
-                      <span>记忆接管协议块</span>
-                    </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      引导停用零散局部记忆，统一走 Sevo 提炼
-                    </div>
-                  </div>
-                  <Switch
-                    checked={agent.memoryTakeoverInstalled}
-                    disabled={memBusy}
-                    color="emerald"
-                    onCheckedChange={(checked) =>
-                      void handleToggleMemory(
-                        agent,
-                        checked,
-                        agent.supportsNativeAutoMemoryToggle
-                          ? checked
-                            ? agent.nativeAutoMemoryDisabled
-                            : false
-                          : undefined
-                      )
-                    }
-                  />
-                </div>
-              )}
+          <div className="hidden justify-center md:flex">
+            {agent.supportsMcp ? (
+              <Switch
+                aria-label={`${agent.label} 知识库 MCP`}
+                checked={agent.sevoMcpConnected}
+                disabled={mcpBusy}
+                color="emerald"
+                onCheckedChange={(checked) => void handleToggleSevoMcp(agent, checked)}
+              />
+            ) : (
+              <span className="text-xs text-muted-foreground/35">—</span>
+            )}
+          </div>
 
-              {agent.supportsNativeAutoMemoryToggle && (
-                <div className="flex items-center justify-between gap-3 py-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
-                      <ShieldCheck className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
-                      <span>关闭原生 Auto Memory</span>
-                    </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      写入 autoMemoryEnabled=false，避免重复消耗 Token
-                    </div>
-                  </div>
-                  <Switch
-                    checked={agent.nativeAutoMemoryDisabled}
-                    disabled={memBusy}
-                    onCheckedChange={(checked) =>
-                      void handleToggleMemory(agent, agent.memoryTakeoverInstalled, checked)
-                    }
-                  />
-                </div>
-              )}
+          <div className="hidden justify-center md:flex">
+            {agent.supportsNativeAutoMemoryToggle ? (
+              <Switch
+                aria-label={`${agent.label} 关闭原生记忆`}
+                checked={agent.nativeAutoMemoryDisabled}
+                disabled={memBusy}
+                onCheckedChange={(checked) =>
+                  void handleToggleMemory(agent, agent.memoryTakeoverInstalled, checked)
+                }
+              />
+            ) : (
+              <span className="text-xs text-muted-foreground/35">—</span>
+            )}
+          </div>
 
-              {agent.supportsMcp && (
-                <div className="flex items-center justify-between gap-3 py-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
-                      <Plug className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
-                      <span>接入 Sevo 知识库 MCP</span>
-                    </div>
-                    <div className="text-[11px] text-muted-foreground">
-                      {agent.existingMcpNames.length > 0
-                        ? `当前已配 ${agent.existingMcpNames.length} 个：${agent.existingMcpNames.slice(0, 3).join('、')}`
-                        : '尚未配置任何 MCP 服务'}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={agent.sevoMcpConnected}
-                    disabled={mcpBusy}
-                    color="emerald"
-                    onCheckedChange={(checked) => void handleToggleSevoMcp(agent, checked)}
-                  />
-                </div>
+          <div className="hidden justify-end md:flex">
+            <button
+              type="button"
+              onClick={() => setExpandedAgentId(expanded ? null : agent.id)}
+              title={expanded ? '收起路径详情' : '查看路径详情'}
+              aria-label={expanded ? '收起路径详情' : '查看路径详情'}
+              className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              {expanded ? (
+                <ChevronDown className="size-3.5" strokeWidth={1.85} />
+              ) : (
+                <ChevronRight className="size-3.5" strokeWidth={1.85} />
               )}
-            </div>
-          ) : (
-            <div className="rounded-lg border border-border/50 bg-muted/15 px-3 py-2 text-[11.5px] text-muted-foreground">
-              该工具已纳入「Skills 中心」全生态盘点与镜像分发（目录：
-              <code className="ml-1 font-mono text-[10.5px]">{agent.skillsDir}</code>）
-            </div>
-          )}
+            </button>
+          </div>
+
+          {/* 窄屏回退开关行 */}
+          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 md:hidden">
+            {agent.supportsHooks && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span>Hook</span>
+                <Switch
+                  checked={agent.hookInstalled}
+                  disabled={hookBusy}
+                  color="emerald"
+                  onCheckedChange={(checked) => void handleToggleHook(agent, checked)}
+                />
+              </label>
+            )}
+            {agent.supportsMemoryTakeover && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span>记忆接管</span>
+                <Switch
+                  checked={agent.memoryTakeoverInstalled}
+                  disabled={memBusy}
+                  color="emerald"
+                  onCheckedChange={(checked) =>
+                    void handleToggleMemory(
+                      agent,
+                      checked,
+                      agent.supportsNativeAutoMemoryToggle
+                        ? checked
+                          ? agent.nativeAutoMemoryDisabled
+                          : false
+                        : undefined
+                    )
+                  }
+                />
+              </label>
+            )}
+            {agent.supportsMcp && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span>知识库 MCP</span>
+                <Switch
+                  checked={agent.sevoMcpConnected}
+                  disabled={mcpBusy}
+                  color="emerald"
+                  onCheckedChange={(checked) => void handleToggleSevoMcp(agent, checked)}
+                />
+              </label>
+            )}
+            {agent.supportsNativeAutoMemoryToggle && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span>关闭原生记忆</span>
+                <Switch
+                  checked={agent.nativeAutoMemoryDisabled}
+                  disabled={memBusy}
+                  onCheckedChange={(checked) =>
+                    void handleToggleMemory(agent, agent.memoryTakeoverInstalled, checked)
+                  }
+                />
+              </label>
+            )}
+            {!agent.supportsHooks && !agent.supportsMemoryTakeover && !agent.supportsMcp && (
+              <span className="text-[11px] text-muted-foreground">仅参与 Skills 目录分发</span>
+            )}
+          </div>
         </div>
 
-        <div className="mt-2.5">
-          <button
-            type="button"
-            onClick={() => setExpandedAgentId(expanded ? null : agent.id)}
-            className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-          >
-            {expanded ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
-            <span>{expanded ? '收起路径详情' : '查看路径详情'}</span>
-          </button>
-          {expanded && (
-            <div className="mt-2 space-y-1 rounded-lg bg-muted/35 px-2.5 py-2 font-mono text-[10.5px] text-muted-foreground">
+        {/* 按需展开的配置路径详情 */}
+        {expanded && (
+          <div className="border-t border-border/50 bg-muted/25 px-4 py-2.5 text-[11px] text-muted-foreground">
+            <div className="grid grid-cols-1 gap-x-6 gap-y-1 font-mono sm:grid-cols-2">
               <div className="truncate" title={agent.skillsDir}>
-                Skills: {agent.skillsDir}
-                {agent.canonicalSkillsShared ? ' (通用共享)' : ''}
+                <span className="text-muted-foreground/70">Skills: </span>
+                <span>{agent.skillsDir}</span>
               </div>
               {agent.hookConfigPath && (
                 <div className="truncate" title={agent.hookConfigPath}>
-                  Hook: {agent.hookConfigPath}
+                  <span className="text-muted-foreground/70">Hook: </span>
+                  <span>{agent.hookConfigPath}</span>
                 </div>
               )}
               {agent.memoryConfigPath && (
                 <div className="truncate" title={agent.memoryConfigPath}>
-                  规则: {agent.memoryConfigPath}
+                  <span className="text-muted-foreground/70">规则: </span>
+                  <span>{agent.memoryConfigPath}</span>
                 </div>
               )}
               {agent.mcpConfigPath && (
                 <div className="truncate" title={agent.mcpConfigPath}>
-                  MCP: {agent.mcpConfigPath}
+                  <span className="text-muted-foreground/70">MCP: </span>
+                  <span>{agent.mcpConfigPath}</span>
+                  {agent.mcpFormat && (
+                    <span className="ml-1.5 rounded bg-muted px-1 py-0.5 text-[9.5px] uppercase">
+                      {agent.mcpFormat}
+                    </span>
+                  )}
                 </div>
               )}
             </div>
-          )}
-        </div>
-      </div>
+          </div>
+        )}
+      </li>
     )
   }
 
@@ -551,44 +637,42 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     return (
       <div className="flex items-center gap-2 rounded-xl border border-border/70 bg-card px-4 py-8 text-xs text-muted-foreground">
         <Loader2 className="size-4 animate-spin" />
-        <span>正在探测全生态 Agent 配置与 MCP 环境…</span>
+        <span>正在探测本机 Harness 与 MCP 配置…</span>
       </div>
     )
   }
 
   const installedCount = agents.filter((a) => a.installed).length
   const hookEnabledCount = agents.filter((a) => a.hookInstalled).length
+  const mcpConnectedCount = agents.filter((a) => a.sevoMcpConnected).length
 
   return (
-    <div className="space-y-6">
-      {/* 顶部概览与全局操作 */}
-      <section className="rounded-xl border border-border/70 bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+    <div className="space-y-5">
+      {/* 顶部紧凑工具栏 */}
+      <section className="rounded-xl border border-border/70 bg-card p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[14px] font-semibold text-foreground">
-                全生态 Agent 接入与配置同步
-              </span>
-              <Badge color="emerald">本机已检测 {installedCount} 家</Badge>
-              <Badge color="zinc">内置 + 自定义共 {agents.length} 家</Badge>
-              <Badge color={hookEnabledCount > 0 ? 'emerald' : 'zinc'}>
-                Hook 已接入 {hookEnabledCount}
-              </Badge>
-            </div>
-            <p className="text-[12px] leading-relaxed text-muted-foreground">
-              对齐 npx skills 生态目录，自动置顶本机已安装工具，并支持自由添加自定义 Agent；写入时始终保留原有 TSpace 钩子、手写规则与私有 MCP。
-            </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[14px] font-semibold text-foreground">Harness 接入</span>
+            <HelpTip content="统一开关本机编程客户端的 Hook、记忆接管与 MCP；写入时自动保留原有钩子、手写规则与私有服务。" />
+            <span className="text-xs tabular-nums text-muted-foreground">
+              已检测 {installedCount} · Hook {hookEnabledCount} · MCP {mcpConnectedCount}
+            </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" onClick={() => setCustomModalOpen(true)}>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button variant="ghost" size="xs" onClick={() => void refreshHub()}>
+              <RefreshCw className="size-3.5" strokeWidth={1.8} />
+              <span>重新探测</span>
+            </Button>
+
+            <Button variant="outline" size="xs" onClick={() => setCustomModalOpen(true)}>
               <Plus className="size-3.5" strokeWidth={1.8} />
-              <span>自定义 Agent</span>
+              <span>自定义 Harness</span>
             </Button>
 
             <Button
               variant="outline"
-              size="sm"
+              size="xs"
               disabled={importing}
               onClick={() => void handleImportMcps()}
             >
@@ -602,7 +686,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
 
             <Button
               variant="default"
-              size="sm"
+              size="xs"
               disabled={syncingAll}
               onClick={() => void handleSyncAllMcps()}
             >
@@ -610,81 +694,80 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                 className={clsx('size-3.5', syncingAll && 'animate-spin')}
                 strokeWidth={1.8}
               />
-              <span>{syncingAll ? '同步中…' : '全部同步 MCP'}</span>
+              <span>{syncingAll ? '同步中…' : '同步 MCP'}</span>
             </Button>
           </div>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-[11.5px] text-muted-foreground">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-1.5 text-[11px] text-muted-foreground">
           <div className="flex min-w-0 items-center gap-1.5">
             <Zap
               className={clsx(
-                'size-3.5 shrink-0',
+                'size-3 shrink-0',
                 hub?.sevoMcpFound ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-500'
               )}
-              strokeWidth={1.8}
+              strokeWidth={1.9}
             />
-            <span className="shrink-0 font-medium text-foreground">原生执行器：</span>
-            <code className="truncate font-mono text-[11px]">{hub?.sevoMcpBinary || 'sevo-mcp'}</code>
+            <code className="truncate font-mono">{hub?.sevoMcpBinary || 'sevo-mcp'}</code>
           </div>
-          <div className="shrink-0 tabular-nums">
-            {hub && hub.recentHookEventCount > 0
-              ? `累计收到 ${hub.recentHookEventCount} 次 Hook 唤醒 · 最近 ${hub.lastHookEventAt}`
-              : '开启任意 Agent Hook 后，会话结束或压缩前将自动实时唤醒采集'}
-          </div>
+          {hub && hub.recentHookEventCount > 0 ? (
+            <span className="shrink-0 tabular-nums">
+              已唤醒 {hub.recentHookEventCount} 次 · 最近 {hub.lastHookEventAt}
+            </span>
+          ) : (
+            <span className="shrink-0">
+              {hub?.sevoMcpFound ? '执行器就绪' : '未检测到 sevo-mcp'}
+            </span>
+          )}
         </div>
       </section>
 
-      {/* 分区一：本机已检测 / 已启用 Agent */}
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="space-y-0.5">
-            <h3 className="text-[13.5px] font-semibold text-foreground">
-              本机已检测到与已接入的 Agent（{primaryAgents.length}）
-            </h3>
-            <p className="text-[12px] text-muted-foreground">
-              所有开关均独立可逆，未安装的生态工具折叠在下方目录库中按需展开。
-            </p>
+      {/* 分区一：本机已检测 / 已接入 Harness 紧凑矩阵 */}
+      <section className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h3 className="text-[13.5px] font-semibold text-foreground">本机 Harness</h3>
+            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] leading-none font-medium tabular-nums text-muted-foreground">
+              {primaryAgents.length}
+            </span>
           </div>
-          <Button variant="ghost" size="sm" onClick={() => void refreshHub()}>
-            <RefreshCw className="size-3.5" strokeWidth={1.8} />
-            <span>重新探测</span>
-          </Button>
         </div>
 
         {primaryAgents.length === 0 ? (
-          <div className="rounded-xl border border-border/70 bg-card px-4 py-6 text-center text-xs text-muted-foreground">
-            暂未在默认目录检测到已安装的 Coding Agent，可展开下方全部生态库或点击「自定义 Agent」手动接入。
+          <div className="rounded-xl border border-dashed border-border bg-card px-4 py-7 text-center text-xs text-muted-foreground">
+            暂未检测到本机 Harness，可展开下方生态目录或点击「自定义 Harness」手动添加。
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            {primaryAgents.map(renderAgentCard)}
+          <div className="overflow-hidden rounded-xl border border-border/75 bg-card shadow-[0_1px_2px_rgba(15,23,42,0.025)]">
+            {renderMatrixHeader()}
+            <ul className="divide-y divide-border/55">
+              {primaryAgents.map(renderHarnessRow)}
+            </ul>
           </div>
         )}
 
-        {/* 折叠生态目录（支持搜索全部 26+ 内置 Agent） */}
-        <div className="rounded-xl border border-border/70 bg-muted/15 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* 折叠：更多未安装的内置 Harness */}
+        <div className="overflow-hidden rounded-xl border border-border/70 bg-card/60">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
             <button
               type="button"
               onClick={() => setShowAllAgents((v) => !v)}
-              className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-foreground"
+              className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
             >
               {showAllAgents ? (
                 <ChevronUp className="size-3.5" />
               ) : (
                 <ChevronDown className="size-3.5" />
               )}
-              <span>
-                {showAllAgents
-                  ? '收起更多支持的 Agent 生态库'
-                  : `展开更多内置 Agent 生态库（还有 ${agents.length - primaryAgents.length} 家未安装工具）`}
+              <span>更多内置 Harness</span>
+              <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
+                {agents.length - primaryAgents.length}
               </span>
             </button>
 
             {showAllAgents && (
               <div className="relative w-56">
-                <Search className="pointer-events-none absolute top-2 left-2.5 size-3.5 text-muted-foreground" />
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   value={agentQuery}
                   onChange={(e) => setAgentQuery(e.target.value)}
@@ -696,46 +779,51 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
           </div>
 
           {showAllAgents && (
-            <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-              {extraAgents.map(renderAgentCard)}
-              {extraAgents.length === 0 && (
-                <div className="col-span-full py-4 text-center text-xs text-muted-foreground">
-                  没有匹配「{agentQuery}」的内置 Agent，可点右上角「自定义 Agent」自由添加。
+            <div className="border-t border-border/60">
+              {extraAgents.length === 0 ? (
+                <div className="px-4 py-5 text-center text-xs text-muted-foreground">
+                  没有匹配「{agentQuery}」的内置 Harness
                 </div>
+              ) : (
+                <>
+                  {renderMatrixHeader()}
+                  <ul className="max-h-72 divide-y divide-border/55 overflow-y-auto">
+                    {extraAgents.map(renderHarnessRow)}
+                  </ul>
+                </>
               )}
             </div>
           )}
         </div>
       </section>
 
-      {/* 分区二：统一 MCP 注册表 */}
-      <section className="space-y-3">
+      {/* 分区二：MCP 注册表 */}
+      <section className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="space-y-0.5">
-            <h3 className="text-[13.5px] font-semibold text-foreground">
-              统一 MCP 注册表（跨 Agent 单真源）
-            </h3>
-            <p className="text-[12px] text-muted-foreground">
-              一处维护并自动转为各工具原生 JSON / TOML / Windsurf serverUrl 格式分发，支持 `${'{ENV_VAR}'}` 占位符。
-            </p>
+          <div className="flex items-center gap-2">
+            <h3 className="text-[13.5px] font-semibold text-foreground">MCP 注册表</h3>
+            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] leading-none font-medium tabular-nums text-muted-foreground">
+              {servers.length}
+            </span>
+            <HelpTip content="一处维护并按各 Harness 原生 JSON / TOML 格式自动分发，环境变量支持 ${ENV_VAR} 引用。" />
           </div>
-          <Button variant="outline" size="sm" onClick={openCreateMcp}>
+          <Button variant="outline" size="xs" onClick={openCreateMcp}>
             <Plus className="size-3.5" strokeWidth={1.8} />
-            <span>添加 MCP 服务</span>
+            <span>添加 MCP</span>
           </Button>
         </div>
 
-        <div className="overflow-hidden rounded-xl border border-border/70 bg-card shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+        <div className="overflow-hidden rounded-xl border border-border/75 bg-card shadow-[0_1px_2px_rgba(15,23,42,0.025)]">
           {servers.length === 0 ? (
-            <div className="px-4 py-8 text-center text-xs text-muted-foreground">
-              暂无 MCP 配置，点击上方「导入本机 MCP」或「添加 MCP 服务」开始统一管理。
+            <div className="px-4 py-7 text-center text-xs text-muted-foreground">
+              暂无 MCP 配置，点击上方「导入本机 MCP」或「添加 MCP」开始统一管理。
             </div>
           ) : (
             <ul className="divide-y divide-border/60">
               {servers.map((rec) => (
                 <li
                   key={rec.id}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -743,7 +831,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                       <span className="font-mono text-[13px] font-semibold text-foreground">
                         {rec.id}
                       </span>
-                      {rec.builtinSevo && <Badge color="emerald">Sevo 内置</Badge>}
+                      {rec.builtinSevo && <Badge color="emerald">内置</Badge>}
                       <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
                         {rec.transport}
                       </span>
@@ -760,7 +848,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                           ))}
                         </div>
                       ) : (
-                        <span className="text-[11px] text-muted-foreground">未选择同步目标</span>
+                        <span className="text-[11px] text-muted-foreground">未指定分发目标</span>
                       )}
                     </div>
 
@@ -769,20 +857,17 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                         ? rec.url
                         : [rec.command, ...rec.args].filter(Boolean).join(' ')}
                     </div>
-                    {rec.description && (
-                      <div className="text-[11.5px] text-muted-foreground">{rec.description}</div>
-                    )}
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
-                    <Button variant="ghost" size="sm" onClick={() => openEditMcp(rec)}>
+                    <Button variant="ghost" size="xs" onClick={() => openEditMcp(rec)}>
                       <Pencil className="size-3.5" strokeWidth={1.75} />
                       <span>编辑</span>
                     </Button>
                     {!rec.builtinSevo && (
                       <Button
                         variant="ghost"
-                        size="sm"
+                        size="xs"
                         disabled={busyKey === `del:${rec.id}`}
                         onClick={() => void handleDeleteMcp(rec)}
                         className="text-muted-foreground hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
@@ -802,21 +887,21 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
       {/* 新增 / 编辑 MCP 弹窗 */}
       <Dialog open={mcpModalOpen} onClose={() => !savingMcp && setMcpModalOpen(false)} size="md">
         <DialogTitle>
-          {editingBuiltin ? '编辑内置 Sevo MCP' : mcpId ? `编辑 MCP · ${mcpId}` : '添加 MCP 服务'}
+          {editingBuiltin ? '编辑内置 Sevo MCP' : mcpId ? `编辑 MCP · ${mcpId}` : '添加 MCP'}
         </DialogTitle>
         <DialogDescription>
-          保存后点击「全部同步 MCP」，Sevo 会按各工具原生格式写入并保留非托管配置。
+          保存后点击「同步 MCP」即可写入目标 Harness 配置。
         </DialogDescription>
 
         <DialogBody className="space-y-3.5">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-foreground">服务标识（唯一名称）</label>
+              <label className="text-xs font-medium text-foreground">服务标识</label>
               <Input
                 value={mcpId}
                 disabled={editingBuiltin}
                 onChange={(e) => setMcpId(e.target.value)}
-                placeholder="例如 github / context7"
+                placeholder="唯一名称，如 github / context7"
               />
             </div>
 
@@ -834,7 +919,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                       : 'text-muted-foreground hover:text-foreground'
                   )}
                 >
-                  Stdio（本地命令）
+                  Stdio
                 </button>
                 <button
                   type="button"
@@ -847,7 +932,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                       : 'text-muted-foreground hover:text-foreground'
                   )}
                 >
-                  HTTP / Streamable
+                  HTTP
                 </button>
               </div>
             </div>
@@ -856,25 +941,25 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
           {mcpTransport === 'stdio' ? (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
-                <label className="text-xs font-medium text-foreground">启动命令（command）</label>
+                <label className="text-xs font-medium text-foreground">启动命令</label>
                 <Input
                   value={mcpCommand}
                   onChange={(e) => setMcpCommand(e.target.value)}
-                  placeholder="例如 npx / uvx / /path/to/bin"
+                  placeholder="npx / uvx / 可执行路径"
                 />
               </div>
               <div className="space-y-1">
-                <label className="text-xs font-medium text-foreground">启动参数（空格分隔）</label>
+                <label className="text-xs font-medium text-foreground">启动参数</label>
                 <Input
                   value={mcpArgsText}
                   onChange={(e) => setMcpArgsText(e.target.value)}
-                  placeholder="例如 -y @modelcontextprotocol/server-github"
+                  placeholder="空格分隔，如 -y @modelcontextprotocol/server-github"
                 />
               </div>
             </div>
           ) : (
             <div className="space-y-1">
-              <label className="text-xs font-medium text-foreground">服务地址（URL）</label>
+              <label className="text-xs font-medium text-foreground">服务地址</label>
               <Input
                 value={mcpUrl}
                 onChange={(e) => setMcpUrl(e.target.value)}
@@ -884,11 +969,18 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
           )}
 
           <div className="space-y-1">
-            <label className="text-xs font-medium text-foreground">
-              {mcpTransport === 'stdio'
-                ? '环境变量（每行 KEY=VALUE，推荐用 ${ENV_VAR} 引用本机变量）'
-                : 'HTTP 请求头（每行 Header=Value）'}
-            </label>
+            <div className="flex items-center gap-1">
+              <label className="text-xs font-medium text-foreground">
+                {mcpTransport === 'stdio' ? '环境变量' : 'HTTP 请求头'}
+              </label>
+              <HelpTip
+                content={
+                  mcpTransport === 'stdio'
+                    ? '每行一条 KEY=VALUE，支持使用 ${ENV_VAR} 引用本机环境变量。'
+                    : '每行一条 Header=Value。'
+                }
+              />
+            </div>
             <textarea
               rows={3}
               value={mcpKvText}
@@ -903,18 +995,21 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
           </div>
 
           <div className="space-y-1">
-            <label className="text-xs font-medium text-foreground">用途备注（可选）</label>
+            <label className="text-xs font-medium text-foreground">备注</label>
             <Input
               value={mcpDesc}
               onChange={(e) => setMcpDesc(e.target.value)}
-              placeholder="简短说明该 MCP 的用途"
+              placeholder="选填，简短说明用途"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">
-              同步分发目标 Agent（支持 MCP 的 {mcpCapableAgents.length} 家）
-            </label>
+            <div className="flex items-center justify-between text-xs">
+              <label className="font-medium text-foreground">分发目标 Harness</label>
+              <span className="tabular-nums text-muted-foreground">
+                已选 {mcpTargets.length}/{mcpCapableAgents.length}
+              </span>
+            </div>
             <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-border/50 bg-muted/15 p-2">
               {mcpCapableAgents.map((a) => {
                 const selected = mcpTargets.includes(a.id)
@@ -947,84 +1042,84 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
           </Button>
           <Button variant="default" disabled={savingMcp} onClick={() => void handleSaveMcp()}>
             {savingMcp && <Loader2 className="size-3.5 animate-spin" />}
-            <span>保存配置</span>
+            <span>保存</span>
           </Button>
         </DialogActions>
       </Dialog>
 
-      {/* 添加自定义 Agent 弹窗 */}
+      {/* 添加自定义 Harness 弹窗 */}
       <Dialog
         open={customModalOpen}
         onClose={() => !savingCustom && setCustomModalOpen(false)}
         size="md"
       >
-        <DialogTitle>添加自定义 Agent</DialogTitle>
+        <DialogTitle>添加自定义 Harness</DialogTitle>
         <DialogDescription>
-          为任意新出或企业内部 Coding Agent 配置目录路径，立刻纳入 Sevo 的 Skills 盘点分发与 MCP / 规则同步。
+          配置目录路径后，即可参与 Skills 分发、MCP 同步与记忆接管。
         </DialogDescription>
 
         <DialogBody className="space-y-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-foreground">Agent 标识（英文小写）</label>
+              <label className="text-xs font-medium text-foreground">标识</label>
               <Input
                 value={customId}
                 onChange={(e) => setCustomId(e.target.value)}
-                placeholder="例如 my-agent"
+                placeholder="英文小写，如 my-harness"
               />
             </div>
             <div className="space-y-1">
-              <label className="text-xs font-medium text-foreground">显示名称</label>
+              <label className="text-xs font-medium text-foreground">名称</label>
               <Input
                 value={customLabel}
                 onChange={(e) => setCustomLabel(e.target.value)}
-                placeholder="例如 My Coding Agent"
+                placeholder="例如 My Harness"
               />
             </div>
           </div>
 
           <div className="space-y-1">
-            <label className="text-xs font-medium text-foreground">
-              全局 Skills 目录路径（必填，支持 ~）
-            </label>
+            <label className="text-xs font-medium text-foreground">Skills 目录</label>
             <Input
               value={customSkillsDir}
               onChange={(e) => setCustomSkillsDir(e.target.value)}
-              placeholder="例如 ~/.my-agent/skills"
+              placeholder="必填，支持 ~，如 ~/.my-harness/skills"
               className="font-mono text-xs"
             />
           </div>
 
           <div className="space-y-1">
-            <label className="text-xs font-medium text-foreground">
-              MCP JSON 配置文件路径（可选，标准 mcpServers 格式）
-            </label>
+            <div className="flex items-center gap-1">
+              <label className="text-xs font-medium text-foreground">MCP 配置文件</label>
+              <HelpTip content="标准 mcpServers 格式的 JSON 文件路径，留空则不参与 MCP 同步。" />
+            </div>
             <Input
               value={customMcpPath}
               onChange={(e) => setCustomMcpPath(e.target.value)}
-              placeholder="例如 ~/.my-agent/mcp.json"
+              placeholder="选填，如 ~/.my-harness/mcp.json"
               className="font-mono text-xs"
             />
           </div>
 
           <div className="space-y-1">
-            <label className="text-xs font-medium text-foreground">
-              全局规则 Markdown 文件路径（可选，用于围栏记忆接管）
-            </label>
+            <div className="flex items-center gap-1">
+              <label className="text-xs font-medium text-foreground">全局规则文件</label>
+              <HelpTip content="Markdown 规则文件路径，用于写入 Sevo 托管记忆区块。" />
+            </div>
             <Input
               value={customRulePath}
               onChange={(e) => setCustomRulePath(e.target.value)}
-              placeholder="例如 ~/.my-agent/AGENTS.md"
+              placeholder="选填，如 ~/.my-harness/AGENTS.md"
               className="font-mono text-xs"
             />
           </div>
 
           <div className="space-y-1">
-            <label className="text-xs font-medium text-foreground">备注（可选）</label>
+            <label className="text-xs font-medium text-foreground">备注</label>
             <Input
               value={customNotes}
               onChange={(e) => setCustomNotes(e.target.value)}
-              placeholder="说明工具用途或特殊目录约定"
+              placeholder="选填"
             />
           </div>
         </DialogBody>

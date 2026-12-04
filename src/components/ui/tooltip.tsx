@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { Tooltip as BaseTooltip } from '@base-ui/react/tooltip'
+import { HelpCircle } from 'lucide-react'
 import { cn } from '../../lib/utils'
 
 export function TooltipProvider({
@@ -38,5 +39,29 @@ export function SimpleTooltip({
         </BaseTooltip.Positioner>
       </BaseTooltip.Portal>
     </BaseTooltip.Root>
+  )
+}
+
+export interface HelpTipProps {
+  content: React.ReactNode
+  side?: 'top' | 'bottom' | 'left' | 'right'
+  className?: string
+}
+
+export function HelpTip({ content, side = 'top', className }: HelpTipProps) {
+  return (
+    <SimpleTooltip content={content} side={side}>
+      <button
+        type="button"
+        aria-label="查看说明"
+        onClick={(e) => e.stopPropagation()}
+        className={cn(
+          'inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-full text-muted-foreground/65 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+          className
+        )}
+      >
+        <HelpCircle className="size-3.5" strokeWidth={1.85} />
+      </button>
+    </SimpleTooltip>
   )
 }

@@ -27,6 +27,7 @@ import type {
 import { Subheading } from './ui/heading'
 import { UiSelect } from './ui/select'
 import { Switch } from './ui/switch'
+import { HelpTip } from './ui/tooltip'
 
 interface CuratorEnginePanelProps {
   engines: CuratorEngineInfo[]
@@ -440,13 +441,13 @@ export function CuratorEnginePanel({
                 <Zap className="size-3.5 shrink-0 text-emerald-500" strokeWidth={1.95} />
               )}
               <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
-                {isQuality ? '高质量模型（主力）' : '快模型（批量初筛）'}
+                {isQuality ? '主力模型' : '快模型'}
               </span>
             </div>
             <p className="text-[11.5px] leading-4 text-zinc-500 dark:text-zinc-400">
               {isQuality
                 ? '核实源码、撰写知识提案、体检自愈与项目整理'
-                : '批量初筛去噪（25 条/批）与线索优先级分级'}
+                : '批量初筛去噪与线索优先级分级'}
             </p>
           </div>
 
@@ -736,8 +737,9 @@ export function CuratorEnginePanel({
               </label>
 
               <label className="space-y-1">
-                <span className="block text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400">
-                  API Key（本地 Ollama 可留空）
+                <span className="flex items-center gap-1 text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400">
+                  <span>API Key</span>
+                  <HelpTip content="本地 Ollama 等免鉴权服务可留空。" />
                 </span>
                 <input
                   type="password"
@@ -750,8 +752,9 @@ export function CuratorEnginePanel({
               </label>
 
               <label className="space-y-1">
-                <span className="block text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400">
-                  默认模型 ID（可选，也可保存后点「测试」自动拉取）
+                <span className="flex items-center gap-1 text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400">
+                  <span>默认模型 ID</span>
+                  <HelpTip content="选填；留空也可在保存后点击「测试并拉取模型」自动发现可用列表。" />
                 </span>
                 <input
                   type="text"
@@ -766,33 +769,34 @@ export function CuratorEnginePanel({
             <>
               <label className="space-y-1">
                 <span className="block text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400">
-                  启动命令（命令名或绝对路径）
+                  启动命令
                 </span>
                 <input
                   type="text"
                   value={current.command}
                   onChange={(e) => setDraft({ ...current, command: e.target.value })}
-                  placeholder="例如：agy / gemini / ~/.local/bin/my-agent"
+                  placeholder="命令名或绝对路径，如 agy / gemini"
                   className="h-8 w-full rounded-lg border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2.5 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-zinc-400 dark:focus:border-zinc-600 focus:outline-none"
                 />
               </label>
 
               <label className="space-y-1">
                 <span className="block text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400">
-                  启动参数（空格分隔）
+                  启动参数
                 </span>
                 <input
                   type="text"
                   value={current.argsText}
                   onChange={(e) => setDraft({ ...current, argsText: e.target.value })}
-                  placeholder="例如：acp 或 --acp"
+                  placeholder="空格分隔，如 acp 或 --acp"
                   className="h-8 w-full rounded-lg border border-zinc-200/85 dark:border-zinc-800/85 bg-white dark:bg-zinc-900 px-2.5 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-zinc-400 dark:focus:border-zinc-600 focus:outline-none"
                 />
               </label>
 
               <label className="block space-y-1 sm:col-span-2">
-                <span className="block text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400">
-                  额外环境变量（可选，每行一条 <code className="font-mono">KEY=VALUE</code>）
+                <span className="flex items-center gap-1 text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400">
+                  <span>环境变量</span>
+                  <HelpTip content="选填，每行一条 KEY=VALUE。" />
                 </span>
                 <textarea
                   rows={2}
@@ -1011,13 +1015,11 @@ export function CuratorEnginePanel({
       {/* 上层：对称双模型槽位 */}
       {automation && onUpdateAutomation && (
         <section className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-3">
-          <div>
+          <div className="flex items-center gap-2">
             <Subheading className="text-[14px]! text-zinc-900 dark:text-zinc-100">
               双模型槽位
             </Subheading>
-            <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-              两个槽位均可自由选用下方任意连接（本机 CLI / ACP 或 OpenAI / Anthropic 兼容 API / Ollama）与具体模型。
-            </p>
+            <HelpTip content="两个槽位均可自由选用下方任意本机 CLI / ACP、OpenAI 或 Anthropic 兼容 API 与 Ollama 连接。" />
           </div>
 
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
@@ -1107,7 +1109,10 @@ export function CuratorEnginePanel({
                 ) : (
                   <ChevronRight className="size-3.5 shrink-0" strokeWidth={1.8} />
                 )}
-                <span>其他内置本机 CLI（未检测到 {missingBuiltinEngines.length} 项）</span>
+                <span>其他内置 CLI</span>
+                <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
+                  {missingBuiltinEngines.length}
+                </span>
               </span>
               <span className="text-[11px] font-normal text-zinc-400 dark:text-zinc-500">
                 可手动指定路径启用

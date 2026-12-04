@@ -38,6 +38,7 @@ import {
 } from './ui/dialog'
 import { Input } from './ui/input'
 import { Switch } from './ui/switch'
+import { HelpTip } from './ui/tooltip'
 
 interface SkillHubPanelProps {
   projectIndexEnabled: boolean
@@ -220,7 +221,7 @@ export function SkillHubPanel({
       setHub(next)
       setAdoptGroup(null)
       onNotify(
-        `已收编「${adoptGroup.slug}」至 ~/.sevo/skills/ 真源并镜像同步到 ${adoptTargets.length} 家 Agent（原文件已备份且保留）`,
+        `已收编「${adoptGroup.slug}」并镜像同步到 ${adoptTargets.length} 个 Harness`,
         'success'
       )
     } catch (err) {
@@ -274,7 +275,7 @@ export function SkillHubPanel({
       })
       setHub(next)
       setEditorOpen(false)
-      onNotify(`已保存工作流 Skill「${editSlug.trim()}」并同步到所有目标 Agent`, 'success')
+      onNotify(`已保存工作流 Skill「${editSlug.trim()}」并同步到目标 Harness`, 'success')
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -288,7 +289,7 @@ export function SkillHubPanel({
       const next = await api.releaseWorkflowSkill(skill.slug, false)
       setHub(next)
       onNotify(
-        `已解除「${skill.slug}」托管标记（各 Agent 目录内的 Skill 文件已原样保留，真源亦留存于 ~/.sevo/skills/）`,
+        `已解除「${skill.slug}」托管标记，各 Harness 目录内文件已原样保留`,
         'info'
       )
     } catch (err) {
@@ -362,7 +363,7 @@ export function SkillHubPanel({
     return (
       <div className="flex items-center gap-2 rounded-xl border border-border/70 bg-card px-4 py-8 text-xs text-muted-foreground">
         <Loader2 className="size-4 animate-spin" />
-        <span>正在盘点全机 Agent Skills 目录…</span>
+        <span>正在盘点本机 Harness Skills 目录…</span>
       </div>
     )
   }
@@ -377,17 +378,17 @@ export function SkillHubPanel({
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[14px] font-semibold text-foreground">
-                全生态 Skills 中心（唯一真源 + 多端镜像）
+                Skills 中心
               </span>
+              <HelpTip
+                content={`真源目录：${hub?.canonicalDir || '~/.sevo/skills'}。编辑或收编后自动安全镜像至所选 Harness 目录，不会误删未托管的第三方 Skill。`}
+              />
               <Badge color="emerald">托管工作流 {workflowSkills.length}</Badge>
               <Badge color={unmanagedSkills.length > 0 ? 'amber' : 'zinc'}>
-                本机未托管 {unmanagedSkills.length}
+                未托管 {unmanagedSkills.length}
               </Badge>
               <Badge color="zinc">项目索引 {projectIndexSkills.length}</Badge>
             </div>
-            <p className="text-[12px] leading-relaxed text-muted-foreground">
-              唯一真源存于 <code className="font-mono text-[11px]">{hub?.canonicalDir}</code>；编辑或收编后自动安全镜像到所选 Agent 目录（绝不误删未托管的第三方 Skill）。
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -421,8 +422,9 @@ export function SkillHubPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="text-xs font-medium text-foreground">
-                项目知识索引（sevo-*）同步目标
+                项目知识索引同步目标
               </span>
+              <HelpTip content="将各项目笔记编译为 sevo-* 索引 Skill 并同步到所选 Harness 目录。" />
               {hub?.lastSyncedAt && (
                 <span className="text-[11px] tabular-nums text-muted-foreground">
                   上次同步：{hub.lastSyncedAt}
@@ -464,8 +466,8 @@ export function SkillHubPanel({
               )}
               <span>
                 {showAllTargets
-                  ? '收起全部生态目录'
-                  : `展开全部 ${agentTargets.length} 家支持的 Agent 目录（Windsurf / Cursor / Trae / Kiro / Lingma 等）`}
+                  ? '收起全部 Harness 目录'
+                  : `展开全部 ${agentTargets.length} 个支持的 Harness 目录`}
               </span>
             </button>
 
@@ -476,7 +478,7 @@ export function SkillHubPanel({
                   <Input
                     value={targetQuery}
                     onChange={(e) => setTargetQuery(e.target.value)}
-                    placeholder="过滤 Agent 名称或路径…"
+                    placeholder="过滤 Harness 名称或路径…"
                     className="h-7 pl-8 text-xs"
                   />
                 </div>
@@ -496,19 +498,20 @@ export function SkillHubPanel({
         </div>
       </section>
 
-      {/* 区块 1：Sevo 托管工作流 Skills（唯一真源） */}
-      <section className="space-y-3">
+      {/* 区块 1：Sevo 托管工作流 Skills */}
+      <section className="space-y-2.5">
         <div className="flex items-center justify-between">
-          <div className="space-y-0.5">
+          <div className="flex items-center gap-2">
             <h3 className="text-[13.5px] font-semibold text-foreground">
-              托管工作流 Skills（{workflowSkills.length}）
+              托管工作流 Skills
             </h3>
-            <p className="text-[12px] text-muted-foreground">
-              在此编辑唯一真源，保存即自动同步到所选全部 Agent；解除托管只移除标记、保留原文件。
-            </p>
+            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] leading-none font-medium tabular-nums text-muted-foreground">
+              {workflowSkills.length}
+            </span>
+            <HelpTip content="编辑真源后自动镜像至所选 Harness；解除托管仅移除托管标记，不删除原文件。" />
           </div>
           {hub?.canonicalDir && (
-            <Button variant="ghost" size="sm" onClick={() => void handleRevealDir(hub.canonicalDir)}>
+            <Button variant="ghost" size="xs" onClick={() => void handleRevealDir(hub.canonicalDir)}>
               <FolderOpen className="size-3.5" strokeWidth={1.75} />
               <span>打开真源目录</span>
             </Button>
@@ -590,7 +593,7 @@ export function SkillHubPanel({
                       size="sm"
                       disabled={busyKey === `release:${skill.slug}`}
                       onClick={() => void handleReleaseSkill(skill)}
-                      title="仅移除托管标记，各 Agent 目录内文件完好保留"
+                      title="仅移除托管标记，各 Harness 目录内文件完好保留"
                     >
                       <Unlink className="size-3.5" strokeWidth={1.75} />
                       <span>解除托管</span>
@@ -603,21 +606,20 @@ export function SkillHubPanel({
         </div>
       </section>
 
-      {/* 区块 2：本机未托管 Skills 全机盘点（一键收编进真源） */}
-      <section className="space-y-3">
+      {/* 区块 2：本机未托管 Skills 盘点 */}
+      <section className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="space-y-0.5">
-            <div className="flex items-center gap-2">
-              <h3 className="text-[13.5px] font-semibold text-foreground">
-                本机散落 / 未托管 Skills 盘点（{unmanagedSkills.length}）
-              </h3>
-              {driftCount > 0 && <Badge color="amber">{driftCount} 项存在版本漂移</Badge>}
-            </div>
-            <p className="text-[12px] text-muted-foreground">
-              自动扫描全生态 26+ 目录（含 ~/.codex/skills、~/.agents/skills、~/.claude/skills 等）。点「一键收编」会先备份并拷入真源，原位置转交托管不删除文件。
-            </p>
+          <div className="flex items-center gap-2">
+            <h3 className="text-[13.5px] font-semibold text-foreground">
+              未托管 Skills
+            </h3>
+            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] leading-none font-medium tabular-nums text-muted-foreground">
+              {unmanagedSkills.length}
+            </span>
+            <HelpTip content="自动盘点本机各 Harness 的 Skills 目录；收编时会先备份再转交托管，不删除原文件。" />
+            {driftCount > 0 && <Badge color="amber">{driftCount} 项漂移</Badge>}
           </div>
-          <Button variant="ghost" size="sm" onClick={() => void refreshHub()}>
+          <Button variant="ghost" size="xs" onClick={() => void refreshHub()}>
             <RefreshCw className="size-3.5" strokeWidth={1.8} />
             <span>重新盘点</span>
           </Button>
@@ -626,7 +628,7 @@ export function SkillHubPanel({
         <div className="overflow-hidden rounded-xl border border-border/70 bg-card shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
           {unmanagedSkills.length === 0 ? (
             <div className="px-4 py-6 text-center text-xs text-muted-foreground">
-              全机暂未发现散落的未托管 Skill（或已全部收编至 Sevo 真源）。
+              本机暂未发现散落的未托管 Skill。
             </div>
           ) : (
             <ul className="divide-y divide-border/60">
@@ -754,7 +756,7 @@ export function SkillHubPanel({
       >
         <DialogTitle>收编「{adoptGroup?.slug}」为统一真源</DialogTitle>
         <DialogDescription>
-          将完整复制该目录（含附属脚本）到 ~/.sevo/skills/{adoptGroup?.slug}，并在原位置打上托管标记（不删除原文件），随后同步至勾选的目标 Agent。
+          将复制该目录到 ~/.sevo/skills/{adoptGroup?.slug}，原位置保留文件并转交托管，同时镜像到所选 Harness。
         </DialogDescription>
 
         <DialogBody className="space-y-3.5">
@@ -797,7 +799,7 @@ export function SkillHubPanel({
 
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-foreground">
-              收编后自动镜像同步到以下 Agent 目录：
+              收编后同步到以下 Harness 目录：
             </label>
             <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-border/50 bg-muted/15 p-2">
               {agentTargets.map((t) =>
@@ -828,7 +830,7 @@ export function SkillHubPanel({
           {editingExisting ? `编辑工作流 Skill · ${editSlug}` : '新建工作流 Skill'}
         </DialogTitle>
         <DialogDescription>
-          保存后立即写入 ~/.sevo/skills/ 真源并镜像同步到所有勾选的 Agent。
+          保存后写入 ~/.sevo/skills/ 真源并同步到勾选的 Harness。
         </DialogDescription>
 
         <DialogBody className="space-y-3">
@@ -870,7 +872,7 @@ export function SkillHubPanel({
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">同步分发目标 Agent</label>
+            <label className="text-xs font-medium text-foreground">同步目标 Harness</label>
             <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-border/50 bg-muted/15 p-2">
               {agentTargets.map((t) =>
                 renderTargetChip(t, editTargets.includes(t.id), () =>

@@ -63,11 +63,22 @@ export function cleanRunErrorText(raw: string): { clean: string; hasRawHtml: boo
     }
   }
 
+  // 去重类似 "HTTP 504 Gateway Timeout: 网关返回 504 Gateway Time-out" 的重复状态码后缀
+  clean = clean
+    .replace(
+      /(HTTP\s+(\d{3})\s+[^:：\n]+)[:：]\s*网关返回(?:错误页[（(])?\s*\2\b[^)）\n]*[)）]?/i,
+      '$1'
+    )
+    .replace(/OpenAI 兼容 API 返回 HTTP 504[^\n]*/i, '上游模型网关超时 · HTTP 504')
+    .replace(/Anthropic API 返回 HTTP 504[^\n]*/i, '上游模型网关超时 · HTTP 504')
+    .replace(/OpenAI 兼容 API 返回 HTTP 502[^\n]*/i, '上游模型网关异常 · HTTP 502')
+    .replace(/OpenAI 兼容 API 返回 HTTP 503[^\n]*/i, '上游模型服务暂不可用 · HTTP 503')
+
   let hint: string | undefined
   if (/504|gateway\s*time-?out|timed?\s*out|超时/i.test(trimmed)) {
     hint = '上游模型网关响应超时，通常是中转站瞬时拥堵或单批请求较重。可稍后重试，或在「模型连接」中调低快模型思考级别。'
   } else if (/502|503|bad\s*gateway|service\s*unavailable/i.test(trimmed)) {
-    hint = '上游模型服务暂时不可用，稍等片刻后点击「重新跑一轮」即可恢复。'
+    hint = '上游模型服务暂时不可用，稍等片刻后重试即可恢复。'
   } else if (/429|rate\s*limit|too\s*many\s*requests/i.test(trimmed)) {
     hint = '触发了接口速率限制，建议调大巡检周期或减少单轮快筛批次数。'
   } else if (/401|403|unauthorized|invalid.*key|api\s*key/i.test(trimmed)) {
@@ -579,7 +590,7 @@ export function RunHistoryView({
                     <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
                       <div className="text-[11px] text-muted-foreground">被动采集</div>
                       <div className="mt-1 text-lg font-semibold tabular-nums text-foreground">
-                        +{selectedRun.scannedAdded}
+                        {selectedRun.scannedAdded > 0 ? `+${selectedRun.scannedAdded}` : '0'}
                       </div>
                       <div className="mt-0.5 text-[11px] text-muted-foreground">新增原始线索</div>
                     </div>
@@ -602,8 +613,15 @@ export function RunHistoryView({
 
                     <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
                       <div className="text-[11px] text-muted-foreground">产出提案</div>
-                      <div className="mt-1 text-lg font-semibold tabular-nums text-amber-600 dark:text-amber-400">
-                        +{selectedRun.proposalsCreated}
+                      <div
+                        className={clsx(
+                          'mt-1 text-lg font-semibold tabular-nums',
+                          selectedRun.proposalsCreated > 0
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-foreground'
+                        )}
+                      >
+                        {selectedRun.proposalsCreated > 0 ? `+${selectedRun.proposalsCreated}` : '0'}
                       </div>
                       <div className="mt-0.5 text-[11px] text-muted-foreground">等待审阅入库</div>
                     </div>
@@ -661,22 +679,28 @@ export function RunHistoryView({
                     </button>
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div className="flex items-center justify-between gap-2 rounded-lg border border-border/75 bg-muted/25 px-3 py-2 text-xs">
-                      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                    <div className="flex items-center justify-between gap-3 rounded-lg border border-border/75 bg-muted/25 px-3 py-2 text-xs">
+                      <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
                         <Zap className="size-3.5 text-emerald-500" strokeWidth={1.9} />
-                        <span>快模型（初筛）</span>
+                        <span>快模型</span>
                       </span>
-                      <span className="truncate font-mono text-[11.5px] font-medium text-foreground">
-                        {selectedRun.fastEngineUsed || '本轮未调用'}
+                      <span
+                        title={selectedRun.fastEngineUsed || '本轮未调用'}
+                        className="min-w-0 truncate font-mono text-[11.5px] font-medium text-foreground"
+                      >
+                        {selectedRun.fastEngineUsed || '未调用'}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between gap-2 rounded-lg border border-border/75 bg-muted/25 px-3 py-2 text-xs">
-                      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                    <div className="flex items-center justify-between gap-3 rounded-lg border border-border/75 bg-muted/25 px-3 py-2 text-xs">
+                      <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
                         <Sparkles className="size-3.5 text-amber-500" strokeWidth={1.9} />
-                        <span>主力模型（提炼）</span>
+                        <span>主力模型</span>
                       </span>
-                      <span className="truncate font-mono text-[11.5px] font-medium text-foreground">
-                        {selectedRun.qualityEngineUsed || '本轮未调用'}
+                      <span
+                        title={selectedRun.qualityEngineUsed || '本轮未调用'}
+                        className="min-w-0 truncate font-mono text-[11.5px] font-medium text-foreground"
+                      >
+                        {selectedRun.qualityEngineUsed || '未调用'}
                       </span>
                     </div>
                   </div>
@@ -684,37 +708,27 @@ export function RunHistoryView({
 
                 {/* 异常诊断或成功快捷入口 */}
                 {!selectedRun.ok && selectedCleanError && (
-                  <div className="rounded-xl border border-red-200/80 dark:border-red-900/60 bg-red-50/60 dark:bg-red-950/25 p-3.5 space-y-2.5">
+                  <div className="rounded-xl border border-red-200/80 dark:border-red-900/60 bg-red-50/55 dark:bg-red-950/25 p-3.5 space-y-2.5">
                     <div className="flex items-start gap-2">
                       <AlertCircle className="mt-0.5 size-4 shrink-0 text-red-500" strokeWidth={2} />
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="text-xs font-medium text-red-700 dark:text-red-400">
-                          {selectedCleanError.clean}
-                        </div>
-                        {selectedCleanError.hint && (
-                          <p className="text-[11.5px] leading-5 text-red-700/80 dark:text-red-300/80">
-                            {selectedCleanError.hint}
-                          </p>
-                        )}
-                      </div>
+                      <p className="min-w-0 flex-1 text-xs leading-5 text-red-700/90 dark:text-red-300/90">
+                        {selectedCleanError.hint || selectedCleanError.clean}
+                      </p>
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                      {(selectedCleanError.hasRawHtml ||
-                        selectedRun.error.length > selectedCleanError.clean.length) && (
-                        <button
-                          type="button"
-                          onClick={() => setShowRawError((prev) => !prev)}
-                          className="inline-flex cursor-pointer items-center gap-1 text-[11.5px] font-medium text-red-700/80 hover:text-red-800 dark:text-red-300/80 dark:hover:text-red-200"
-                        >
-                          {showRawError ? (
-                            <ChevronDown className="size-3.5" strokeWidth={1.8} />
-                          ) : (
-                            <ChevronRight className="size-3.5" strokeWidth={1.8} />
-                          )}
-                          <span>{showRawError ? '收起原始返回' : '查看原始返回'}</span>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => setShowRawError((prev) => !prev)}
+                        className="inline-flex cursor-pointer items-center gap-1 text-[11.5px] font-medium text-red-700/80 hover:text-red-800 dark:text-red-300/80 dark:hover:text-red-200"
+                      >
+                        {showRawError ? (
+                          <ChevronDown className="size-3.5" strokeWidth={1.8} />
+                        ) : (
+                          <ChevronRight className="size-3.5" strokeWidth={1.8} />
+                        )}
+                        <span>{showRawError ? '收起原始返回' : '查看原始返回'}</span>
+                      </button>
 
                       {!running && canRunNow && (
                         <Button variant="outline" size="xs" onClick={onRunNow} className="ml-auto">

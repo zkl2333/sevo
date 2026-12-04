@@ -376,7 +376,7 @@ export function IngestView({
             )}
           >
             <Cpu className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>提炼引擎 (ACP)</span>
+            <span>提炼引擎</span>
             {curatorEngines.length > 0 && (
               <span
                 className={clsx(

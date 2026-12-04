@@ -486,7 +486,7 @@ export function DeliveryView({
         <div className="min-w-0 space-y-0.5">
           <Heading>分发与同步</Heading>
           <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
-            统一接管本机 Agent 的 Hook、记忆与 MCP 配置，或将知识分发到全局 Skills、我的多台设备与项目共享空间。
+            管理本机 Harness 接入与 Skills 分发，并在我的设备与项目共享间同步知识。
           </p>
         </div>
 
@@ -525,7 +525,7 @@ export function DeliveryView({
             )}
           >
             <Plug className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>Agent 接入中心</span>
+            <span>Harness 接入</span>
           </button>
 
           <button
