@@ -726,7 +726,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
         showToast(
           hasMembers
             ? `《${title}》已同步到「${item.project}」项目共享`
-            : `《${title}》已加入「${item.project}」项目共享（可在「分发与同步 → 项目共享」邀请成员）`,
+            : `《${title}》已加入「${item.project}」项目共享，可在「Skills 与同步 → 项目共享」邀请成员`,
           'success'
         )
       } else {

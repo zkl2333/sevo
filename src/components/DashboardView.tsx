@@ -889,7 +889,7 @@ export function DashboardView({
             <CardContent>
               {peers.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-zinc-50/50 dark:bg-zinc-800/50 px-4 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                  暂未配对其他设备，前往「分发与同步」即可用一次性配对码连接我的多台设备或项目共享成员。
+                  暂未配对其他设备，前往「Skills 与同步 → 我的设备」即可用一次性配对码连接我的多台设备或项目共享成员。
                 </div>
               ) : (
                 <ul className="divide-y divide-zinc-200/50 dark:divide-zinc-800/50 rounded-lg bg-zinc-900/[0.025] dark:bg-white/[0.04]">

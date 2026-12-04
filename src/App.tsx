@@ -2,18 +2,19 @@ import { useCallback, useMemo, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   AlertCircle,
-  ArrowDownToLine,
-  ArrowUpFromLine,
   BookOpen,
   CheckCircle2,
+  Cpu,
   Download,
   FolderOpen,
   History,
   Inbox,
   Info,
+  Layers,
   LayoutDashboard,
   Monitor,
   Moon,
+  Plug,
   RefreshCw,
   Sun,
   X,
@@ -33,10 +34,11 @@ import {
 } from './components/ui/app-shell'
 import { DashboardView } from './components/DashboardView'
 import { DeliveryView, type DeliverySubTab } from './components/DeliveryView'
-import { IngestView, type IngestSubTab } from './components/IngestView'
 import { KnowledgeView } from './components/KnowledgeView'
+import { ModelsProjectsView, type ModelsProjectsSubTab } from './components/ModelsProjectsView'
 import { PendingView } from './components/PendingView'
 import { RunHistoryView } from './components/RunHistoryView'
+import { ToolsHubView } from './components/ToolsHubView'
 import { UpdateModal } from './components/UpdateModal'
 import { WindowTitleBar, isMacOverlayTitleBar } from './components/WindowTitleBar'
 import { useSevoWorkspace } from './hooks/useSevoWorkspace'
@@ -46,12 +48,12 @@ import { useTheme } from './hooks/useTheme'
 
 export type { ToastTone } from './hooks/useToast'
 
-type NavTab = 'dashboard' | 'pending' | 'knowledge' | 'runs' | 'ingest' | 'delivery'
+type NavTab = 'dashboard' | 'pending' | 'knowledge' | 'runs' | 'tools' | 'models' | 'sync'
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>('dashboard')
-  const [ingestSubTab, setIngestSubTab] = useState<IngestSubTab>('sources')
-  const [deliverySubTab, setDeliverySubTab] = useState<DeliverySubTab>('agents')
+  const [modelsSubTab, setModelsSubTab] = useState<ModelsProjectsSubTab>('engines')
+  const [deliverySubTab, setDeliverySubTab] = useState<DeliverySubTab>('skills')
   const [knowledgeInitialProject, setKnowledgeInitialProject] = useState<string | null>(null)
   const [knowledgeInitialNoteId, setKnowledgeInitialNoteId] = useState<string | null>(null)
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
@@ -62,18 +64,17 @@ export default function App() {
   const { theme, cycleTheme } = useTheme()
 
   const handleOpenProjectMapping = useCallback(() => {
-    setIngestSubTab('projects')
-    setTab('ingest')
+    setModelsSubTab('projects')
+    setTab('models')
   }, [])
 
   const handleOpenCuratorEngines = useCallback(() => {
-    setIngestSubTab('engines')
-    setTab('ingest')
+    setModelsSubTab('engines')
+    setTab('models')
   }, [])
 
   const handleOpenIngestSources = useCallback(() => {
-    setIngestSubTab('sources')
-    setTab('ingest')
+    setTab('tools')
   }, [])
 
   const handleOpenKnowledge = useCallback((project?: string, noteId?: string) => {
@@ -84,17 +85,17 @@ export default function App() {
 
   const handleOpenP2p = useCallback(() => {
     setDeliverySubTab('p2p')
-    setTab('delivery')
+    setTab('sync')
   }, [])
 
   const handleOpenProjectSpaces = useCallback(() => {
     setDeliverySubTab('team')
-    setTab('delivery')
+    setTab('sync')
   }, [])
 
   const handleOpenSkills = useCallback(() => {
     setDeliverySubTab('skills')
-    setTab('delivery')
+    setTab('sync')
   }, [])
 
   const handleOpenRuns = useCallback((runId?: string) => {
@@ -132,6 +133,11 @@ export default function App() {
       totalIngestCount: list.length,
     }
   }, [ws.ingestState])
+
+  const availableEngineCount = useMemo(
+    () => ws.curatorEngines.filter((e) => e.available).length,
+    [ws.curatorEngines]
+  )
 
   return (
     <TooltipProvider>
@@ -248,12 +254,12 @@ export default function App() {
 
                 <div className="mt-5 space-y-1">
                   <div className="px-2.5 text-[11px] font-medium tracking-wide text-zinc-400 dark:text-zinc-500">
-                    流转与连接
+                    连接与配置
                   </div>
                   <SidebarSection>
-                    <SidebarItem current={tab === 'ingest'} onClick={() => setTab('ingest')}>
-                      <ArrowDownToLine data-slot="icon" strokeWidth={1.75} />
-                      <SidebarLabel className="text-[13px]">采集与接入</SidebarLabel>
+                    <SidebarItem current={tab === 'tools'} onClick={() => setTab('tools')}>
+                      <Plug data-slot="icon" strokeWidth={1.75} />
+                      <SidebarLabel className="text-[13px]">工具接入</SidebarLabel>
                       {totalIngestCount > 0 && (
                         <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
                           {enabledIngestCount}/{totalIngestCount}
@@ -261,9 +267,19 @@ export default function App() {
                       )}
                     </SidebarItem>
 
-                    <SidebarItem current={tab === 'delivery'} onClick={() => setTab('delivery')}>
-                      <ArrowUpFromLine data-slot="icon" strokeWidth={1.75} />
-                      <SidebarLabel className="text-[13px]">分发与同步</SidebarLabel>
+                    <SidebarItem current={tab === 'models'} onClick={() => setTab('models')}>
+                      <Cpu data-slot="icon" strokeWidth={1.75} />
+                      <SidebarLabel className="text-[13px]">模型与项目</SidebarLabel>
+                      {availableEngineCount > 0 && (
+                        <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
+                          {availableEngineCount}
+                        </span>
+                      )}
+                    </SidebarItem>
+
+                    <SidebarItem current={tab === 'sync'} onClick={() => setTab('sync')}>
+                      <Layers data-slot="icon" strokeWidth={1.75} />
+                      <SidebarLabel className="text-[13px]">Skills 与同步</SidebarLabel>
                       {queuedTeamCount > 0 ? (
                         <Badge
                           tone="amber"
@@ -503,11 +519,23 @@ export default function App() {
             />
           )}
 
-          {tab === 'ingest' && (
-            <IngestView
-              activeSubTab={ingestSubTab}
-              onSubTabChange={setIngestSubTab}
+          {tab === 'tools' && (
+            <ToolsHubView
               ingestState={ws.ingestState}
+              scanningTarget={ws.scanningTarget}
+              togglingSourceId={ws.togglingSourceId}
+              mcpBinaryPath={mcpBinaryPath}
+              dataDir={dataDir}
+              onScanSessions={ws.handleScanSessions}
+              onToggleIngestSource={ws.handleToggleIngestSource}
+              onNotify={showToast}
+            />
+          )}
+
+          {tab === 'models' && (
+            <ModelsProjectsView
+              activeSubTab={modelsSubTab}
+              onSubTabChange={setModelsSubTab}
               curatorEngines={ws.curatorEngines}
               refreshingEngines={ws.refreshingEngines}
               savingEngine={ws.savingEngine}
@@ -517,12 +545,6 @@ export default function App() {
               savingAutomation={ws.savingAutomation}
               onUpdateAutomation={(next) => void ws.handleUpdateAutomation(next)}
               onTestModelSlot={ws.handleTestModelSlot}
-              scanningTarget={ws.scanningTarget}
-              togglingSourceId={ws.togglingSourceId}
-              mcpBinaryPath={mcpBinaryPath}
-              dataDir={dataDir}
-              onScanSessions={ws.handleScanSessions}
-              onToggleIngestSource={ws.handleToggleIngestSource}
               onProjectMappingChanged={ws.handleProjectMappingChanged}
               onRefreshCuratorEngines={ws.handleRefreshCuratorEngines}
               onSaveCuratorEngine={ws.handleSaveCuratorEngine}
@@ -533,7 +555,7 @@ export default function App() {
             />
           )}
 
-          {tab === 'delivery' && (
+          {tab === 'sync' && (
             <DeliveryView
               activeSubTab={deliverySubTab}
               onSubTabChange={setDeliverySubTab}

@@ -6,12 +6,15 @@ import {
   ChevronRight,
   ChevronUp,
   Download,
+  Layers,
   Loader2,
   Pencil,
   Plus,
+  Radar,
   RefreshCw,
   Search,
   Server,
+  Sparkles,
   Trash2,
   Zap,
 } from 'lucide-react'
@@ -20,8 +23,11 @@ import type {
   AgentHubState,
   AgentIntegrationStatus,
   CustomAgentInput,
+  IngestSourceStatus,
+  IngestState,
   McpServerConfigInput,
   McpServerRecord,
+  ScanSessionsResult,
 } from '../types'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -37,8 +43,26 @@ import { Switch } from './ui/switch'
 import { HelpTip, SimpleTooltip } from './ui/tooltip'
 
 interface AgentHubPanelProps {
+  ingestState?: IngestState | null
+  scanningTarget?: string | null
+  togglingSourceId?: string | null
+  onScanSessions?: (sources?: string[]) => Promise<ScanSessionsResult | null>
+  onToggleIngestSource?: (sourceId: string, enabled: boolean) => Promise<void>
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
 }
+
+const HARNESS_INGEST_SOURCE_MAP: Record<string, string[]> = {
+  claude: ['claude', 'claude_memory'],
+  codex: ['codex', 'codex_memory'],
+  antigravity: ['antigravity', 'gemini_memory'],
+  gemini: ['gemini_memory'],
+  cursor: ['cursor', 'cursor_and_repo_rules'],
+  opencode: ['opencode_memory'],
+  pi: ['opencode_memory'],
+  zcode: ['zcode', 'zcode_memory'],
+}
+
+const ADE_SOURCE_IDS = new Set(['tspace', 'tspace_memory'])
 
 function kvToText(map: Record<string, string>): string {
   return Object.entries(map)
@@ -61,16 +85,25 @@ function textToKv(raw: string): Record<string, string> {
 }
 
 const MATRIX_GRID =
-  'md:grid md:grid-cols-[minmax(190px,1.65fr)_84px_92px_102px_106px_32px] md:items-center md:gap-2'
+  'md:grid md:grid-cols-[minmax(175px,1.5fr)_72px_74px_82px_92px_96px_30px] md:items-center md:gap-1.5'
 
-export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
+export function AgentHubPanel({
+  ingestState,
+  scanningTarget = null,
+  togglingSourceId = null,
+  onScanSessions,
+  onToggleIngestSource,
+  onNotify,
+}: AgentHubPanelProps) {
   const [hub, setHub] = useState<AgentHubState | null>(null)
   const [loading, setLoading] = useState(true)
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [importing, setImporting] = useState(false)
   const [syncingAll, setSyncingAll] = useState(false)
+  const [quickConnecting, setQuickConnecting] = useState(false)
   const [expandedAgentId, setExpandedAgentId] = useState<string | null>(null)
   const [showAllAgents, setShowAllAgents] = useState(false)
+  const [showAllSources, setShowAllSources] = useState(false)
   const [agentQuery, setAgentQuery] = useState('')
 
   // MCP 弹窗状态
@@ -114,6 +147,18 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
 
   const agents = hub?.agents ?? []
   const servers = hub?.mcpServers ?? []
+  const allSources = ingestState?.sources ?? []
+
+  const sourceById = useMemo(() => {
+    const map = new Map<string, IngestSourceStatus>()
+    for (const s of allSources) map.set(s.id, s)
+    return map
+  }, [allSources])
+
+  const adeSources = useMemo(
+    () => allSources.filter((s) => ADE_SOURCE_IDS.has(s.id)),
+    [allSources]
+  )
 
   const agentLabelMap = useMemo(() => {
     const map = new Map<string, string>()
@@ -149,6 +194,76 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
   }, [agents, primaryAgents, agentQuery])
 
   const mcpCapableAgents = useMemo(() => agents.filter((a) => a.supportsMcp), [agents])
+
+  const getHarnessSources = useCallback(
+    (agentId: string): IngestSourceStatus[] => {
+      const ids = HARNESS_INGEST_SOURCE_MAP[agentId] ?? []
+      return ids
+        .map((id) => sourceById.get(id))
+        .filter((item): item is IngestSourceStatus => Boolean(item))
+    },
+    [sourceById]
+  )
+
+  const handleToggleHarnessIngest = async (
+    agent: AgentIntegrationStatus,
+    enabled: boolean
+  ) => {
+    if (!onToggleIngestSource) return
+    const linked = getHarnessSources(agent.id)
+    if (linked.length === 0) return
+    setBusyKey(`ingest:${agent.id}`)
+    try {
+      for (const src of linked) {
+        if (src.enabled !== enabled) {
+          await onToggleIngestSource(src.id, enabled)
+        }
+      }
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const handleQuickConnectInstalled = async () => {
+    const targets = primaryAgents.filter((a) => a.installed)
+    if (targets.length === 0) {
+      onNotify('暂未检测到本机已安装的 Harness', 'info')
+      return
+    }
+    setQuickConnecting(true)
+    let mcpConnected = 0
+    let ingestEnabled = 0
+    try {
+      let latestHub = hub
+      for (const agent of targets) {
+        if (agent.supportsMcp && !agent.sevoMcpConnected) {
+          latestHub = await api.toggleAgentSevoMcp(agent.id, true)
+          mcpConnected += 1
+        }
+        if (onToggleIngestSource) {
+          for (const src of getHarnessSources(agent.id)) {
+            if (!src.enabled) {
+              await onToggleIngestSource(src.id, true)
+              ingestEnabled += 1
+            }
+          }
+        }
+      }
+      if (latestHub) setHub(latestHub)
+      if (mcpConnected === 0 && ingestEnabled === 0) {
+        onNotify('所有已检测 Harness 的采集与知识库 MCP 均已开启', 'info')
+      } else {
+        const parts: string[] = []
+        if (mcpConnected > 0) parts.push(`接入 ${mcpConnected} 个知识库 MCP`)
+        if (ingestEnabled > 0) parts.push(`启用 ${ingestEnabled} 项采集源`)
+        onNotify(`一键推荐接入完成：${parts.join('，')}`, 'success')
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setQuickConnecting(false)
+    }
+  }
 
   const handleToggleHook = async (agent: AgentIntegrationStatus, enabled: boolean) => {
     setBusyKey(`hook:${agent.id}`)
@@ -371,6 +486,10 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     >
       <div>Harness</div>
       <div className="flex items-center justify-center gap-1">
+        <span>采集</span>
+        <HelpTip content="只读增量读取该客户端的本地会话日志与长期记忆，不改动任何原文件。" />
+      </div>
+      <div className="flex items-center justify-center gap-1">
         <span>Hook</span>
         <HelpTip content="会话启动时自动注入相关经验，结束或压缩前实时唤醒采集，保留原有钩子。" />
       </div>
@@ -392,6 +511,14 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
 
   const renderHarnessRow = (agent: AgentIntegrationStatus) => {
     const expanded = expandedAgentId === agent.id
+    const linkedSources = getHarnessSources(agent.id)
+    const supportsIngest = linkedSources.length > 0 && Boolean(onToggleIngestSource)
+    const ingestChecked = linkedSources.some((s) => s.enabled)
+    const capturedTotal = linkedSources.reduce((acc, s) => acc + s.capturedCount, 0)
+    const ingestBusy =
+      busyKey === `ingest:${agent.id}` ||
+      linkedSources.some((s) => togglingSourceId === s.id) ||
+      scanningTarget !== null
     const hookBusy = busyKey === `hook:${agent.id}`
     const memBusy = busyKey === `mem:${agent.id}`
     const mcpBusy = busyKey === `mcp:${agent.id}`
@@ -411,6 +538,17 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
               />
               <span className="truncate text-[13px] font-medium text-foreground">{agent.label}</span>
               {agent.isCustom && <Badge color="zinc">自定义</Badge>}
+              {capturedTotal > 0 && (
+                <SimpleTooltip
+                  content={linkedSources
+                    .map((s) => `${s.label}：已采 ${s.capturedCount} 条`)
+                    .join(' · ')}
+                >
+                  <span className="shrink-0 cursor-default rounded bg-muted px-1.5 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
+                    {capturedTotal} 线索
+                  </span>
+                </SimpleTooltip>
+              )}
               {agent.existingMcpNames.length > 0 && (
                 <SimpleTooltip
                   content={`当前已配 MCP：${agent.existingMcpNames.join('、')}`}
@@ -433,11 +571,10 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
               )}
             </div>
 
-            {/* 窄屏折叠按钮 */}
             <button
               type="button"
               onClick={() => setExpandedAgentId(expanded ? null : agent.id)}
-              aria-label="查看配置路径"
+              aria-label="查看配置详情"
               className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground md:hidden"
             >
               {expanded ? (
@@ -448,7 +585,22 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
             </button>
           </div>
 
-          {/* 宽屏矩阵开关列 */}
+          {/* 列 2：被动采集 */}
+          <div className="hidden justify-center md:flex">
+            {supportsIngest ? (
+              <Switch
+                aria-label={`${agent.label} 被动采集`}
+                checked={ingestChecked}
+                disabled={ingestBusy}
+                color="emerald"
+                onCheckedChange={(checked) => void handleToggleHarnessIngest(agent, checked)}
+              />
+            ) : (
+              <span className="text-xs text-muted-foreground/35">—</span>
+            )}
+          </div>
+
+          {/* 列 3：Hook */}
           <div className="hidden justify-center md:flex">
             {agent.supportsHooks ? (
               <Switch
@@ -463,6 +615,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
             )}
           </div>
 
+          {/* 列 4：记忆接管 */}
           <div className="hidden justify-center md:flex">
             {agent.supportsMemoryTakeover ? (
               <Switch
@@ -487,6 +640,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
             )}
           </div>
 
+          {/* 列 5：知识库 MCP */}
           <div className="hidden justify-center md:flex">
             {agent.supportsMcp ? (
               <Switch
@@ -501,6 +655,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
             )}
           </div>
 
+          {/* 列 6：关闭原生记忆 */}
           <div className="hidden justify-center md:flex">
             {agent.supportsNativeAutoMemoryToggle ? (
               <Switch
@@ -516,12 +671,13 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
             )}
           </div>
 
+          {/* 列 7：展开路径与采集子项 */}
           <div className="hidden justify-end md:flex">
             <button
               type="button"
               onClick={() => setExpandedAgentId(expanded ? null : agent.id)}
-              title={expanded ? '收起路径详情' : '查看路径详情'}
-              aria-label={expanded ? '收起路径详情' : '查看路径详情'}
+              title={expanded ? '收起详情' : '查看路径与采集明细'}
+              aria-label={expanded ? '收起详情' : '查看路径与采集明细'}
               className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             >
               {expanded ? (
@@ -534,6 +690,17 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
 
           {/* 窄屏回退开关行 */}
           <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 md:hidden">
+            {supportsIngest && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span>采集</span>
+                <Switch
+                  checked={ingestChecked}
+                  disabled={ingestBusy}
+                  color="emerald"
+                  onCheckedChange={(checked) => void handleToggleHarnessIngest(agent, checked)}
+                />
+              </label>
+            )}
             {agent.supportsHooks && (
               <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
                 <span>Hook</span>
@@ -589,15 +756,12 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                 />
               </label>
             )}
-            {!agent.supportsHooks && !agent.supportsMemoryTakeover && !agent.supportsMcp && (
-              <span className="text-[11px] text-muted-foreground">仅参与 Skills 目录分发</span>
-            )}
           </div>
         </div>
 
-        {/* 按需展开的配置路径详情 */}
+        {/* 展开详情：配置路径 + 关联采集子源独立控制 */}
         {expanded && (
-          <div className="border-t border-border/50 bg-muted/25 px-4 py-2.5 text-[11px] text-muted-foreground">
+          <div className="space-y-2.5 border-t border-border/50 bg-muted/25 px-4 py-3 text-[11px] text-muted-foreground">
             <div className="grid grid-cols-1 gap-x-6 gap-y-1 font-mono sm:grid-cols-2">
               <div className="truncate" title={agent.skillsDir}>
                 <span className="text-muted-foreground/70">Skills: </span>
@@ -627,8 +791,132 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                 </div>
               )}
             </div>
+
+            {linkedSources.length > 0 && onToggleIngestSource && (
+              <div className="space-y-1.5 border-t border-border/50 pt-2">
+                <div className="text-[11px] font-medium text-foreground/80">关联采集源</div>
+                <div className="space-y-1">
+                  {linkedSources.map((src) => {
+                    const scanningThis = scanningTarget === src.id
+                    return (
+                      <div
+                        key={src.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-card/80 px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={clsx(
+                                'size-1.5 rounded-full',
+                                src.detected ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
+                              )}
+                            />
+                            <span className="text-xs font-medium text-foreground">{src.label}</span>
+                            <span className="tabular-nums text-[11px] text-muted-foreground">
+                              已采 {src.capturedCount} 条
+                            </span>
+                          </div>
+                          <div className="truncate font-mono text-[10.5px] text-muted-foreground/80">
+                            {src.locationHint}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {onScanSessions && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              disabled={scanningTarget !== null}
+                              onClick={() => void onScanSessions([src.id])}
+                            >
+                              <RefreshCw
+                                className={clsx('size-3', scanningThis && 'animate-spin')}
+                                strokeWidth={1.8}
+                              />
+                              <span>{scanningThis ? '扫描中…' : '单独扫描'}</span>
+                            </Button>
+                          )}
+                          <Switch
+                            aria-label={`切换 ${src.label}`}
+                            checked={src.enabled}
+                            disabled={togglingSourceId === src.id || scanningTarget !== null}
+                            color="emerald"
+                            onCheckedChange={(val) => void onToggleIngestSource(src.id, val)}
+                          />
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
+      </li>
+    )
+  }
+
+  const renderSourceRow = (source: IngestSourceStatus) => {
+    const isThisScanning = scanningTarget === source.id
+    const isThisToggling = togglingSourceId === source.id
+    return (
+      <li
+        key={source.id}
+        className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-muted/25"
+      >
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={clsx(
+                'size-2 shrink-0 rounded-full',
+                source.detected ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
+              )}
+              title={source.detected ? '本机已检测到' : '未检测到本地数据'}
+            />
+            <span
+              className={clsx(
+                'text-[13px] font-medium',
+                source.enabled ? 'text-foreground' : 'text-muted-foreground'
+              )}
+            >
+              {source.label}
+            </span>
+            <span className="text-[11px] tabular-nums text-muted-foreground">
+              已采 {source.capturedCount} 条
+            </span>
+          </div>
+          <div
+            title={source.locationHint}
+            className="truncate pl-4 font-mono text-[11px] text-muted-foreground/80"
+          >
+            {source.locationHint}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2.5">
+          {onScanSessions && (
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={scanningTarget !== null || isThisToggling}
+              onClick={() => void onScanSessions([source.id])}
+            >
+              <RefreshCw
+                className={clsx('size-3', isThisScanning && 'animate-spin')}
+                strokeWidth={1.8}
+              />
+              <span>{isThisScanning ? '扫描中…' : '单独扫描'}</span>
+            </Button>
+          )}
+          {onToggleIngestSource && (
+            <Switch
+              aria-label={`启用 ${source.label}`}
+              color="emerald"
+              checked={source.enabled}
+              disabled={isThisToggling || scanningTarget !== null}
+              onCheckedChange={(val) => void onToggleIngestSource(source.id, val)}
+            />
+          )}
+        </div>
       </li>
     )
   }
@@ -637,7 +925,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
     return (
       <div className="flex items-center gap-2 rounded-xl border border-border/70 bg-card px-4 py-8 text-xs text-muted-foreground">
         <Loader2 className="size-4 animate-spin" />
-        <span>正在探测本机 Harness 与 MCP 配置…</span>
+        <span>正在探测本机 Harness 与采集环境…</span>
       </div>
     )
   }
@@ -645,17 +933,25 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
   const installedCount = agents.filter((a) => a.installed).length
   const hookEnabledCount = agents.filter((a) => a.hookInstalled).length
   const mcpConnectedCount = agents.filter((a) => a.sevoMcpConnected).length
+  const enabledSourceCount = allSources.filter((s) => s.enabled).length
+  const hasUnconnectedInstalled = primaryAgents.some(
+    (a) =>
+      a.installed &&
+      ((a.supportsMcp && !a.sevoMcpConnected) ||
+        getHarnessSources(a.id).some((s) => !s.enabled))
+  )
 
   return (
     <div className="space-y-5">
-      {/* 顶部紧凑工具栏 */}
+      {/* 顶部紧凑状态与动作条 */}
       <section className="rounded-xl border border-border/70 bg-card p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[14px] font-semibold text-foreground">Harness 接入</span>
-            <HelpTip content="统一开关本机编程客户端的 Hook、记忆接管与 MCP；写入时自动保留原有钩子、手写规则与私有服务。" />
+            <span className="text-[14px] font-semibold text-foreground">本机 Harness 矩阵</span>
+            <HelpTip content="在一张表里统一管理各客户端的被动采集、Hook、记忆接管与知识库 MCP；写入时自动保留原有钩子、手写规则与私有服务。" />
             <span className="text-xs tabular-nums text-muted-foreground">
-              已检测 {installedCount} · Hook {hookEnabledCount} · MCP {mcpConnectedCount}
+              已检测 {installedCount} · 采集源 {enabledSourceCount}/{allSources.length} · MCP{' '}
+              {mcpConnectedCount} · Hook {hookEnabledCount}
             </span>
           </div>
 
@@ -665,36 +961,26 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
               <span>重新探测</span>
             </Button>
 
+            {hasUnconnectedInstalled && (
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={quickConnecting}
+                onClick={() => void handleQuickConnectInstalled()}
+                title="为所有本机已安装的 Harness 一键开启采集与知识库 MCP"
+              >
+                {quickConnecting ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="size-3.5 text-amber-500" strokeWidth={1.85} />
+                )}
+                <span>一键推荐接入</span>
+              </Button>
+            )}
+
             <Button variant="outline" size="xs" onClick={() => setCustomModalOpen(true)}>
               <Plus className="size-3.5" strokeWidth={1.8} />
               <span>自定义 Harness</span>
-            </Button>
-
-            <Button
-              variant="outline"
-              size="xs"
-              disabled={importing}
-              onClick={() => void handleImportMcps()}
-            >
-              {importing ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <Download className="size-3.5" strokeWidth={1.8} />
-              )}
-              <span>导入本机 MCP</span>
-            </Button>
-
-            <Button
-              variant="default"
-              size="xs"
-              disabled={syncingAll}
-              onClick={() => void handleSyncAllMcps()}
-            >
-              <RefreshCw
-                className={clsx('size-3.5', syncingAll && 'animate-spin')}
-                strokeWidth={1.8}
-              />
-              <span>{syncingAll ? '同步中…' : '同步 MCP'}</span>
             </Button>
           </div>
         </div>
@@ -710,29 +996,21 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
             />
             <code className="truncate font-mono">{hub?.sevoMcpBinary || 'sevo-mcp'}</code>
           </div>
-          {hub && hub.recentHookEventCount > 0 ? (
-            <span className="shrink-0 tabular-nums">
-              已唤醒 {hub.recentHookEventCount} 次 · 最近 {hub.lastHookEventAt}
-            </span>
-          ) : (
-            <span className="shrink-0">
-              {hub?.sevoMcpFound ? '执行器就绪' : '未检测到 sevo-mcp'}
-            </span>
-          )}
+          <div className="flex shrink-0 items-center gap-3 tabular-nums">
+            {ingestState?.lastScannedAt && (
+              <span>上次扫描 {ingestState.lastScannedAt}</span>
+            )}
+            {hub && hub.recentHookEventCount > 0 ? (
+              <span>Hook 唤醒 {hub.recentHookEventCount} 次</span>
+            ) : (
+              <span>{hub?.sevoMcpFound ? '执行器就绪' : '未检测到 sevo-mcp'}</span>
+            )}
+          </div>
         </div>
       </section>
 
       {/* 分区一：本机已检测 / 已接入 Harness 紧凑矩阵 */}
       <section className="space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <h3 className="text-[13.5px] font-semibold text-foreground">本机 Harness</h3>
-            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] leading-none font-medium tabular-nums text-muted-foreground">
-              {primaryAgents.length}
-            </span>
-          </div>
-        </div>
-
         {primaryAgents.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border bg-card px-4 py-7 text-center text-xs text-muted-foreground">
             暂未检测到本机 Harness，可展开下方生态目录或点击「自定义 Harness」手动添加。
@@ -797,7 +1075,50 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
         </div>
       </section>
 
-      {/* 分区二：MCP 注册表 */}
+      {/* 分区二：聚合工作台与采集源明细（TSpace 等 ADE + 全部细粒度采集源） */}
+      {allSources.length > 0 && (
+        <section className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="size-3.5 text-muted-foreground" strokeWidth={1.8} />
+              <h3 className="text-[13.5px] font-semibold text-foreground">聚合工作台与采集源</h3>
+              <HelpTip content="TSpace 等 ACP 聚合工作台的会话与助手记忆由 Sevo 直接只读采集，MCP / Hook / Skills 通过底层 Harness 穿透生效。" />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowAllSources((v) => !v)}
+              className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <Radar className="size-3.5" strokeWidth={1.75} />
+              <span>
+                {showAllSources
+                  ? '收起全部采集源'
+                  : `查看全部 ${allSources.length} 项细粒度采集源`}
+              </span>
+              {showAllSources ? (
+                <ChevronUp className="size-3.5" />
+              ) : (
+                <ChevronDown className="size-3.5" />
+              )}
+            </button>
+          </div>
+
+          {adeSources.length > 0 && !showAllSources && (
+            <div className="overflow-hidden rounded-xl border border-border/75 bg-card shadow-[0_1px_2px_rgba(15,23,42,0.025)]">
+              <ul className="divide-y divide-border/55">{adeSources.map(renderSourceRow)}</ul>
+            </div>
+          )}
+
+          {showAllSources && (
+            <div className="overflow-hidden rounded-xl border border-border/75 bg-card shadow-[0_1px_2px_rgba(15,23,42,0.025)]">
+              <ul className="divide-y divide-border/55">{allSources.map(renderSourceRow)}</ul>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 分区三：MCP 注册表 */}
       <section className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -807,16 +1128,43 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
             </span>
             <HelpTip content="一处维护并按各 Harness 原生 JSON / TOML 格式自动分发，环境变量支持 ${ENV_VAR} 引用。" />
           </div>
-          <Button variant="outline" size="xs" onClick={openCreateMcp}>
-            <Plus className="size-3.5" strokeWidth={1.8} />
-            <span>添加 MCP</span>
-          </Button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={importing}
+              onClick={() => void handleImportMcps()}
+            >
+              {importing ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Download className="size-3.5" strokeWidth={1.8} />
+              )}
+              <span>导入本机 MCP</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={syncingAll}
+              onClick={() => void handleSyncAllMcps()}
+            >
+              <RefreshCw
+                className={clsx('size-3.5', syncingAll && 'animate-spin')}
+                strokeWidth={1.8}
+              />
+              <span>{syncingAll ? '同步中…' : '同步 MCP'}</span>
+            </Button>
+            <Button variant="default" size="xs" onClick={openCreateMcp}>
+              <Plus className="size-3.5" strokeWidth={1.8} />
+              <span>添加 MCP</span>
+            </Button>
+          </div>
         </div>
 
         <div className="overflow-hidden rounded-xl border border-border/75 bg-card shadow-[0_1px_2px_rgba(15,23,42,0.025)]">
           {servers.length === 0 ? (
             <div className="px-4 py-7 text-center text-xs text-muted-foreground">
-              暂无 MCP 配置，点击上方「导入本机 MCP」或「添加 MCP」开始统一管理。
+              暂无 MCP 配置，点击右上角「导入本机 MCP」或「添加 MCP」开始统一管理。
             </div>
           ) : (
             <ul className="divide-y divide-border/60">
@@ -1010,7 +1358,7 @@ export function AgentHubPanel({ onNotify }: AgentHubPanelProps) {
                 已选 {mcpTargets.length}/{mcpCapableAgents.length}
               </span>
             </div>
-            <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-border/50 bg-muted/15 p-2">
+            <div className="flex flex-wrap gap-1.5">
               {mcpCapableAgents.map((a) => {
                 const selected = mcpTargets.includes(a.id)
                 return (

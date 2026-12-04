@@ -18,7 +18,6 @@ import {
   Loader2,
   LogOut,
   Pencil,
-  Plug,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -44,7 +43,6 @@ import type {
   TrustedPeerView,
 } from '../types'
 import { MarkdownViewer } from './MarkdownViewer'
-import { AgentHubPanel } from './AgentHubPanel'
 import { SkillHubPanel } from './SkillHubPanel'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -59,7 +57,7 @@ import { Heading, Subheading } from './ui/heading'
 import { UiSelect } from './ui/select'
 import { Switch } from './ui/switch'
 
-export type DeliverySubTab = 'agents' | 'skills' | 'p2p' | 'team'
+export type DeliverySubTab = 'skills' | 'p2p' | 'team'
 
 interface DeliveryViewProps {
   activeSubTab: DeliverySubTab
@@ -484,9 +482,9 @@ export function DeliveryView({
     <div className="space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 space-y-0.5">
-          <Heading>分发与同步</Heading>
+          <Heading>Skills 与同步</Heading>
           <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
-            管理本机 Harness 接入与 Skills 分发，并在我的设备与项目共享间同步知识。
+            统一管理多端工作流 Skills，并通过加密直连同步我的设备与项目共享空间。
           </p>
         </div>
 
@@ -509,25 +507,9 @@ export function DeliveryView({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
-          aria-label="分发与同步子面板"
+          aria-label="Skills 与同步子面板"
           className="inline-flex items-center rounded-lg bg-muted p-0.5"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSubTab === 'agents'}
-            onClick={() => onSubTabChange('agents')}
-            className={clsx(
-              'inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
-              activeSubTab === 'agents'
-                ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                : 'text-muted-foreground hover:text-foreground'
-            )}
-          >
-            <Plug className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>Harness 接入</span>
-          </button>
-
           <button
             type="button"
             role="tab"
@@ -603,10 +585,7 @@ export function DeliveryView({
         )}
       </div>
 
-      {/* 子面板 0：统一 Agent 接入中心（Hook + 记忆接管 + MCP 注册表） */}
-      {activeSubTab === 'agents' && <AgentHubPanel onNotify={onNotify} />}
-
-      {/* 子面板 1：全生态 Skills 中心（盘点收编 + 真源编辑 + 多端镜像分发） */}
+      {/* 子面板 1：Skills 中心 */}
       {activeSubTab === 'skills' && (
         <SkillHubPanel
           projectIndexEnabled={skillsEnabled}
