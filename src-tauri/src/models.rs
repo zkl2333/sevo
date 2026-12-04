@@ -372,6 +372,8 @@ pub struct CuratorEngineInfo {
     pub env: BTreeMap<String, String>,
     pub model: String,
     #[serde(default)]
+    pub reasoning_effort: String,
+    #[serde(default)]
     pub base_url: String,
     #[serde(default)]
     pub api_key: String,
@@ -770,12 +772,18 @@ pub struct AutomationSettings {
     /// 高质量模型 ID（空表示跟随引擎默认模型）
     #[serde(default)]
     pub quality_model: String,
+    /// 高质量模型思考级别：`""`（默认）| `"off"` | `"low"` | `"medium"` | `"high"`
+    #[serde(default)]
+    pub quality_reasoning_effort: String,
     /// 快模型（量大管饱）引擎 ID；空表示与高质量模型共用同一引擎
     #[serde(default)]
     pub fast_engine_id: String,
     /// 快模型 ID（空表示跟随所选引擎默认模型）
     #[serde(default)]
     pub fast_model: String,
+    /// 快模型思考级别：`""`（默认）| `"off"` | `"low"` | `"medium"` | `"high"`
+    #[serde(default)]
+    pub fast_reasoning_effort: String,
     /// 单轮清仓最多连续执行的快模型初筛批次数（每批最多 25 条）
     #[serde(default = "default_max_triage_batches_per_run")]
     pub max_triage_batches_per_run: u32,
@@ -799,8 +807,10 @@ impl Default for AutomationSettings {
             auto_sync_interval_mins: default_sync_interval_mins(),
             quality_engine_id: String::new(),
             quality_model: String::new(),
+            quality_reasoning_effort: String::new(),
             fast_engine_id: String::new(),
             fast_model: String::new(),
+            fast_reasoning_effort: String::new(),
             max_triage_batches_per_run: default_max_triage_batches_per_run(),
             min_clues_to_curate: default_min_clues_to_curate(),
             max_curate_batches_per_run: default_max_curate_batches_per_run(),
@@ -954,4 +964,20 @@ pub struct CurateProgressEvent {
     pub chunk: String,
     #[serde(default)]
     pub total_chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageProgressEvent {
+    pub run_id: String,
+    /// preparing | calling_model | parsing | saving | done | error
+    pub phase: String,
+    pub engine: String,
+    pub message: String,
+    pub processed: usize,
+    pub total: usize,
+    pub kept: usize,
+    pub dismissed: usize,
+    /// 0..=100 百分比
+    pub percent: u8,
 }

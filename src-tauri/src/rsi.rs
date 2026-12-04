@@ -188,7 +188,13 @@ pub fn clean_clue_anchor(raw: &str) -> Option<String> {
         s = target.trim().to_string();
     }
 
-    // 2. 去除首尾包裹符号
+    // 2. 去除首尾包裹符号与 Python 原始/格式化字符串前缀（如 r'C:/...'）
+    for prefix in ["r'", "r\"", "f'", "f\"", "b'", "b\"", "u'", "u\""] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
     s = s
         .trim()
         .trim_matches(|c: char| {
@@ -203,14 +209,20 @@ pub fn clean_clue_anchor(raw: &str) -> Option<String> {
         return None;
     }
 
-    // 3. 解码 file:/// URI
+    // 3. 过滤 URL、协议相对链接（//domain/...）、变量、带中文标点/空格的整句伪路径
     let lower_init = s.to_ascii_lowercase();
     if lower_init.starts_with("http://")
         || lower_init.starts_with("https://")
+        || lower_init.starts_with("//")
         || lower_init.starts_with("source:")
         || s.starts_with('$')
         || s.starts_with('~')
+        || s.contains(['）', '（', '：', '，', '。', '、', '！', '？'])
     {
+        return None;
+    }
+    let cjk_count = s.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).count();
+    if cjk_count >= 4 && !s.ends_with(".md") && !s.ends_with(".mdc") {
         return None;
     }
     if let Some(rest) = s.strip_prefix("file:///") {

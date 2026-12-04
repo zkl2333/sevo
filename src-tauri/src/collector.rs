@@ -4836,6 +4836,8 @@ fn scan_cursor_and_repo_rules(
 
     // 2. Bound repository rules (AGENTS.md / independent CLAUDE.md / .cursor/rules/*.mdc)
     let mut seen_canonical_files: HashSet<String> = HashSet::new();
+    // 同一项目若同时绑定了主仓与多个 git worktree，相同相对路径的规则文件只采一次，防止 AGENTS.md 被重复切片
+    let mut seen_project_rel: HashSet<(String, String)> = HashSet::new();
     for mapping in existing_mappings {
         let root_dir = PathBuf::from(&mapping.dir_path);
         let mut rule_files = Vec::new();
@@ -4865,6 +4867,12 @@ fn scan_cursor_and_repo_rules(
                 &[canonical_str.clone()],
                 Some(&canonical_str),
             );
+            if !seen_project_rel.insert((
+                resolved_project.to_ascii_lowercase(),
+                rel_label.to_ascii_lowercase(),
+            )) {
+                continue;
+            }
             let title_prefix = format!("仓库规则({rel_label})");
             let updated_prefix = format!("仓库规则更新({rel_label})");
 

@@ -179,11 +179,12 @@ export const api = {
     callCommand<CuratorEngineTestResult>('test_curator_engine', { engineId }),
   testModelSlot: (role: 'quality' | 'fast') =>
     callCommand<CuratorEngineTestResult>('test_model_slot', { role }),
-  triageClues: (clueIds?: string[], project?: string, maxBatch?: number) =>
+  triageClues: (clueIds?: string[], project?: string, maxBatch?: number, runId?: string) =>
     callCommand<TriageResult>('triage_clues', {
       clueIds: clueIds ?? null,
       project: project ?? null,
       maxBatch: maxBatch ?? null,
+      runId: runId ?? null,
     }),
   curateClues: (clueIds?: string[], engine?: string, runId?: string) =>
     callCommand<CurateResult>('curate_clues', {

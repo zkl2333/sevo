@@ -291,7 +291,20 @@ export interface CurateProgressEvent {
   totalChars: number
 }
 
+export interface TriageProgressEvent {
+  runId: string
+  phase: 'preparing' | 'calling_model' | 'parsing' | 'saving' | 'done' | 'error' | string
+  engine: string
+  message: string
+  processed: number
+  total: number
+  kept: number
+  dismissed: number
+  percent: number
+}
+
 export type AutomationMode = 'manual' | 'triage_only' | 'full_pipeline'
+export type ReasoningEffort = '' | 'off' | 'low' | 'medium' | 'high' | string
 
 export interface AutomationSettings {
   mode: AutomationMode
@@ -300,8 +313,10 @@ export interface AutomationSettings {
   autoSyncIntervalMins: number
   qualityEngineId: string
   qualityModel: string
+  qualityReasoningEffort?: ReasoningEffort
   fastEngineId: string
   fastModel: string
+  fastReasoningEffort?: ReasoningEffort
   maxTriageBatchesPerRun: number
   minCluesToCurate: number
   maxCurateBatchesPerRun: number

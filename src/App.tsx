@@ -417,6 +417,8 @@ export default function App() {
               curateStreamText={ws.curateStreamText}
               cancellingCurate={ws.cancellingCurate}
               triagingClues={ws.triagingClues}
+              triageProgress={ws.triageProgress}
+              cancellingTriage={ws.cancellingTriage}
               dismissingClueId={ws.dismissingClueId}
               restoringClueId={ws.restoringClueId}
               clearingProcessedClues={ws.clearingProcessedClues}
@@ -425,6 +427,7 @@ export default function App() {
               onClearApproved={ws.handleClearApproved}
               onScanSessions={() => ws.handleScanSessions()}
               onTriageClues={ws.handleTriageClues}
+              onCancelTriage={() => void ws.handleCancelTriage()}
               onCurateClues={ws.handleCurateClues}
               onCancelCurate={() => void ws.handleCancelCurate()}
               onDismissClue={ws.handleDismissClue}

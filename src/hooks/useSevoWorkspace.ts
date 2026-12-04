@@ -26,6 +26,7 @@ import type {
   SkillSyncState,
   SyncPeerResult,
   TeamState,
+  TriageProgressEvent,
 } from '../types'
 import type { ToastTone } from './useToast'
 
@@ -92,6 +93,8 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [savingAutomation, setSavingAutomation] = useState(false)
   const [testingSlot, setTestingSlot] = useState<'quality' | 'fast' | null>(null)
   const [triagingClues, setTriagingClues] = useState(false)
+  const [triageProgress, setTriageProgress] = useState<TriageProgressEvent | null>(null)
+  const [cancellingTriage, setCancellingTriage] = useState(false)
   const [dismissingClueId, setDismissingClueId] = useState<string | null>(null)
   const [restoringClueId, setRestoringClueId] = useState<string | null>(null)
   const [clearingProcessedClues, setClearingProcessedClues] = useState(false)
@@ -108,6 +111,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
 
   const refreshingRef = useRef(false)
   const activeCurateRunIdRef = useRef<string | null>(null)
+  const activeTriageRunIdRef = useRef<string | null>(null)
 
   const applySnapshot = useCallback(
     (ov: Overview, props: Proposal[], habs: Habit[], team: TeamState, clueList: Clue[]) => {
@@ -230,10 +234,11 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     void refreshRsiReport(true)
   }, [refreshAll, refreshRsiReport])
 
-  // 总编流式进度事件订阅（仅 Tauri 桌面端）
+  // 总编流式进度 & 快模型初筛进度事件订阅（仅 Tauri 桌面端）
   useEffect(() => {
     if (!isTauriRuntime()) return
-    let unlisten: (() => void) | undefined
+    let unlistenCurate: (() => void) | undefined
+    let unlistenTriage: (() => void) | undefined
     void listen<CurateProgressEvent>('sevo:curate-progress', (event) => {
       const payload = event.payload
       if (!payload || payload.runId !== activeCurateRunIdRef.current) return
@@ -246,11 +251,21 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       }
     })
       .then((fn) => {
-        unlisten = fn
+        unlistenCurate = fn
+      })
+      .catch(() => {})
+    void listen<TriageProgressEvent>('sevo:triage-progress', (event) => {
+      const payload = event.payload
+      if (!payload || payload.runId !== activeTriageRunIdRef.current) return
+      setTriageProgress(payload)
+    })
+      .then((fn) => {
+        unlistenTriage = fn
       })
       .catch(() => {})
     return () => {
-      unlisten?.()
+      unlistenCurate?.()
+      unlistenTriage?.()
     }
   }, [])
 
@@ -623,20 +638,60 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
 
   const handleTriageClues = async (project?: string) => {
     if (triagingClues || curatingTarget !== null) return null
+    const runId = `triage-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    activeTriageRunIdRef.current = runId
     setTriagingClues(true)
+    setCancellingTriage(false)
+    setTriageProgress({
+      runId,
+      phase: 'preparing',
+      engine: '',
+      message: '正在准备本批待初筛线索…',
+      processed: 0,
+      total: 0,
+      kept: 0,
+      dismissed: 0,
+      percent: 8,
+    })
+    const smoothTimer = window.setInterval(() => {
+      setTriageProgress((prev) => {
+        if (!prev || prev.runId !== runId) return prev
+        if (prev.phase !== 'calling_model' && prev.phase !== 'preparing') return prev
+        const ceiling = prev.phase === 'preparing' ? 24 : 70
+        if (prev.percent >= ceiling) return prev
+        return { ...prev, percent: Math.min(ceiling, prev.percent + 2) }
+      })
+    }, 650)
     try {
-      const res = await api.triageClues(undefined, project)
+      const res = await api.triageClues(undefined, project, undefined, runId)
       showToast(
         `快模型初筛 ${res.scannedCount} 条（${res.engineUsed}）：保留 ${res.keptCount} 条高价值 · 静音归档 ${res.dismissedCount} 条`,
         res.dismissedCount > 0 || res.keptCount > 0 ? 'success' : 'info'
       )
-      await refreshAll()
+      await Promise.all([refreshAll(), refreshRsiReport(true)])
       return res
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
+      const message = err instanceof Error ? err.message : String(err)
+      showToast(message, message.includes('取消') ? 'info' : 'error')
       return null
     } finally {
+      window.clearInterval(smoothTimer)
+      activeTriageRunIdRef.current = null
       setTriagingClues(false)
+      setTriageProgress(null)
+      setCancellingTriage(false)
+    }
+  }
+
+  const handleCancelTriage = async () => {
+    const runId = activeTriageRunIdRef.current
+    if (!runId || cancellingTriage) return
+    setCancellingTriage(true)
+    try {
+      await api.cancelCurate(runId)
+      showToast('正在中止快模型初筛…', 'info')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
     }
   }
 
@@ -1172,6 +1227,8 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     savingAutomation,
     testingSlot,
     triagingClues,
+    triageProgress,
+    cancellingTriage,
     dismissingClueId,
     restoringClueId,
     clearingProcessedClues,
@@ -1204,6 +1261,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handleStopAutomation,
     handleTestModelSlot,
     handleTriageClues,
+    handleCancelTriage,
     handleDismissClue,
     handleRestoreClue,
     handleClearProcessedClues,

@@ -831,17 +831,54 @@ fn restore_clue(state: State<AppState>, clue_id: String) -> Result<Clue, String>
 
 #[tauri::command]
 async fn triage_clues(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     clue_ids: Option<Vec<String>>,
     project: Option<String>,
     max_batch: Option<usize>,
+    run_id: Option<String>,
 ) -> Result<TriageResult, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        curator::triage_pending_clues(data_dir, clue_ids, project, max_batch, None)
+    let run_key = run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Some(ref key) = run_key {
+        if let Ok(mut map) = state.curate_cancel.lock() {
+            map.insert(key.clone(), cancel_flag.clone());
+        }
+    }
+
+    let app_handle = app.clone();
+    let progress_sink: curator::TriageProgressSink = Arc::new(move |ev| {
+        let _ = app_handle.emit("sevo:triage-progress", ev);
+    });
+    let run_key_for_task = run_key.clone();
+    let cancel_for_task = cancel_flag.clone();
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        curator::triage_pending_clues_with_progress(
+            data_dir,
+            clue_ids,
+            project,
+            max_batch,
+            run_key_for_task.as_deref(),
+            Some(progress_sink),
+            Some(cancel_for_task),
+        )
     })
     .await
-    .map_err(|e| format!("后台快模型初筛任务异常: {e}"))?
+    .map_err(|e| format!("后台快模型初筛任务异常: {e}"));
+
+    if let Some(ref key) = run_key {
+        if let Ok(mut map) = state.curate_cancel.lock() {
+            map.remove(key);
+        }
+    }
+
+    res?
 }
 
 #[tauri::command]

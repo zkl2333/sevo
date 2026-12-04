@@ -37,6 +37,7 @@ import type {
   Habit,
   Proposal,
   ScanSessionsResult,
+  TriageProgressEvent,
   TriageResult,
 } from '../types'
 import { CurateStreamBanner } from './CurateStreamBanner'
@@ -59,6 +60,8 @@ interface PendingViewProps {
   curateStreamText: string
   cancellingCurate: boolean
   triagingClues?: boolean
+  triageProgress?: TriageProgressEvent | null
+  cancellingTriage?: boolean
   dismissingClueId: string | null
   restoringClueId?: string | null
   clearingProcessedClues: boolean
@@ -67,6 +70,7 @@ interface PendingViewProps {
   onClearApproved: () => Promise<void>
   onScanSessions: () => Promise<ScanSessionsResult | null>
   onTriageClues?: (project?: string) => Promise<TriageResult | null>
+  onCancelTriage?: () => void
   onCurateClues: (clueIds?: string[], engine?: string) => Promise<CurateResult | null>
   onCancelCurate: () => void
   onDismissClue: (clueId: string) => Promise<void>
@@ -146,6 +150,8 @@ export function PendingView({
   curateStreamText,
   cancellingCurate,
   triagingClues = false,
+  triageProgress = null,
+  cancellingTriage = false,
   dismissingClueId,
   restoringClueId = null,
   clearingProcessedClues,
@@ -154,6 +160,7 @@ export function PendingView({
   onClearApproved,
   onScanSessions,
   onTriageClues,
+  onCancelTriage,
   onCurateClues,
   onCancelCurate,
   onDismissClue,
@@ -509,6 +516,59 @@ export function PendingView({
         cancelling={cancellingCurate}
         onCancel={onCancelCurate}
       />
+
+      {/* 快模型初筛实时进度条 */}
+      {triagingClues && (
+        <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-500/[0.06] px-4 py-3 space-y-2 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2 text-xs">
+              <Loader2 className="size-3.5 shrink-0 animate-spin text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
+              <span className="font-medium text-emerald-900 dark:text-emerald-200">
+                快模型初筛进行中
+              </span>
+              {triageProgress?.engine && (
+                <span className="truncate rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                  {triageProgress.engine}
+                </span>
+              )}
+              <span className="truncate text-emerald-800/80 dark:text-emerald-300/85">
+                {triageProgress?.message || '正在向快模型发送待初筛线索…'}
+              </span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2.5 text-[11px] tabular-nums">
+              {triageProgress && triageProgress.total > 0 && (
+                <span className="text-emerald-800/85 dark:text-emerald-300/85">
+                  {triageProgress.processed} / {triageProgress.total} 条
+                  {(triageProgress.kept > 0 || triageProgress.dismissed > 0) &&
+                    ` · 保留 ${triageProgress.kept} · 归档 ${triageProgress.dismissed}`}
+                </span>
+              )}
+              <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                {triageProgress?.percent ?? 8}%
+              </span>
+              {onCancelTriage && (
+                <button
+                  type="button"
+                  disabled={cancellingTriage}
+                  onClick={onCancelTriage}
+                  className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-emerald-300/80 dark:border-emerald-800 bg-white/80 dark:bg-zinc-900/80 px-2 text-[11px] font-medium text-emerald-800 dark:text-emerald-200 transition-colors hover:bg-emerald-50 dark:hover:bg-emerald-950/60 disabled:opacity-50"
+                >
+                  <X className="size-3" strokeWidth={2} />
+                  <span>{cancellingTriage ? '中止中…' : '中止'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-emerald-950/10 dark:bg-emerald-100/10">
+            <div
+              className="h-full rounded-full bg-emerald-500 transition-[width] duration-300 ease-out"
+              style={{ width: `${Math.max(6, triageProgress?.percent ?? 8)}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {filter === 'clues' ? (
         <div className="space-y-3.5">

@@ -18,7 +18,7 @@ use crate::models::{
     Clue, CurateProgressEvent, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
     CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DismissalFeedbackItem, Habit,
     ProjectOrganizePlan, ProjectOrganizeSuggestion, SelfHealResult, SubmitChangeInput,
-    TriageResult,
+    TriageProgressEvent, TriageResult,
 };
 use crate::rsi;
 use crate::skill_hub;
@@ -26,6 +26,8 @@ use crate::store::{truncate_chars, SevoStore};
 
 /// 提炼进度推送回调（由 Tauri 层注入，用于向前端发送流式事件）
 pub type CurateProgressSink = Arc<dyn Fn(CurateProgressEvent) + Send + Sync>;
+/// 快模型初筛进度推送回调（由 Tauri 层注入，用于向前端发送实时进度条事件）
+pub type TriageProgressSink = Arc<dyn Fn(TriageProgressEvent) + Send + Sync>;
 /// 流式输出分块回调
 pub type StreamChunkCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -652,6 +654,7 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
             args,
             env,
             model,
+            reasoning_effort: String::new(),
             base_url: custom.map(|c| c.base_url.clone()).unwrap_or_default(),
             api_key: custom.map(|c| c.api_key.clone()).unwrap_or_default(),
             available_models,
@@ -713,6 +716,7 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
             args: custom.args,
             env: custom.env,
             model: custom.model,
+            reasoning_effort: String::new(),
             base_url: custom.base_url,
             api_key: custom.api_key,
             available_models,
@@ -923,23 +927,52 @@ async fn invoke_http_api_async(
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
 
     let is_anthropic = engine.protocol == "anthropic_api";
+    let effort = engine.reasoning_effort.trim().to_ascii_lowercase();
+    let has_effort = matches!(effort.as_str(), "off" | "low" | "medium" | "high");
 
-    let send_once = |use_json_mode: bool| {
+    let send_once = |use_json_mode: bool, use_reasoning: bool| {
         let client = client.clone();
         let base = base.to_string();
         let api_key = engine.api_key.trim().to_string();
         let model = model.to_string();
         let prompt = prompt.to_string();
+        let effort = effort.clone();
         async move {
             if is_anthropic {
                 let url = build_http_endpoint(&base, "v1/messages");
-                let body = json!({
+                let mut body = json!({
                     "model": model,
                     "max_tokens": 4096,
-                    "temperature": 0.1,
                     "system": "你是严谨的工程知识整理助手。必须严格按要求仅输出合法纯 JSON 对象，不要包含额外说明。",
                     "messages": [{ "role": "user", "content": prompt }],
                 });
+                let mut thinking_enabled = false;
+                if use_reasoning {
+                    match effort.as_str() {
+                        "low" => {
+                            body["max_tokens"] = json!(5120);
+                            body["thinking"] = json!({ "type": "enabled", "budget_tokens": 1024 });
+                            thinking_enabled = true;
+                        }
+                        "medium" => {
+                            body["max_tokens"] = json!(8192);
+                            body["thinking"] = json!({ "type": "enabled", "budget_tokens": 4096 });
+                            thinking_enabled = true;
+                        }
+                        "high" => {
+                            body["max_tokens"] = json!(12288);
+                            body["thinking"] = json!({ "type": "enabled", "budget_tokens": 8192 });
+                            thinking_enabled = true;
+                        }
+                        "off" => {
+                            body["thinking"] = json!({ "type": "disabled" });
+                        }
+                        _ => {}
+                    }
+                }
+                if !thinking_enabled {
+                    body["temperature"] = json!(0.1);
+                }
                 let mut req = client
                     .post(&url)
                     .header("anthropic-version", "2023-06-01")
@@ -994,6 +1027,17 @@ async fn invoke_http_api_async(
                 if use_json_mode {
                     body["response_format"] = json!({ "type": "json_object" });
                 }
+                if use_reasoning {
+                    match effort.as_str() {
+                        "low" | "medium" | "high" => {
+                            body["reasoning_effort"] = json!(effort);
+                        }
+                        "off" => {
+                            body["reasoning_effort"] = json!("none");
+                        }
+                        _ => {}
+                    }
+                }
                 let mut req = client.post(&url).json(&body);
                 if !api_key.is_empty() {
                     req = req.bearer_auth(api_key);
@@ -1045,11 +1089,11 @@ async fn invoke_http_api_async(
         }
     };
 
-    let run_with_cancel = |use_json_mode: bool| {
+    let run_with_cancel = |use_json_mode: bool, use_reasoning: bool| {
         let cancel_clone = cancel.clone();
         async move {
             if let Some(flag) = cancel_clone {
-                let mut fut = Box::pin(send_once(use_json_mode));
+                let mut fut = Box::pin(send_once(use_json_mode, use_reasoning));
                 loop {
                     tokio::select! {
                         res = &mut fut => return res,
@@ -1061,16 +1105,27 @@ async fn invoke_http_api_async(
                     }
                 }
             } else {
-                send_once(use_json_mode).await
+                send_once(use_json_mode, use_reasoning).await
             }
         }
     };
 
-    match run_with_cancel(!is_anthropic).await {
+    let initial_json = !is_anthropic;
+    match run_with_cancel(initial_json, has_effort).await {
         Ok(content) => Ok(content),
+        // 部分模型或中转站不支持 reasoning_effort / thinking 参数，HTTP 400/422 自动降级去掉思考参数重发
+        Err((code, _)) if has_effort && (code == 400 || code == 422) => {
+            match run_with_cancel(initial_json, false).await {
+                Ok(content) => Ok(content),
+                Err((code2, _)) if initial_json && (code2 == 400 || code2 == 422) => {
+                    run_with_cancel(false, false).await.map_err(|(_, msg)| msg)
+                }
+                Err((_, msg)) => Err(msg),
+            }
+        }
         // 部分中转或本地 Ollama 模型不支持 response_format=json_object（HTTP 400/422），自动降级重发
-        Err((code, _)) if !is_anthropic && (code == 400 || code == 422) => {
-            run_with_cancel(false).await.map_err(|(_, msg)| msg)
+        Err((code, _)) if initial_json && (code == 400 || code == 422) => {
+            run_with_cancel(false, false).await.map_err(|(_, msg)| msg)
         }
         Err((_, msg)) => Err(msg),
     }
@@ -1610,6 +1665,21 @@ fn invoke_curator_cli(
             if !engine.model.trim().is_empty() && !has_model_arg {
                 cmd.arg("-m").arg(engine.model.trim());
             }
+            let has_effort_arg = engine
+                .args
+                .iter()
+                .any(|a| a.contains("model_reasoning_effort"));
+            if !has_effort_arg {
+                match engine.reasoning_effort.trim().to_ascii_lowercase().as_str() {
+                    "low" | "medium" | "high" => {
+                        cmd.arg("-c").arg(format!(
+                            "model_reasoning_effort=\"{}\"",
+                            engine.reasoning_effort.trim().to_ascii_lowercase()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
             for arg in &engine.args {
                 cmd.arg(arg);
             }
@@ -1658,6 +1728,16 @@ fn invoke_curator_cli(
             let has_model_arg = engine.args.iter().any(|a| a == "--model");
             if !engine.model.trim().is_empty() && !has_model_arg {
                 cmd.arg("--model").arg(engine.model.trim());
+            }
+            let has_effort_arg = engine.args.iter().any(|a| a == "--effort");
+            if !has_effort_arg {
+                match engine.reasoning_effort.trim().to_ascii_lowercase().as_str() {
+                    "low" | "medium" | "high" => {
+                        cmd.arg("--effort")
+                            .arg(engine.reasoning_effort.trim().to_ascii_lowercase());
+                    }
+                    _ => {}
+                }
             }
             for arg in &engine.args {
                 cmd.arg(arg);
@@ -3302,6 +3382,9 @@ pub fn resolve_quality_engine(
     if explicit.is_none() && !settings.quality_model.trim().is_empty() {
         chosen.model = settings.quality_model.trim().to_string();
     }
+    if explicit.is_none() && !settings.quality_reasoning_effort.trim().is_empty() {
+        chosen.reasoning_effort = settings.quality_reasoning_effort.trim().to_string();
+    }
     Ok(chosen)
 }
 
@@ -3330,12 +3413,14 @@ pub fn resolve_fast_engine(store: &SevoStore) -> Result<CuratorEngineInfo, Strin
     {
         chosen.model = settings.quality_model.trim().to_string();
     }
+    if !settings.fast_reasoning_effort.trim().is_empty() {
+        chosen.reasoning_effort = settings.fast_reasoning_effort.trim().to_string();
+    } else if settings.fast_engine_id.trim().is_empty() {
+        chosen.reasoning_effort = settings.quality_reasoning_effort.trim().to_string();
+    }
     Ok(chosen)
 }
 
-/// 使用快模型（量大管饱）对未初筛待处理线索做大批量去噪与优先级打分：
-/// - 过程态废话、一次性琐事、已完全被现有笔记覆盖的线索自动归档（可随时一键恢复）；
-/// - 真正有长期复用价值的踩坑/规范/纠偏保留并标记 1..5 优先级，供高质量模型精准提炼。
 pub fn triage_pending_clues(
     data_dir: PathBuf,
     clue_ids: Option<Vec<String>>,
@@ -3343,7 +3428,46 @@ pub fn triage_pending_clues(
     max_batch: Option<usize>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<TriageResult, String> {
+    triage_pending_clues_with_progress(data_dir, clue_ids, project_filter, max_batch, None, None, cancel)
+}
+
+/// 使用快模型（量大管饱）对未初筛待处理线索做大批量去噪与优先级打分（支持实时进度推送）：
+/// - 过程态废话、一次性琐事、已完全被现有笔记覆盖的线索自动归档（可随时一键恢复）；
+/// - 真正有长期复用价值的踩坑/规范/纠偏保留并标记 1..5 优先级，供高质量模型精准提炼。
+pub fn triage_pending_clues_with_progress(
+    data_dir: PathBuf,
+    clue_ids: Option<Vec<String>>,
+    project_filter: Option<String>,
+    max_batch: Option<usize>,
+    run_id: Option<&str>,
+    progress: Option<TriageProgressSink>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<TriageResult, String> {
     let _guard = SingleFlightGuard::acquire()?;
+    let run_id_owned = run_id.unwrap_or("").to_string();
+    let emit = |phase: &str,
+                engine: &str,
+                message: String,
+                processed: usize,
+                total: usize,
+                kept: usize,
+                dismissed: usize,
+                percent: u8| {
+        if let Some(ref sink) = progress {
+            sink(TriageProgressEvent {
+                run_id: run_id_owned.clone(),
+                phase: phase.to_string(),
+                engine: engine.to_string(),
+                message,
+                processed,
+                total,
+                kept,
+                dismissed,
+                percent: percent.min(100),
+            });
+        }
+    };
+
     let store = SevoStore::open(data_dir.clone())?;
     let batch_limit = max_batch.unwrap_or(MAX_TRIAGE_CLUES_PER_BATCH).clamp(1, 40);
 
@@ -3380,6 +3504,17 @@ pub fn triage_pending_clues(
     } else {
         format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
     };
+    let batch_total = batch.len();
+    emit(
+        "preparing",
+        &engine_used,
+        format!("正在组装本批 {batch_total} 条线索与项目索引…"),
+        0,
+        batch_total,
+        0,
+        0,
+        10,
+    );
 
     // 收集相关项目的现有笔记标题 + 触发场景（仅轻量索引，不传全文，保证快模型极速省 Token）
     let mut projects_in_batch: Vec<String> = Vec::new();
@@ -3476,6 +3611,17 @@ pub fn triage_pending_clues(
     fs::write(&schema_path, &schema_compact)
         .map_err(|e| format!("写入初筛 Schema 失败: {e}"))?;
 
+    emit(
+        "calling_model",
+        &engine_used,
+        format!("已发送 {batch_total} 条线索至快模型，等待分级判定…"),
+        0,
+        batch_total,
+        0,
+        0,
+        30,
+    );
+
     let (raw_out, raw_err) = match invoke_curator_cli(
         &chosen_engine,
         &tmp_dir,
@@ -3488,9 +3634,21 @@ pub fn triage_pending_clues(
         Ok(res) => res,
         Err(err) => {
             save_editor_error_log(&data_dir, &chosen_engine.id, &err);
+            emit("error", &engine_used, err.clone(), 0, batch_total, 0, 0, 100);
             return Err(err);
         }
     };
+
+    emit(
+        "parsing",
+        &engine_used,
+        "已收到模型响应，正在解析分级结果…".to_string(),
+        0,
+        batch_total,
+        0,
+        0,
+        75,
+    );
 
     let parsed = match parse_triage_output(&raw_out) {
         Ok(p) => p,
@@ -3502,9 +3660,11 @@ pub fn triage_pending_clues(
                     "triage parse_err={parse_err}\n--- stdout ---\n{raw_out}\n--- stderr ---\n{raw_err}"
                 ),
             );
-            return Err(format!(
+            let msg = format!(
                 "快模型初筛返回格式解析失败（已记录日志到 ~/.sevo/logs/editor_last_error.txt）：{parse_err}"
-            ));
+            );
+            emit("error", &engine_used, msg.clone(), 0, batch_total, 0, 0, 100);
+            return Err(msg);
         }
     };
 
@@ -3545,6 +3705,18 @@ pub fn triage_pending_clues(
                 warnings.push(format!("忽略未知初筛判定 `{other}` (clue={cid})"));
             }
         }
+        let processed = handled.len();
+        let pct = 78 + ((processed * 20) / batch_total.max(1)).min(20) as u8;
+        emit(
+            "saving",
+            &engine_used,
+            format!("正在落盘分级结果 ({processed}/{batch_total})…"),
+            processed,
+            batch_total,
+            kept_count,
+            dismissed_count,
+            pct,
+        );
     }
 
     let missing_count = batch.len().saturating_sub(handled.len());
@@ -3553,6 +3725,17 @@ pub fn triage_pending_clues(
             "有 {missing_count} 条线索未被快模型覆盖，已保持原待处理状态"
         ));
     }
+
+    emit(
+        "done",
+        &engine_used,
+        format!("初筛完成：保留 {kept_count} 条 · 去噪归档 {dismissed_count} 条"),
+        batch_total,
+        batch_total,
+        kept_count,
+        dismissed_count,
+        100,
+    );
 
     Ok(TriageResult {
         scanned_count: batch.len(),

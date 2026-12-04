@@ -418,6 +418,9 @@ export function CuratorEnginePanel({
     const isQuality = role === 'quality'
     const engineIdVal = isQuality ? automation.qualityEngineId || '' : automation.fastEngineId || ''
     const modelVal = isQuality ? automation.qualityModel || '' : automation.fastModel || ''
+    const effortVal = isQuality
+      ? automation.qualityReasoningEffort || ''
+      : automation.fastReasoningEffort || ''
     const resolvedEngine = isQuality ? effectiveQualityEngine : effectiveFastEngine
     const modelDraft = isQuality ? qualityModelDraft : fastModelDraft
     const setModelDraft = isQuality ? setQualityModelDraft : setFastModelDraft
@@ -427,7 +430,7 @@ export function CuratorEnginePanel({
     const isCustomModel = Boolean(modelVal && !cachedModels.some((m) => m.id === modelVal))
 
     return (
-      <div className="flex flex-col justify-between rounded-xl border border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/70 dark:bg-zinc-800/45 p-3.5 space-y-3">
+      <div className="flex flex-col gap-3 rounded-xl border border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/70 dark:bg-zinc-800/45 p-3.5">
         <div className="flex items-start justify-between gap-2">
           <div className="space-y-0.5">
             <div className="flex items-center gap-1.5">
@@ -465,8 +468,8 @@ export function CuratorEnginePanel({
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div className="space-y-1">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+          <div className="space-y-1 sm:col-span-4">
             <span className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
               模型连接
             </span>
@@ -519,7 +522,7 @@ export function CuratorEnginePanel({
             />
           </div>
 
-          <div className="space-y-1">
+          <div className="space-y-1 sm:col-span-5">
             <span className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
               指定模型
             </span>
@@ -579,6 +582,33 @@ export function CuratorEnginePanel({
                 className="h-7 w-full rounded-md border border-zinc-200/85 dark:border-zinc-700/85 bg-white dark:bg-zinc-900 px-2 font-mono text-[11.5px] text-zinc-800 dark:text-zinc-200 focus:border-zinc-400 dark:focus:border-zinc-600 focus:outline-none disabled:opacity-45"
               />
             )}
+          </div>
+
+          <div className="space-y-1 sm:col-span-3">
+            <span className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+              思考级别
+            </span>
+            <UiSelect
+              ariaLabel={isQuality ? '选择高质量模型思考级别' : '选择快模型思考级别'}
+              size="xs"
+              disabled={savingAutomation || !resolvedEngine}
+              value={effortVal}
+              onValueChange={(val) => {
+                if (isQuality) {
+                  onUpdateAutomation({ ...automation, qualityReasoningEffort: val })
+                } else {
+                  onUpdateAutomation({ ...automation, fastReasoningEffort: val })
+                }
+              }}
+              className="w-full bg-white dark:bg-zinc-900"
+              options={[
+                { value: '', label: '默认', description: '跟随模型默认' },
+                { value: 'off', label: '关闭', description: '不启用深度思考' },
+                { value: 'low', label: '低', description: '轻量快速推理' },
+                { value: 'medium', label: '中', description: '平衡速度与质量' },
+                { value: 'high', label: '高', description: '深度复杂分析' },
+              ]}
+            />
           </div>
         </div>
 

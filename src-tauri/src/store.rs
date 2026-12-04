@@ -4942,6 +4942,15 @@ impl SevoStore {
         }
         .to_string();
         let quality_engine_id = settings.quality_engine_id.trim().to_string();
+        let normalize_effort = |raw: &str| -> String {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "off" | "none" => "off".to_string(),
+                "low" => "low".to_string(),
+                "medium" => "medium".to_string(),
+                "high" => "high".to_string(),
+                _ => String::new(),
+            }
+        };
         let clamped = AutomationSettings {
             mode,
             scan_interval_mins: settings.scan_interval_mins.clamp(5, 24 * 60),
@@ -4949,8 +4958,10 @@ impl SevoStore {
             auto_sync_interval_mins: settings.auto_sync_interval_mins.clamp(5, 24 * 60),
             quality_engine_id: quality_engine_id.clone(),
             quality_model: settings.quality_model.trim().to_string(),
+            quality_reasoning_effort: normalize_effort(&settings.quality_reasoning_effort),
             fast_engine_id: settings.fast_engine_id.trim().to_string(),
             fast_model: settings.fast_model.trim().to_string(),
+            fast_reasoning_effort: normalize_effort(&settings.fast_reasoning_effort),
             max_triage_batches_per_run: settings.max_triage_batches_per_run.clamp(1, 20),
             min_clues_to_curate: settings.min_clues_to_curate.clamp(1, 20),
             max_curate_batches_per_run: settings.max_curate_batches_per_run.clamp(1, 10),
@@ -5181,8 +5192,13 @@ impl SevoStore {
 
             let mut seen_pair: HashSet<(String, String)> = HashSet::new();
             for clue in pending_clues.iter().take(400) {
-                // 静态外部记忆/规范快照不算「踩坑复发」，仅检测排障与用户纠正类线索
-                if clue.signal_kind == "外部记忆" {
+                // 静态外部记忆/仓库规则快照不算「踩坑复发」，仅检测排障与用户纠正类线索
+                if matches!(
+                    clue.signal_kind.as_str(),
+                    "外部记忆" | "仓库规则" | "全局规则" | "记忆规则"
+                ) || clue.title.starts_with("仓库规则(")
+                    || clue.title.starts_with("仓库规则更新(")
+                {
                     continue;
                 }
                 // 即使线索尚未清洗，若路径属于 `<repo>.worktrees/...` 也先按真实主仓匹配
