@@ -180,6 +180,8 @@ export interface Clue {
   triageStatus?: '' | 'keep' | 'dismissed' | string
   triagePriority?: number
   triageReason?: string
+  relatedNoteId?: string
+  relatedSkillSlug?: string
 }
 
 export interface DropClueInput {

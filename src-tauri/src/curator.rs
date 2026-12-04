@@ -48,7 +48,8 @@ const MAX_CLUES_PER_BATCH: usize = 8;
 const MAX_TRIAGE_CLUES_PER_BATCH: usize = 25;
 const PROBE_TIMEOUT_SECS: u64 = 5;
 const ACP_HANDSHAKE_TIMEOUT_SECS: u64 = 12;
-const CURATE_HARD_TIMEOUT_SECS: u64 = 180;
+/// 仅在子进程或网络连接连续完全静默（0 字节输出且未断开退出）达到此阈值时触发死锁保护；正常流式输出无总时长上限。
+const SILENT_DEADLOCK_WATCHDOG_SECS: u64 = 600;
 
 static CURATING: AtomicBool = AtomicBool::new(false);
 static ORGANIZING_PROJECTS: AtomicBool = AtomicBool::new(false);
@@ -141,37 +142,23 @@ pub(crate) struct CuratorAction {
     pub trigger_hint: String,
 }
 
-fn configure_no_window(cmd: &mut Command) {
+fn configure_no_window(cmd: &mut Command, extra_env: &BTreeMap<String, String>) {
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        // macOS/Linux GUI apps often inherit a minimal PATH (/usr/bin:/bin); augment with common user tool dirs
-        // so node-based shims (like `codex`) and user CLIs resolve reliably.
-        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).collect())
-            .unwrap_or_default();
-        for extra in unix_common_bin_dirs() {
-            if extra.is_dir() && !dirs.iter().any(|d| d == &extra) {
-                dirs.push(extra);
-            }
-        }
-        if let Ok(joined) = std::env::join_paths(dirs) {
-            cmd.env("PATH", joined);
-        }
-    }
+    acp::apply_clean_subprocess_env(cmd, extra_env, &unix_common_bin_dirs());
 }
 
 fn run_command_with_timeout(
     mut cmd: Command,
+    extra_env: &BTreeMap<String, String>,
     stdin_payload: Option<&[u8]>,
-    timeout: Duration,
+    idle_timeout: Duration,
     on_chunk: Option<StreamChunkCallback>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(i32, String, String), String> {
-    configure_no_window(&mut cmd);
+    configure_no_window(&mut cmd, extra_env);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
@@ -193,6 +180,8 @@ fn run_command_with_timeout(
         }
     }
 
+    let last_activity = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let act_stdout = last_activity.clone();
     let stdout_handle = child.stdout.take().map(|mut out| {
         thread::spawn(move || {
             let mut buf = Vec::new();
@@ -201,6 +190,9 @@ fn run_command_with_timeout(
                 match out.read(&mut tmp) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if let Ok(mut t) = act_stdout.lock() {
+                            *t = Instant::now();
+                        }
                         if let Some(cb) = &on_chunk {
                             let delta = String::from_utf8_lossy(&tmp[..n]);
                             if !delta.trim().is_empty() {
@@ -215,15 +207,26 @@ fn run_command_with_timeout(
         })
     });
 
+    let act_stderr = last_activity.clone();
     let stderr_handle = child.stderr.take().map(|mut err| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
+            let mut tmp = [0u8; 2048];
+            loop {
+                match err.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut t) = act_stderr.lock() {
+                            *t = Instant::now();
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                }
+            }
             String::from_utf8_lossy(&buf).to_string()
         })
     });
 
-    let start = Instant::now();
     let exit_code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(-1),
@@ -233,10 +236,17 @@ fn run_command_with_timeout(
                     let _ = child.wait();
                     return Err("已手动取消本次提炼".to_string());
                 }
-                if start.elapsed() >= timeout {
+                let idle_exceeded = last_activity
+                    .lock()
+                    .map(|t| t.elapsed() >= idle_timeout)
+                    .unwrap_or(false);
+                if idle_exceeded {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("本机 CLI 总编执行超时（超过 {} 秒）", timeout.as_secs()));
+                    return Err(format!(
+                        "本机 CLI 连续 {} 秒无任何输出，已触发静默死锁保护",
+                        idle_timeout.as_secs()
+                    ));
                 }
                 thread::sleep(Duration::from_millis(120));
             }
@@ -565,7 +575,7 @@ fn probe_binary_version(path: &Path, extra_env: &BTreeMap<String, String>) -> Op
         .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
         .unwrap_or(false);
 
-    let mut cmd = if cfg!(windows) && is_cmd_shim {
+    let cmd = if cfg!(windows) && is_cmd_shim {
         let mut c = Command::new("cmd.exe");
         c.arg("/C").arg(path).arg("--version");
         c
@@ -574,14 +584,10 @@ fn probe_binary_version(path: &Path, extra_env: &BTreeMap<String, String>) -> Op
         c.arg("--version");
         c
     };
-    for (k, v) in extra_env {
-        if !k.trim().is_empty() {
-            cmd.env(k.trim(), v);
-        }
-    }
 
     let Ok((code, stdout, stderr)) = run_command_with_timeout(
         cmd,
+        extra_env,
         None,
         Duration::from_secs(PROBE_TIMEOUT_SECS),
         None,
@@ -933,6 +939,7 @@ async fn probe_http_api_engine(
                 engine,
                 Some(m),
                 "请只回复 JSON：{\"ok\":true}",
+                None,
                 Duration::from_secs(20),
                 None,
             )
@@ -953,11 +960,19 @@ async fn probe_http_api_engine(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HttpStructuredMode {
+    ToolCall,
+    JsonObject,
+    PlainText,
+}
+
 async fn invoke_http_api_async(
     engine: &CuratorEngineInfo,
     model_override: Option<&str>,
     prompt: &str,
-    timeout: Duration,
+    schema: Option<&Value>,
+    idle_timeout: Duration,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, String> {
     let base = engine.base_url.trim().trim_end_matches('/');
@@ -978,29 +993,34 @@ async fn invoke_http_api_async(
             )
         })?;
 
+    // 不设总墙钟超时，采用 TCP Keepalive + 单次读空闲看门狗，流式/长思考期间有流量即持续存活
     let client = reqwest::Client::builder()
-        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .read_timeout(idle_timeout)
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
 
     let is_anthropic = engine.protocol == "anthropic_api";
     let effort = engine.reasoning_effort.trim().to_ascii_lowercase();
     let has_effort = matches!(effort.as_str(), "off" | "low" | "medium" | "high");
+    let schema_cloned = schema.cloned();
 
-    let send_once = |use_json_mode: bool, use_reasoning: bool| {
+    let send_once = |mode: HttpStructuredMode, use_reasoning: bool| {
         let client = client.clone();
         let base = base.to_string();
         let api_key = engine.api_key.trim().to_string();
         let model = model.to_string();
         let prompt = prompt.to_string();
         let effort = effort.clone();
+        let schema_opt = schema_cloned.clone();
         async move {
             if is_anthropic {
                 let url = build_http_endpoint(&base, "v1/messages");
                 let mut body = json!({
                     "model": model,
                     "max_tokens": 4096,
-                    "system": "你是严谨的工程知识整理助手。必须严格按要求仅输出合法纯 JSON 对象，不要包含额外说明。",
+                    "system": "你是严谨的工程知识整理助手。若提供了 submit_result 工具，请直接调用 submit_result 提交结果；否则仅输出合法纯 JSON 对象。",
                     "messages": [{ "role": "user", "content": prompt }],
                 });
                 let mut thinking_enabled = false;
@@ -1030,6 +1050,20 @@ async fn invoke_http_api_async(
                 if !thinking_enabled {
                     body["temperature"] = json!(0.1);
                 }
+                if mode == HttpStructuredMode::ToolCall {
+                    if let Some(ref sc) = schema_opt {
+                        body["tools"] = json!([{
+                            "name": "submit_result",
+                            "description": "提交严格满足 input_schema 的结构化 JSON 结果",
+                            "input_schema": sc
+                        }]);
+                        body["tool_choice"] = if thinking_enabled {
+                            json!({ "type": "auto" })
+                        } else {
+                            json!({ "type": "tool", "name": "submit_result" })
+                        };
+                    }
+                }
                 let mut req = client
                     .post(&url)
                     .header("anthropic-version", "2023-06-01")
@@ -1051,6 +1085,24 @@ async fn invoke_http_api_async(
                 }
                 let parsed: Value = serde_json::from_str(&text)
                     .map_err(|e| (500u16, format!("解析 Anthropic 响应 JSON 失败: {e}")))?;
+                if let Some(tool_input) = parsed
+                    .get("content")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find(|item| {
+                            item.get("type").and_then(Value::as_str) == Some("tool_use")
+                                && item.get("name").and_then(Value::as_str) == Some("submit_result")
+                        })
+                    })
+                    .and_then(|item| item.get("input"))
+                    .filter(|inp| inp.is_object())
+                {
+                    if let Ok(serialized) = serde_json::to_string(tool_input) {
+                        if !serialized.trim().is_empty() {
+                            return Ok(serialized);
+                        }
+                    }
+                }
                 let content = parsed
                     .get("content")
                     .and_then(|v| v.as_array())
@@ -1081,8 +1133,31 @@ async fn invoke_http_api_async(
                         }
                     ]
                 });
-                if use_json_mode {
-                    body["response_format"] = json!({ "type": "json_object" });
+                match mode {
+                    HttpStructuredMode::ToolCall => {
+                        if let Some(ref sc) = schema_opt {
+                            body["tools"] = json!([{
+                                "type": "function",
+                                "function": {
+                                    "name": "submit_result",
+                                    "description": "提交严格满足 parameters 的结构化 JSON 结果",
+                                    "parameters": sc
+                                }
+                            }]);
+                            body["tool_choice"] = if use_reasoning {
+                                json!("auto")
+                            } else {
+                                json!({
+                                    "type": "function",
+                                    "function": { "name": "submit_result" }
+                                })
+                            };
+                        }
+                    }
+                    HttpStructuredMode::JsonObject => {
+                        body["response_format"] = json!({ "type": "json_object" });
+                    }
+                    HttpStructuredMode::PlainText => {}
                 }
                 if use_reasoning {
                     match effort.as_str() {
@@ -1116,11 +1191,30 @@ async fn invoke_http_api_async(
                 }
                 let parsed: Value = serde_json::from_str(&text)
                     .map_err(|e| (500u16, format!("解析 OpenAI 兼容 API 响应 JSON 失败: {e}")))?;
-                let content = parsed
+                let message_obj = parsed
                     .get("choices")
                     .and_then(|v| v.as_array())
                     .and_then(|arr| arr.first())
-                    .and_then(|c| c.get("message"))
+                    .and_then(|c| c.get("message"));
+
+                if let Some(args_raw) = message_obj
+                    .and_then(|m| m.get("tool_calls"))
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|tc| tc.get("function"))
+                    .and_then(|f| f.get("arguments"))
+                {
+                    if let Some(s) = args_raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        return Ok(s.to_string());
+                    }
+                    if args_raw.is_object() {
+                        if let Ok(s) = serde_json::to_string(args_raw) {
+                            return Ok(s);
+                        }
+                    }
+                }
+
+                let content = message_obj
                     .and_then(|m| m.get("content"))
                     .and_then(|c| {
                         if let Some(s) = c.as_str() {
@@ -1146,11 +1240,11 @@ async fn invoke_http_api_async(
         }
     };
 
-    let run_with_cancel = |use_json_mode: bool, use_reasoning: bool| {
+    let run_with_cancel = |mode: HttpStructuredMode, use_reasoning: bool| {
         let cancel_clone = cancel.clone();
         async move {
             if let Some(flag) = cancel_clone {
-                let mut fut = Box::pin(send_once(use_json_mode, use_reasoning));
+                let mut fut = Box::pin(send_once(mode, use_reasoning));
                 loop {
                     tokio::select! {
                         res = &mut fut => return res,
@@ -1162,30 +1256,55 @@ async fn invoke_http_api_async(
                     }
                 }
             } else {
-                send_once(use_json_mode, use_reasoning).await
+                send_once(mode, use_reasoning).await
             }
         }
     };
 
-    let initial_json = !is_anthropic;
-    match run_with_cancel(initial_json, has_effort).await {
-        Ok(content) => Ok(content),
-        // 部分模型或中转站不支持 reasoning_effort / thinking 参数，HTTP 400/422 自动降级去掉思考参数重发
-        Err((code, _)) if has_effort && (code == 400 || code == 422) => {
-            match run_with_cancel(initial_json, false).await {
-                Ok(content) => Ok(content),
-                Err((code2, _)) if initial_json && (code2 == 400 || code2 == 422) => {
-                    run_with_cancel(false, false).await.map_err(|(_, msg)| msg)
+    let mut attempts: Vec<(HttpStructuredMode, bool)> = Vec::new();
+    let mut push_attempt = |m: HttpStructuredMode, r: bool| {
+        if !attempts.contains(&(m, r)) {
+            attempts.push((m, r));
+        }
+    };
+
+    if schema_cloned.is_some() {
+        if has_effort {
+            push_attempt(HttpStructuredMode::ToolCall, true);
+        }
+        push_attempt(HttpStructuredMode::ToolCall, false);
+        if !is_anthropic {
+            push_attempt(HttpStructuredMode::JsonObject, false);
+        }
+        push_attempt(HttpStructuredMode::PlainText, false);
+    } else if !is_anthropic {
+        if has_effort {
+            push_attempt(HttpStructuredMode::JsonObject, true);
+        }
+        push_attempt(HttpStructuredMode::JsonObject, false);
+        push_attempt(HttpStructuredMode::PlainText, false);
+    } else {
+        if has_effort {
+            push_attempt(HttpStructuredMode::PlainText, true);
+        }
+        push_attempt(HttpStructuredMode::PlainText, false);
+    }
+
+    let mut last_err = String::new();
+    for (idx, (mode, use_reasoning)) in attempts.iter().copied().enumerate() {
+        match run_with_cancel(mode, use_reasoning).await {
+            Ok(content) => return Ok(content),
+            Err((code, msg)) => {
+                let can_degrade =
+                    idx + 1 < attempts.len() && matches!(code, 400 | 404 | 422 | 501);
+                if !can_degrade {
+                    return Err(msg);
                 }
-                Err((_, msg)) => Err(msg),
+                last_err = msg;
             }
         }
-        // 部分中转或本地 Ollama 模型不支持 response_format=json_object（HTTP 400/422），自动降级重发
-        Err((code, _)) if initial_json && (code == 400 || code == 422) => {
-            run_with_cancel(false, false).await.map_err(|(_, msg)| msg)
-        }
-        Err((_, msg)) => Err(msg),
     }
+    Err(last_err)
 }
 
 pub fn test_curator_engine(
@@ -1492,12 +1611,18 @@ fn build_curator_prompt(
         } else {
             clue.anchors.join(", ")
         };
+        let related_line = if !clue.related_note_id.trim().is_empty() {
+            format!("  - 快模型初筛关联已有笔记: `{}`\n", clue.related_note_id.trim())
+        } else {
+            String::new()
+        };
         prompt.push_str(&format!(
-            "- **clue_id**: `{}`\n  - 来源: `{}` | 信号: `{}` | 项目: `{}`\n  - 标题: {}\n  - 摘要: {}\n  - 锚点: {}\n  - 摘录:\n```\n{}\n```\n",
+            "- **clue_id**: `{}`\n  - 来源: `{}` | 信号: `{}` | 项目: `{}`\n{}  - 标题: {}\n  - 摘要: {}\n  - 锚点: {}\n  - 摘录:\n```\n{}\n```\n",
             clue.id,
             clue.source,
             clue.signal_kind,
             clue.project,
+            related_line,
             clue.title,
             clue.summary,
             anchors_str,
@@ -1607,19 +1732,21 @@ fn invoke_curator_cli(
     on_chunk: Option<StreamChunkCallback>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(String, String), String> {
-    let timeout = Duration::from_secs(CURATE_HARD_TIMEOUT_SECS);
+    let idle_timeout = Duration::from_secs(SILENT_DEADLOCK_WATCHDOG_SECS);
     let bin_path = Path::new(&engine.binary_path);
 
     match engine.protocol.as_str() {
         "openai_api" | "anthropic_api" => {
+            let schema_val: Option<Value> = serde_json::from_str(schema_compact).ok();
             let api_prompt = format!(
-                "{prompt}\n\n## 严格输出格式（JSON Schema）\n请直接输出严格满足以下 JSON Schema 的单个纯 JSON 对象，不要输出额外解释或 Markdown 围栏：\n```json\n{schema_compact}\n```\n"
+                "{prompt}\n\n## 结构化结果提交要求\n若当前环境提供了 `submit_result` 工具，请直接调用 `submit_result` 提交严格满足 Schema 的结果；否则直接输出满足以下 JSON Schema 的纯 JSON 对象，不要包含额外解释或 Markdown 围栏：\n```json\n{schema_compact}\n```\n"
             );
             let content = run_http_future(invoke_http_api_async(
                 engine,
                 None,
                 &api_prompt,
-                timeout,
+                schema_val.as_ref(),
+                idle_timeout,
                 cancel,
             ))?;
             if let Some(cb) = on_chunk {
@@ -1628,9 +1755,27 @@ fn invoke_curator_cli(
             Ok((content, String::new()))
         }
         "acp" => {
-            let acp_prompt = format!(
-                "{prompt}\n\n## 严格输出格式（JSON Schema）\n请直接输出严格满足以下 JSON Schema 的单个纯 JSON 对象，不要调用任何工具，也不要输出额外解释或 Markdown 围栏：\n```json\n{schema_compact}\n```\n"
-            );
+            let (mcp_bin, mcp_found) = crate::agent_hub::resolve_sevo_mcp_binary();
+            let acp_out_path = workdir.join("acp_structured_output.json");
+            let structured_sink = if mcp_found && mcp_bin.is_file() {
+                Some(acp::AcpStructuredSink {
+                    mcp_binary: &mcp_bin,
+                    schema_path,
+                    output_path: &acp_out_path,
+                })
+            } else {
+                None
+            };
+
+            let acp_prompt = if structured_sink.is_some() {
+                format!(
+                    "{prompt}\n\n## 结构化结果提交协议（重要）\n请直接调用 MCP 工具 `submit_result`（服务名 `sevo_submit`）提交严格满足 Schema 的结果；若工具提示字段校验失败请修正后重调，提交成功后直接简短结束，严禁调用其他文件读写或命令执行工具。若无法调用该工具，再退回直接输出满足以下 JSON Schema 的单个纯 JSON 对象：\n```json\n{schema_compact}\n```\n"
+                )
+            } else {
+                format!(
+                    "{prompt}\n\n## 严格输出格式（JSON Schema）\n请直接输出严格满足以下 JSON Schema 的单个纯 JSON 对象，不要调用任何工具，也不要输出额外解释或 Markdown 围栏：\n```json\n{schema_compact}\n```\n"
+                )
+            };
             let extra_dirs = unix_common_bin_dirs();
             let selected_model = {
                 let m = engine.model.trim();
@@ -1644,7 +1789,8 @@ fn invoke_curator_cli(
                 &extra_dirs,
                 selected_model,
                 &acp_prompt,
-                timeout,
+                structured_sink,
+                idle_timeout,
                 on_chunk.as_deref(),
                 cancel.as_deref(),
             )
@@ -1662,7 +1808,7 @@ fn invoke_curator_cli(
                 .arg("--disable-slash-commands")
                 .arg("--sandbox")
                 .arg("--print-timeout")
-                .arg("150s");
+                .arg("0s");
             let has_model_arg = engine.args.iter().any(|a| a == "--model" || a == "-m");
             if !engine.model.trim().is_empty() && !has_model_arg {
                 cmd.arg("--model").arg(engine.model.trim());
@@ -1670,16 +1816,12 @@ fn invoke_curator_cli(
             for arg in &engine.args {
                 cmd.arg(arg);
             }
-            for (k, v) in &engine.env {
-                if !k.trim().is_empty() {
-                    cmd.env(k.trim(), v);
-                }
-            }
 
             let (code, stdout, stderr) = run_command_with_timeout(
                 cmd,
+                &engine.env,
                 Some(prompt.as_bytes()),
-                timeout,
+                idle_timeout,
                 on_chunk.clone(),
                 cancel.clone(),
             )?;
@@ -1741,16 +1883,12 @@ fn invoke_curator_cli(
                 cmd.arg(arg);
             }
             cmd.arg("-");
-            for (k, v) in &engine.env {
-                if !k.trim().is_empty() {
-                    cmd.env(k.trim(), v);
-                }
-            }
 
             let (code, stdout, stderr) = run_command_with_timeout(
                 cmd,
+                &engine.env,
                 Some(prompt.as_bytes()),
-                timeout,
+                idle_timeout,
                 on_chunk.clone(),
                 cancel.clone(),
             )?;
@@ -1799,16 +1937,12 @@ fn invoke_curator_cli(
             for arg in &engine.args {
                 cmd.arg(arg);
             }
-            for (k, v) in &engine.env {
-                if !k.trim().is_empty() {
-                    cmd.env(k.trim(), v);
-                }
-            }
 
             let (code, stdout, stderr) = run_command_with_timeout(
                 cmd,
+                &engine.env,
                 Some(prompt.as_bytes()),
-                timeout,
+                idle_timeout,
                 on_chunk.clone(),
                 cancel.clone(),
             )?;
@@ -3331,6 +3465,10 @@ struct TriageDecision {
     priority: u8,
     #[serde(default)]
     reason: String,
+    #[serde(default)]
+    related_note_id: String,
+    #[serde(default)]
+    related_skill_slug: String,
 }
 
 fn triage_output_schema() -> Value {
@@ -3345,9 +3483,24 @@ fn triage_output_schema() -> Value {
                         "clue_id": { "type": "string" },
                         "verdict": { "type": "string", "enum": ["keep", "dismiss"] },
                         "priority": { "type": "integer", "minimum": 1, "maximum": 5 },
-                        "reason": { "type": "string" }
+                        "reason": { "type": "string" },
+                        "related_note_id": {
+                            "type": "string",
+                            "description": "若该排障/纠正线索与 existing_notes_index 中某篇已有笔记属于同一坑点的语义复发或补充，填入该精确 note_id；否则填 \"\""
+                        },
+                        "related_skill_slug": {
+                            "type": "string",
+                            "description": "若该排障/纠正线索确实暴露了 managed_skills_index 中某工作流 Skill 的漏步/踩坑，填入该精确 slug；否则填 \"\""
+                        }
                     },
-                    "required": ["clue_id", "verdict", "priority", "reason"],
+                    "required": [
+                        "clue_id",
+                        "verdict",
+                        "priority",
+                        "reason",
+                        "related_note_id",
+                        "related_skill_slug"
+                    ],
                     "additionalProperties": false
                 }
             }
@@ -3388,9 +3541,12 @@ fn parse_triage_output(raw: &str) -> Result<TriageOutput, String> {
     if let Ok(parsed) = serde_json::from_str::<TriageOutput>(unfenced) {
         return Ok(parsed);
     }
-    if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}')) {
-        if end > start {
-            if let Ok(parsed) = serde_json::from_str::<TriageOutput>(&unfenced[start..=end]) {
+    // 逐个 `{` 使用流式 JSON 反序列化器扫描合法的 TriageOutput，免疫前后说明文字中的其他花括号（如代码片段 `{foo}`）
+    for (idx, ch) in unfenced.char_indices() {
+        if ch == '{' {
+            let mut stream =
+                serde_json::Deserializer::from_str(&unfenced[idx..]).into_iter::<TriageOutput>();
+            if let Some(Ok(parsed)) = stream.next() {
                 return Ok(parsed);
             }
         }
@@ -3585,17 +3741,36 @@ pub fn triage_pending_clues_with_progress(
     }
 
     let mut existing_index: Vec<Value> = Vec::new();
+    let mut valid_note_ids: HashSet<String> = HashSet::new();
     for proj in &projects_in_batch {
         if let Ok(notes) = store.search_notes(None, Some("personal"), Some(proj)) {
             for n in notes.into_iter().take(25) {
-                existing_index.push(json!({
-                    "project": n.project,
-                    "title": n.title,
-                    "trigger_hint": n.trigger_hint,
-                }));
+                if valid_note_ids.insert(n.id.clone()) {
+                    existing_index.push(json!({
+                        "note_id": n.id,
+                        "project": n.project,
+                        "title": n.title,
+                        "trigger_hint": n.trigger_hint,
+                    }));
+                }
             }
         }
     }
+
+    let managed_skills = skill_hub::list_managed_skill_summaries(&data_dir);
+    let mut canonical_skill_by_lower: HashMap<String, String> = HashMap::new();
+    let skills_index: Vec<Value> = managed_skills
+        .into_iter()
+        .take(30)
+        .map(|(slug, name, description)| {
+            canonical_skill_by_lower.insert(slug.to_ascii_lowercase(), slug.clone());
+            json!({
+                "slug": slug,
+                "name": name,
+                "description": truncate_chars(&description, 160),
+            })
+        })
+        .collect();
 
     let dismissal_feedback = store.list_dismissal_feedback(10).unwrap_or_default();
     let feedback_json: Vec<Value> = dismissal_feedback
@@ -3626,25 +3801,29 @@ pub fn triage_pending_clues_with_progress(
     let payload = json!({
         "clues": clues_json,
         "existing_notes_index": existing_index,
+        "managed_skills_index": skills_index,
         "user_dismissal_preferences": feedback_json,
     });
 
     let prompt = format!(
         "{INTERNAL_RUN_MARKER}\n\
 你是一名极速、冷静的工程知识库「初筛分诊员」。\n\
-请对下面这批原始会话线索逐条判断：哪些值得交给高质量总编深度核实并沉淀进知识库（`keep`），哪些属于噪音应直接静音归档（`dismiss`）。\n\n\
+请对下面这批原始会话线索逐条判断：哪些值得交给高质量总编深度核实并沉淀进知识库（`keep`），哪些属于噪音应直接静音归档（`dismiss`），并顺手识别是否存在真实的「已有笔记/工作流 Skill 踩坑复发」。\n\n\
 ## 判定标准\n\
 1. 必须 `dismiss`（宁缺毋滥，积极去噪）：\n\
    - 过程态播报、无结论的中间汇报（如「正在运行类型检查/测试/构建/等待结果」「已推送 main」「探针已就绪」）；\n\
    - 一次性临时操作或偶发环境命令，缺乏跨会话长期复用价值；\n\
-   - 与 `existing_notes_index` 中已有笔记结论高度重复且明显没有新信息；\n\
+   - 与 `existing_notes_index` 中已有笔记结论完全一致且没有任何新信息（非踩坑复发）；\n\
    - 明显命中 `user_dismissal_preferences` 中用户反复忽略过的同类噪音。\n\
 2. 必须 `keep`（并打 1~5 分，5 分最高）：\n\
    - 明确包含「用户纠正」且属于持久规则、偏好、架构红线或避坑要求（通常 4~5 分）；\n\
    - 明确给出排障根因、非显然坑点或稳定可复用的解决方案（通常 3~5 分）；\n\
-   - 尚未被现有笔记覆盖的跨项目通用规范或关键模块契约（3~4 分）。\n\
-3. 严禁编造 `clue_id`；`reason` 用不超过 24 字的简明中文说明理由。\n\
-4. 不要调用任何外部工具，直接输出满足 JSON Schema 的纯 JSON 对象。\n\n\
+   - 已有笔记虽已记录但本次再次踩中同一坑点或暴露了遗漏场景（保留 `keep` 以便总编升级原笔记）。\n\
+3. 顺手识别复发关联（严格基于真实技术语义，宁空勿猜，绝不按「完成/更新/运行」等通用动词凑数）：\n\
+   - `related_note_id`：仅当该排障/纠正线索确实与 `existing_notes_index` 中某篇笔记属于**同一技术机制或同一坑点的复发/补充**时，填入该精确 `note_id`；无关或跨项目不相关时必须填 `\"\"`。\n\
+   - `related_skill_slug`：仅当该排障/纠正线索确实是在执行或讨论 `managed_skills_index` 中某个具体工作流 Skill 时发生的**漏步、命令过时或流程踩坑**时，填入该精确 `slug`；跨领域无关（如游戏策略代码 vs 社媒发布 CLI）时必须填 `\"\"`。\n\
+4. 严禁编造 `clue_id`、`note_id` 或 `slug`；`reason` 用不超过 24 字的简明中文说明理由。\n\
+5. 除结构化提交工具 `submit_result`（若当前环境提供）外，严禁调用任何文件读取、搜索或命令执行工具。\n\n\
 ## 待初筛数据\n\
 ```json\n{}\n```\n",
         serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
@@ -3746,15 +3925,44 @@ pub fn triage_pending_clues_with_progress(
         } else {
             dec.reason.trim().to_string()
         };
+        let rel_note_id = {
+            let candidate = dec.related_note_id.trim();
+            if !candidate.is_empty() && valid_note_ids.contains(candidate) {
+                candidate.to_string()
+            } else {
+                String::new()
+            }
+        };
+        let rel_skill_slug = {
+            let candidate = dec.related_skill_slug.trim().to_ascii_lowercase();
+            canonical_skill_by_lower
+                .get(&candidate)
+                .cloned()
+                .unwrap_or_default()
+        };
         match verdict.as_str() {
             "keep" => {
                 let prio = if dec.priority == 0 { 3 } else { dec.priority.clamp(1, 5) };
-                if store.apply_clue_triage(cid, true, prio, &reason)? {
+                if store.apply_clue_triage_with_relations(
+                    cid,
+                    true,
+                    prio,
+                    &reason,
+                    &rel_note_id,
+                    &rel_skill_slug,
+                )? {
                     kept_count += 1;
                 }
             }
             "dismiss" => {
-                if store.apply_clue_triage(cid, false, 0, &reason)? {
+                if store.apply_clue_triage_with_relations(
+                    cid,
+                    false,
+                    0,
+                    &reason,
+                    &rel_note_id,
+                    &rel_skill_slug,
+                )? {
                     dismissed_count += 1;
                 }
             }
@@ -3966,6 +4174,12 @@ mod tests {
         assert_eq!(parsed.decisions[0].verdict, "keep");
         assert_eq!(parsed.decisions[0].priority, 5);
         assert_eq!(parsed.decisions[1].verdict, "dismiss");
+
+        // Verify noisy prose containing stray `{...}` before and after JSON still parses cleanly
+        let noisy = "分析过程：涉及配置对象 `{foo: 1}`，初筛结果如下：\n{\"decisions\":[{\"clue_id\":\"c9\",\"verdict\":\"keep\",\"priority\":4,\"reason\":\"包含真实锚点\"}]}\n备注：已过滤 `{bar}` 噪音。";
+        let parsed_noisy = parse_triage_output(noisy).expect("parse noisy triage output");
+        assert_eq!(parsed_noisy.decisions.len(), 1);
+        assert_eq!(parsed_noisy.decisions[0].clue_id, "c9");
 
         // Verify resolve_fast_engine supports same-engine lighter model override
         let dir = std::env::temp_dir().join(format!(

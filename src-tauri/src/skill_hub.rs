@@ -1310,6 +1310,33 @@ pub fn apply_approved_skill_proposal_with_home(
     Ok(skill_md)
 }
 
+fn is_generic_skill_cjk_bigram(bigram: &str) -> bool {
+    matches!(
+        bigram,
+        "完成"
+            | "更新"
+            | "运行"
+            | "使用"
+            | "支持"
+            | "处理"
+            | "执行"
+            | "配置"
+            | "工具"
+            | "流程"
+            | "工作"
+            | "自动"
+            | "管理"
+            | "检查"
+            | "修复"
+            | "排障"
+            | "命令"
+            | "通过"
+            | "相关"
+            | "可以"
+            | "进行"
+    )
+}
+
 fn tokenize_for_overlap(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let lower = text.to_ascii_lowercase();
@@ -1329,7 +1356,10 @@ fn tokenize_for_overlap(text: &str) -> BTreeSet<String> {
             } else {
                 if cjk_chars.len() >= 2 {
                     for w in cjk_chars.windows(2) {
-                        out.insert(w.iter().collect());
+                        let bg: String = w.iter().collect();
+                        if !is_generic_skill_cjk_bigram(&bg) {
+                            out.insert(bg);
+                        }
                     }
                 }
                 cjk_chars.clear();
@@ -1341,10 +1371,80 @@ fn tokenize_for_overlap(text: &str) -> BTreeSet<String> {
     }
     if cjk_chars.len() >= 2 {
         for w in cjk_chars.windows(2) {
-            out.insert(w.iter().collect());
+            let bg: String = w.iter().collect();
+            if !is_generic_skill_cjk_bigram(&bg) {
+                out.insert(bg);
+            }
         }
     }
     out
+}
+
+fn contains_skill_slug_token(haystack_lower: &str, slug_lower: &str) -> bool {
+    if slug_lower.len() < 3 {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let needle = slug_lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(slug_lower) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        let right_ok = end >= bytes.len() || {
+            let b = bytes[end];
+            !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+        if start >= haystack_lower.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// 列出 `~/.sevo/skills` 下已启用的托管工作流 Skills 轻量索引 `(slug, name, description)`，
+/// 供快模型批量初筛顺手做语义级复发关联（纯本地目录读取，零外部全盘扫描）。
+pub fn list_managed_skill_summaries(data_dir: &Path) -> Vec<(String, String, String)> {
+    let croot = canonical_root(data_dir);
+    if !croot.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&croot) else {
+        return Vec::new();
+    };
+    let meta = load_meta(data_dir);
+    let mut items: Vec<(String, String, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let slug = entry.file_name().to_string_lossy().to_string();
+        let skill_md = p.join("SKILL.md");
+        if slug.starts_with('.') || !skill_md.is_file() {
+            continue;
+        }
+        let enabled = meta
+            .workflow_skills
+            .get(&slug)
+            .map(|m| m.enabled)
+            .unwrap_or(true);
+        if !enabled {
+            continue;
+        }
+        let content = fs::read_to_string(&skill_md).unwrap_or_default();
+        let (name, description) = parse_skill_frontmatter(&content, &slug);
+        items.push((slug, name, description));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items
 }
 
 /// 客观 Skill RSI 健康检测（不依赖命中率）：
@@ -1451,43 +1551,62 @@ pub fn compute_skill_rsi_issues(
             }
         }
 
-        // 3. 流程踩坑复发（反向纠正信号）
-        let tokens = tokenize_for_overlap(&format!("{slug} {name} {description}"));
+        // 3. 流程踩坑复发（仅认快模型语义关联 `related_skill_slug` 或会话直接提及 Skill 标识符的确定性硬证据，杜绝双字滑窗跨领域误报）
         let slug_lower = slug.to_ascii_lowercase();
-        let name_lower = name.to_ascii_lowercase();
-        for clue in recent_clues.iter().take(60) {
-            if clue.status == "dismissed" {
+        for clue in recent_clues.iter().take(80) {
+            if clue.status == "dismissed"
+                || clue.triage_status == "dismissed"
+                || clue.triage_status == "dismiss"
+            {
                 continue;
             }
-            let is_correction_like = clue.signal_kind == "correction"
-                || clue.signal_kind == "tool_error"
-                || clue.title.contains("错")
+            if matches!(
+                clue.signal_kind.as_str(),
+                "外部记忆" | "仓库规则" | "全局规则" | "记忆规则"
+            ) {
+                continue;
+            }
+            let triage_linked = !clue.related_skill_slug.trim().is_empty()
+                && clue.related_skill_slug.trim().eq_ignore_ascii_case(&slug);
+
+            let is_correction_like = matches!(
+                clue.signal_kind.as_str(),
+                "correction" | "tool_error" | "用户纠正" | "踩坑排障"
+            ) || clue.title.contains("错")
                 || clue.title.contains("失败")
                 || clue.title.contains("修复");
-            if !is_correction_like {
-                continue;
-            }
-            let clue_blob = format!(
-                "{} {} {}",
-                clue.title,
-                clue.summary,
-                clue.anchors.join(" ")
-            );
-            let clue_lower = clue_blob.to_ascii_lowercase();
-            let direct_mention = clue_lower.contains(&slug_lower)
-                || (name_lower.len() >= 4 && clue_lower.contains(&name_lower));
-            let clue_tokens = tokenize_for_overlap(&clue_blob);
-            let shared: Vec<&String> = tokens.intersection(&clue_tokens).collect();
-            if direct_mention || shared.len() >= 3 {
+
+            let direct_mention = if is_correction_like {
+                let clue_blob = format!(
+                    "{} {} {}",
+                    clue.title,
+                    clue.summary,
+                    clue.anchors.join(" ")
+                );
+                let clue_lower = clue_blob.to_ascii_lowercase();
+                contains_skill_slug_token(&clue_lower, &slug_lower)
+                    || clue_lower.contains(&format!("skills/{slug_lower}"))
+            } else {
+                false
+            };
+
+            if triage_linked || direct_mention {
+                let reason = if direct_mention {
+                    "近期会话直接提及该 Skill 后仍出现纠正/报错线索，疑似 SOP 缺步或命令过时"
+                        .to_string()
+                } else if !clue.triage_reason.trim().is_empty() {
+                    format!(
+                        "快模型初筛识别该纠正线索与工作流 Skill 直接相关：{}",
+                        clue.triage_reason.trim()
+                    )
+                } else {
+                    "快模型初筛识别该纠正线索暴露了此工作流 Skill 的遗漏步骤".to_string()
+                };
                 issues.push(RsiSkillIssueItem {
                     slug: slug.clone(),
                     name: name.clone(),
                     issue_kind: "post_use_correction".to_string(),
-                    reason: if direct_mention {
-                        "近期会话直接提及该 Skill 后仍出现纠正/报错线索，疑似 SOP 缺步或命令过时".to_string()
-                    } else {
-                        "近期纠正线索与该工作流高度相关，建议将避坑步骤补入 Skill".to_string()
-                    },
+                    reason,
                     detail: format!("关联线索：《{}》", clue.title),
                     missing_anchors: Vec::new(),
                     related_clue_id: clue.id.clone(),
@@ -1762,34 +1881,82 @@ mod tests {
             },
         )
         .unwrap();
+        // 4b. 构造跨领域无关 Skill（如 douyin-open-cli 含「完成/更新/运行」通用动词），验证绝不会被 Screeps 线索误触发
+        let _ = save_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            SaveWorkflowSkillInput {
+                slug: "douyin-open-cli".to_string(),
+                name: "douyin-open-cli".to_string(),
+                description: "抖音开放平台命令行发布与完成状态查询、更新令牌及运行上传任务".to_string(),
+                content: "---\nname: douyin-open-cli\ndescription: \"抖音开放平台命令行发布与完成状态查询、更新令牌及运行上传任务\"\n---\n# Douyin Open CLI\n".to_string(),
+                enabled: true,
+                target_agents: vec![],
+            },
+        )
+        .unwrap();
+
+        // 在全部 save 同步完成后人为制造镜像漂移 (drift)
         fs::write(
             home.join(".claude/skills/release-workflow/SKILL.md"),
             "---\nname: release-workflow\ndescription: \"Manually drifted\"\n---\n# Drifted\n",
         )
         .unwrap();
 
-        // 5. 构造一条关联纠正线索 (post_use_correction)
-        let recent_clues = vec![Clue {
-            id: "clue-test-1".to_string(),
-            source: "claude".to_string(),
-            canonical_thread_id: Some("sess-1".to_string()),
-            project_path: None,
-            project: "Sevo".to_string(),
-            signal_kind: "correction".to_string(),
-            title: "release-workflow 打包签名失败修复".to_string(),
-            summary: "执行 release-workflow 时忘记签名导致安装包校验失败".to_string(),
-            anchors: vec!["scripts/existing.sh".to_string()],
-            snippet: "codesign failed".to_string(),
-            status: "pending".to_string(),
-            proposal_id: None,
-            created_at: "2026-12-04 10:00:00".to_string(),
-            triage_status: "keep".to_string(),
-            triage_priority: 90,
-            triage_reason: String::new(),
-        }];
+        // 5. 构造关联纠正线索 + 跨领域通用动词线索
+        let recent_clues = vec![
+            Clue {
+                id: "clue-screeps-unrelated".to_string(),
+                source: "tspace".to_string(),
+                canonical_thread_id: Some("sess-screeps".to_string()),
+                project_path: None,
+                project: "screeps-bot".to_string(),
+                signal_kind: "踩坑排障".to_string(),
+                title: "排障修复：已完成驻防集结按小队分波次放行 (`ROUTE_GARRISON_WAVE`)".to_string(),
+                summary: "已完成波次阈值更新并运行单元测试通过".to_string(),
+                anchors: vec!["ROUTE_GARRISON_WAVE".to_string()],
+                snippet: String::new(),
+                status: "pending".to_string(),
+                proposal_id: None,
+                created_at: "2026-12-04 10:05:00".to_string(),
+                triage_status: "keep".to_string(),
+                triage_priority: 4,
+                triage_reason: String::new(),
+                related_note_id: String::new(),
+                related_skill_slug: String::new(),
+            },
+            Clue {
+                id: "clue-test-1".to_string(),
+                source: "claude".to_string(),
+                canonical_thread_id: Some("sess-1".to_string()),
+                project_path: None,
+                project: "Sevo".to_string(),
+                signal_kind: "correction".to_string(),
+                title: "release-workflow 打包签名失败修复".to_string(),
+                summary: "执行 release-workflow 时忘记签名导致安装包校验失败".to_string(),
+                anchors: vec!["scripts/existing.sh".to_string()],
+                snippet: "codesign failed".to_string(),
+                status: "pending".to_string(),
+                proposal_id: None,
+                created_at: "2026-12-04 10:00:00".to_string(),
+                triage_status: "keep".to_string(),
+                triage_priority: 5,
+                triage_reason: String::new(),
+                related_note_id: String::new(),
+                related_skill_slug: String::new(),
+            },
+        ];
 
         let repo_dirs = vec![repo_dir.to_string_lossy().to_string()];
         let issues = compute_skill_rsi_issues(&data_dir, &home, &store, &repo_dirs, &recent_clues);
+        assert!(
+            !issues
+                .iter()
+                .any(|i| i.slug == "douyin-open-cli" && i.issue_kind == "post_use_correction"),
+            "unrelated skill douyin-open-cli must NEVER false-match Screeps clue via generic verbs: {:?}",
+            issues
+        );
         let kinds: BTreeSet<String> = issues.iter().map(|i| i.issue_kind.clone()).collect();
         assert!(kinds.contains("stale_anchor"), "missing stale_anchor in {:?}", issues);
         assert!(kinds.contains("drift"), "missing drift in {:?}", issues);

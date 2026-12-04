@@ -278,6 +278,10 @@ pub struct Clue {
     pub triage_priority: u8,
     #[serde(default)]
     pub triage_reason: String,
+    #[serde(default)]
+    pub related_note_id: String,
+    #[serde(default)]
+    pub related_skill_slug: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

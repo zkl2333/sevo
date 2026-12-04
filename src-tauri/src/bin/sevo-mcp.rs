@@ -720,9 +720,170 @@ fn process_request(store: &SevoStore, req: &Value) -> Option<Value> {
     Some(response)
 }
 
+fn validate_schema_value(schema: &Value, val: &Value, path: &str) -> Result<(), String> {
+    if let Some(expected_type) = schema.get("type").and_then(Value::as_str) {
+        let type_ok = match expected_type {
+            "object" => val.is_object(),
+            "array" => val.is_array(),
+            "string" => val.is_string(),
+            "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
+            "number" => val.is_number(),
+            "boolean" => val.is_boolean(),
+            _ => true,
+        };
+        if !type_ok {
+            return Err(format!("字段 `{path}` 类型错误，期望 {expected_type}"));
+        }
+    }
+
+    if let Some(enums) = schema.get("enum").and_then(Value::as_array) {
+        if !enums.iter().any(|item| item == val) {
+            return Err(format!("字段 `{path}` 取值不在允许枚举范围内: {enums:?}"));
+        }
+    }
+
+    if let Some(obj) = val.as_object() {
+        if let Some(req_arr) = schema.get("required").and_then(Value::as_array) {
+            for req_key in req_arr.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(req_key) {
+                    return Err(format!("缺少必填字段 `{path}.{req_key}`"));
+                }
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Some(prop_schema) = props.get(k) {
+                    let child_path = if path == "$" {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    validate_schema_value(prop_schema, v, &child_path)?;
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = val.as_array() {
+        if let Some(item_schema) = schema.get("items") {
+            for (idx, item) in arr.iter().enumerate() {
+                validate_schema_value(item_schema, item, &format!("{path}[{idx}]"))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn run_submit_sink_server(schema_path: &str, output_path: &str) {
+    let schema_val: Value = std::fs::read_to_string(schema_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({ "type": "object" }));
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let Some(method) = req.get("method").and_then(Value::as_str) else {
+            if let Some(req_id) = id {
+                let _ = write_json_line(&mut out, &jsonrpc_error(req_id, -32600, "Missing method"));
+            }
+            continue;
+        };
+        if id.is_none() || method.starts_with("notifications/") {
+            continue;
+        }
+        let req_id = id.unwrap();
+        let params = req.get("params");
+
+        let resp = match method {
+            "initialize" => {
+                let version = negotiate_protocol_version(params);
+                jsonrpc_result(
+                    req_id,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": { "tools": { "listChanged": false } },
+                        "serverInfo": {
+                            "name": "sevo_submit",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }),
+                )
+            }
+            "ping" => jsonrpc_result(req_id, json!({})),
+            "tools/list" => jsonrpc_result(
+                req_id,
+                json!({
+                    "tools": [{
+                        "name": "submit_result",
+                        "description": "提交最终结构化 JSON 结果。必须严格按照 inputSchema 提供完整合法的字段，提交成功后直接结束本轮回复。",
+                        "inputSchema": schema_val
+                    }]
+                }),
+            ),
+            "tools/call" => {
+                let name = params
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if name != "submit_result" {
+                    jsonrpc_result(req_id, tool_err(format!("未知工具 `{name}`，请调用 `submit_result`")))
+                } else {
+                    let empty_obj = json!({});
+                    let args = params
+                        .and_then(|p| p.get("arguments"))
+                        .unwrap_or(&empty_obj);
+                    match validate_schema_value(&schema_val, args, "$") {
+                        Ok(()) => match serde_json::to_string(args)
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| std::fs::write(output_path, s).map_err(|e| e.to_string()))
+                        {
+                            Ok(()) => jsonrpc_result(
+                                req_id,
+                                tool_ok(json!({
+                                    "ok": true,
+                                    "message": "结构化结果已通过校验并保存，请直接简短结束本轮，不要再重复输出 JSON。"
+                                })),
+                            ),
+                            Err(err) => jsonrpc_result(req_id, tool_err(format!("写入结果失败: {err}"))),
+                        },
+                        Err(validation_err) => jsonrpc_result(
+                            req_id,
+                            tool_err(format!("结构化字段校验未通过，请修正后重新调用 submit_result：{validation_err}")),
+                        ),
+                    }
+                }
+            }
+            _ => jsonrpc_error(req_id, -32601, format!("Method not found: {method}")),
+        };
+        let _ = write_json_line(&mut out, &resp);
+    }
+}
+
 fn main() {
     sevo_lib::updater::cleanup_stale_windows_mcp_backups();
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("submit-sink") {
+        let schema_path = args.get(2).map(|s| s.as_str()).unwrap_or("");
+        let output_path = args.get(3).map(|s| s.as_str()).unwrap_or("");
+        if !schema_path.is_empty() && !output_path.is_empty() {
+            run_submit_sink_server(schema_path, output_path);
+        }
+        return;
+    }
+
     if args.get(1).map(|s| s.as_str()) == Some("hook") {
         let agent = args.get(2).map(|s| s.as_str()).unwrap_or("claude");
         let event = args.get(3).map(|s| s.as_str()).unwrap_or("stop");
@@ -1204,5 +1365,58 @@ mod tests {
         let items = recall_val["items"].as_array().unwrap();
         assert!(!items.is_empty());
         assert_eq!(items[0]["title"], "订单状态机约束");
+    }
+
+    #[test]
+    fn test_submit_sink_schema_validation_catches_invalid_enum_and_missing_fields() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "decisions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "clue_id": { "type": "string" },
+                            "verdict": { "type": "string", "enum": ["keep", "dismiss"] },
+                            "priority": { "type": "integer" },
+                            "reason": { "type": "string" }
+                        },
+                        "required": ["clue_id", "verdict", "priority", "reason"]
+                    }
+                }
+            },
+            "required": ["decisions"]
+        });
+
+        let ok_val = json!({
+            "decisions": [{
+                "clue_id": "c-1",
+                "verdict": "keep",
+                "priority": 5,
+                "reason": "明确架构约束"
+            }]
+        });
+        assert!(validate_schema_value(&schema, &ok_val, "$").is_ok());
+
+        let bad_enum = json!({
+            "decisions": [{
+                "clue_id": "c-1",
+                "verdict": "maybe",
+                "priority": 5,
+                "reason": "非法枚举"
+            }]
+        });
+        let err = validate_schema_value(&schema, &bad_enum, "$").unwrap_err();
+        assert!(err.contains("verdict"));
+
+        let missing_req = json!({
+            "decisions": [{
+                "clue_id": "c-1",
+                "verdict": "keep"
+            }]
+        });
+        let err2 = validate_schema_value(&schema, &missing_req, "$").unwrap_err();
+        assert!(err2.contains("priority") || err2.contains("reason"));
     }
 }

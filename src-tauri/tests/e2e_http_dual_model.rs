@@ -8,7 +8,9 @@ use std::thread;
 use sevo_lib::curator::{
     curate_clues_with_cli, test_curator_engine, test_model_slot, triage_pending_clues,
 };
-use sevo_lib::models::{AutomationSettings, CuratorEngineConfigInput, DropClueInput};
+use sevo_lib::models::{
+    AutomationSettings, CuratorEngineConfigInput, DropClueInput, ImportFileInput,
+};
 use sevo_lib::store::SevoStore;
 
 fn spawn_mock_http_server<F>(handler: F) -> (String, thread::JoinHandle<()>)
@@ -97,6 +99,26 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
 
     let store = SevoStore::open(temp_dir.clone()).unwrap();
 
+    // Seed an existing note and a managed workflow skill so fast-model semantic recurrence links are tested end-to-end
+    let seeded_notes = store
+        .import_markdown_files(
+            "Sevo",
+            vec![ImportFileInput {
+                filename: "tauri-async-mutex.md".to_string(),
+                content: "# Tauri 异步任务锁边界\n\n> 适用场景：编写 Tauri 后台任务读取共享状态时\n\n避免锁竞争阻塞主线程。\n".to_string(),
+            }],
+        )
+        .unwrap();
+    let seeded_note_id = seeded_notes[0].id.clone();
+
+    let managed_skill_dir = temp_dir.join("skills").join("rust-async-audit");
+    std::fs::create_dir_all(&managed_skill_dir).unwrap();
+    std::fs::write(
+        managed_skill_dir.join("SKILL.md"),
+        "---\nname: rust-async-audit\ndescription: \"检查 Rust/Tokio 异步任务锁与 Send 边界\"\n---\n# Rust Async Audit\n",
+    )
+    .unwrap();
+
     // Seed two pending clues: one high-value architectural rule, one noisy status log
     let high_clue = store
         .drop_clue(DropClueInput {
@@ -123,6 +145,7 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
 
     let high_id_for_openai = high_clue.id.clone();
     let noise_id_for_openai = noise_clue.id.clone();
+    let seeded_note_for_openai = seeded_note_id.clone();
     let json_mode_400_hits = Arc::new(AtomicUsize::new(0));
     let json_mode_400_hits_clone = Arc::clone(&json_mode_400_hits);
 
@@ -150,32 +173,60 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
                     r#"{"error":{"message":"response_format json_object unsupported"}}"#.to_string(),
                 );
             }
-            let content = if body.contains("初筛分诊员") {
-                serde_json::json!({
+            if body.contains("初筛分诊员") {
+                assert!(
+                    body.contains("\"submit_result\"")
+                        && body.contains("managed_skills_index")
+                        && body.contains(&seeded_note_for_openai),
+                    "OpenAI triage request must attach submit_result tool schema, note_id index, and managed_skills_index"
+                );
+                let args_json = serde_json::json!({
                     "decisions": [
                         {
                             "clue_id": high_id_for_openai,
                             "verdict": "keep",
                             "priority": 5,
-                            "reason": "明确 Rust 异步锁避坑规则"
+                            "reason": "明确 Rust 异步锁避坑规则",
+                            "related_note_id": seeded_note_for_openai,
+                            "related_skill_slug": "rust-async-audit"
                         },
                         {
                             "clue_id": noise_id_for_openai,
                             "verdict": "dismiss",
                             "priority": 1,
-                            "reason": "纯过程态播报无复用价值"
+                            "reason": "纯过程态播报无复用价值",
+                            "related_note_id": "hallucinated-nonexistent-note",
+                            "related_skill_slug": "hallucinated-nonexistent-skill"
                         }
                     ]
                 })
-                .to_string()
-            } else {
-                r#"{"ok":true}"#.to_string()
-            };
+                .to_string();
+                return (
+                    200,
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_triage_01",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_result",
+                                        "arguments": args_json
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
             return (
                 200,
                 serde_json::json!({
                     "choices": [{
-                        "message": { "role": "assistant", "content": content }
+                        "message": { "role": "assistant", "content": r#"{"ok":true}"# }
                     }]
                 })
                 .to_string(),
@@ -210,29 +261,43 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
                 );
             }
             if method == "POST" && path.ends_with("/messages") {
-                let text = if body.contains("只回复 JSON") {
-                    r#"{"ok":true}"#.to_string()
-                } else {
-                    serde_json::json!({
-                        "actions": [{
-                            "decision": "propose",
-                            "source_clue_ids": [high_id_for_anthropic],
-                            "reason": "高频异步编程避坑规则，值得沉淀",
-                            "project": "Sevo",
-                            "kind": "新增",
-                            "title": "Rust MutexGuard 严禁跨 await 持有",
-                            "scene": "Tauri 后台异步任务读取 Mutex 锁数据时",
-                            "trigger_hint": "在 Tauri/Tokio async 任务中读取 Mutex 锁数据时",
-                            "after_text": "## 规则\n\n在 `tokio::spawn` 或 `tauri::async_runtime::spawn` 中读取 `std::sync::Mutex` 时，必须先提取数据并释放 `MutexGuard`，严禁在 `match lock()` 的分支里直接 `.await`。\n"
-                        }]
-                    })
-                    .to_string()
-                };
+                if body.contains("只回复 JSON") {
+                    return (
+                        200,
+                        serde_json::json!({
+                            "id": "msg_e2e_ping",
+                            "content": [{ "type": "text", "text": r#"{"ok":true}"# }]
+                        })
+                        .to_string(),
+                    );
+                }
+                assert!(
+                    body.contains("\"submit_result\""),
+                    "Anthropic curate request must attach submit_result tool schema"
+                );
+                let tool_input = serde_json::json!({
+                    "actions": [{
+                        "decision": "propose",
+                        "source_clue_ids": [high_id_for_anthropic],
+                        "reason": "高频异步编程避坑规则，值得沉淀",
+                        "project": "Sevo",
+                        "kind": "新增",
+                        "title": "Rust MutexGuard 严禁跨 await 持有",
+                        "scene": "Tauri 后台异步任务读取 Mutex 锁数据时",
+                        "trigger_hint": "在 Tauri/Tokio async 任务中读取 Mutex 锁数据时",
+                        "after_text": "## 规则\n\n在 `tokio::spawn` 或 `tauri::async_runtime::spawn` 中读取 `std::sync::Mutex` 时，必须先提取数据并释放 `MutexGuard`，严禁在 `match lock()` 的分支里直接 `.await`。\n"
+                    }]
+                });
                 return (
                     200,
                     serde_json::json!({
                         "id": "msg_e2e_01",
-                        "content": [{ "type": "text", "text": text }]
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "toolu_curate_01",
+                            "name": "submit_result",
+                            "input": tool_input
+                        }]
                     })
                     .to_string(),
                 );
@@ -319,6 +384,37 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
     assert_eq!(pending_after_triage[0].id, high_clue.id);
     assert_eq!(pending_after_triage[0].triage_status, "keep");
     assert_eq!(pending_after_triage[0].triage_priority, 5);
+    assert_eq!(pending_after_triage[0].related_note_id, seeded_note_id);
+    assert_eq!(
+        pending_after_triage[0].related_skill_slug,
+        "rust-async-audit"
+    );
+
+    // Hallucinated IDs on dismissed clue must have been stripped to "" by whitelist check
+    let dismissed_record = store.get_clue(&noise_clue.id).unwrap();
+    assert_eq!(dismissed_record.related_note_id, "");
+    assert_eq!(dismissed_record.related_skill_slug, "");
+
+    // RSI health report must surface both fast-model note recurrence & skill post_use_correction without bigram guessing
+    let rsi_report = store.get_rsi_health_report().unwrap();
+    assert!(
+        rsi_report
+            .recurring_pitfalls
+            .iter()
+            .any(|r| r.clue_id == high_clue.id && r.note_id == seeded_note_id),
+        "RSI report should surface fast-model related_note_id recurrence: {:?}",
+        rsi_report.recurring_pitfalls
+    );
+    assert!(
+        rsi_report
+            .skill_issues
+            .iter()
+            .any(|s| s.slug == "rust-async-audit"
+                && s.issue_kind == "post_use_correction"
+                && s.related_clue_id == high_clue.id),
+        "RSI report should surface fast-model related_skill_slug issue: {:?}",
+        rsi_report.skill_issues
+    );
 
     // Step B: Restore dismissed clue works cleanly (safety net)
     let restored_clue = store.restore_clue(&noise_clue.id).unwrap();
@@ -358,7 +454,15 @@ fn test_real_user_db_copy_schema_migration_if_present() {
     let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
         return;
     };
-    let real_db = PathBuf::from(home).join(".sevo").join("sevo.db");
+    let real_sevo_dir = {
+        let primary = PathBuf::from(&home).join(".sevo");
+        if primary.join("sevo.db").exists() {
+            primary
+        } else {
+            sevo_lib::agent_hub::user_home_dir().join(".sevo")
+        }
+    };
+    let real_db = real_sevo_dir.join("sevo.db");
     if !real_db.exists() {
         return;
     }
@@ -376,6 +480,29 @@ fn test_real_user_db_copy_schema_migration_if_present() {
     let logs = store.list_automation_run_logs().unwrap();
     assert!(["manual", "triage_only", "full_pipeline"].contains(&settings.mode.as_str()));
     assert!(logs.len() <= 20);
+
+    // Copy real managed skills (if present) into temp_dir and verify zero false-positive douyin-open-cli match
+    let real_skills = real_sevo_dir.join("skills");
+    if real_skills.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&real_skills) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join("SKILL.md").is_file() {
+                    let dst = temp_dir.join("skills").join(entry.file_name());
+                    let _ = std::fs::create_dir_all(&dst);
+                    let _ = std::fs::copy(p.join("SKILL.md"), dst.join("SKILL.md"));
+                }
+            }
+        }
+        let report = store.get_rsi_health_report().unwrap();
+        assert!(
+            !report.skill_issues.iter().any(|i| {
+                i.slug == "douyin-open-cli"
+                    && i.related_clue_title.contains("ROUTE_GARRISON_WAVE")
+            }),
+            "douyin-open-cli must not falsely match Screeps ROUTE_GARRISON_WAVE clue in real DB copy"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

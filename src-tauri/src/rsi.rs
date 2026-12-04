@@ -760,101 +760,17 @@ pub fn find_missing_anchors(markdown: &str, repo_roots: &[String]) -> Vec<String
     missing
 }
 
-fn tokenize_for_overlap(text: &str) -> HashSet<String> {
-    let mut tokens = HashSet::new();
-    let lower = text.to_ascii_lowercase();
-
-    // 1. ASCII 词元（长度 >= 3）
-    let mut ascii_buf = String::new();
-    for ch in lower.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            ascii_buf.push(ch);
-        } else {
-            if ascii_buf.len() >= 3 && !is_ascii_stopword(&ascii_buf) {
-                tokens.insert(ascii_buf.clone());
-            }
-            ascii_buf.clear();
-        }
-    }
-    if ascii_buf.len() >= 3 && !is_ascii_stopword(&ascii_buf) {
-        tokens.insert(ascii_buf);
-    }
-
-    // 2. 中文双字切片（过滤常见虚词）
-    let cjk: Vec<char> = text
-        .chars()
-        .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
-        .collect();
-    for win in cjk.windows(2) {
-        let bigram: String = win.iter().collect();
-        if !is_cjk_stopword(&bigram) {
-            tokens.insert(bigram);
-        }
-    }
-    tokens
-}
-
-fn is_ascii_stopword(word: &str) -> bool {
-    matches!(
-        word,
-        "the"
-            | "and"
-            | "for"
-            | "with"
-            | "from"
-            | "this"
-            | "that"
-            | "into"
-            | "not"
-            | "error"
-            | "fix"
-            | "src"
-            | "test"
-            | "tests"
-            | "file"
-            | "true"
-            | "false"
-    )
-}
-
-fn is_cjk_stopword(bigram: &str) -> bool {
-    matches!(
-        bigram,
-        "问题"
-            | "处理"
-            | "需要"
-            | "进行"
-            | "使用"
-            | "修改"
-            | "不要"
-            | "可以"
-            | "没有"
-            | "已经"
-            | "当前"
-            | "项目"
-            | "用户"
-            | "纠正"
-            | "排障"
-            | "修复"
-            | "助手"
-            | "结论"
-            | "查阅"
-            | "代码"
-            | "文件"
-    )
-}
-
 fn is_generic_basename(anchor_lower: &str) -> bool {
     let leaf = anchor_lower.rsplit('/').next().unwrap_or(anchor_lower);
     !anchor_lower.contains('/') && GENERIC_BASENAMES.contains(&leaf)
 }
 
-/// 检测新采集线索是否命中已有笔记（同类踩坑复发）
+/// 确定性源码/符号锚点复发检测（零滑窗猜词，语义级复发统一由快模型初筛关联 `related_note_id`）：
 /// `notes`: `(note_id, title, trigger_hint, content)`
 /// 返回 `(note_id, note_title, reason, matched_by_anchor)`
 pub fn detect_clue_note_recurrence(
-    clue_title: &str,
-    clue_summary: &str,
+    _clue_title: &str,
+    _clue_summary: &str,
     clue_anchors: &[String],
     notes: &[(String, String, String, String)],
 ) -> Option<(String, String, String, bool)> {
@@ -864,100 +780,62 @@ pub fn detect_clue_note_recurrence(
         .map(|a| a.to_ascii_lowercase())
         .collect();
 
-    // 1. 优先按源码路径锚点重合判定（最高置信度）
-    if !normalized_clue_anchors.is_empty() {
-        for (note_id, title, _hint, content) in notes {
-            let note_anchors = extract_code_anchors(content);
-            for na in note_anchors {
-                let na_lower = na.to_ascii_lowercase();
-                let na_leaf = na_lower.rsplit('/').next().unwrap_or(&na_lower);
-                for ca in &normalized_clue_anchors {
-                    if is_generic_basename(ca) {
-                        continue;
-                    }
-                    let matched = if ca.contains('/') {
-                        ca == &na_lower
-                            || ca.ends_with(&format!("/{na_lower}"))
-                            || na_lower.ends_with(&format!("/{ca}"))
-                    } else {
-                        // 单文件名锚点仅在非通用文件名时匹配笔记锚点的文件名
-                        !GENERIC_BASENAMES.contains(&na_leaf) && ca == na_leaf
-                    };
-                    if matched {
-                        return Some((
-                            note_id.clone(),
-                            title.clone(),
-                            format!("再次命中已记录源码锚点 {na}"),
-                            true,
-                        ));
-                    }
-                }
-            }
-        }
-
-        // 1b. 独立代码符号/常量锚点在笔记正文中精确命中
-        let symbol_anchors: Vec<&String> = normalized_clue_anchors
-            .iter()
-            .filter(|a| !a.contains('/') && !a.contains('.') && a.contains('_') && a.len() >= 8)
-            .collect();
-        if !symbol_anchors.is_empty() {
-            for (note_id, title, _hint, content) in notes {
-                let content_lower = content.to_ascii_lowercase();
-                for sym in &symbol_anchors {
-                    if contains_ascii_word(&content_lower, sym) {
-                        return Some((
-                            note_id.clone(),
-                            title.clone(),
-                            format!("再次命中已记录符号锚点 {sym}"),
-                            true,
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. 退回标题与适用场景的词元重合度判定
-    let clue_tokens = tokenize_for_overlap(&format!("{clue_title} {clue_summary}"));
-    if clue_tokens.len() < 3 {
+    if normalized_clue_anchors.is_empty() {
         return None;
     }
 
-    let mut best: Option<(usize, f64, String, String, Vec<String>)> = None;
-    for (note_id, title, trigger_hint, _content) in notes {
-        let note_tokens = tokenize_for_overlap(&format!("{title} {trigger_hint}"));
-        if note_tokens.is_empty() {
-            continue;
-        }
-        let mut shared: Vec<String> = clue_tokens.intersection(&note_tokens).cloned().collect();
-        if shared.len() < 3 {
-            continue;
-        }
-        let min_len = clue_tokens.len().min(note_tokens.len()) as f64;
-        let ratio = (shared.len() as f64) / min_len.max(1.0);
-        if ratio >= 0.35 {
-            shared.sort();
-            let replace = match &best {
-                None => true,
-                Some((best_cnt, best_ratio, _, _, _)) => {
-                    shared.len() > *best_cnt || (shared.len() == *best_cnt && ratio > *best_ratio)
+    // 1a. 按非通用源码路径锚点精确重合判定
+    for (note_id, title, _hint, content) in notes {
+        let note_anchors = extract_code_anchors(content);
+        for na in note_anchors {
+            let na_lower = na.to_ascii_lowercase();
+            let na_leaf = na_lower.rsplit('/').next().unwrap_or(&na_lower);
+            for ca in &normalized_clue_anchors {
+                if is_generic_basename(ca) {
+                    continue;
                 }
-            };
-            if replace {
-                best = Some((shared.len(), ratio, note_id.clone(), title.clone(), shared));
+                let matched = if ca.contains('/') {
+                    ca == &na_lower
+                        || ca.ends_with(&format!("/{na_lower}"))
+                        || na_lower.ends_with(&format!("/{ca}"))
+                } else {
+                    // 单文件名锚点仅在非通用文件名时匹配笔记锚点的文件名
+                    !GENERIC_BASENAMES.contains(&na_leaf) && ca == na_leaf
+                };
+                if matched {
+                    return Some((
+                        note_id.clone(),
+                        title.clone(),
+                        format!("再次命中已记录源码锚点 {na}"),
+                        true,
+                    ));
+                }
             }
         }
     }
 
-    best.map(|(_, _, note_id, title, shared)| {
-        let preview = shared.into_iter().take(4).collect::<Vec<_>>().join(" / ");
-        (
-            note_id,
-            title,
-            format!("与已有笔记主题重合（{preview}）"),
-            false,
-        )
-    })
+    // 1b. 独立代码符号/常量锚点（长度 >= 8 且含下划线）在笔记正文中按词边界精确命中
+    let symbol_anchors: Vec<&String> = normalized_clue_anchors
+        .iter()
+        .filter(|a| !a.contains('/') && !a.contains('.') && a.contains('_') && a.len() >= 8)
+        .collect();
+    if !symbol_anchors.is_empty() {
+        for (note_id, title, _hint, content) in notes {
+            let content_lower = content.to_ascii_lowercase();
+            for sym in &symbol_anchors {
+                if contains_ascii_word(&content_lower, sym) {
+                    return Some((
+                        note_id.clone(),
+                        title.clone(),
+                        format!("再次命中已记录符号锚点 {sym}"),
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1118,21 +996,33 @@ mod tests {
         assert_eq!(hit1.0, "note-1");
         assert!(hit1.3);
 
-        // Keyword hit without anchors
+        // Exact symbol anchor hit (>= 8 chars with underscore)
         let notes2 = vec![(
             "note-2".to_string(),
-            "Tauri macOS 打包缓存失效".to_string(),
-            "排查 MACOSX_DEPLOYMENT_TARGET 重复编译时查阅".to_string(),
-            "核心配置在 `src-tauri/tauri.conf.json`".to_string(),
+            "驻防集结波次阈值规范".to_string(),
+            "调整驻防放行逻辑时查阅".to_string(),
+            "必须遵守 `ROUTE_GARRISON_WAVE` 常量上限".to_string(),
         )];
         let hit2 = detect_clue_note_recurrence(
-            "Tauri macOS 打包重复编译",
-            "MACOSX_DEPLOYMENT_TARGET 导致缓存失效",
-            &[],
+            "排障修复：分波次放行异常",
+            "修正波次计数",
+            &["ROUTE_GARRISON_WAVE".to_string()],
             &notes2,
         )
-        .expect("must match by keyword overlap");
+        .expect("must match exact symbol anchor");
         assert_eq!(hit2.0, "note-2");
-        assert!(!hit2.3);
+        assert!(hit2.3);
+
+        // Pure text bigram overlap without deterministic code/symbol anchors must NOT false-positive in Rust layer
+        let no_hit = detect_clue_note_recurrence(
+            "Tauri macOS 打包重复编译完成更新运行",
+            "只是普通文字重合，无代码路径或符号锚点",
+            &[],
+            &notes2,
+        );
+        assert!(
+            no_hit.is_none(),
+            "pseudo-semantic bigram overlap must not match in Rust layer"
+        );
     }
 }

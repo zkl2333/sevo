@@ -1619,7 +1619,12 @@ impl SevoStore {
                     snippet TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'pending',
                     proposal_id TEXT,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    triage_status TEXT NOT NULL DEFAULT '',
+                    triage_priority INTEGER NOT NULL DEFAULT 0,
+                    triage_reason TEXT NOT NULL DEFAULT '',
+                    related_note_id TEXT NOT NULL DEFAULT '',
+                    related_skill_slug TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS project_mappings (
@@ -1714,6 +1719,22 @@ impl SevoStore {
                     [],
                 )
                 .map_err(|e| format!("迁移 clues.triage_reason 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "related_note_id") {
+            self.conn
+                .execute(
+                    "ALTER TABLE clues ADD COLUMN related_note_id TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 clues.related_note_id 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "related_skill_slug") {
+            self.conn
+                .execute(
+                    "ALTER TABLE clues ADD COLUMN related_skill_slug TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 clues.related_skill_slug 失败: {e}"))?;
         }
         Ok(())
     }
@@ -4454,6 +4475,8 @@ impl SevoStore {
             triage_status: row.get::<_, String>(13).unwrap_or_default(),
             triage_priority: row.get::<_, u8>(14).unwrap_or(0),
             triage_reason: row.get::<_, String>(15).unwrap_or_default(),
+            related_note_id: row.get::<_, String>(16).unwrap_or_default(),
+            related_skill_slug: row.get::<_, String>(17).unwrap_or_default(),
         })
     }
 
@@ -4468,7 +4491,7 @@ impl SevoStore {
             .prepare(
                 "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                         title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                        triage_status, triage_priority, triage_reason
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
                  FROM clues
                  WHERE project = ?1 AND status != 'dismissed'
                  ORDER BY rowid DESC
@@ -4504,7 +4527,7 @@ impl SevoStore {
             .prepare(
                 "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                         title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                        triage_status, triage_priority, triage_reason
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
                  FROM clues
                  WHERE canonical_thread_id = ?1
                  ORDER BY rowid DESC
@@ -4898,7 +4921,7 @@ impl SevoStore {
             .query_row(
                 "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                         title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                        triage_status, triage_priority, triage_reason
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
                  FROM clues WHERE id = ?1",
                 params![clue_id],
                 Self::parse_clue_row,
@@ -4920,7 +4943,7 @@ impl SevoStore {
                 .prepare(
                     "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                             title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                            triage_status, triage_priority, triage_reason
+                            triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
                      FROM clues
                      WHERE status = ?1
                      ORDER BY triage_priority DESC, rowid DESC",
@@ -4938,7 +4961,7 @@ impl SevoStore {
                 .prepare(
                     "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                             title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                            triage_status, triage_priority, triage_reason
+                            triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
                      FROM clues
                      ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'curated' THEN 1 ELSE 2 END, triage_priority DESC, rowid DESC",
                 )
@@ -4960,24 +4983,47 @@ impl SevoStore {
         priority: u8,
         reason: &str,
     ) -> Result<bool, String> {
+        self.apply_clue_triage_with_relations(clue_id, keep, priority, reason, "", "")
+    }
+
+    pub fn apply_clue_triage_with_relations(
+        &self,
+        clue_id: &str,
+        keep: bool,
+        priority: u8,
+        reason: &str,
+        related_note_id: &str,
+        related_skill_slug: &str,
+    ) -> Result<bool, String> {
         let clean_reason = truncate_chars(reason.trim(), 120);
+        let clean_note_id = truncate_chars(related_note_id.trim(), 80);
+        let clean_skill_slug = truncate_chars(related_skill_slug.trim(), 80);
         let affected = if keep {
             let prio = priority.clamp(1, 5) as i64;
             self.conn
                 .execute(
                     "UPDATE clues
-                     SET triage_status = 'keep', triage_priority = ?1, triage_reason = ?2
-                     WHERE id = ?3 AND status = 'pending'",
-                    params![prio, clean_reason, clue_id],
+                     SET triage_status = 'keep',
+                         triage_priority = ?1,
+                         triage_reason = ?2,
+                         related_note_id = ?3,
+                         related_skill_slug = ?4
+                     WHERE id = ?5 AND status = 'pending'",
+                    params![prio, clean_reason, clean_note_id, clean_skill_slug, clue_id],
                 )
                 .map_err(|e| format!("标记线索初筛保留失败: {e}"))?
         } else {
             self.conn
                 .execute(
                     "UPDATE clues
-                     SET status = 'dismissed', triage_status = 'dismissed', triage_priority = 0, triage_reason = ?1
-                     WHERE id = ?2 AND status = 'pending'",
-                    params![clean_reason, clue_id],
+                     SET status = 'dismissed',
+                         triage_status = 'dismissed',
+                         triage_priority = 0,
+                         triage_reason = ?1,
+                         related_note_id = ?2,
+                         related_skill_slug = ?3
+                     WHERE id = ?4 AND status = 'pending'",
+                    params![clean_reason, clean_note_id, clean_skill_slug, clue_id],
                 )
                 .map_err(|e| format!("标记线索初筛归档失败: {e}"))?
         };
@@ -5180,6 +5226,42 @@ impl SevoStore {
 
     pub fn append_automation_run_log(&self, entry: AutomationRunLog) -> Result<Vec<AutomationRunLog>, String> {
         let mut logs = self.list_automation_run_logs().unwrap_or_default();
+        // 后台自动巡检连续报相同错误且无任何新产出时，原地折叠计数刷新最新时间，防止重复报错刷满记录页
+        if !entry.ok
+            && entry.trigger != "manual"
+            && entry.scanned_added == 0
+            && entry.triaged_kept == 0
+            && entry.triaged_dismissed == 0
+            && entry.proposals_created == 0
+        {
+            if let Some(latest) = logs.first_mut() {
+                let base_prev = latest
+                    .error
+                    .split(" · 连续 ")
+                    .next()
+                    .unwrap_or(&latest.error)
+                    .trim();
+                let base_curr = entry.error.trim();
+                if !latest.ok && !base_curr.is_empty() && base_prev == base_curr {
+                    let prev_repeats = latest
+                        .error
+                        .split(" · 连续 ")
+                        .nth(1)
+                        .and_then(|s| s.split(" 次").next())
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let next_repeats = prev_repeats + 1;
+                    let merged_err = format!("{base_curr} · 连续 {next_repeats} 次");
+                    latest.finished_at = entry.finished_at;
+                    latest.error = merged_err.clone();
+                    latest.summary = merged_err;
+                    let raw = serde_json::to_string(&logs)
+                        .map_err(|e| format!("序列化自动化运行日志失败: {e}"))?;
+                    self.set_setting("automation_run_logs_json", &raw)?;
+                    return Ok(logs);
+                }
+            }
+        }
         logs.insert(0, entry);
         logs.truncate(100);
         let raw = serde_json::to_string(&logs)
@@ -5408,18 +5490,41 @@ impl SevoStore {
                     })
                     .unwrap_or_else(|| clue.project.clone());
 
-                let notes = load_notes(&effective_project, &mut note_cache);
-                if notes.is_empty() {
-                    continue;
+                let matched_note = {
+                    let rel_id = clue.related_note_id.trim();
+                    if !rel_id.is_empty() {
+                        note_meta.get(rel_id).map(|m| {
+                            let reason = if !clue.triage_reason.trim().is_empty() {
+                                format!("快模型初筛识别与已有笔记语义复发：{}", clue.triage_reason.trim())
+                            } else {
+                                "快模型初筛识别与已有笔记发生同类踩坑复发".to_string()
+                            };
+                            (
+                                m.id.clone(),
+                                m.title.clone(),
+                                reason,
+                                true,
+                            )
+                        })
+                    } else {
+                        None
+                    }
                 }
-                if let Some((note_id, note_title, reason, matched_by_anchor)) =
-                    rsi::detect_clue_note_recurrence(
-                        &clue.title,
-                        &clue.summary,
-                        &clue.anchors,
-                        &notes,
-                    )
-                {
+                .or_else(|| {
+                    let notes = load_notes(&effective_project, &mut note_cache);
+                    if notes.is_empty() {
+                        None
+                    } else {
+                        rsi::detect_clue_note_recurrence(
+                            &clue.title,
+                            &clue.summary,
+                            &clue.anchors,
+                            &notes,
+                        )
+                    }
+                });
+
+                if let Some((note_id, note_title, reason, high_confidence_match)) = matched_note {
                     if !seen_pair.insert((clue.id.clone(), note_id.clone())) {
                         continue;
                     }
@@ -5432,7 +5537,7 @@ impl SevoStore {
                                 && !m.last_hit_at.is_empty()
                                 && clue.created_at.as_str() >= m.last_hit_at.as_str();
                             let pinned_anchor_recurred = m.pinned
-                                && matched_by_anchor
+                                && high_confidence_match
                                 && clue.created_at.as_str() >= m.updated_at.as_str();
                             hit_then_recurred || pinned_anchor_recurred
                         })
@@ -10860,5 +10965,36 @@ mod tests {
             .recall_memories("好的谢谢继续", None, None, None, 5, false)
             .unwrap();
         assert!(res_noise.items.is_empty());
+
+        // 4. Consecutive identical background error logs fold into a single entry with repeat count
+        let mk_err_log = |id: &str, trigger: &str, finished_at: &str| AutomationRunLog {
+            id: id.to_string(),
+            started_at: "2026-12-04 20:00:00".to_string(),
+            finished_at: finished_at.to_string(),
+            trigger: trigger.to_string(),
+            ok: false,
+            summary: "快模型初筛失败：连接超时".to_string(),
+            scanned_added: 0,
+            triaged_kept: 0,
+            triaged_dismissed: 0,
+            proposals_created: 0,
+            fast_engine_used: String::new(),
+            quality_engine_used: String::new(),
+            error: "快模型初筛失败：连接超时".to_string(),
+        };
+        store.append_automation_run_log(mk_err_log("r1", "auto", "2026-12-04 20:00:05")).unwrap();
+        store.append_automation_run_log(mk_err_log("r2", "auto", "2026-12-04 20:15:05")).unwrap();
+        let folded = store
+            .append_automation_run_log(mk_err_log("r3", "auto", "2026-12-04 20:30:05"))
+            .unwrap();
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].finished_at, "2026-12-04 20:30:05");
+        assert!(folded[0].error.contains("连续 3 次"));
+
+        // Manual run always appends a distinct entry
+        let after_manual = store
+            .append_automation_run_log(mk_err_log("r4", "manual", "2026-12-04 20:31:00"))
+            .unwrap();
+        assert_eq!(after_manual.len(), 2);
     }
 }

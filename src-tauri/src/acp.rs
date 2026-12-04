@@ -29,6 +29,168 @@ pub struct AcpProbeInfo {
     pub available_models: Vec<CuratorModelOption>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct AcpStructuredSink<'a> {
+    pub mcp_binary: &'a Path,
+    pub schema_path: &'a Path,
+    pub output_path: &'a Path,
+}
+
+const ACP_CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 构建不受外部终端/IDE/Agent 沙盒污染的纯净子进程环境（通用白名单 + 用户显式配置覆盖）。
+pub fn apply_clean_subprocess_env(
+    cmd: &mut Command,
+    extra_env: &BTreeMap<String, String>,
+    extra_path_dirs: &[std::path::PathBuf],
+) {
+    let prev_path = std::env::var_os("PATH");
+    #[cfg(not(target_os = "windows"))]
+    let passthrough_keys: &[&str] = &[
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "SSH_AUTH_SOCK",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ];
+    #[cfg(target_os = "windows")]
+    let passthrough_keys: &[&str] = &[
+        "SystemRoot",
+        "SYSTEMROOT",
+        "WINDIR",
+        "windir",
+        "COMSPEC",
+        "ComSpec",
+        "PATHEXT",
+        "OS",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "TEMP",
+        "TMP",
+        "USERNAME",
+        "USERDOMAIN",
+        "COMPUTERNAME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ];
+
+    let mut saved: Vec<(&str, std::ffi::OsString)> = Vec::with_capacity(passthrough_keys.len());
+    for &key in passthrough_keys {
+        if let Some(val) = std::env::var_os(key) {
+            if !val.is_empty() {
+                saved.push((key, val));
+            }
+        }
+    }
+
+    cmd.env_clear();
+    for (k, v) in saved {
+        cmd.env(k, v);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if std::env::var_os("LANG").is_none() {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("NO_COLOR", "1");
+
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        let mut push_unique = |p: std::path::PathBuf| {
+            if !p.as_os_str().is_empty() && !dirs.iter().any(|d| d == &p) {
+                dirs.push(p);
+            }
+        };
+        for extra in extra_path_dirs {
+            if extra.is_dir() {
+                push_unique(extra.clone());
+            }
+        }
+        for sys in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ] {
+            let sp = std::path::PathBuf::from(sys);
+            if sp.is_dir() {
+                push_unique(sp);
+            }
+        }
+        if let Some(raw_path) = prev_path {
+            for p in std::env::split_paths(&raw_path) {
+                if p.is_dir() {
+                    push_unique(p);
+                }
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("PATH", joined);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = extra_path_dirs;
+        cmd.env("NO_COLOR", "1");
+        if let Some(raw_path) = prev_path {
+            cmd.env("PATH", raw_path);
+        }
+    }
+
+    for (k, v) in extra_env {
+        let key = k.trim();
+        if !key.is_empty() {
+            cmd.env(key, v);
+        }
+    }
+}
+
 struct ChildKillGuard {
     child: Child,
 }
@@ -72,31 +234,7 @@ fn build_acp_command(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).collect())
-            .unwrap_or_default();
-        for extra in extra_path_dirs {
-            if extra.is_dir() && !dirs.iter().any(|d| d == extra) {
-                dirs.push(extra.clone());
-            }
-        }
-        if let Ok(joined) = std::env::join_paths(dirs) {
-            cmd.env("PATH", joined);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = extra_path_dirs;
-    }
-
-    for (k, v) in extra_env {
-        let key = k.trim();
-        if !key.is_empty() {
-            cmd.env(key, v);
-        }
-    }
+    apply_clean_subprocess_env(&mut cmd, extra_env, extra_path_dirs);
     cmd
 }
 
@@ -195,17 +333,91 @@ impl AcpSessionClient {
             .map_err(|e| format!("写入 ACP 标准输入失败: {e}"))
     }
 
-    fn handle_server_request(&mut self, id: &Value, method: &str) {
+    fn handle_server_request(&mut self, id: &Value, method: &str, params: Option<&Value>) {
         let reply = if method == "session/request_permission" {
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "outcome": {
-                        "outcome": "cancelled"
+            let is_submit_sink = params
+                .and_then(|p| p.get("toolCall"))
+                .map(|tc| {
+                    let title = tc
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let name = tc
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    title.contains("submit_result")
+                        || title.contains("sevo_submit")
+                        || name.contains("submit_result")
+                        || name.contains("sevo_submit")
+                })
+                .unwrap_or(false);
+
+            let allow_option_id = if is_submit_sink {
+                params
+                    .and_then(|p| p.get("options"))
+                    .and_then(Value::as_array)
+                    .and_then(|opts| {
+                        opts.iter()
+                            .find(|o| {
+                                o.get("kind")
+                                    .and_then(Value::as_str)
+                                    .map(|k| k.eq_ignore_ascii_case("allow_once"))
+                                    .unwrap_or(false)
+                            })
+                            .or_else(|| {
+                                opts.iter().find(|o| {
+                                    let kind = o
+                                        .get("kind")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase();
+                                    let oid = o
+                                        .get("optionId")
+                                        .or_else(|| o.get("id"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase();
+                                    kind.starts_with("allow")
+                                        || oid.contains("allow")
+                                        || oid.contains("approve")
+                                })
+                            })
+                            .and_then(|o| {
+                                o.get("optionId")
+                                    .or_else(|| o.get("id"))
+                                    .and_then(Value::as_str)
+                            })
+                            .map(str::to_string)
+                    })
+            } else {
+                None
+            };
+
+            if let Some(opt_id) = allow_option_id {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "outcome": {
+                            "outcome": "selected",
+                            "optionId": opt_id
+                        }
                     }
-                }
-            })
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "outcome": {
+                            "outcome": "cancelled"
+                        }
+                    }
+                })
+            }
         } else {
             json!({
                 "jsonrpc": "2.0",
@@ -223,7 +435,7 @@ impl AcpSessionClient {
         &mut self,
         method: &str,
         params: Value,
-        deadline: Instant,
+        idle_timeout: Duration,
         mut collected_text: Option<&mut String>,
         on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
@@ -238,24 +450,27 @@ impl AcpSessionClient {
             "params": params
         }))?;
 
+        let mut last_activity = Instant::now();
+
         loop {
             if let Some(flag) = cancel {
                 if flag.load(Ordering::SeqCst) {
                     return Err("已手动取消本次提炼".to_string());
                 }
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let elapsed_idle = last_activity.elapsed();
+            if elapsed_idle >= idle_timeout {
                 let err_tail = self.stderr_snapshot();
+                let secs = idle_timeout.as_secs();
                 return Err(if err_tail.is_empty() {
-                    format!("ACP 调用 {method} 超时")
+                    format!("ACP 调用 {method} 连续 {secs} 秒无响应，已触发静默死锁保护")
                 } else {
-                    format!("ACP 调用 {method} 超时（stderr: {err_tail}）")
+                    format!("ACP 调用 {method} 连续 {secs} 秒无响应（stderr: {err_tail}）")
                 });
             }
-            // 切片等待，保证取消标记在 300ms 内被响应
-            let wait = deadline
-                .saturating_duration_since(now)
+            // 切片等待，保证取消标记在 300ms 内被响应，且每次收到任何协议流都会重置空闲计时
+            let wait = idle_timeout
+                .saturating_sub(elapsed_idle)
                 .min(Duration::from_millis(300));
             let msg = match self.rx.recv_timeout(wait) {
                 Ok(m) => m,
@@ -277,6 +492,9 @@ impl AcpSessionClient {
                     format!("ACP 进程在 {method} 返回前提前退出 ({status_note}): {err_tail}")
                 });
             };
+
+            // 收到任何标准输出行即刷新活跃时间戳，流式推理/工具调用期间无总时长上限
+            last_activity = Instant::now();
 
             let trimmed = line.trim();
             if trimmed.is_empty() || !trimmed.starts_with('{') {
@@ -301,11 +519,11 @@ impl AcpSessionClient {
                 return Ok(val.get("result").cloned().unwrap_or(Value::Null));
             }
 
-            // 2. Server-to-client request (permission or tool callback) -> reject in read-only mode
+            // 2. Server-to-client request (allow structured submit_result sink, reject arbitrary write/exec tools)
             if let (Some(req_id), Some(req_method)) =
                 (val.get("id").filter(|v| !v.is_null()), val.get("method").and_then(Value::as_str))
             {
-                self.handle_server_request(req_id, req_method);
+                self.handle_server_request(req_id, req_method, val.get("params"));
                 continue;
             }
 
@@ -317,6 +535,10 @@ impl AcpSessionClient {
                     if let Some(cb) = on_chunk {
                         if buf.len() > before_len {
                             cb(&buf[before_len..]);
+                        } else if let Some(progress_delta) =
+                            extract_session_progress_preview(val.get("params"))
+                        {
+                            cb(&progress_delta);
                         }
                     }
                 }
@@ -370,6 +592,31 @@ fn extract_session_update_text(params: Option<&Value>, out: &mut String) {
             }
         }
         _ => {}
+    }
+}
+
+/// 提取思考分块或工具调用状态文本供前端进度横幅实时展示（不混入最终正文缓冲区）。
+fn extract_session_progress_preview(params: Option<&Value>) -> Option<String> {
+    let update = params?.get("update")?;
+    let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "agent_thought_chunk" => {
+            let mut tmp = String::new();
+            if let Some(content) = update.get("content") {
+                extract_content_text(content, &mut tmp);
+            } else if let Some(chunk) = update.get("chunk").and_then(Value::as_str) {
+                tmp.push_str(chunk);
+            }
+            if tmp.is_empty() { None } else { Some(tmp) }
+        }
+        "tool_call" => {
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("submit_result");
+            Some(format!("\n[调用工具 {title} 提交结构化结果…]\n"))
+        }
+        _ => None,
     }
 }
 
@@ -507,7 +754,6 @@ pub fn probe_acp_handshake(
     extra_path_dirs: &[std::path::PathBuf],
     timeout: Duration,
 ) -> Result<AcpProbeInfo, String> {
-    let deadline = Instant::now() + timeout;
     let mut client = AcpSessionClient::spawn(binary, args, extra_env, workdir, extra_path_dirs)?;
     let init_res = client.call(
         "initialize",
@@ -519,7 +765,7 @@ pub fn probe_acp_handshake(
                 "version": env!("CARGO_PKG_VERSION")
             }
         }),
-        deadline,
+        timeout,
         None,
         None,
         None,
@@ -562,7 +808,7 @@ pub fn probe_acp_handshake(
             "cwd": cwd_str,
             "mcpServers": []
         }),
-        deadline,
+        timeout,
         None,
         None,
         None,
@@ -590,11 +836,12 @@ pub fn run_acp_prompt(
     extra_path_dirs: &[std::path::PathBuf],
     model: Option<&str>,
     prompt: &str,
-    timeout: Duration,
+    structured_sink: Option<AcpStructuredSink<'_>>,
+    idle_timeout: Duration,
     on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(String, String), String> {
-    let deadline = Instant::now() + timeout;
+    let ctrl_timeout = ACP_CONTROL_IDLE_TIMEOUT.min(idle_timeout.max(Duration::from_secs(5)));
     let mut client = AcpSessionClient::spawn(binary, args, extra_env, workdir, extra_path_dirs)?;
 
     let _init_res = client.call(
@@ -607,23 +854,37 @@ pub fn run_acp_prompt(
                 "version": env!("CARGO_PKG_VERSION")
             }
         }),
-        deadline,
+        ctrl_timeout,
         None,
         None,
-        None,
+        cancel,
     )?;
 
     let cwd_str = workdir.to_string_lossy().to_string();
+    let mcp_servers = match structured_sink {
+        Some(ref sink) if sink.mcp_binary.is_file() => json!([{
+            "name": "sevo_submit",
+            "command": sink.mcp_binary.to_string_lossy(),
+            "args": [
+                "submit-sink",
+                sink.schema_path.to_string_lossy(),
+                sink.output_path.to_string_lossy()
+            ],
+            "env": []
+        }]),
+        _ => json!([]),
+    };
+
     let session_res = client.call(
         "session/new",
         json!({
             "cwd": cwd_str,
-            "mcpServers": []
+            "mcpServers": mcp_servers
         }),
-        deadline,
+        ctrl_timeout,
         None,
         None,
-        None,
+        cancel,
     )?;
     let session_id = session_res
         .get("sessionId")
@@ -645,10 +906,10 @@ pub fn run_acp_prompt(
                             "configId": cfg_id,
                             "value": target_model
                         }),
-                        deadline,
+                        ctrl_timeout,
                         None,
                         None,
-                        None,
+                        cancel,
                     )
                     .map_err(|e| format!("切换 ACP 模型 `{target_model}` 失败: {e}"))?;
             } else if session_res.get("models").is_some() {
@@ -659,14 +920,13 @@ pub fn run_acp_prompt(
                             "sessionId": session_id,
                             "modelId": target_model
                         }),
-                        deadline,
+                        ctrl_timeout,
                         None,
                         None,
-                        None,
+                        cancel,
                     )
                     .map_err(|e| format!("切换 ACP 模型 `{target_model}` 失败: {e}"))?;
             } else {
-                // Fallback: try modern config option first, then legacy set_model
                 let first_try = client.call(
                     "session/set_config_option",
                     json!({
@@ -674,10 +934,10 @@ pub fn run_acp_prompt(
                         "configId": "model",
                         "value": target_model
                     }),
-                    deadline,
+                    ctrl_timeout,
                     None,
                     None,
-                    None,
+                    cancel,
                 );
                 if first_try.is_err() {
                     client
@@ -687,10 +947,10 @@ pub fn run_acp_prompt(
                                 "sessionId": session_id,
                                 "modelId": target_model
                             }),
-                            deadline,
+                            ctrl_timeout,
                             None,
                             None,
-                            None,
+                            cancel,
                         )
                         .map_err(|e| format!("切换 ACP 模型 `{target_model}` 失败: {e}"))?;
                 }
@@ -710,11 +970,21 @@ pub fn run_acp_prompt(
                 }
             ]
         }),
-        deadline,
+        idle_timeout,
         Some(&mut collected),
         on_chunk,
         cancel,
     )?;
+
+    // 优先采用 MCP 工具 submit_result 经过 Schema 验真落盘的结构化 JSON
+    if let Some(ref sink) = structured_sink {
+        if let Ok(tool_json) = std::fs::read_to_string(sink.output_path) {
+            let trimmed = tool_json.trim();
+            if !trimmed.is_empty() {
+                return Ok((trimmed.to_string(), client.stderr_snapshot()));
+            }
+        }
+    }
 
     // Fallback: some implementations also place text directly inside the prompt result
     if collected.trim().is_empty() {
@@ -891,12 +1161,104 @@ for line in sys.stdin:
             &[],
             Some("fake-pro"),
             "hello curator",
+            None,
             Duration::from_secs(5),
             None,
             None,
         )
         .expect("run prompt on fake acp");
         assert_eq!(text, r#"{"actions":[]}"#);
+
+        // Verify clean env whitelist strips arbitrary inherited vars while preserving explicit extra_env,
+        // and auto-approves `sevo_submit` permission while rejecting arbitrary tools!
+        std::env::set_var("SEVO_UNEXPECTED_HOST_POLLUTION_TEST", "polluted_1");
+        let sink_out = dir.join("sink_result.json");
+        let sink_schema = dir.join("sink_schema.json");
+        std::fs::write(&sink_schema, r#"{"type":"object"}"#).unwrap();
+        let script2_path = dir.join("fake-acp-sink.py");
+        let script2 = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+assert "SEVO_UNEXPECTED_HOST_POLLUTION_TEST" not in os.environ, "host pollution leaked!"
+assert os.environ.get("EXPLICIT_USER_KEY") == "kept_ok", "explicit extra_env missing!"
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentInfo":{{"name":"fake2","version":"1.0"}},"agentCapabilities":{{}}}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        mcps = msg["params"].get("mcpServers", [])
+        assert len(mcps) == 1 and mcps[0]["name"] == "sevo_submit"
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"sess-002"}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        # 1. Request permission for sevo_submit -> must be auto-selected 'approve_once'
+        sys.stdout.write(json.dumps({{
+            "jsonrpc":"2.0","id":101,"method":"session/request_permission",
+            "params":{{
+                "sessionId":"sess-002",
+                "options":[
+                    {{"optionId":"approve_once","kind":"allow_once"}},
+                    {{"optionId":"reject","kind":"reject_once"}}
+                ],
+                "toolCall":{{"title":"mcp__sevo_submit__submit_result"}}
+            }}
+        }}) + "\n")
+        sys.stdout.flush()
+        r1 = json.loads(sys.stdin.readline())
+        assert r1["result"]["outcome"] == {{"outcome":"selected","optionId":"approve_once"}}, f"unexpected r1: {{r1}}"
+
+        # 2. Request permission for bash -> must STILL be cancelled!
+        sys.stdout.write(json.dumps({{
+            "jsonrpc":"2.0","id":102,"method":"session/request_permission",
+            "params":{{
+                "sessionId":"sess-002",
+                "options":[{{"optionId":"approve_once","kind":"allow_once"}}],
+                "toolCall":{{"title":"bash"}}
+            }}
+        }}) + "\n")
+        sys.stdout.flush()
+        r2 = json.loads(sys.stdin.readline())
+        assert r2["result"]["outcome"]["outcome"] == "cancelled"
+
+        with open({out_repr}, "w") as wf:
+            wf.write('{{"decisions":[{{"clue_id":"c1","verdict":"keep","priority":5,"reason":"ok"}}]}}')
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+            out_repr = serde_json::to_string(&sink_out.to_string_lossy().to_string()).unwrap()
+        );
+        std::fs::write(&script2_path, script2).unwrap();
+        std::fs::set_permissions(&script2_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut custom_env = BTreeMap::new();
+        custom_env.insert("EXPLICIT_USER_KEY".to_string(), "kept_ok".to_string());
+        let (sink_text, _) = run_acp_prompt(
+            &script2_path,
+            &[],
+            &custom_env,
+            &dir,
+            &[],
+            None,
+            "submit via tool",
+            Some(AcpStructuredSink {
+                mcp_binary: &script_path, // existing executable file so `is_file()` passes
+                schema_path: &sink_schema,
+                output_path: &sink_out,
+            }),
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .expect("run acp prompt with structured sink");
+        std::env::remove_var("SEVO_UNEXPECTED_HOST_POLLUTION_TEST");
+        assert!(sink_text.contains(r#""clue_id":"c1""#));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
