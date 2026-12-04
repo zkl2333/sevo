@@ -886,7 +886,7 @@
 
       .faq-q {
         width: 100%;
-        padding: 16px 20px;
+        padding: 17px 22px;
         background: transparent;
         border: none;
         text-align: left;
@@ -939,10 +939,21 @@
 
       .faq-a {
         display: none;
-        padding: 0 20px 18px 20px;
+        padding: 14px 22px 20px 22px;
+        border-top: 1px solid var(--border);
+        background: var(--bg);
         font-size: 13.5px;
-        line-height: 1.75;
+        line-height: 1.8;
         color: var(--fg-secondary);
+      }
+
+      .faq-a code {
+        padding: 1.5px 5.5px;
+        border-radius: 5px;
+        background: var(--bg-muted);
+        border: 1px solid var(--border);
+        font-size: 12.5px;
+        color: var(--fg);
       }
 
       .faq-item.open .faq-a {
