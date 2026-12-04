@@ -1173,6 +1173,7 @@ fn show_main_window(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    updater::cleanup_stale_windows_mcp_backups();
     let data_dir = resolve_data_dir();
     let current_version = env!("CARGO_PKG_VERSION").to_string();
 

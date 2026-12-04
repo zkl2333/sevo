@@ -612,6 +612,10 @@ impl UpdaterController {
         quitting_flag.store(true, Ordering::SeqCst);
         p2p.stop_runtime().await;
 
+        // Windows 额外防护：在调用 NSIS 覆盖安装前，尝试将同目录运行中的 sevo-mcp.exe 无感重命名让位
+        #[cfg(target_os = "windows")]
+        prepare_windows_mcp_binary_for_upgrade();
+
         let install_res = tauri::async_runtime::spawn_blocking(move || update.install(&bytes))
             .await
             .map_err(|e| format!("安装线程异常: {e}"))
@@ -851,6 +855,60 @@ pub fn backup_database_before_upgrade(
     Ok(backup_path)
 }
 
+/// 升级前在 Windows 上将同目录运行中的 `sevo-mcp.exe` 无感重命名让位，
+/// 避免 NSIS 覆盖安装时触发 "Error opening file for writing" 且不中断活跃 MCP 会话。
+#[cfg(target_os = "windows")]
+fn prepare_windows_mcp_binary_for_upgrade() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            prepare_windows_mcp_binary_for_upgrade_in_dir(dir);
+        }
+    }
+}
+
+/// 启动时静默回收上次 Windows 热升级让位残留的 `sevo-mcp.exe.old*` 文件（无需等待重启电脑）。
+pub fn cleanup_stale_windows_mcp_backups() {
+    #[cfg(target_os = "windows")]
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cleanup_stale_windows_mcp_backups_in_dir(dir);
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn cleanup_stale_windows_mcp_backups_in_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("sevo-mcp.exe.old")
+            || name.to_ascii_lowercase().starts_with("sevo-mcp.exe.old.")
+        {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn prepare_windows_mcp_binary_for_upgrade_in_dir(dir: &Path) {
+    cleanup_stale_windows_mcp_backups_in_dir(dir);
+    let mcp = dir.join("sevo-mcp.exe");
+    let old = dir.join("sevo-mcp.exe.old");
+    if mcp.is_file() {
+        if fs::remove_file(&mcp).is_err() {
+            let _ = fs::rename(&mcp, &old);
+        }
+    }
+}
+
 /// 消费并清理一次性跨重启标记文件
 pub fn take_startup_marker(data_dir: &Path, marker_name: &str) -> bool {
     let path = data_dir.join(marker_name);
@@ -979,6 +1037,20 @@ mod tests {
             .filter_map(|e| e.ok())
             .count();
         assert_eq!(count, MAX_PRE_UPGRADE_BACKUPS);
+
+        // Windows 升级前 sevo-mcp.exe 预清理与启动回收验证
+        fs::write(dir.join("sevo-mcp.exe"), b"dummy-bin").unwrap();
+        fs::write(dir.join("sevo-mcp.exe.old"), b"stale-old").unwrap();
+        fs::write(dir.join("sevo-mcp.exe.old.1"), b"stale-old-1").unwrap();
+        prepare_windows_mcp_binary_for_upgrade_in_dir(&dir);
+        assert!(!dir.join("sevo-mcp.exe.old").exists());
+        assert!(!dir.join("sevo-mcp.exe.old.1").exists());
+        assert!(!dir.join("sevo-mcp.exe").exists());
+
+        fs::write(dir.join("sevo-mcp.exe.old"), b"stale-old-again").unwrap();
+        cleanup_stale_windows_mcp_backups_in_dir(&dir);
+        assert!(!dir.join("sevo-mcp.exe.old").exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

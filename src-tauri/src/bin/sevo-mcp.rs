@@ -657,6 +657,7 @@ fn process_request(store: &SevoStore, req: &Value) -> Option<Value> {
 }
 
 fn main() {
+    sevo_lib::updater::cleanup_stale_windows_mcp_backups();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("hook") {
         let agent = args.get(2).map(|s| s.as_str()).unwrap_or("claude");
