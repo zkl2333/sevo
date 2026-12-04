@@ -872,24 +872,56 @@ fn run_submit_sink_server(schema_path: &str, output_path: &str) {
     }
 }
 
+fn parse_cli_args(args: &[String]) -> (Option<std::path::PathBuf>, Vec<String>) {
+    let mut explicit_data_dir: Option<std::path::PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--data-dir" {
+            if let Some(val) = args.get(i + 1) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    explicit_data_dir = Some(std::path::PathBuf::from(trimmed));
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = a.strip_prefix("--data-dir=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                explicit_data_dir = Some(std::path::PathBuf::from(trimmed));
+            }
+            i += 1;
+            continue;
+        }
+        positional.push(args[i].clone());
+        i += 1;
+    }
+    (explicit_data_dir, positional)
+}
+
 fn main() {
     sevo_lib::updater::cleanup_stale_windows_mcp_backups();
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(|s| s.as_str()) == Some("submit-sink") {
-        let schema_path = args.get(2).map(|s| s.as_str()).unwrap_or("");
-        let output_path = args.get(3).map(|s| s.as_str()).unwrap_or("");
+    let raw_args: Vec<String> = std::env::args().collect();
+    let (explicit_data_dir, args) = parse_cli_args(&raw_args);
+
+    if args.first().map(|s| s.as_str()) == Some("submit-sink") {
+        let schema_path = args.get(1).map(|s| s.as_str()).unwrap_or("");
+        let output_path = args.get(2).map(|s| s.as_str()).unwrap_or("");
         if !schema_path.is_empty() && !output_path.is_empty() {
             run_submit_sink_server(schema_path, output_path);
         }
         return;
     }
 
-    if args.get(1).map(|s| s.as_str()) == Some("hook") {
-        let agent = args.get(2).map(|s| s.as_str()).unwrap_or("claude");
-        let event = args.get(3).map(|s| s.as_str()).unwrap_or("stop");
+    let data_dir = explicit_data_dir.unwrap_or_else(resolve_data_dir);
+
+    if args.first().map(|s| s.as_str()) == Some("hook") {
+        let agent = args.get(1).map(|s| s.as_str()).unwrap_or("claude");
+        let event = args.get(2).map(|s| s.as_str()).unwrap_or("stop");
         let mut stdin_buf = String::new();
         let _ = io::Read::read_to_string(&mut io::stdin(), &mut stdin_buf);
-        let data_dir = resolve_data_dir();
         let out_val = sevo_lib::agent_hub::run_hook_command(&data_dir, agent, event, &stdin_buf);
         let stdout = io::stdout();
         let mut out = BufWriter::new(stdout.lock());
@@ -897,8 +929,8 @@ fn main() {
         return;
     }
 
-    if args.get(1).map(|s| s.as_str()) == Some("call") {
-        let tool_name = args.get(2).map(|s| s.as_str()).unwrap_or("");
+    if args.first().map(|s| s.as_str()) == Some("call") {
+        let tool_name = args.get(1).map(|s| s.as_str()).unwrap_or("");
         let mut stdin_buf = String::new();
         let _ = io::Read::read_to_string(&mut io::stdin(), &mut stdin_buf);
         let call_args: Value = if stdin_buf.trim().is_empty() {
@@ -906,7 +938,6 @@ fn main() {
         } else {
             serde_json::from_str(stdin_buf.trim()).unwrap_or_else(|_| json!({}))
         };
-        let data_dir = resolve_data_dir();
         let out_val = match SevoStore::open(data_dir) {
             Ok(store) => match handle_tool_call(&store, tool_name, &call_args) {
                 Ok(result) => json!({ "ok": true, "result": result }),
@@ -920,7 +951,6 @@ fn main() {
         return;
     }
 
-    let data_dir = resolve_data_dir();
     let store = match SevoStore::open(data_dir) {
         Ok(s) => s,
         Err(err) => {
@@ -1418,5 +1448,45 @@ mod tests {
         });
         let err2 = validate_schema_value(&schema, &missing_req, "$").unwrap_err();
         assert!(err2.contains("priority") || err2.contains("reason"));
+    }
+
+    #[test]
+    fn test_parse_cli_args_supports_optional_data_dir() {
+        // Default MCP server without args
+        let (d0, p0) = parse_cli_args(&["sevo-mcp".to_string()]);
+        assert!(d0.is_none());
+        assert!(p0.is_empty());
+
+        // MCP server with --data-dir
+        let (d1, p1) = parse_cli_args(&[
+            "sevo-mcp".to_string(),
+            "--data-dir".to_string(),
+            "/Users/alice/.sevo".to_string(),
+        ]);
+        assert_eq!(d1, Some(std::path::PathBuf::from("/Users/alice/.sevo")));
+        assert!(p1.is_empty());
+
+        // Hook subcommand with --data-dir
+        let (d2, p2) = parse_cli_args(&[
+            "sevo-mcp".to_string(),
+            "--data-dir".to_string(),
+            "/Users/alice/.sevo".to_string(),
+            "hook".to_string(),
+            "antigravity".to_string(),
+            "prompt".to_string(),
+        ]);
+        assert_eq!(d2, Some(std::path::PathBuf::from("/Users/alice/.sevo")));
+        assert_eq!(p2, vec!["hook", "antigravity", "prompt"]);
+
+        // submit-sink with --data-dir= syntax
+        let (d3, p3) = parse_cli_args(&[
+            "sevo-mcp".to_string(),
+            "--data-dir=/tmp/sevo".to_string(),
+            "submit-sink".to_string(),
+            "schema.json".to_string(),
+            "out.json".to_string(),
+        ]);
+        assert_eq!(d3, Some(std::path::PathBuf::from("/tmp/sevo")));
+        assert_eq!(p3, vec!["submit-sink", "schema.json", "out.json"]);
     }
 }

@@ -61,6 +61,61 @@ pub fn resolve_mcp_binary_path() -> String {
     bin_name.to_string()
 }
 
+pub(crate) fn extract_real_user_home_candidate(home: &Path) -> Option<PathBuf> {
+    let raw = home.to_string_lossy();
+    let norm = raw.replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+
+    // macOS: /Users/<username>/<subpath...>
+    if let Some(rest) = trimmed.strip_prefix("/Users/") {
+        let mut parts = rest.split('/').filter(|s| !s.is_empty());
+        if let (Some(user), Some(_sub)) = (parts.next(), parts.next()) {
+            return Some(PathBuf::from("/Users").join(user));
+        }
+    }
+
+    // Linux: /home/<username>/<subpath...>
+    if let Some(rest) = trimmed.strip_prefix("/home/") {
+        let mut parts = rest.split('/').filter(|s| !s.is_empty());
+        if let (Some(user), Some(_sub)) = (parts.next(), parts.next()) {
+            return Some(PathBuf::from("/home").join(user));
+        }
+    }
+
+    // Windows: C:\Users\<username>\<subpath...> or C:/Users/<username>/<subpath...>
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 10 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let after_drive = &trimmed[3..];
+        if after_drive.len() >= 6 && after_drive[..6].eq_ignore_ascii_case("users/") {
+            let rest = &after_drive[6..];
+            let mut parts = rest.split('/').filter(|s| !s.is_empty());
+            if let (Some(user), Some(_sub)) = (parts.next(), parts.next()) {
+                let drive = &trimmed[..2];
+                return Some(PathBuf::from(format!("{drive}/Users/{user}")));
+            }
+        }
+    }
+
+    None
+}
+
+pub(crate) fn resolve_data_dir_from_home_with<F>(home: &Path, db_exists: F) -> PathBuf
+where
+    F: Fn(&Path) -> bool,
+{
+    let direct = home.join(".sevo");
+    if db_exists(&direct.join("sevo.db")) {
+        return direct;
+    }
+    if let Some(real_home) = extract_real_user_home_candidate(home) {
+        let real_sevo = real_home.join(".sevo");
+        if db_exists(&real_sevo.join("sevo.db")) {
+            return real_sevo;
+        }
+    }
+    direct
+}
+
 pub fn resolve_data_dir() -> PathBuf {
     if let Ok(val) = std::env::var("SEVO_DATA_DIR") {
         let trimmed = val.trim();
@@ -69,8 +124,17 @@ pub fn resolve_data_dir() -> PathBuf {
         }
     }
 
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        return PathBuf::from(home).join(".sevo");
+    let home_opt = if cfg!(target_os = "windows") {
+        std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+    } else {
+        std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+    };
+
+    if let Ok(home) = home_opt {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return resolve_data_dir_from_home_with(Path::new(trimmed), |db| db.is_file());
+        }
     }
 
     std::env::current_dir()
@@ -2273,6 +2337,7 @@ impl SevoStore {
     fn evaluate_self_check(
         &self,
         proposal_id: &str,
+        project: &str,
         kind: &str,
         target_note_id: &str,
         before_text: &str,
@@ -2360,11 +2425,46 @@ impl SevoStore {
         let items = vec![length_item, regression_item];
         let all_passed = items.iter().all(|item| item.passed);
 
+        let mut warnings: Vec<String> = Vec::new();
+        let clean_project = project.trim();
+        let effective_project = if !clean_project.is_empty() {
+            clean_project
+        } else {
+            target_note
+                .as_ref()
+                .map(|n| n.project.as_str())
+                .unwrap_or("")
+        };
+        if !effective_project.is_empty()
+            && effective_project != "通用"
+            && !after_text.trim().is_empty()
+        {
+            if let Ok(mappings) = self.list_project_mappings() {
+                let project_dirs: Vec<String> = mappings
+                    .into_iter()
+                    .filter(|g| g.project == effective_project)
+                    .flat_map(|g| g.paths.into_iter())
+                    .filter(|p| p.exists)
+                    .map(|p| p.dir_path)
+                    .collect();
+                if !project_dirs.is_empty() {
+                    let missing = crate::rsi::find_missing_anchors(after_text, &project_dirs);
+                    if !missing.is_empty() {
+                        warnings.push(format!(
+                            "以下源码路径锚点在项目本地目录中未找到，请审阅核实是否漏掉子目录前缀或存在伪路径：{}",
+                            missing.join("、")
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(SelfCheckResult {
             proposal_id: proposal_id.to_string(),
             all_passed,
             items,
             checked_at: now_str(),
+            warnings,
         })
     }
 
@@ -2405,10 +2505,12 @@ impl SevoStore {
                 all_passed,
                 items,
                 checked_at: now_str(),
+                warnings: Vec::new(),
             });
         }
         self.evaluate_self_check(
             &proposal.id,
+            &proposal.project,
             &proposal.kind,
             &proposal.target_note_id,
             &proposal.before_text,
@@ -2594,9 +2696,28 @@ impl SevoStore {
         let now = now_str();
         let clean_proposal_hint = clean_inline_trigger_text(&proposal.trigger_hint);
 
+        let raw_db_hint: String = self
+            .conn
+            .query_row(
+                "SELECT trigger_hint FROM notes WHERE id = ?1",
+                params![note.id],
+                |row| row.get(0),
+            )
+            .unwrap_or_default();
+        let trimmed_raw_hint = clean_inline_trigger_text(&raw_db_hint);
+        let existing_is_empty_or_default = trimmed_raw_hint.is_empty()
+            || trimmed_raw_hint == "查阅该项目相关实现时"
+            || trimmed_raw_hint == "查阅相关模块历史经验与注意事项时阅读"
+            || trimmed_raw_hint == derive_default_trigger_hint(&note.title, &note.content);
+
+        let should_update_trigger = !clean_proposal_hint.is_empty()
+            && (proposal.kind != "修正"
+                || existing_is_empty_or_default
+                || !proposal.before_text.trim().is_empty());
+
         self.write_note_file(Path::new(&note.file_path), &updated_content)?;
 
-        if !clean_proposal_hint.is_empty() {
+        if should_update_trigger {
             self.conn
                 .execute(
                     "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3, trigger_hint = ?4 WHERE id = ?5",
@@ -3221,6 +3342,7 @@ impl SevoStore {
 
         let self_check = self.evaluate_self_check(
             &proposal_id,
+            project,
             kind,
             note_id,
             before_text,
@@ -3313,6 +3435,7 @@ impl SevoStore {
 
         let self_check = self.evaluate_self_check(
             &proposal.id,
+            &proposal.project,
             &proposal.kind,
             &proposal.target_note_id,
             &proposal.before_text,
@@ -11198,5 +11321,147 @@ mod tests {
             .append_automation_run_log(mk_err_log("r4", "manual", "2026-12-04 20:31:00"))
             .unwrap();
         assert_eq!(after_manual.len(), 2);
+    }
+
+    #[test]
+    fn test_trigger_hint_protection_anchor_warnings_and_sandbox_home_backtrack() {
+        let tmp = TempDirGuard::new("v050-store");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        // 1. trigger_hint protection when appending (before_text empty) vs rewriting (before_text non-empty)
+        let note = store
+            .create_note(
+                "ModelDial",
+                "模型调用与计费规范",
+                "# 模型调用与计费规范\n\n- 请求头必须携带 X-Dial-Key\n",
+            )
+            .unwrap();
+        store
+            .update_note_trigger(&note.id, "开发或排查 ModelDial 模型调用与计费问题时查阅")
+            .unwrap();
+
+        let append_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "ModelDial".to_string(),
+                kind: "修正".to_string(),
+                title: "补充单行日志字段".to_string(),
+                scene: "局部追加".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: None,
+                after_text: "- 计费回调记录 trace_id".to_string(),
+                trigger_hint: Some("排查计费回调 trace_id 时".to_string()),
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .unwrap();
+        let approved_append = store.approve_proposal(&append_prop.proposal.id).unwrap();
+        assert_eq!(
+            approved_append.updated_note.trigger_hint,
+            "开发或排查 ModelDial 模型调用与计费问题时查阅",
+            "local append must NOT narrow existing custom trigger_hint"
+        );
+
+        let rewrite_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "ModelDial".to_string(),
+                kind: "修正".to_string(),
+                title: "重构模型调用与计费规范".to_string(),
+                scene: "整段重构".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: Some("- 请求头必须携带 X-Dial-Key".to_string()),
+                after_text: "- 请求头携带 X-Dial-Key 并校验配额".to_string(),
+                trigger_hint: Some("开发 ModelDial 模型调用、配额与计费回调时查阅".to_string()),
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .unwrap();
+        let approved_rewrite = store.approve_proposal(&rewrite_prop.proposal.id).unwrap();
+        assert_eq!(
+            approved_rewrite.updated_note.trigger_hint,
+            "开发 ModelDial 模型调用、配额与计费回调时查阅"
+        );
+
+        // 2. evaluate_self_check warns on missing source path anchor without failing all_passed
+        let repo_dir = tmp.path.join("zhengdian-repo");
+        fs::create_dir_all(repo_dir.join("ios/Sources")).unwrap();
+        fs::write(repo_dir.join("ios/Sources/Foo.swift"), "struct Foo {}").unwrap();
+        store
+            .add_project_path("zhengdian", &repo_dir.to_string_lossy())
+            .unwrap();
+
+        let bad_anchor_sub = store
+            .submit_change(SubmitChangeInput {
+                project: "zhengdian".to_string(),
+                kind: "新增".to_string(),
+                title: "iOS 视图生命周期规范".to_string(),
+                scene: "验证锚点前缀提示".to_string(),
+                note_id: None,
+                target_slug: Some("ios-lifecycle".to_string()),
+                before_text: None,
+                after_text: "- 页面状态重置位于 `Sources/Foo.swift`，请勿直接修改".to_string(),
+                trigger_hint: Some("修改 zhengdian iOS 视图状态时查阅".to_string()),
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .unwrap();
+        assert!(bad_anchor_sub.self_check.all_passed);
+        assert!(
+            !bad_anchor_sub.self_check.warnings.is_empty()
+                && bad_anchor_sub.self_check.warnings[0].contains("Sources/Foo.swift"),
+            "expected warning for missing anchor prefix, got: {:?}",
+            bad_anchor_sub.self_check.warnings
+        );
+
+        // Correct prefixed path produces zero warnings
+        let good_anchor_sub = store
+            .submit_change(SubmitChangeInput {
+                project: "zhengdian".to_string(),
+                kind: "新增".to_string(),
+                title: "iOS 视图规范完整路径".to_string(),
+                scene: "验证完整路径无告警".to_string(),
+                note_id: None,
+                target_slug: Some("ios-lifecycle-ok".to_string()),
+                before_text: None,
+                after_text: "- 页面状态重置位于 `ios/Sources/Foo.swift`，请勿直接修改".to_string(),
+                trigger_hint: Some("修改 zhengdian iOS 视图状态时查阅".to_string()),
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .unwrap();
+        assert!(good_anchor_sub.self_check.warnings.is_empty());
+
+        // 3. Isolated sandbox HOME backtracks to real user ~/.sevo when sandbox db is absent
+        let agy_sandbox_home =
+            Path::new("/Users/alice/.canvas-dev/data/agent-accounts/antigravity/acct_1/home");
+        assert_eq!(
+            extract_real_user_home_candidate(agy_sandbox_home),
+            Some(PathBuf::from("/Users/alice"))
+        );
+        assert_eq!(
+            extract_real_user_home_candidate(Path::new("/home/bob/.sandbox/home")),
+            Some(PathBuf::from("/home/bob"))
+        );
+        assert_eq!(
+            extract_real_user_home_candidate(Path::new(r"C:\Users\carol\.canvas-dev\home")),
+            Some(PathBuf::from("C:/Users/carol"))
+        );
+        assert_eq!(
+            extract_real_user_home_candidate(Path::new("/Users/alice")),
+            None
+        );
+
+        let resolved_backtrack = resolve_data_dir_from_home_with(agy_sandbox_home, |db| {
+            db == Path::new("/Users/alice/.sevo/sevo.db")
+        });
+        assert_eq!(resolved_backtrack, PathBuf::from("/Users/alice/.sevo"));
+
+        // If sandbox itself has sevo.db, use sandbox directly
+        let resolved_direct = resolve_data_dir_from_home_with(agy_sandbox_home, |db| {
+            db == agy_sandbox_home.join(".sevo/sevo.db")
+                || db == Path::new("/Users/alice/.sevo/sevo.db")
+        });
+        assert_eq!(resolved_direct, agy_sandbox_home.join(".sevo"));
     }
 }

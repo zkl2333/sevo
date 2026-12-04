@@ -42,6 +42,7 @@ export interface SelfCheckResult {
   allPassed: boolean
   items: SelfCheckItem[]
   checkedAt: string
+  warnings?: string[]
 }
 
 export interface Habit {

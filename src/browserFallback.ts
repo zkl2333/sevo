@@ -1078,6 +1078,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           { key: 'length', label: '篇幅检查', passed: true, detail: '符合简洁标准' },
           { key: 'regression', label: '回归检查', passed: true, detail: `通过 ${habitsDb.length} 条整理习惯校验` },
         ],
+        warnings: [],
       } satisfies SelfCheckResult
     }
     case 'approve_proposal': {

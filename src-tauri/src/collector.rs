@@ -724,9 +724,7 @@ fn decode_file_uri(uri: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let stripped = if let Some(rest) = trimmed.strip_prefix("file:///") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+    let stripped = if let Some(rest) = trimmed.strip_prefix("file://") {
         rest
     } else {
         return Some(trimmed.to_string());
@@ -824,9 +822,27 @@ pub fn clean_user_message(raw: &str) -> Option<String> {
     text = strip_tag_blocks(&text, "<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>");
     text = strip_tag_blocks(&text, "<system-reminder>", "</system-reminder>");
     text = strip_tag_blocks(&text, "<environment_context>", "</environment_context>");
+    text = strip_tag_blocks(&text, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>");
+    text = strip_tag_blocks(&text, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>");
+
+    // Strip outer <USER_REQUEST> / </USER_REQUEST> wrapper tags while preserving user text inside
+    let inner = text.trim();
+    let inner = inner
+        .strip_prefix("<USER_REQUEST>")
+        .unwrap_or(inner)
+        .trim_start();
+    let inner = inner
+        .strip_suffix("</USER_REQUEST>")
+        .unwrap_or(inner)
+        .trim();
+    text = inner.to_string();
 
     if let Some(idx) = text.find("[TSpace 委派约定]") {
         text.truncate(idx);
+        let after_trunc = text.trim();
+        if let Some(stripped) = after_trunc.strip_suffix("</USER_REQUEST>") {
+            text = stripped.trim().to_string();
+        }
     }
 
     let clean = text.trim();
@@ -999,6 +1015,65 @@ fn has_nonzero_exit_code(text: &str) -> bool {
     false
 }
 
+fn is_routine_probe_miss_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "no such file",
+        "file does not exist",
+        "cannot find the path",
+        "target content not found",
+        "failed to find target",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
+fn is_unfinished_progress_reply(clean_reply: &str) -> bool {
+    const PROGRESS_PHRASES: &[&str] = &[
+        "正在跑",
+        "正在运行",
+        "先跑一下",
+        "等待结果",
+        "接下来检查",
+        "马上排查",
+        "稍后汇报",
+    ];
+    let char_count = clean_reply.chars().count();
+    let head: String = clean_reply.chars().take(80).collect();
+    let tail: String = if char_count > 80 {
+        clean_reply.chars().skip(char_count - 80).collect()
+    } else {
+        clean_reply.to_string()
+    };
+
+    let has_progress_phrase = PROGRESS_PHRASES
+        .iter()
+        .any(|kw| head.contains(kw) || tail.contains(kw));
+    if !has_progress_phrase {
+        return false;
+    }
+    if char_count > 240 {
+        return false;
+    }
+
+    let lower = clean_reply.to_ascii_lowercase();
+    let tail_has_progress = PROGRESS_PHRASES.iter().any(|kw| tail.contains(kw));
+    let has_substantive_summary = char_count >= 120
+        && !tail_has_progress
+        && [
+            "根因",
+            "原因在于",
+            "原因是",
+            "root cause",
+            "已修复并验证",
+            "全部通过",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+
+    !has_substantive_summary
+}
+
 fn extract_signals_from_turns(turns: &[TurnEvent]) -> Vec<ExtractedSignal> {
     let mut signals = Vec::new();
     let mut error_cluster: Vec<(String, String)> = Vec::new();
@@ -1085,8 +1160,10 @@ fn extract_signals_from_turns(turns: &[TurnEvent]) -> Vec<ExtractedSignal> {
                 });
             }
             TurnEvent::ToolError { tool, detail } => {
-                let short_err = truncate_chars(&first_meaningful_line(detail), 140);
-                error_cluster.push((tool.clone(), short_err));
+                if !is_routine_probe_miss_error(detail) {
+                    let short_err = truncate_chars(&first_meaningful_line(detail), 140);
+                    error_cluster.push((tool.clone(), short_err));
+                }
             }
             TurnEvent::ToolOk => {
                 if !error_cluster.is_empty() {
@@ -1105,7 +1182,7 @@ fn extract_signals_from_turns(turns: &[TurnEvent]) -> Vec<ExtractedSignal> {
                         .iter()
                         .any(|kw| clean_reply.to_ascii_lowercase().contains(kw));
 
-                    if reply_looks_resolved {
+                    if reply_looks_resolved && !is_unfinished_progress_reply(clean_reply) {
                         let err_lines: Vec<String> = error_cluster
                             .iter()
                             .take(4)
@@ -7494,5 +7571,99 @@ pnpm test
         .expect("dsh rescan");
         assert_eq!(res2.total_added, 0);
         assert_eq!(res2.sources[0].scanned_files, 0);
+    }
+
+    #[test]
+    fn test_decode_file_uri_and_wrapper_stripping_and_noise_filters() {
+        // 1. decode_file_uri preserves leading '/' on macOS/Linux while stripping leading '/' before Windows drive
+        assert_eq!(
+            decode_file_uri("file:///Users/foo/repo/src/a.ts").as_deref(),
+            Some(if cfg!(windows) {
+                "\\Users\\foo\\repo\\src\\a.ts"
+            } else {
+                "/Users/foo/repo/src/a.ts"
+            })
+        );
+        assert_eq!(
+            decode_file_uri("file:///C:/work/repo/a.ts").as_deref(),
+            Some(if cfg!(windows) {
+                "C:\\work\\repo\\a.ts"
+            } else {
+                "C:/work/repo/a.ts"
+            })
+        );
+        assert_eq!(
+            decode_file_uri("file:///e%3A/workspace/work/sevo").as_deref(),
+            Some(if cfg!(windows) {
+                "e:\\workspace\\work\\sevo"
+            } else {
+                "e:/workspace/work/sevo"
+            })
+        );
+
+        // 2. clean_user_message strips <USER_REQUEST> shell & <ADDITIONAL_METADATA> block while preserving real user content
+        let wrapped_req = "<USER_REQUEST>\n<tspace-mode v=\"1\">可视化回复已开启</tspace-mode>不对，不要再把 iOS 仓库前缀丢掉了\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-05T00:08:40+08:00.\n</ADDITIONAL_METADATA>";
+        let cleaned_req = clean_user_message(wrapped_req).expect("should keep real user request");
+        assert_eq!(cleaned_req, "不对，不要再把 iOS 仓库前缀丢掉了");
+        assert!(is_user_correction(&cleaned_req));
+        assert!(!cleaned_req.contains("<USER_REQUEST>"));
+        assert!(!cleaned_req.contains("ADDITIONAL_METADATA"));
+
+        // 3. Routine probe miss errors must NOT enter error_cluster
+        let probe_turns = vec![
+            TurnEvent::ToolError {
+                tool: "read_file".to_string(),
+                detail: "open /repo/missing.rs: No such file or directory".to_string(),
+            },
+            TurnEvent::ToolError {
+                tool: "edit_file".to_string(),
+                detail: "Failed to find target content in file".to_string(),
+            },
+            TurnEvent::ToolError {
+                tool: "read_file".to_string(),
+                detail: "Target content not found".to_string(),
+            },
+            TurnEvent::ToolOk,
+            TurnEvent::Assistant {
+                text: "已定位正确文件路径，修复完成并验证通过。".to_string(),
+            },
+        ];
+        let probe_signals = extract_signals_from_turns(&probe_turns);
+        assert!(
+            probe_signals.iter().all(|s| s.signal_kind != "踩坑排障"),
+            "routine probe misses should not emit troubleshooting signal: {probe_signals:?}"
+        );
+
+        // 4. Unfinished progress replies must NOT emit troubleshooting signal prematurely
+        let unfinished_turns = vec![
+            TurnEvent::ToolError {
+                tool: "run_command".to_string(),
+                detail: "cargo test failed: lifetime mismatch".to_string(),
+            },
+            TurnEvent::ToolError {
+                tool: "run_command".to_string(),
+                detail: "cargo check failed: borrowed value does not live long enough".to_string(),
+            },
+            TurnEvent::ToolOk,
+            TurnEvent::Assistant {
+                text: "已初步定位问题，正在跑 cargo test 等待结果，稍后汇报。".to_string(),
+            },
+        ];
+        let unfinished_signals = extract_signals_from_turns(&unfinished_turns);
+        assert!(
+            unfinished_signals.iter().all(|s| s.signal_kind != "踩坑排障"),
+            "unfinished progress reply should not emit troubleshooting signal: {unfinished_signals:?}"
+        );
+
+        // Once the real root-cause resolution reply arrives, it DOES emit
+        let mut resolved_turns = unfinished_turns;
+        resolved_turns.push(TurnEvent::Assistant {
+            text: "已修复生命周期问题，根因是 MutexGuard 跨越了 await 边界，改为提前 drop 锁后全部测试通过。".to_string(),
+        });
+        let resolved_signals = extract_signals_from_turns(&resolved_turns);
+        assert!(
+            resolved_signals.iter().any(|s| s.signal_kind == "踩坑排障"),
+            "final resolved reply should emit troubleshooting signal"
+        );
     }
 }

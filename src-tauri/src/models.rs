@@ -60,6 +60,8 @@ pub struct SelfCheckResult {
     pub all_passed: bool,
     pub items: Vec<SelfCheckItem>,
     pub checked_at: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1548,22 +1548,171 @@ fn build_curator_json_schema() -> Value {
     })
 }
 
+fn collect_curator_context_notes(
+    store: &SevoStore,
+    batch: &[Clue],
+) -> (
+    Vec<(String, String, String, String)>, // existing_notes: (id, project, title, content)
+    Vec<(String, String, String, String)>, // other_note_catalog: (id, project, title, trigger_hint)
+    HashSet<String>,                       // valid_note_ids
+) {
+    const MAX_FULL_NOTES: usize = 14;
+    const BACKFILL_TARGET_IF_UNDER_10: usize = 12;
+
+    let mut target_projects: Vec<String> = Vec::new();
+    for clue in batch {
+        let p = clue.project.trim();
+        if !p.is_empty() && !target_projects.iter().any(|x| x == p) {
+            target_projects.push(p.to_string());
+        }
+    }
+    if !target_projects.iter().any(|x| x == "通用") {
+        target_projects.push("通用".to_string());
+    }
+
+    let mut valid_note_ids: HashSet<String> = HashSet::new();
+    let mut seen_summary_ids: HashSet<String> = HashSet::new();
+    let mut summaries_by_project: Vec<Vec<crate::models::NoteSummary>> = Vec::new();
+    let mut all_summaries: Vec<crate::models::NoteSummary> = Vec::new();
+
+    for proj in &target_projects {
+        if let Ok(list) = store.search_notes(None, Some("personal"), Some(proj)) {
+            let mut proj_list = Vec::new();
+            for s in list {
+                valid_note_ids.insert(s.id.clone());
+                if seen_summary_ids.insert(s.id.clone()) {
+                    all_summaries.push(s.clone());
+                    proj_list.push(s);
+                }
+            }
+            if !proj_list.is_empty() {
+                summaries_by_project.push(proj_list);
+            }
+        }
+    }
+
+    let mut selected_ids: HashSet<String> = HashSet::new();
+    let mut existing_notes: Vec<(String, String, String, String)> = Vec::new();
+
+    fn try_add_full(
+        store: &SevoStore,
+        note_id: &str,
+        max_full: usize,
+        selected_ids: &mut HashSet<String>,
+        valid_note_ids: &mut HashSet<String>,
+        existing_notes: &mut Vec<(String, String, String, String)>,
+    ) {
+        let clean_id = note_id.trim();
+        if clean_id.is_empty()
+            || existing_notes.len() >= max_full
+            || selected_ids.contains(clean_id)
+        {
+            return;
+        }
+        if let Ok(detail) = store.read_note(clean_id) {
+            if detail.scope == "personal" {
+                selected_ids.insert(detail.id.clone());
+                valid_note_ids.insert(detail.id.clone());
+                existing_notes.push((detail.id, detail.project, detail.title, detail.content));
+            }
+        }
+    }
+
+    // a) Priority 1: notes explicitly linked by triage (`related_note_id`)
+    for clue in batch {
+        if !clue.related_note_id.trim().is_empty() {
+            try_add_full(
+                store,
+                &clue.related_note_id,
+                MAX_FULL_NOTES,
+                &mut selected_ids,
+                &mut valid_note_ids,
+                &mut existing_notes,
+            );
+        }
+    }
+
+    // b) Priority 2: FTS5 dynamic recall per clue (track_hits = false so curator never inflates hit_count)
+    for clue in batch {
+        if existing_notes.len() >= MAX_FULL_NOTES {
+            break;
+        }
+        let query = format!("{} {} {}", clue.title, clue.summary, clue.anchors.join(" "));
+        if let Ok(recalled) = store.recall_memories(
+            &query,
+            Some(&clue.project),
+            clue.project_path.as_deref(),
+            Some("personal"),
+            4,
+            false,
+        ) {
+            for item in recalled.items {
+                try_add_full(
+                    store,
+                    &item.id,
+                    MAX_FULL_NOTES,
+                    &mut selected_ids,
+                    &mut valid_note_ids,
+                    &mut existing_notes,
+                );
+            }
+        }
+    }
+
+    // c) Priority 3: if < 10 full notes, round-robin backfill by recency up to 12..14
+    if existing_notes.len() < 10 && !summaries_by_project.is_empty() {
+        let max_len = summaries_by_project
+            .iter()
+            .map(|v| v.len())
+            .max()
+            .unwrap_or(0);
+        'outer: for idx in 0..max_len {
+            for proj_list in &summaries_by_project {
+                if existing_notes.len() >= BACKFILL_TARGET_IF_UNDER_10 {
+                    break 'outer;
+                }
+                if let Some(s) = proj_list.get(idx) {
+                    try_add_full(
+                        store,
+                        &s.id,
+                        BACKFILL_TARGET_IF_UNDER_10,
+                        &mut selected_ids,
+                        &mut valid_note_ids,
+                        &mut existing_notes,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut other_note_catalog: Vec<(String, String, String, String)> = Vec::new();
+    for s in all_summaries {
+        if !selected_ids.contains(&s.id) {
+            other_note_catalog.push((s.id, s.project, s.title, s.trigger_hint));
+        }
+    }
+
+    (existing_notes, other_note_catalog, valid_note_ids)
+}
+
 fn build_curator_prompt(
     clues: &[Clue],
     habits: &[Habit],
     existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
+    other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
     dismissal_feedback: &[DismissalFeedbackItem],
 ) -> String {
     let mut prompt = String::with_capacity(8192);
     prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
     prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
     prompt.push_str("## 审编规则\n");
-    prompt.push_str("1. 逐条审视线索：若只是日常琐事、一次性临时操作、无跨会话复用价值的噪音，输出 `decision: \"dismiss\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，在 `reason` 中简述丢弃原因。\n");
-    prompt.push_str("2. 若确有跨会话复用的排查锚点、架构边界、用户明确纠正或常见问题处理经验，合并同类线索输出 `decision: \"propose\"`，并填齐 `kind`（修正/新增/清理）、`project`、`title`、`scene`、`after_text`、`trigger_hint`、`source_clue_ids`。其中 `trigger_hint` 必须用一句简短的话（≤50 字）说明适用场景（即后续在什么具体开发或排查场景下需要查阅此笔记，例如：排查连接断开与心跳超时问题时查阅）。\n");
-    prompt.push_str("3. 若已有高度相关的个人笔记，填写对应的 `target_note_id` 与精准的 `before_text`（必须与下方现有笔记原文完全一致，若为文末追加则 `before_text` 留空）；若无相关笔记则 `kind` 用 `新增`、`target_note_id` 留空。\n");
-    prompt.push_str("4. 严守用户整理习惯：结论先行、精简不超 240 字、保留真实源码路径/字段名/日志索引；项目特有的边界约束以用户习惯为准。\n");
-    prompt.push_str("5. 每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n");
-    prompt.push_str("6. 对照下方「用户近期忽略记录」：若线索与其中条目属于同类噪音或同主题低价值内容，直接 `dismiss` 并在 `reason` 中注明与历史忽略同类。\n\n");
+    prompt.push_str("1. **宁缺毋滥（局部 Bug 禁入库）**：已随代码修掉的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！只沉淀跨会话可复用的工程规律、隐蔽陷阱、架构契约与用户铁律；`dismiss` 时其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
+    prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如 Screeps 房间/孵化/市场、特定 iOS 页面或专有组件等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
+    prompt.push_str("3. 若确有跨会话复用的排查锚点、架构边界、用户明确纠正或持久规则，合并同类线索输出 `decision: \"propose\"`，并填齐 `kind`（修正/新增/清理）、`project`、`title`、`scene`、`after_text`、`trigger_hint`、`source_clue_ids`。其中 `trigger_hint` 必须用一句简短的话（≤38 字）概括适用场景。\n");
+    prompt.push_str("4. **优先合并精炼，禁止无脑尾部追加**：若库内已有同主题笔记（见下方全文或目录），必须用 `kind: \"修正\"` 与对应 `target_note_id`；当原笔记已超过 400 字或存在同类段落时，**必须提供精确匹配的 `before_text` 将新旧要点整合重写为高密度段落**，禁止留空 `before_text` 反复往文末硬拼；且 `修正` 时的 `trigger_hint` 必须概括**整篇笔记**的适用场景（≤38 字），严禁缩窄为仅描述本次小修细节。仅在库内完全没有同主题笔记时才用 `kind: \"新增\"`、`target_note_id` 留空。\n");
+    prompt.push_str("5. 严守用户整理习惯：结论先行、精简不超 240 字、保留真实源码路径/字段名/日志索引；项目特有的边界约束以用户习惯为准。\n");
+    prompt.push_str("6. 每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n");
+    prompt.push_str("7. 对照下方「用户近期忽略记录」：若线索与其中条目属于同类噪音或同主题低价值内容，直接 `dismiss` 并在 `reason` 中注明与历史忽略同类。\n\n");
 
     prompt.push_str("## 用户整理习惯 (Habits)\n");
     if habits.is_empty() {
@@ -1592,14 +1741,24 @@ fn build_curator_prompt(
         }
     }
 
-    prompt.push_str("\n## 相关项目现有个人笔记 (Existing Notes)\n");
+    prompt.push_str("\n## 相关项目现有个人笔记全文 (Existing Notes)\n");
     if existing_notes.is_empty() {
         prompt.push_str("- （相关项目暂无已有个人笔记，可按需使用 kind=\"新增\" 创建新笔记）\n");
     } else {
         for (id, project, title, snippet) in existing_notes {
             prompt.push_str(&format!(
                 "### [{project}] {title} (note_id: `{id}`)\n```\n{}\n```\n",
-                truncate_chars(snippet, 800)
+                truncate_chars(snippet, 1200)
+            ));
+        }
+    }
+
+    if !other_note_catalog.is_empty() {
+        prompt.push_str("\n## 同项目与通用其余已有笔记目录（防重复新建；命中同主题请用 kind=\"修正\" 关联对应 note_id）\n");
+        for (id, project, title, trigger_hint) in other_note_catalog {
+            prompt.push_str(&format!(
+                "- [{project}] {title} (note_id: `{id}`) — {}\n",
+                truncate_chars(trigger_hint.trim(), 60)
             ));
         }
     }
@@ -2027,30 +2186,17 @@ pub fn curate_clues_with_cli(
     let habits = store.list_habits()?;
     let dismissal_feedback = store.list_dismissal_feedback(12).unwrap_or_default();
 
-    // Gather existing personal notes for the projects present in this batch
-    let mut projects_seen: HashSet<String> = HashSet::new();
-    let mut existing_notes: Vec<(String, String, String, String)> = Vec::new();
-    let mut valid_note_ids: HashSet<String> = HashSet::new();
+    // Gather existing personal notes dynamically via FTS5 recall + related_note_id + catalog fallback
+    let (existing_notes, other_note_catalog, valid_note_ids) =
+        collect_curator_context_notes(&store, &batch);
 
-    for clue in &batch {
-        if projects_seen.insert(clue.project.clone()) {
-            if let Ok(summaries) = store.search_notes(None, Some("personal"), Some(&clue.project)) {
-                for s in summaries.into_iter().take(6) {
-                    if let Ok(detail) = store.read_note(&s.id) {
-                        valid_note_ids.insert(detail.id.clone());
-                        existing_notes.push((
-                            detail.id,
-                            detail.project,
-                            detail.title,
-                            detail.content,
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    let prompt = build_curator_prompt(&batch, &habits, &existing_notes, &dismissal_feedback);
+    let prompt = build_curator_prompt(
+        &batch,
+        &habits,
+        &existing_notes,
+        &other_note_catalog,
+        &dismissal_feedback,
+    );
     let schema = build_curator_json_schema();
     let schema_pretty =
         serde_json::to_string_pretty(&schema).map_err(|e| format!("序列化 Schema 失败: {e}"))?;
@@ -2248,6 +2394,9 @@ pub fn curate_clues_with_cli(
 
                 match store.submit_change(make_input(false)) {
                     Ok(res) => {
+                        for w in &res.self_check.warnings {
+                            warnings.push(format!("提案《{title}》：{w}"));
+                        }
                         created_proposal_ids.push(res.proposal.id);
                         for cid in valid_cids {
                             processed_ids.insert(cid);
@@ -3793,6 +3942,7 @@ pub fn triage_pending_clues_with_progress(
                 "signal_kind": c.signal_kind,
                 "title": c.title,
                 "summary": c.summary,
+                "snippet_preview": truncate_chars(&c.snippet, 380),
                 "anchors": c.anchors.iter().take(5).collect::<Vec<_>>(),
             })
         })
@@ -3811,13 +3961,15 @@ pub fn triage_pending_clues_with_progress(
 请对下面这批原始会话线索逐条判断：哪些值得交给高质量总编深度核实并沉淀进知识库（`keep`），哪些属于噪音应直接静音归档（`dismiss`），并顺手识别是否存在真实的「已有笔记/工作流 Skill 踩坑复发」。\n\n\
 ## 判定标准\n\
 1. 必须 `dismiss`（宁缺毋滥，积极去噪）：\n\
-   - 过程态播报、无结论的中间汇报（如「正在运行类型检查/测试/构建/等待结果」「已推送 main」「探针已就绪」）；\n\
-   - 一次性临时操作或偶发环境命令，缺乏跨会话长期复用价值；\n\
+   - 未完结排查过程与中间播报（如「已定位原因，先跑一下单测」「正在运行类型检查/测试/构建/等待结果」「已推送 main」「探针已就绪」）；\n\
+   - **已经随代码修复完结的一次性局部业务 Bug 或单次对局/用例现场数据**（如特定坐标、某局 tick 战报、`24/26 通过` 等，这类归宿应是 `git commit` 而非知识库）；\n\
+   - 一次性迁移待办清单、偶发环境命令、缺乏跨会话长期复用价值的琐事；\n\
    - 与 `existing_notes_index` 中已有笔记结论完全一致且没有任何新信息（非踩坑复发）；\n\
    - 明显命中 `user_dismissal_preferences` 中用户反复忽略过的同类噪音。\n\
 2. 必须 `keep`（并打 1~5 分，5 分最高）：\n\
-   - 明确包含「用户纠正」且属于持久规则、偏好、架构红线或避坑要求（通常 4~5 分）；\n\
-   - 明确给出排障根因、非显然坑点或稳定可复用的解决方案（通常 3~5 分）；\n\
+   - 代码本身无法自解释且跨会话仍易重犯的架构契约、环境陷阱、工具边界或稳定可复用解决方案（通常 3~5 分）；\n\
+   - 用户明确提出的持久规则、偏好、审美/术语红线或避坑要求（通常 4~5 分）；\n\
+   - `外部记忆`（如 `tspace_memory` 等）中包含 `existing_notes_index` 尚未覆盖的新增条目或规则（请仔细核对 `snippet_preview` 末尾是否新增了尚未入库的规则，切勿只看首行误杀）；\n\
    - 已有笔记虽已记录但本次再次踩中同一坑点或暴露了遗漏场景（保留 `keep` 以便总编升级原笔记）。\n\
 3. 顺手识别复发关联（严格基于真实技术语义，宁空勿猜，绝不按「完成/更新/运行」等通用动词凑数）：\n\
    - `related_note_id`：仅当该排障/纠正线索确实与 `existing_notes_index` 中某篇笔记属于**同一技术机制或同一坑点的复发/补充**时，填入该精确 `note_id`；无关或跨项目不相关时必须填 `\"\"`。\n\
@@ -4246,6 +4398,96 @@ mod tests {
         let fast2 = resolve_fast_engine(&store).expect("resolve same-engine fast");
         assert_eq!(fast2.id, "primary-test");
         assert_eq!(fast2.model, "gemini-flash-lite");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_curator_dynamic_context_selection_and_catalog_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-curator-ctx-test-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = SevoStore::open(dir.clone()).expect("open test store");
+
+        // Create 16 notes in project "zhengdian" so legacy take(6) would have truncated older notes
+        let modeldial_note = store
+            .create_note(
+                "zhengdian",
+                "ModelDial 计费与鉴权契约",
+                "# ModelDial 计费与鉴权契约\n\n- 严禁客户端直传计费总额，必须由后端校验 ModelDial token。\n",
+            )
+            .unwrap();
+        let mobbin_note = store
+            .create_note(
+                "zhengdian",
+                "Mobbin 视觉走查基线",
+                "# Mobbin 视觉走查基线\n\n- 卡片圆角统一 16pt，参照 Mobbin iOS 基准规范。\n",
+            )
+            .unwrap();
+        for i in 1..=14 {
+            store
+                .create_note(
+                    "zhengdian",
+                    &format!("日常常规笔记 {i:02}"),
+                    &format!("# 日常常规笔记 {i:02}\n\n- 第 {i} 条占位内容用于模拟超过 6 篇的大库。\n"),
+                )
+                .unwrap();
+        }
+        let global_note = store
+            .create_note(
+                "通用",
+                "Swift 并发安全基线",
+                "# Swift 并发安全基线\n\n- 主线程 UI 更新统一标注 @MainActor。\n",
+            )
+            .unwrap();
+
+        let clue = store
+            .drop_clue(crate::models::DropClueInput {
+                project: "zhengdian".to_string(),
+                title: "ModelDial 请求缺少签名校验".to_string(),
+                summary: "排查 ModelDial token 扣费异常".to_string(),
+                snippet: Some("ModelDial token 必须走服务端验签".to_string()),
+                anchors: vec!["ios/Sources/ModelDialClient.swift".to_string()],
+                signal_kind: Some("troubleshooting".to_string()),
+                project_path: None,
+            })
+            .unwrap();
+        let mut clue_with_link = clue;
+        clue_with_link.related_note_id = mobbin_note.id.clone();
+
+        let (existing_notes, other_catalog, valid_ids) =
+            collect_curator_context_notes(&store, &[clue_with_link.clone()]);
+
+        // Both the older ModelDial note (recalled via FTS5) and Mobbin note (via related_note_id) must be in full context
+        assert!(
+            existing_notes.len() <= 14,
+            "full notes capped at 14, got {}",
+            existing_notes.len()
+        );
+        assert!(
+            existing_notes.iter().any(|(id, _, _, _)| id == &modeldial_note.id),
+            "FTS5 recall must pull older ModelDial note past legacy take(6)"
+        );
+        assert!(
+            existing_notes.iter().any(|(id, _, _, _)| id == &mobbin_note.id),
+            "related_note_id must pull Mobbin note into full context"
+        );
+        // All 17 personal notes across zhengdian + 通用 must be represented in valid_ids and split between full + catalog
+        assert!(valid_ids.contains(&global_note.id));
+        assert_eq!(existing_notes.len() + other_catalog.len(), 17);
+
+        // Background curator recall must NOT inflate hit_count!
+        assert_eq!(store.read_note(&modeldial_note.id).unwrap().hit_count, 0);
+        assert_eq!(store.read_note(&mobbin_note.id).unwrap().hit_count, 0);
+
+        let prompt = build_curator_prompt(&[clue_with_link], &[], &existing_notes, &other_catalog, &[]);
+        assert!(prompt.contains("局部 Bug 禁入库"));
+        assert!(prompt.contains("严禁错归 `通用`"));
+        assert!(prompt.contains("优先合并精炼，禁止无脑尾部追加"));
+        assert!(prompt.contains("同项目与通用其余已有笔记目录"));
 
         let _ = fs::remove_dir_all(&dir);
     }

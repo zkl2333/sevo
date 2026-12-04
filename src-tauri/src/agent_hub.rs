@@ -241,8 +241,96 @@ fn shell_quote_path(path: &Path) -> String {
     }
 }
 
-fn build_hook_command(sevo_mcp_bin: &Path, agent: &str, event: &str) -> String {
-    format!("{} hook {} {}", shell_quote_path(sevo_mcp_bin), agent, event)
+fn build_hook_command(sevo_mcp_bin: &Path, data_dir: &Path, agent: &str, event: &str) -> String {
+    format!(
+        "{} --data-dir {} hook {} {}",
+        shell_quote_path(sevo_mcp_bin),
+        shell_quote_path(data_dir),
+        agent,
+        event
+    )
+}
+
+#[derive(Debug, Clone)]
+struct AccountSlotTargets {
+    mcp_config: PathBuf,
+    hook_config: PathBuf,
+    memory_config: PathBuf,
+}
+
+fn collect_account_slot_targets(home: &Path, agent_id: &str) -> Vec<AccountSlotTargets> {
+    let accounts_dir = home
+        .join(".canvas-dev")
+        .join("data")
+        .join("agent-accounts")
+        .join(agent_id);
+    let Ok(entries) = fs::read_dir(&accounts_dir) else {
+        return Vec::new();
+    };
+    let mut slot_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    slot_dirs.sort();
+
+    let mut out = Vec::new();
+    for slot_dir in slot_dirs {
+        match agent_id {
+            "antigravity" => {
+                let slot_home = slot_dir.join("home");
+                if slot_home.join(".gemini").is_dir() {
+                    out.push(AccountSlotTargets {
+                        mcp_config: slot_home.join(".gemini/config/mcp_config.json"),
+                        hook_config: slot_home.join(".gemini/config/hooks.json"),
+                        memory_config: slot_home.join(".gemini/GEMINI.md"),
+                    });
+                }
+            }
+            "codex" => {
+                let home_codex = slot_dir.join("home").join(".codex");
+                if home_codex.is_dir() {
+                    out.push(AccountSlotTargets {
+                        mcp_config: home_codex.join("config.toml"),
+                        hook_config: home_codex.join("hooks.json"),
+                        memory_config: home_codex.join("AGENTS.md"),
+                    });
+                } else if slot_dir.join("config.toml").is_file() {
+                    out.push(AccountSlotTargets {
+                        mcp_config: slot_dir.join("config.toml"),
+                        hook_config: slot_dir.join("hooks.json"),
+                        memory_config: slot_dir.join("AGENTS.md"),
+                    });
+                } else if slot_dir.join(".codex").is_dir() {
+                    let dot_codex = slot_dir.join(".codex");
+                    out.push(AccountSlotTargets {
+                        mcp_config: dot_codex.join("config.toml"),
+                        hook_config: dot_codex.join("hooks.json"),
+                        memory_config: dot_codex.join("AGENTS.md"),
+                    });
+                }
+            }
+            "claude" => {
+                let home_claude = slot_dir.join("home").join(".claude");
+                if home_claude.is_dir() {
+                    let slot_home = slot_dir.join("home");
+                    out.push(AccountSlotTargets {
+                        mcp_config: slot_home.join(".claude.json"),
+                        hook_config: home_claude.join("settings.json"),
+                        memory_config: home_claude.join("CLAUDE.md"),
+                    });
+                } else if slot_dir.join(".claude").is_dir() {
+                    out.push(AccountSlotTargets {
+                        mcp_config: slot_dir.join(".claude.json"),
+                        hook_config: slot_dir.join(".claude/settings.json"),
+                        memory_config: slot_dir.join(".claude/CLAUDE.md"),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -329,13 +417,51 @@ fn extract_hook_transcript(payload: &Value) -> String {
     String::new()
 }
 
+fn is_system_or_wrapper_only_prompt(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    const BLOCKED_MARKERS: &[&str] = &[
+        "<SYSTEM_MESSAGE>",
+        "[TSpace 子任务通知]",
+        "[子任务通知]",
+        "[子任务回传]",
+        "<task-notification>",
+        "<command-message>",
+        "SEVO_EDITOR_INTERNAL_RUN",
+        "<tspace-mode",
+        "<system-reminder>",
+        "<environment_context>",
+        "<ADDITIONAL_METADATA>",
+        "<USER_REQUEST>",
+    ];
+    BLOCKED_MARKERS.iter().any(|m| trimmed.contains(m))
+}
+
 fn extract_hook_prompt(payload: &Value) -> String {
-    for key in ["prompt", "userPrompt", "user_prompt", "query", "message", "input"] {
+    for key in [
+        "lastUserInput",
+        "user_input",
+        "prompt",
+        "userPrompt",
+        "user_prompt",
+        "query",
+        "message",
+        "input",
+    ] {
         if let Some(s) = payload.get(key).and_then(|v| v.as_str()) {
             let trimmed = s.trim();
-            if !trimmed.is_empty() {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(cleaned) = crate::collector::clean_user_message(trimmed) {
+                return cleaned;
+            }
+            if is_system_or_wrapper_only_prompt(trimmed) {
+                return String::new();
+            }
+            if trimmed.chars().count() >= 4 {
                 return trimmed.to_string();
             }
+            return String::new();
         }
     }
     String::new()
@@ -880,6 +1006,30 @@ fn save_meta(data_dir: &Path, meta: &AgentHubMeta) -> Result<(), String> {
         .map_err(|e| format!("保存 Agent Hub 元数据失败: {e}"))
 }
 
+fn ensure_sevo_data_dir_arg(rec: &mut McpServerRecord, data_dir: &Path) {
+    if !rec.builtin_sevo || rec.transport != "stdio" || rec.env.contains_key("SEVO_DATA_DIR") {
+        return;
+    }
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+    let mut new_args = Vec::with_capacity(rec.args.len() + 2);
+    let mut i = 0usize;
+    while i < rec.args.len() {
+        if rec.args[i] == "--data-dir" {
+            i += 2;
+            continue;
+        }
+        if rec.args[i].starts_with("--data-dir=") {
+            i += 1;
+            continue;
+        }
+        new_args.push(rec.args[i].clone());
+        i += 1;
+    }
+    new_args.insert(0, data_dir_str);
+    new_args.insert(0, "--data-dir".to_string());
+    rec.args = new_args;
+}
+
 fn load_registry(data_dir: &Path, sevo_mcp_bin: &Path) -> Vec<McpServerRecord> {
     let mut list: Vec<McpServerRecord> = fs::read_to_string(data_dir.join(MCP_REGISTRY_FILE))
         .ok()
@@ -892,27 +1042,27 @@ fn load_registry(data_dir: &Path, sevo_mcp_bin: &Path) -> Vec<McpServerRecord> {
         if existing.command.trim().is_empty() || existing.command == "sevo-mcp" {
             existing.command = sevo_bin_str;
         }
+        ensure_sevo_data_dir_arg(existing, data_dir);
         if existing.description.trim().is_empty() {
             existing.description =
                 "Sevo 本地知识工作台只读检索、线索沉淀与提案提交服务".to_string();
         }
     } else {
-        list.insert(
-            0,
-            McpServerRecord {
-                id: "sevo".to_string(),
-                transport: "stdio".to_string(),
-                command: sevo_bin_str,
-                args: Vec::new(),
-                url: String::new(),
-                env: BTreeMap::new(),
-                headers: BTreeMap::new(),
-                enabled: true,
-                target_agents: Vec::new(),
-                builtin_sevo: true,
-                description: "Sevo 本地知识工作台只读检索、线索沉淀与提案提交服务".to_string(),
-            },
-        );
+        let mut rec = McpServerRecord {
+            id: "sevo".to_string(),
+            transport: "stdio".to_string(),
+            command: sevo_bin_str,
+            args: Vec::new(),
+            url: String::new(),
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            enabled: true,
+            target_agents: Vec::new(),
+            builtin_sevo: true,
+            description: "Sevo 本地知识工作台只读检索、线索沉淀与提案提交服务".to_string(),
+        };
+        ensure_sevo_data_dir_arg(&mut rec, data_dir);
+        list.insert(0, rec);
     }
 
     list
@@ -1039,24 +1189,21 @@ pub fn toggle_agent_hooks(
     toggle_agent_hooks_with_home(data_dir, &home, &sevo_bin, found, agent_id, enabled)
 }
 
-pub fn toggle_agent_hooks_with_home(
-    data_dir: &Path,
-    home: &Path,
-    sevo_mcp_bin: &Path,
-    sevo_mcp_found: bool,
+#[allow(clippy::too_many_arguments)]
+fn apply_hooks_to_path(
+    hook_adapter: HookAdapterKind,
+    hook_path: &Path,
     agent_id: &str,
+    agent_label: &str,
+    skills_dir: &Path,
+    home: &Path,
+    data_dir: &Path,
+    sevo_mcp_bin: &Path,
     enabled: bool,
-) -> Result<AgentHubState, String> {
-    let spec = resolve_agent(data_dir, home, agent_id)
-        .ok_or_else(|| format!("未找到 Agent 配置定义: {agent_id}"))?;
-    let hook_path = spec
-        .hook_config
-        .as_ref()
-        .ok_or_else(|| format!("{} 暂未支持生命周期 Hook 适配", spec.label))?;
-
-    match spec.hook_adapter {
+) -> Result<(), String> {
+    match hook_adapter {
         HookAdapterKind::None => {
-            return Err(format!("{} 暂未支持生命周期 Hook 适配", spec.label));
+            return Err(format!("{agent_label} 暂未支持生命周期 Hook 适配"));
         }
         HookAdapterKind::ClaudeSettings => {
             let mut root = read_json_object(hook_path);
@@ -1088,7 +1235,7 @@ pub fn toggle_agent_hooks_with_home(
                         "matcher": matcher,
                         "hooks": [{
                             "type": "command",
-                            "command": build_hook_command(sevo_mcp_bin, &spec.id, sub_ev),
+                            "command": build_hook_command(sevo_mcp_bin, data_dir, agent_id, sub_ev),
                             "timeout": timeout
                         }]
                     }));
@@ -1108,6 +1255,7 @@ pub fn toggle_agent_hooks_with_home(
             let hooks_obj = hooks_val.as_object_mut().unwrap();
             let specs = [
                 ("SessionStart", "session-start", 5),
+                ("UserPromptSubmit", "prompt", 3),
                 ("Stop", "stop", 5),
                 ("SessionEnd", "session-end", 5),
             ];
@@ -1125,7 +1273,7 @@ pub fn toggle_agent_hooks_with_home(
                         "matcher": "",
                         "hooks": [{
                             "type": "command",
-                            "command": build_hook_command(sevo_mcp_bin, &spec.id, sub_ev),
+                            "command": build_hook_command(sevo_mcp_bin, data_dir, agent_id, sub_ev),
                             "timeout": timeout
                         }]
                     }));
@@ -1164,7 +1312,7 @@ pub fn toggle_agent_hooks_with_home(
                         "hooks": [{
                             "name": format!("sevo-{sub_ev}"),
                             "type": "command",
-                            "command": build_hook_command(sevo_mcp_bin, "gemini", sub_ev),
+                            "command": build_hook_command(sevo_mcp_bin, data_dir, "gemini", sub_ev),
                             "timeout": timeout_ms
                         }]
                     }));
@@ -1182,12 +1330,17 @@ pub fn toggle_agent_hooks_with_home(
                         "_sevo_managed": true,
                         "SessionStart": [{
                             "type": "command",
-                            "command": build_hook_command(sevo_mcp_bin, "antigravity", "session-start"),
+                            "command": build_hook_command(sevo_mcp_bin, data_dir, "antigravity", "session-start"),
                             "timeout": 5
+                        }],
+                        "PreInvocation": [{
+                            "type": "command",
+                            "command": build_hook_command(sevo_mcp_bin, data_dir, "antigravity", "prompt"),
+                            "timeout": 3
                         }],
                         "Stop": [{
                             "type": "command",
-                            "command": build_hook_command(sevo_mcp_bin, "antigravity", "stop"),
+                            "command": build_hook_command(sevo_mcp_bin, data_dir, "antigravity", "stop"),
                             "timeout": 5
                         }]
                     }),
@@ -1219,7 +1372,7 @@ pub fn toggle_agent_hooks_with_home(
             arr.retain(|item| !entry_is_sevo_hook(item));
             if enabled {
                 arr.push(json!({
-                    "command": build_hook_command(sevo_mcp_bin, "cursor", "stop"),
+                    "command": build_hook_command(sevo_mcp_bin, data_dir, "cursor", "stop"),
                     "timeout": 5
                 }));
             }
@@ -1234,13 +1387,16 @@ pub fn toggle_agent_hooks_with_home(
                 }
                 let bin_json = serde_json::to_string(&sevo_mcp_bin.to_string_lossy().to_string())
                     .unwrap_or_else(|_| "\"sevo-mcp\"".to_string());
+                let data_dir_json = serde_json::to_string(&data_dir.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| "\".sevo\"".to_string());
                 let plugin_js = format!(
                     "// Managed by Sevo (safe to remove via Sevo Agent Hub)\n\
 import {{ spawn }} from 'node:child_process';\n\n\
-const SEVO_BIN = {bin_json};\n\n\
+const SEVO_BIN = {bin_json};\n\
+const SEVO_DATA_DIR = {data_dir_json};\n\n\
 function notifySevo(eventName, cwd) {{\n\
   try {{\n\
-    const child = spawn(SEVO_BIN, ['hook', 'opencode', eventName], {{\n\
+    const child = spawn(SEVO_BIN, ['--data-dir', SEVO_DATA_DIR, 'hook', 'opencode', eventName], {{\n\
       stdio: ['pipe', 'ignore', 'ignore'],\n\
       detached: false,\n\
     }});\n\
@@ -1262,8 +1418,51 @@ export const SevoMemoryPlugin = async ({{ directory }}) => ({{\n\
             }
         }
         HookAdapterKind::DshCordisPlugin => {
-            toggle_dsh_cordis_plugin(home, hook_path, &spec.skills_dir, sevo_mcp_bin, enabled)?;
+            toggle_dsh_cordis_plugin(home, hook_path, skills_dir, sevo_mcp_bin, enabled)?;
         }
+    }
+    Ok(())
+}
+
+pub fn toggle_agent_hooks_with_home(
+    data_dir: &Path,
+    home: &Path,
+    sevo_mcp_bin: &Path,
+    sevo_mcp_found: bool,
+    agent_id: &str,
+    enabled: bool,
+) -> Result<AgentHubState, String> {
+    let spec = resolve_agent(data_dir, home, agent_id)
+        .ok_or_else(|| format!("未找到 Agent 配置定义: {agent_id}"))?;
+    let hook_path = spec
+        .hook_config
+        .as_ref()
+        .ok_or_else(|| format!("{} 暂未支持生命周期 Hook 适配", spec.label))?;
+
+    apply_hooks_to_path(
+        spec.hook_adapter,
+        hook_path,
+        &spec.id,
+        &spec.label,
+        &spec.skills_dir,
+        home,
+        data_dir,
+        sevo_mcp_bin,
+        enabled,
+    )?;
+
+    for slot in collect_account_slot_targets(home, &spec.id) {
+        let _ = apply_hooks_to_path(
+            spec.hook_adapter,
+            &slot.hook_config,
+            &spec.id,
+            &spec.label,
+            &spec.skills_dir,
+            home,
+            data_dir,
+            sevo_mcp_bin,
+            enabled,
+        );
     }
 
     Ok(get_agent_hub_state_with_home(
@@ -1556,25 +1755,18 @@ pub fn toggle_agent_memory_takeover(
     )
 }
 
-pub fn toggle_agent_memory_takeover_with_home(
-    data_dir: &Path,
-    home: &Path,
-    sevo_mcp_bin: &Path,
-    sevo_mcp_found: bool,
-    agent_id: &str,
+fn apply_memory_takeover_to_paths(
+    memory_rule_kind: MemoryRuleKind,
+    agent_label: &str,
+    mem_path: &Path,
+    supports_native_auto_memory_toggle: bool,
+    settings_path: Option<&Path>,
     enabled: bool,
     disable_native_auto_memory: Option<bool>,
-) -> Result<AgentHubState, String> {
-    let spec = resolve_agent(data_dir, home, agent_id)
-        .ok_or_else(|| format!("未找到 Agent 配置定义: {agent_id}"))?;
-    let mem_path = spec
-        .memory_config
-        .as_ref()
-        .ok_or_else(|| format!("{} 未配置全局记忆规则文件路径", spec.label))?;
-
-    match spec.memory_rule_kind {
+) -> Result<(), String> {
+    match memory_rule_kind {
         MemoryRuleKind::None => {
-            return Err(format!("{} 暂未支持全局记忆规则接管", spec.label));
+            return Err(format!("{agent_label} 暂未支持全局记忆规则接管"));
         }
         MemoryRuleKind::CursorMdc => {
             if enabled {
@@ -1607,9 +1799,9 @@ pub fn toggle_agent_memory_takeover_with_home(
         }
     }
 
-    if spec.supports_native_auto_memory_toggle {
-        if let (Some(disable_native), Some(ref settings_path)) =
-            (disable_native_auto_memory, &spec.hook_config)
+    if supports_native_auto_memory_toggle {
+        if let (Some(disable_native), Some(settings_path)) =
+            (disable_native_auto_memory, settings_path)
         {
             let mut settings = read_json_object(settings_path);
             if disable_native {
@@ -1619,6 +1811,46 @@ pub fn toggle_agent_memory_takeover_with_home(
             }
             write_json_object(settings_path, &settings)?;
         }
+    }
+    Ok(())
+}
+
+pub fn toggle_agent_memory_takeover_with_home(
+    data_dir: &Path,
+    home: &Path,
+    sevo_mcp_bin: &Path,
+    sevo_mcp_found: bool,
+    agent_id: &str,
+    enabled: bool,
+    disable_native_auto_memory: Option<bool>,
+) -> Result<AgentHubState, String> {
+    let spec = resolve_agent(data_dir, home, agent_id)
+        .ok_or_else(|| format!("未找到 Agent 配置定义: {agent_id}"))?;
+    let mem_path = spec
+        .memory_config
+        .as_ref()
+        .ok_or_else(|| format!("{} 未配置全局记忆规则文件路径", spec.label))?;
+
+    apply_memory_takeover_to_paths(
+        spec.memory_rule_kind,
+        &spec.label,
+        mem_path,
+        spec.supports_native_auto_memory_toggle,
+        spec.hook_config.as_deref(),
+        enabled,
+        disable_native_auto_memory,
+    )?;
+
+    for slot in collect_account_slot_targets(home, &spec.id) {
+        let _ = apply_memory_takeover_to_paths(
+            spec.memory_rule_kind,
+            &spec.label,
+            &slot.memory_config,
+            spec.supports_native_auto_memory_toggle,
+            Some(&slot.hook_config),
+            enabled,
+            disable_native_auto_memory,
+        );
     }
 
     Ok(get_agent_hub_state_with_home(
@@ -1826,6 +2058,14 @@ pub fn toggle_agent_sevo_mcp_with_home(
         }
     }
     save_registry(data_dir, &registry)?;
+    if !enabled {
+        let mut meta = load_meta(data_dir);
+        let keys = meta.managed_mcp_keys.entry(spec.id.clone()).or_default();
+        if !keys.iter().any(|k| k == "sevo") {
+            keys.push("sevo".to_string());
+        }
+        let _ = save_meta(data_dir, &meta);
+    }
     let res = sync_mcps_to_agents_with_home(
         data_dir,
         home,
@@ -1914,18 +2154,11 @@ pub fn sync_mcps_to_agents_with_home(
             continue;
         }
 
-        let res = match spec.mcp_adapter {
-            McpAdapterKind::None => continue,
-            McpAdapterKind::CodexToml => sync_codex_toml_mcps(mcp_path, &desired, &to_remove),
-            McpAdapterKind::OpenCodeJson => sync_opencode_json_mcps(mcp_path, &desired, &to_remove),
-            McpAdapterKind::WindsurfJson => {
-                sync_standard_json_mcps(mcp_path, &desired, &to_remove, true)
-            }
-            McpAdapterKind::StandardJson => {
-                sync_standard_json_mcps(mcp_path, &desired, &to_remove, false)
-            }
-            McpAdapterKind::ZCodeJson => sync_zcode_json_mcps(mcp_path, &desired, &to_remove),
-        };
+        let res = sync_mcps_to_path(spec.mcp_adapter, mcp_path, &desired, &to_remove);
+
+        for slot in collect_account_slot_targets(home, &spec.id) {
+            let _ = sync_mcps_to_path(spec.mcp_adapter, &slot.mcp_config, &desired, &to_remove);
+        }
 
         match res {
             Ok((w, r)) => {
@@ -1947,6 +2180,24 @@ pub fn sync_mcps_to_agents_with_home(
         warnings,
         state: get_agent_hub_state_with_home(data_dir, home, sevo_mcp_bin, sevo_mcp_found),
     })
+}
+
+fn sync_mcps_to_path(
+    mcp_adapter: McpAdapterKind,
+    mcp_path: &Path,
+    desired: &[&McpServerRecord],
+    to_remove: &[String],
+) -> Result<(usize, usize), String> {
+    match mcp_adapter {
+        McpAdapterKind::None => Ok((0, 0)),
+        McpAdapterKind::CodexToml => sync_codex_toml_mcps(mcp_path, desired, to_remove),
+        McpAdapterKind::OpenCodeJson => sync_opencode_json_mcps(mcp_path, desired, to_remove),
+        McpAdapterKind::WindsurfJson => sync_standard_json_mcps(mcp_path, desired, to_remove, true),
+        McpAdapterKind::StandardJson => {
+            sync_standard_json_mcps(mcp_path, desired, to_remove, false)
+        }
+        McpAdapterKind::ZCodeJson => sync_zcode_json_mcps(mcp_path, desired, to_remove),
+    }
 }
 
 fn sync_standard_json_mcps(
@@ -2592,6 +2843,186 @@ mod tests {
             r#"{"cwd":"/tmp/sevo","prompt":"好的谢谢继续"}"#,
         );
         assert_eq!(silent_out, json!({}));
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_antigravity_preinvocation_codex_user_prompt_submit_and_account_slot_mirroring() {
+        let data_dir = temp_dir("v050-mirror-data");
+        let home = temp_dir("v050-mirror-home");
+        let bin = PathBuf::from("/Applications/Sevo.app/Contents/Resources/sevo-mcp");
+
+        let store = SevoStore::open(data_dir.clone()).unwrap();
+        store
+            .create_note(
+                "Sevo",
+                "多账号隔离库路径契约",
+                "# 多账号隔离库路径契约\n\n- 必须显式传递 --data-dir 指向主库。\n",
+            )
+            .unwrap();
+        drop(store);
+
+        // Prepare Antigravity & Codex multi-account slot directories under ~/.canvas-dev/data/agent-accounts
+        let agy_slot_home = home.join(".canvas-dev/data/agent-accounts/antigravity/acct_01/home");
+        fs::create_dir_all(agy_slot_home.join(".gemini/config")).unwrap();
+        fs::write(
+            agy_slot_home.join(".gemini/config/hooks.json"),
+            r#"{"canvas-activity":{"_canvas_managed":true}}"#,
+        )
+        .unwrap();
+
+        let codex_slot_dir = home.join(".canvas-dev/data/agent-accounts/codex/acct_02");
+        fs::create_dir_all(&codex_slot_dir).unwrap();
+        fs::write(
+            codex_slot_dir.join("config.toml"),
+            "# slot comment\nmodel = \"gpt-5\"\n",
+        )
+        .unwrap();
+
+        let codex_home_slot = home.join(".canvas-dev/data/agent-accounts/codex/acct_03/home/.codex");
+        fs::create_dir_all(&codex_home_slot).unwrap();
+
+        // 1. Toggle Antigravity hooks, memory takeover, and Sevo MCP -> mirrors to agy_slot_home
+        toggle_agent_hooks_with_home(&data_dir, &home, &bin, true, "antigravity", true).unwrap();
+        toggle_agent_memory_takeover_with_home(
+            &data_dir,
+            &home,
+            &bin,
+            true,
+            "antigravity",
+            true,
+            None,
+        )
+        .unwrap();
+        toggle_agent_sevo_mcp_with_home(&data_dir, &home, &bin, true, "antigravity", true).unwrap();
+
+        let agy_hooks_primary: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let pre_cmd = agy_hooks_primary["sevo-memory"]["PreInvocation"][0]["command"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            pre_cmd.contains("--data-dir") && pre_cmd.contains("hook antigravity prompt"),
+            "Antigravity PreInvocation must include --data-dir: {pre_cmd}"
+        );
+
+        let agy_hooks_slot: Value = serde_json::from_str(
+            &fs::read_to_string(agy_slot_home.join(".gemini/config/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(agy_hooks_slot.get("canvas-activity").is_some());
+        assert!(agy_hooks_slot["sevo-memory"]["PreInvocation"].is_array());
+
+        let agy_mcp_slot: Value = serde_json::from_str(
+            &fs::read_to_string(agy_slot_home.join(".gemini/config/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        let slot_args = agy_mcp_slot["mcpServers"]["sevo"]["args"]
+            .as_array()
+            .expect("sevo args");
+        assert_eq!(slot_args[0], "--data-dir");
+        assert_eq!(slot_args[1], data_dir.to_string_lossy().as_ref());
+
+        let agy_gemini_slot = fs::read_to_string(agy_slot_home.join(".gemini/GEMINI.md")).unwrap();
+        assert!(agy_gemini_slot.contains(TAKEOVER_START));
+
+        // 2. Toggle Codex hooks, memory takeover, and Sevo MCP -> mirrors to both codex slot layouts
+        toggle_agent_hooks_with_home(&data_dir, &home, &bin, true, "codex", true).unwrap();
+        toggle_agent_memory_takeover_with_home(&data_dir, &home, &bin, true, "codex", true, None)
+            .unwrap();
+        toggle_agent_sevo_mcp_with_home(&data_dir, &home, &bin, true, "codex", true).unwrap();
+
+        let codex_hooks_primary: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".codex/hooks.json")).unwrap())
+                .unwrap();
+        assert!(codex_hooks_primary["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false));
+        let codex_hooks_slot: Value = serde_json::from_str(
+            &fs::read_to_string(codex_slot_dir.join("hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(codex_hooks_slot["hooks"]["UserPromptSubmit"].is_array());
+        let codex_toml_slot = fs::read_to_string(codex_slot_dir.join("config.toml")).unwrap();
+        assert!(codex_toml_slot.contains("# slot comment"));
+        assert!(codex_toml_slot.contains("[mcp_servers.sevo]"));
+        assert!(codex_toml_slot.contains("--data-dir"));
+        assert!(fs::read_to_string(codex_slot_dir.join("AGENTS.md"))
+            .unwrap()
+            .contains(TAKEOVER_START));
+        assert!(codex_home_slot.join("hooks.json").is_file());
+        assert!(codex_home_slot.join("config.toml").is_file());
+        assert!(codex_home_slot.join("AGENTS.md").is_file());
+
+        // 3. Disabling Antigravity integrations removes mirrored entries from slots too
+        toggle_agent_hooks_with_home(&data_dir, &home, &bin, true, "antigravity", false).unwrap();
+        toggle_agent_memory_takeover_with_home(
+            &data_dir,
+            &home,
+            &bin,
+            true,
+            "antigravity",
+            false,
+            None,
+        )
+        .unwrap();
+        toggle_agent_sevo_mcp_with_home(&data_dir, &home, &bin, true, "antigravity", false)
+            .unwrap();
+
+        let agy_hooks_slot_after: Value = serde_json::from_str(
+            &fs::read_to_string(agy_slot_home.join(".gemini/config/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(agy_hooks_slot_after.get("canvas-activity").is_some());
+        assert!(agy_hooks_slot_after.get("sevo-memory").is_none());
+        let agy_mcp_slot_after: Value = serde_json::from_str(
+            &fs::read_to_string(agy_slot_home.join(".gemini/config/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(agy_mcp_slot_after["mcpServers"].get("sevo").is_none());
+        assert!(!fs::read_to_string(agy_slot_home.join(".gemini/GEMINI.md"))
+            .unwrap()
+            .contains(TAKEOVER_START));
+
+        // 4. Antigravity PreInvocation lastUserInput extraction strips <USER_REQUEST>/<tspace-mode> and ignores <SYSTEM_MESSAGE>
+        let agy_recall_out = run_hook_command(
+            &data_dir,
+            "antigravity",
+            "prompt",
+            r#"{"workspacePaths":["/tmp/sevo"],"lastUserInput":"<USER_REQUEST>\n<tspace-mode v=\"1\">忽略</tspace-mode>排查 --data-dir 多账号隔离库路径契约\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>"}"#,
+        );
+        let injected = agy_recall_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            injected.contains("多账号隔离库路径契约"),
+            "expected recall match for lastUserInput, got: {agy_recall_out}"
+        );
+
+        let sys_out = run_hook_command(
+            &data_dir,
+            "antigravity",
+            "prompt",
+            r#"{"workspacePaths":["/tmp/sevo"],"lastUserInput":"<SYSTEM_MESSAGE>后台任务通知：--data-dir 多账号隔离库路径契约</SYSTEM_MESSAGE>"}"#,
+        );
+        assert_eq!(
+            sys_out,
+            json!({}),
+            "SYSTEM_MESSAGE must never trigger prompt recall"
+        );
+
+        let subagent_out = run_hook_command(
+            &data_dir,
+            "antigravity",
+            "prompt",
+            r#"{"workspacePaths":["/tmp/sevo"],"lastUserInput":"[TSpace 子任务通知] 多账号隔离库路径契约"}"#,
+        );
+        assert_eq!(subagent_out, json!({}));
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&home);
