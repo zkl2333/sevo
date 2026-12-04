@@ -699,6 +699,39 @@ pub fn resolve_all_agents(data_dir: &Path, home: &Path) -> Vec<ResolvedAgentSpec
     let mut out = Vec::with_capacity(BUILTIN_AGENTS.len() + 4);
 
     for def in BUILTIN_AGENTS {
+        let mut skills_dir = join_rel_path(home, def.skills_rel);
+        let mut extra_scan_skills_dirs: Vec<PathBuf> = def
+            .extra_scan_skills_rels
+            .iter()
+            .map(|r| join_rel_path(home, r))
+            .collect();
+        let mut hook_config = def.hook_rel.map(|r| join_rel_path(home, r));
+        let mut mcp_config = def.mcp_rel.map(|r| join_rel_path(home, r));
+
+        // 兼容 Antigravity IDE 常见 MCP 路径：若 `.gemini/antigravity/mcp_config.json` 已存在而 `.gemini/config/mcp_config.json` 不存在，则优先接管实际在用的那份
+        if def.id == "antigravity" {
+            let ide_mcp = join_rel_path(home, ".gemini/antigravity/mcp_config.json");
+            let cfg_mcp = join_rel_path(home, ".gemini/config/mcp_config.json");
+            if ide_mcp.is_file() && !cfg_mcp.is_file() {
+                mcp_config = Some(ide_mcp);
+            }
+        }
+
+        // 兼容 OpenCode 单数 skill 目录与 `.opencode/plugins` 目录
+        if def.id == "opencode" {
+            let singular_skill = join_rel_path(home, ".config/opencode/skill");
+            if singular_skill.is_dir() && !skills_dir.is_dir() {
+                let plural_skill = skills_dir;
+                skills_dir = singular_skill;
+                extra_scan_skills_dirs = vec![plural_skill];
+            }
+            let alt_plugins_dir = join_rel_path(home, ".opencode/plugins");
+            let cfg_plugins_dir = join_rel_path(home, ".config/opencode/plugins");
+            if alt_plugins_dir.is_dir() && !cfg_plugins_dir.is_dir() {
+                hook_config = Some(alt_plugins_dir.join("sevo-memory.js"));
+            }
+        }
+
         out.push(ResolvedAgentSpec {
             id: def.id.to_string(),
             label: def.label.to_string(),
@@ -709,20 +742,16 @@ pub fn resolve_all_agents(data_dir: &Path, home: &Path) -> Vec<ResolvedAgentSpec
                 .iter()
                 .map(|r| join_rel_path(home, r))
                 .collect(),
-            skills_dir: join_rel_path(home, def.skills_rel),
-            extra_scan_skills_dirs: def
-                .extra_scan_skills_rels
-                .iter()
-                .map(|r| join_rel_path(home, r))
-                .collect(),
+            skills_dir,
+            extra_scan_skills_dirs,
             canonical_skills_shared: def.canonical_skills_shared,
             hook_adapter: def.hook_adapter,
-            hook_config: def.hook_rel.map(|r| join_rel_path(home, r)),
+            hook_config,
             memory_rule_kind: def.memory_rule_kind,
             memory_config: def.memory_rel.map(|r| join_rel_path(home, r)),
             supports_native_auto_memory_toggle: def.supports_native_auto_memory_toggle,
             mcp_adapter: def.mcp_adapter,
-            mcp_config: def.mcp_rel.map(|r| join_rel_path(home, r)),
+            mcp_config,
             mcp_format: mcp_format_label(def.mcp_adapter).to_string(),
             notes: def.notes.to_string(),
         });

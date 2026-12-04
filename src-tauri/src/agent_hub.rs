@@ -176,6 +176,17 @@ pub fn user_home_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 pub fn resolve_sevo_mcp_binary() -> (PathBuf, bool) {
     let bin_name = if cfg!(target_os = "windows") {
         "sevo-mcp.exe"
@@ -186,18 +197,17 @@ pub fn resolve_sevo_mcp_binary() -> (PathBuf, bool) {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
             if name.eq_ignore_ascii_case(bin_name) {
-                return (exe, true);
+                return (strip_windows_verbatim_prefix(exe), true);
             }
         }
         if let Some(dir) = exe.parent() {
-            let candidates = [
-                dir.join(bin_name),
-                dir.join("../Resources").join(bin_name),
-                dir.join("resources").join(bin_name),
-            ];
+            let mut candidates = vec![dir.join(bin_name), dir.join("resources").join(bin_name)];
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("Resources").join(bin_name));
+            }
             for c in candidates {
                 if c.is_file() {
-                    let resolved = fs::canonicalize(&c).unwrap_or(c);
+                    let resolved = strip_windows_verbatim_prefix(fs::canonicalize(&c).unwrap_or(c));
                     return (resolved, true);
                 }
             }
@@ -205,14 +215,14 @@ pub fn resolve_sevo_mcp_binary() -> (PathBuf, bool) {
     }
 
     let dev_candidates = [
-        PathBuf::from("src-tauri/target/debug").join(bin_name),
-        PathBuf::from("src-tauri/target/release").join(bin_name),
-        PathBuf::from("target/debug").join(bin_name),
-        PathBuf::from("target/release").join(bin_name),
+        PathBuf::from("src-tauri").join("target").join("debug").join(bin_name),
+        PathBuf::from("src-tauri").join("target").join("release").join(bin_name),
+        PathBuf::from("target").join("debug").join(bin_name),
+        PathBuf::from("target").join("release").join(bin_name),
     ];
     for c in dev_candidates {
         if c.is_file() {
-            let resolved = fs::canonicalize(&c).unwrap_or(c);
+            let resolved = strip_windows_verbatim_prefix(fs::canonicalize(&c).unwrap_or(c));
             return (resolved, true);
         }
     }
