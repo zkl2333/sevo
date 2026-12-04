@@ -499,6 +499,50 @@ async fn self_heal_rsi_note(
 }
 
 #[tauri::command]
+async fn self_heal_rsi_skill(
+    state: State<'_, AppState>,
+    slug: String,
+    issue_kind: String,
+    clue_id: Option<String>,
+    overlap_slug: Option<String>,
+    engine: Option<String>,
+) -> Result<SelfHealResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        curator::self_heal_rsi_skill(
+            data_dir,
+            &slug,
+            &issue_kind,
+            clue_id.as_deref(),
+            overlap_slug.as_deref(),
+            engine.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("后台 Skill 自愈修订任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn synthesize_workflow_skill(
+    state: State<'_, AppState>,
+    project: Option<String>,
+    focus_hint: Option<String>,
+    engine: Option<String>,
+) -> Result<SelfHealResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        curator::synthesize_workflow_skill(
+            data_dir,
+            project.as_deref(),
+            focus_hint.as_deref(),
+            engine.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("后台提炼工作流 Skill 任务异常: {e}"))?
+}
+
+#[tauri::command]
 fn get_ingest_state(state: State<AppState>) -> Result<IngestState, String> {
     lock_store(&state)?.get_ingest_state()
 }
@@ -1854,6 +1898,8 @@ pub fn run() {
             get_rsi_health_report,
             sanitize_existing_clues,
             self_heal_rsi_note,
+            self_heal_rsi_skill,
+            synthesize_workflow_skill,
             get_automation_settings,
             save_automation_settings,
             get_automation_runtime,

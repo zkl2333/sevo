@@ -1021,6 +1021,11 @@ export function PendingView({
                     <div className="space-y-1.5">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge tone={kindBadgeColor(proposal.kind)}>{proposal.kind}</Badge>
+                        {proposal.targetType === 'skill' && (
+                          <Badge tone="sky">
+                            工作流 Skill{proposal.targetSkillSlug ? ` · ${proposal.targetSkillSlug}` : ''}
+                          </Badge>
+                        )}
                         <Badge tone="zinc">{proposal.project}</Badge>
                         {isApproved && <Badge tone="green">已采纳落盘</Badge>}
                       </div>

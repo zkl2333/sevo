@@ -2308,6 +2308,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         staleAnchors: [],
         recurringPitfalls: [],
         dormantNotes: [],
+        skillIssues: [],
       } satisfies RsiHealthReport
     }
     case 'sanitize_existing_clues': {
@@ -2324,6 +2325,24 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         proposalId: `prop-heal-${Date.now()}`,
         title: note ? `修订《${note.title}》` : 'RSI 自愈修订提案',
         project: note?.project ?? '通用',
+        engineUsed: 'preview-mock',
+      }
+    }
+    case 'self_heal_rsi_skill': {
+      const slug = String(args.slug ?? 'workflow-skill')
+      return {
+        proposalId: `prop-skill-heal-${Date.now()}`,
+        title: `修订工作流 Skill《${slug}》`,
+        project: '工作流Skill',
+        engineUsed: 'preview-mock',
+      }
+    }
+    case 'synthesize_workflow_skill': {
+      const project = String(args.project ?? '工作流Skill') || '工作流Skill'
+      return {
+        proposalId: `prop-skill-synth-${Date.now()}`,
+        title: `新建工作流 Skill（${project}）`,
+        project,
         engineUsed: 'preview-mock',
       }
     }

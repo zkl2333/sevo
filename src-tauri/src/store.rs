@@ -1612,6 +1612,14 @@ impl SevoStore {
                 )
                 .map_err(|e| format!("迁移 proposals.trigger_hint 失败: {e}"))?;
         }
+        if !cols.iter().any(|c| c == "target_type") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN target_type TEXT NOT NULL DEFAULT 'note'",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.target_type 失败: {e}"))?;
+        }
         Ok(())
     }
 
@@ -1907,7 +1915,8 @@ impl SevoStore {
             .prepare(
                 "SELECT p.id, p.kind, p.title, p.project, p.target_note_id,
                         COALESCE(n.file_path, ''), p.target_slug, p.source_context, p.before_text,
-                        p.after_text, p.trigger_hint, p.status, p.reject_reason, p.revision_count, p.created_at
+                        p.after_text, p.trigger_hint, p.status, p.reject_reason, p.revision_count,
+                        p.created_at, COALESCE(p.target_type, 'note')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  ORDER BY CASE p.status WHEN 'pending' THEN 0 ELSE 1 END, p.rowid ASC",
@@ -1921,19 +1930,36 @@ impl SevoStore {
                 let target_note_id: String = row.get(4)?;
                 let db_file_path: String = row.get(5)?;
                 let target_slug: String = row.get(6)?;
-                Ok(Proposal {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    title: title.clone(),
-                    project: project.clone(),
-                    target_note_id: target_note_id.clone(),
-                    target_file_path: self.resolve_proposal_file_path(
+                let target_type: String = row.get(15)?;
+                let target_file_path = if target_type == "skill" {
+                    self.data_dir
+                        .join("skills")
+                        .join(&target_slug)
+                        .join("SKILL.md")
+                        .to_string_lossy()
+                        .to_string()
+                } else {
+                    self.resolve_proposal_file_path(
                         db_file_path,
                         &target_note_id,
                         &target_slug,
                         &project,
                         &title,
-                    ),
+                    )
+                };
+                Ok(Proposal {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    target_type: target_type.clone(),
+                    target_skill_slug: if target_type == "skill" {
+                        target_slug.clone()
+                    } else {
+                        String::new()
+                    },
+                    title: title.clone(),
+                    project: project.clone(),
+                    target_note_id: target_note_id.clone(),
+                    target_file_path,
                     source_context: row.get(7)?,
                     before_text: row.get(8)?,
                     after_text: row.get(9)?,
@@ -1959,7 +1985,7 @@ impl SevoStore {
                 "SELECT p.id, p.kind, p.title, p.project, p.target_note_id,
                         COALESCE(n.file_path, ''), p.target_slug, p.source_context, p.before_text,
                         p.after_text, p.trigger_hint, p.status, p.reject_reason, p.revision_count,
-                        p.created_at, p.compact_after_text
+                        p.created_at, p.compact_after_text, COALESCE(p.target_type, 'note')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.id = ?1",
@@ -1970,20 +1996,37 @@ impl SevoStore {
                     let target_note_id: String = row.get(4)?;
                     let db_file_path: String = row.get(5)?;
                     let target_slug: String = row.get(6)?;
+                    let target_type: String = row.get(16)?;
+                    let target_file_path = if target_type == "skill" {
+                        self.data_dir
+                            .join("skills")
+                            .join(&target_slug)
+                            .join("SKILL.md")
+                            .to_string_lossy()
+                            .to_string()
+                    } else {
+                        self.resolve_proposal_file_path(
+                            db_file_path,
+                            &target_note_id,
+                            &target_slug,
+                            &project,
+                            &title,
+                        )
+                    };
                     Ok((
                         Proposal {
                             id: row.get(0)?,
                             kind: row.get(1)?,
+                            target_type: target_type.clone(),
+                            target_skill_slug: if target_type == "skill" {
+                                target_slug.clone()
+                            } else {
+                                String::new()
+                            },
                             title: title.clone(),
                             project: project.clone(),
                             target_note_id: target_note_id.clone(),
-                            target_file_path: self.resolve_proposal_file_path(
-                                db_file_path,
-                                &target_note_id,
-                                &target_slug,
-                                &project,
-                                &title,
-                            ),
+                            target_file_path,
                             source_context: row.get(7)?,
                             before_text: row.get(8)?,
                             after_text: row.get(9)?,
@@ -2104,6 +2147,43 @@ impl SevoStore {
 
     pub fn run_self_check(&self, proposal_id: &str) -> Result<SelfCheckResult, String> {
         let (proposal, _, _) = self.get_proposal_raw(proposal_id)?;
+        if proposal.target_type == "skill" {
+            let char_count = proposal.after_text.chars().count();
+            let line_count = proposal.after_text.lines().count();
+            let size_ok = !proposal.after_text.trim().is_empty() && char_count <= 8000 && line_count <= 260;
+            let has_structure = proposal.after_text.contains("## ")
+                || proposal.after_text.contains("1.")
+                || proposal.after_text.contains("- ");
+            let items = vec![
+                SelfCheckItem {
+                    key: "skill_size".to_string(),
+                    label: "Skill 篇幅检查".to_string(),
+                    passed: size_ok,
+                    detail: if size_ok {
+                        format!("共 {char_count} 字 / {line_count} 行，适合作为可执行工作流 SKILL.md")
+                    } else {
+                        format!("共 {char_count} 字 / {line_count} 行，内容为空或过于冗长")
+                    },
+                },
+                SelfCheckItem {
+                    key: "skill_structure".to_string(),
+                    label: "SOP 结构检查".to_string(),
+                    passed: has_structure,
+                    detail: if has_structure {
+                        "包含清晰章节或分步执行清单".to_string()
+                    } else {
+                        "缺少清晰步骤或章节结构，建议整理为可复用 SOP".to_string()
+                    },
+                },
+            ];
+            let all_passed = items.iter().all(|i| i.passed);
+            return Ok(SelfCheckResult {
+                proposal_id: proposal.id,
+                all_passed,
+                items,
+                checked_at: now_str(),
+            });
+        }
         self.evaluate_self_check(
             &proposal.id,
             &proposal.kind,
@@ -2113,8 +2193,114 @@ impl SevoStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_skill_proposal(
+        &self,
+        slug: &str,
+        kind: &str,
+        title: &str,
+        project: &str,
+        scene: &str,
+        before_text: &str,
+        after_text: &str,
+        trigger_hint: &str,
+        source_clue_ids: Option<&[String]>,
+    ) -> Result<Proposal, String> {
+        let clean_slug = slug.trim().to_ascii_lowercase();
+        if clean_slug.is_empty() || clean_slug.starts_with("sevo-") {
+            return Err("工作流 Skill slug 不合法（不能为空且不能以 sevo- 开头）".to_string());
+        }
+        if after_text.trim().is_empty() {
+            return Err("工作流 Skill 提案正文不能为空".to_string());
+        }
+        let seq = PROPOSAL_SEQ.fetch_add(1, Ordering::SeqCst);
+        let proposal_id = format!("prop-skill-{}-{seq}", Local::now().timestamp_millis());
+        let now = now_str();
+        let final_kind = if kind.trim().is_empty() { "新增" } else { kind.trim() };
+        let final_project = if project.trim().is_empty() { "通用" } else { project.trim() };
+
+        self.conn
+            .execute(
+                "INSERT INTO proposals (
+                    id, kind, target_type, title, project, target_note_id, target_slug,
+                    source_context, before_text, after_text, compact_after_text, trigger_hint,
+                    status, reject_reason, needs_rewrite, revision_count, created_at
+                 ) VALUES (?1, ?2, 'skill', ?3, ?4, '', ?5, ?6, ?7, ?8, '', ?9, 'pending', NULL, 0, 0, ?10)",
+                params![
+                    proposal_id,
+                    final_kind,
+                    title.trim(),
+                    final_project,
+                    clean_slug,
+                    scene.trim(),
+                    before_text,
+                    after_text,
+                    clean_inline_trigger_text(trigger_hint),
+                    now
+                ],
+            )
+            .map_err(|e| format!("写入工作流 Skill 提案失败: {e}"))?;
+
+        if let Some(cids) = source_clue_ids {
+            if !cids.is_empty() {
+                let _ = self.mark_clues_curated(cids, &proposal_id);
+            }
+        }
+        let (proposal, _, _) = self.get_proposal_raw(&proposal_id)?;
+        Ok(proposal)
+    }
+
     pub fn approve_proposal(&self, proposal_id: &str) -> Result<ApproveResult, String> {
         let (proposal, _, target_slug) = self.get_proposal_raw(proposal_id)?;
+        if proposal.target_type == "skill" {
+            let slug = if !proposal.target_skill_slug.trim().is_empty() {
+                proposal.target_skill_slug.clone()
+            } else {
+                target_slug.clone()
+            };
+            let saved_path = if proposal.status == "approved" {
+                self.data_dir.join("skills").join(&slug).join("SKILL.md")
+            } else {
+                let p = crate::skill_hub::apply_approved_skill_proposal(
+                    &self.data_dir,
+                    self,
+                    &slug,
+                    &proposal.title,
+                    &proposal.trigger_hint,
+                    &proposal.after_text,
+                )?;
+                self.conn
+                    .execute(
+                        "UPDATE proposals SET status = 'approved', needs_rewrite = 0 WHERE id = ?1",
+                        params![proposal.id],
+                    )
+                    .map_err(|e| format!("更新 Skill 提案状态失败: {e}"))?;
+                p
+            };
+            let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
+            let now = now_str();
+            let synthetic_note = NoteDetail {
+                id: format!("skill-{slug}"),
+                scope: "personal".to_string(),
+                project: updated_proposal.project.clone(),
+                slug: slug.to_string(),
+                title: updated_proposal.title.clone(),
+                file_path: saved_path.to_string_lossy().to_string(),
+                content: fs::read_to_string(&saved_path)
+                    .unwrap_or_else(|_| updated_proposal.after_text.clone()),
+                trigger_hint: updated_proposal.trigger_hint.clone(),
+                pinned: false,
+                version: 1,
+                updated_at: now,
+                hit_count: 0,
+                last_hit_at: String::new(),
+            };
+            return Ok(ApproveResult {
+                proposal: updated_proposal,
+                updated_note: synthetic_note,
+            });
+        }
+
         if proposal.status == "approved" {
             let note = self.read_note(&proposal.target_note_id)?;
             return Ok(ApproveResult {
@@ -5060,6 +5246,20 @@ impl SevoStore {
         dormant_notes.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
         dormant_notes.truncate(30);
 
+        // 4. 工作流 Skill 客观健康体检（锚点失效 / 踩坑复发 / 镜像漂移 / 触发重叠，不依赖虚幻命中率）
+        let all_repo_dirs: Vec<String> = project_dirs
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        let all_recent_clues = self.list_clues(Some("all")).unwrap_or_default();
+        let skill_issues = crate::skill_hub::compute_skill_rsi_issues(
+            &self.data_dir,
+            &crate::agent_hub::user_home_dir(),
+            self,
+            &all_repo_dirs,
+            &all_recent_clues,
+        );
+
         Ok(RsiHealthReport {
             checked_at: now_str(),
             total_notes: summaries.len(),
@@ -5070,6 +5270,7 @@ impl SevoStore {
             stale_anchors,
             recurring_pitfalls,
             dormant_notes,
+            skill_issues,
         })
     }
 

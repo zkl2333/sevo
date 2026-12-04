@@ -24,6 +24,7 @@ import type {
   ProjectRuleGroup,
   Proposal,
   RsiHealthReport,
+  RsiSkillIssueItem,
   SkillSyncState,
   TeamState,
 } from '../types'
@@ -51,6 +52,7 @@ interface DashboardViewProps {
   rsiLoading: boolean
   sanitizingClues: boolean
   healingNoteKey: string | null
+  healingSkillKey: string | null
   automationSettings: AutomationSettings | null
   automationRuntime: AutomationRuntimeState | null
   savingAutomation: boolean
@@ -58,6 +60,8 @@ interface DashboardViewProps {
   onSanitizeClues: () => void
   onPinRsiNote: (noteId: string, pinned: boolean) => void
   onSelfHealNote: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
+  onSelfHealSkill: (item: RsiSkillIssueItem) => void
+  onSyncSkillDrift: (slug: string) => void
   onUpdateAutomation: (next: AutomationSettings) => void
   onRunAutomationNow: () => void
   onStopAutomation: () => void
@@ -91,6 +95,7 @@ export function DashboardView({
   rsiLoading,
   sanitizingClues,
   healingNoteKey,
+  healingSkillKey,
   automationSettings,
   automationRuntime,
   savingAutomation,
@@ -98,6 +103,8 @@ export function DashboardView({
   onSanitizeClues,
   onPinRsiNote,
   onSelfHealNote,
+  onSelfHealSkill,
+  onSyncSkillDrift,
   onUpdateAutomation,
   onRunAutomationNow,
   onStopAutomation,
@@ -389,12 +396,16 @@ export function DashboardView({
         loading={rsiLoading}
         sanitizingClues={sanitizingClues}
         healingNoteKey={healingNoteKey}
+        healingSkillKey={healingSkillKey}
         onRefresh={onRefreshRsi}
         onOpenNote={(project, noteId) => onOpenKnowledge(project, noteId)}
         onOpenPendingClues={onOpenPending}
+        onOpenSkills={onOpenSkills}
         onSanitizeClues={onSanitizeClues}
         onPinNote={onPinRsiNote}
         onSelfHealNote={onSelfHealNote}
+        onSelfHealSkill={onSelfHealSkill}
+        onSyncSkillDrift={onSyncSkillDrift}
       />
 
       {/* 主体两栏态势 */}

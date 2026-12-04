@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_catalog::{resolve_all_agents, ResolvedAgentSpec};
 use crate::agent_hub::user_home_dir;
-use crate::models::SyncedSkillSummary;
+use crate::models::{Clue, RsiSkillIssueItem, SyncedSkillSummary};
+use crate::rsi;
 use crate::skill_sync::{self, MANAGED_MARKER_FILE};
 use crate::store::SevoStore;
 
@@ -1096,6 +1097,248 @@ pub fn sync_all_skills_multi_agent_with_home(
     })
 }
 
+/// 提案批准落盘：备份旧版 SKILL.md -> 写入 `~/.sevo/skills/<slug>/SKILL.md` -> 立即多端镜像同步
+pub fn apply_approved_skill_proposal(
+    data_dir: &Path,
+    store: &SevoStore,
+    slug: &str,
+    name: &str,
+    trigger_hint: &str,
+    content: &str,
+) -> Result<PathBuf, String> {
+    let home = user_home_dir();
+    apply_approved_skill_proposal_with_home(data_dir, &home, store, slug, name, trigger_hint, content)
+}
+
+pub fn apply_approved_skill_proposal_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    slug: &str,
+    name: &str,
+    trigger_hint: &str,
+    content: &str,
+) -> Result<PathBuf, String> {
+    let clean_slug = normalize_slug(slug)?;
+    if content.trim().is_empty() {
+        return Err("工作流 Skill 正文不能为空".to_string());
+    }
+    let cdir = canonical_root(data_dir).join(&clean_slug);
+    let skill_md = cdir.join("SKILL.md");
+
+    // 若已存在旧版，先留一份修订快照
+    if skill_md.is_file() {
+        let rev_dir = data_dir.join("backups").join("skill-revisions");
+        let _ = fs::create_dir_all(&rev_dir);
+        let ts = Local::now().format("%Y%m%d-%H%M%S");
+        let _ = fs::copy(&skill_md, rev_dir.join(format!("{clean_slug}-{ts}.md")));
+    }
+
+    fs::create_dir_all(&cdir).map_err(|e| format!("创建 Skill 真源目录失败: {e}"))?;
+    let formatted = ensure_frontmatter(&clean_slug, name, trigger_hint, content);
+    fs::write(&skill_md, formatted).map_err(|e| format!("写入 SKILL.md 失败: {e}"))?;
+
+    let specs = resolve_all_agents(data_dir, home);
+    let mut meta = load_meta(data_dir);
+    let entry = meta.workflow_skills.entry(clean_slug).or_default();
+    entry.enabled = true;
+    if entry.target_agents.is_empty() {
+        entry.target_agents = default_project_index_targets(&specs);
+    }
+    entry.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    save_meta(data_dir, &meta)?;
+
+    let _ = sync_all_skills_multi_agent_with_home(data_dir, home, store, None)?;
+    Ok(skill_md)
+}
+
+fn tokenize_for_overlap(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let lower = text.to_ascii_lowercase();
+    let mut ascii_buf = String::new();
+    let mut cjk_chars: Vec<char> = Vec::new();
+
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            ascii_buf.push(ch);
+        } else {
+            if ascii_buf.len() >= 3 {
+                out.insert(ascii_buf.clone());
+            }
+            ascii_buf.clear();
+            if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+                cjk_chars.push(ch);
+            } else {
+                if cjk_chars.len() >= 2 {
+                    for w in cjk_chars.windows(2) {
+                        out.insert(w.iter().collect());
+                    }
+                }
+                cjk_chars.clear();
+            }
+        }
+    }
+    if ascii_buf.len() >= 3 {
+        out.insert(ascii_buf);
+    }
+    if cjk_chars.len() >= 2 {
+        for w in cjk_chars.windows(2) {
+            out.insert(w.iter().collect());
+        }
+    }
+    out
+}
+
+/// 客观 Skill RSI 健康检测（不依赖命中率）：
+/// 1. 路径/脚本锚点失效 (`stale_anchor`)
+/// 2. 流程踩坑复发 (`post_use_correction`)
+/// 3. 跨端镜像漂移 (`drift`)
+/// 4. 触发描述高度重叠 (`overlap`)
+pub fn compute_skill_rsi_issues(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    repo_dirs: &[String],
+    recent_clues: &[Clue],
+) -> Vec<RsiSkillIssueItem> {
+    let Ok(hub_state) = get_skill_hub_state_with_home(data_dir, home, store) else {
+        return Vec::new();
+    };
+    if hub_state.workflow_skills.is_empty() {
+        return Vec::new();
+    }
+
+    let mut issues = Vec::new();
+    let mut skill_contents: Vec<(String, String, String, String, BTreeSet<String>)> = Vec::new();
+
+    for wf in &hub_state.workflow_skills {
+        let skill_md = PathBuf::from(&wf.canonical_path).join("SKILL.md");
+        let content = fs::read_to_string(&skill_md).unwrap_or_default();
+
+        // 1. 锚点失效检测（复用 rsi::find_missing_anchors）
+        if !repo_dirs.is_empty() {
+            let missing = rsi::find_missing_anchors(&content, repo_dirs);
+            if !missing.is_empty() {
+                issues.push(RsiSkillIssueItem {
+                    slug: wf.slug.clone(),
+                    name: wf.name.clone(),
+                    issue_kind: "stale_anchor".to_string(),
+                    reason: format!("Skill 引用的 {} 处源码或脚本路径在绑定仓库中已失效", missing.len()),
+                    detail: format!("失效路径：{}", missing.iter().take(4).cloned().collect::<Vec<_>>().join("、")),
+                    missing_anchors: missing,
+                    related_clue_id: String::new(),
+                    related_clue_title: String::new(),
+                    overlap_slug: String::new(),
+                });
+            }
+        }
+
+        // 2. 跨端镜像漂移
+        if wf.has_drift {
+            let drifted_labels: Vec<String> = wf
+                .target_statuses
+                .iter()
+                .filter(|t| t.status != "synced")
+                .map(|t| format!("{}({})", t.agent_label, t.status))
+                .collect();
+            issues.push(RsiSkillIssueItem {
+                slug: wf.slug.clone(),
+                name: wf.name.clone(),
+                issue_kind: "drift".to_string(),
+                reason: "多端 Agent 镜像与 Sevo 真源不一致或缺失".to_string(),
+                detail: drifted_labels.join(" · "),
+                missing_anchors: Vec::new(),
+                related_clue_id: String::new(),
+                related_clue_title: String::new(),
+                overlap_slug: String::new(),
+            });
+        }
+
+        // 3. 流程踩坑复发（反向纠正信号）
+        let tokens = tokenize_for_overlap(&format!("{} {} {}", wf.slug, wf.name, wf.description));
+        let slug_lower = wf.slug.to_ascii_lowercase();
+        let name_lower = wf.name.to_ascii_lowercase();
+        for clue in recent_clues.iter().take(60) {
+            if clue.status == "dismissed" {
+                continue;
+            }
+            let is_correction_like = clue.signal_kind == "correction"
+                || clue.signal_kind == "tool_error"
+                || clue.title.contains("错")
+                || clue.title.contains("失败")
+                || clue.title.contains("修复");
+            if !is_correction_like {
+                continue;
+            }
+            let clue_blob = format!(
+                "{} {} {}",
+                clue.title,
+                clue.summary,
+                clue.anchors.join(" ")
+            );
+            let clue_lower = clue_blob.to_ascii_lowercase();
+            let direct_mention = clue_lower.contains(&slug_lower)
+                || (name_lower.len() >= 4 && clue_lower.contains(&name_lower));
+            let clue_tokens = tokenize_for_overlap(&clue_blob);
+            let shared: Vec<&String> = tokens.intersection(&clue_tokens).collect();
+            if direct_mention || shared.len() >= 3 {
+                issues.push(RsiSkillIssueItem {
+                    slug: wf.slug.clone(),
+                    name: wf.name.clone(),
+                    issue_kind: "post_use_correction".to_string(),
+                    reason: if direct_mention {
+                        "近期会话直接提及该 Skill 后仍出现纠正/报错线索，疑似 SOP 缺步或命令过时".to_string()
+                    } else {
+                        "近期纠正线索与该工作流高度相关，建议将避坑步骤补入 Skill".to_string()
+                    },
+                    detail: format!("关联线索：《{}》", clue.title),
+                    missing_anchors: Vec::new(),
+                    related_clue_id: clue.id.clone(),
+                    related_clue_title: clue.title.clone(),
+                    overlap_slug: String::new(),
+                });
+                break;
+            }
+        }
+
+        skill_contents.push((
+            wf.slug.clone(),
+            wf.name.clone(),
+            wf.description.clone(),
+            content,
+            tokenize_for_overlap(&format!("{} {}", wf.name, wf.description)),
+        ));
+    }
+
+    // 4. 触发描述重叠检测（Jaccard >= 0.55 且词项 >= 3）
+    for i in 0..skill_contents.len() {
+        for j in (i + 1)..skill_contents.len() {
+            let (slug_a, name_a, _, _, tok_a) = &skill_contents[i];
+            let (slug_b, name_b, _, _, tok_b) = &skill_contents[j];
+            if tok_a.len() < 3 || tok_b.len() < 3 {
+                continue;
+            }
+            let inter = tok_a.intersection(tok_b).count();
+            let union = tok_a.union(tok_b).count();
+            if union > 0 && (inter as f64 / union as f64) >= 0.55 {
+                issues.push(RsiSkillIssueItem {
+                    slug: slug_a.clone(),
+                    name: name_a.clone(),
+                    issue_kind: "overlap".to_string(),
+                    reason: format!("与另一托管 Skill「{name_b} ({slug_b})」触发描述高度重叠，可能导致 Agent 误选"),
+                    detail: format!("建议合并职责或区分两个 Skill 的 description 触发条件"),
+                    missing_anchors: Vec::new(),
+                    related_clue_id: String::new(),
+                    related_clue_title: String::new(),
+                    overlap_slug: slug_b.clone(),
+                });
+            }
+        }
+    }
+
+    issues
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1232,5 +1475,136 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_skill_proposal_self_check_revision_backup_and_rsi_health_signals() {
+        let data_dir = temp_dir("rsi-data");
+        let home = temp_dir("rsi-home");
+        let repo_dir = temp_dir("rsi-repo");
+        fs::create_dir_all(repo_dir.join("scripts")).unwrap();
+        fs::write(repo_dir.join("scripts/existing.sh"), "#!/bin/sh\necho ok\n").unwrap();
+
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+
+        // 1. 提交 Skill 提案 -> 专享 8000 字结构自检通过
+        let skill_v1 = "---\nname: release-workflow\ndescription: \"Build and release desktop app packages\"\n---\n\n# Steps\n1. Run `scripts/missing_release.sh`\n2. Run `scripts/existing.sh`\n3. Verify bundle\n";
+        let proposal = store
+            .submit_skill_proposal(
+                "release-workflow",
+                "新增",
+                "新建桌面端发布工作流 Skill",
+                "Sevo",
+                "沉淀标准发布流程",
+                "",
+                skill_v1,
+                "Build and release desktop app packages",
+                None,
+            )
+            .unwrap();
+        assert_eq!(proposal.target_type, "skill");
+        assert_eq!(proposal.target_skill_slug, "release-workflow");
+
+        let check = store.run_self_check(&proposal.id).unwrap();
+        assert!(check.all_passed, "Skill proposal self-check failed: {:?}", check.items);
+
+        // 2. 批准落盘（v1 -> v2）应写入真源、同步多端并生成修订备份
+        let path_v1 = apply_approved_skill_proposal_with_home(
+            &data_dir,
+            &home,
+            &store,
+            "release-workflow",
+            "release-workflow",
+            "Build and release desktop app packages",
+            skill_v1,
+        )
+        .unwrap();
+        assert!(path_v1.is_file());
+
+        let skill_v2 = "---\nname: release-workflow\ndescription: \"Build and release desktop app packages\"\n---\n\n# Steps\n1. Run `scripts/missing_release.sh`\n2. Run `scripts/existing.sh`\n3. Verify notarization\n";
+        apply_approved_skill_proposal_with_home(
+            &data_dir,
+            &home,
+            &store,
+            "release-workflow",
+            "release-workflow",
+            "Build and release desktop app packages",
+            skill_v2,
+        )
+        .unwrap();
+        let rev_dir = data_dir.join("backups").join("skill-revisions");
+        assert!(rev_dir.is_dir());
+        let rev_count = fs::read_dir(&rev_dir).unwrap().count();
+        assert!(rev_count >= 1, "Expected at least 1 skill revision backup");
+
+        // 3. 添加一个触发描述高度重叠的兄弟 Skill (overlap)
+        let _ = apply_approved_skill_proposal_with_home(
+            &data_dir,
+            &home,
+            &store,
+            "release-desktop",
+            "release-desktop",
+            "Build and release desktop app packages",
+            "---\nname: release-desktop\ndescription: \"Build and release desktop app packages\"\n---\n\n# Steps\n1. Build\n2. Release\n3. Verify\n",
+        )
+        .unwrap();
+
+        // 4. 配置目标 Agent 后人为制造镜像漂移 (drift)
+        let _ = save_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            SaveWorkflowSkillInput {
+                slug: "release-workflow".to_string(),
+                name: "release-workflow".to_string(),
+                description: "Build and release desktop app packages".to_string(),
+                content: skill_v2.to_string(),
+                enabled: true,
+                target_agents: vec!["claude".to_string()],
+            },
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude/skills/release-workflow/SKILL.md"),
+            "---\nname: release-workflow\ndescription: \"Manually drifted\"\n---\n# Drifted\n",
+        )
+        .unwrap();
+
+        // 5. 构造一条关联纠正线索 (post_use_correction)
+        let recent_clues = vec![Clue {
+            id: "clue-test-1".to_string(),
+            source: "claude".to_string(),
+            canonical_thread_id: Some("sess-1".to_string()),
+            project_path: None,
+            project: "Sevo".to_string(),
+            signal_kind: "correction".to_string(),
+            title: "release-workflow 打包签名失败修复".to_string(),
+            summary: "执行 release-workflow 时忘记签名导致安装包校验失败".to_string(),
+            anchors: vec!["scripts/existing.sh".to_string()],
+            snippet: "codesign failed".to_string(),
+            status: "pending".to_string(),
+            proposal_id: None,
+            created_at: "2026-12-04 10:00:00".to_string(),
+            triage_status: "keep".to_string(),
+            triage_priority: 90,
+            triage_reason: String::new(),
+        }];
+
+        let repo_dirs = vec![repo_dir.to_string_lossy().to_string()];
+        let issues = compute_skill_rsi_issues(&data_dir, &home, &store, &repo_dirs, &recent_clues);
+        let kinds: BTreeSet<String> = issues.iter().map(|i| i.issue_kind.clone()).collect();
+        assert!(kinds.contains("stale_anchor"), "missing stale_anchor in {:?}", issues);
+        assert!(kinds.contains("drift"), "missing drift in {:?}", issues);
+        assert!(
+            kinds.contains("post_use_correction"),
+            "missing post_use_correction in {:?}",
+            issues
+        );
+        assert!(kinds.contains("overlap"), "missing overlap in {:?}", issues);
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&repo_dir);
     }
 }

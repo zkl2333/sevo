@@ -21,6 +21,7 @@ use crate::models::{
     TriageResult,
 };
 use crate::rsi;
+use crate::skill_hub;
 use crate::store::{truncate_chars, SevoStore};
 
 /// 提炼进度推送回调（由 Tauri 层注入，用于向前端发送流式事件）
@@ -2282,6 +2283,577 @@ pub fn self_heal_rsi_note(
         proposal_id: submit_res.proposal.id,
         title: submit_res.proposal.title,
         project: note.project,
+        engine_used,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSkillHealOutput {
+    #[serde(default)]
+    title: String,
+    #[serde(default, alias = "triggerHint")]
+    trigger_hint: String,
+    #[serde(default)]
+    scene: String,
+    #[serde(default, alias = "skillMarkdown")]
+    skill_markdown: String,
+}
+
+fn skill_heal_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "trigger_hint", "scene", "skill_markdown"],
+        "properties": {
+            "title": { "type": "string" },
+            "trigger_hint": { "type": "string" },
+            "scene": { "type": "string" },
+            "skill_markdown": { "type": "string" }
+        }
+    })
+}
+
+fn parse_skill_heal_output(raw: &str) -> Result<RawSkillHealOutput, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("AI 引擎返回为空".to_string());
+    }
+    if let Ok(parsed) = serde_json::from_str::<RawSkillHealOutput>(trimmed) {
+        if !parsed.skill_markdown.trim().is_empty() {
+            return Ok(parsed);
+        }
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        for key in ["result", "text", "content", "output", "message"] {
+            if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+                if let Ok(parsed) = parse_skill_heal_output(s) {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+    if let Some(slice) = extract_json_object_slice(trimmed) {
+        if slice != trimmed {
+            if let Ok(parsed) = parse_skill_heal_output(slice) {
+                return Ok(parsed);
+            }
+        }
+    }
+    Err("未能从 AI 输出中解析出合法的 Skill 自愈修订 JSON".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSynthesizeSkillOutput {
+    #[serde(default)]
+    eligible: bool,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default, alias = "triggerHint")]
+    trigger_hint: String,
+    #[serde(default)]
+    scene: String,
+    #[serde(default, alias = "skillMarkdown")]
+    skill_markdown: String,
+}
+
+fn synthesize_skill_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["eligible", "reason", "slug", "title", "trigger_hint", "scene", "skill_markdown"],
+        "properties": {
+            "eligible": { "type": "boolean" },
+            "reason": { "type": "string" },
+            "slug": { "type": "string" },
+            "title": { "type": "string" },
+            "trigger_hint": { "type": "string" },
+            "scene": { "type": "string" },
+            "skill_markdown": { "type": "string" }
+        }
+    })
+}
+
+fn parse_synthesize_skill_output(raw: &str) -> Result<RawSynthesizeSkillOutput, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("AI 引擎返回为空".to_string());
+    }
+    if let Ok(parsed) = serde_json::from_str::<RawSynthesizeSkillOutput>(trimmed) {
+        return Ok(parsed);
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        for key in ["result", "text", "content", "output", "message"] {
+            if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+                if let Ok(parsed) = parse_synthesize_skill_output(s) {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+    if let Some(slice) = extract_json_object_slice(trimmed) {
+        if slice != trimmed {
+            if let Ok(parsed) = parse_synthesize_skill_output(slice) {
+                return Ok(parsed);
+            }
+        }
+    }
+    Err("未能从 AI 输出中解析出合法的工作流 Skill 提炼 JSON".to_string())
+}
+
+fn sanitize_generated_skill_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if let Some(stripped) = trimmed.strip_prefix("sevo-") {
+        stripped.trim_matches('-').to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// RSI 工作流 Skill 自愈闭环：针对锚点失效、流程踩坑复发或触发重叠，调用总编模型生成新版 SKILL.md 提案等待人工审批
+pub fn self_heal_rsi_skill(
+    data_dir: PathBuf,
+    slug: &str,
+    issue_kind: &str,
+    clue_id: Option<&str>,
+    overlap_slug: Option<&str>,
+    preferred_engine: Option<&str>,
+) -> Result<SelfHealResult, String> {
+    let _guard = SingleFlightGuard::acquire()?;
+    let store = SevoStore::open(data_dir.clone())?;
+    let clean_slug = slug.trim().to_ascii_lowercase();
+    let detail = skill_hub::read_workflow_skill(&data_dir, &clean_slug)?;
+    let chosen_engine = resolve_quality_engine(&store, preferred_engine)?;
+    let habits = store.list_habits().unwrap_or_default();
+
+    let mut repo_dirs: Vec<String> = Vec::new();
+    if let Ok(groups) = store.list_project_mappings() {
+        for g in groups {
+            for p in g.paths {
+                if p.exists {
+                    repo_dirs.push(p.dir_path);
+                }
+            }
+        }
+    }
+    repo_dirs.sort();
+    repo_dirs.dedup();
+
+    let heal_kind = issue_kind.trim();
+    let mut context_block = String::new();
+    let mut linked_clue_ids: Vec<String> = Vec::new();
+
+    match heal_kind {
+        "stale_anchor" => {
+            let missing = rsi::find_missing_anchors(&detail.content, &repo_dirs);
+            context_block.push_str("## 体检问题类型：Skill 引用的源码/脚本锚点失效\n");
+            if missing.is_empty() {
+                context_block.push_str("请检查 SKILL.md 中引用的脚本、配置或源码路径，移除已失效路径并替换为当前仓库真实路径或通用说明。\n");
+            } else {
+                context_block.push_str("以下路径在已绑定本地仓库中不存在：\n");
+                for m in &missing {
+                    context_block.push_str(&format!("- `{m}`\n"));
+                }
+                context_block.push_str("请在修订后的 SKILL.md 中修正或移除过时路径引用，保证步骤仍然可直接执行。\n");
+            }
+        }
+        "post_use_correction" => {
+            context_block.push_str("## 体检问题类型：工作流踩坑复发（需将避坑防错检查补入 SOP）\n");
+            if let Some(cid) = clue_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(clues) = store.list_clues(Some("all")) {
+                    if let Some(clue) = clues.into_iter().find(|c| c.id == cid) {
+                        linked_clue_ids.push(clue.id.clone());
+                        context_block.push_str(&format!(
+                            "- 关联纠正/报错线索：{}\n- 摘要：{}\n- 涉及锚点：{}\n",
+                            clue.title,
+                            clue.summary,
+                            rsi::clean_clue_anchors(&clue.anchors).join(", ")
+                        ));
+                        if !clue.snippet.trim().is_empty() {
+                            context_block.push_str(&format!(
+                                "- 现场片段：\n```\n{}\n```\n",
+                                truncate_chars(&clue.snippet, 1000)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        "overlap" => {
+            context_block.push_str("## 体检问题类型：与另一工作流 Skill 触发描述高度重叠\n");
+            if let Some(other_slug) = overlap_slug.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(other) = skill_hub::read_workflow_skill(&data_dir, other_slug) {
+                    context_block.push_str(&format!(
+                        "- 重叠兄弟 Skill: `{}` ({})\n- 兄弟 Skill 当前触发描述：{}\n- 兄弟 Skill 摘要：\n```markdown\n{}\n```\n",
+                        other.slug,
+                        other.name,
+                        other.description,
+                        truncate_chars(&other.content, 1000)
+                    ));
+                }
+            }
+            context_block.push_str("请收紧并明确当前 Skill 的 YAML frontmatter `description` 触发条件与「何时不用」边界，避免与兄弟 Skill 误触发。\n");
+        }
+        other => {
+            return Err(format!(
+                "不支持的 Skill 自愈类型: {other}（仅支持 stale_anchor / post_use_correction / overlap；镜像漂移请直接执行一键同步）"
+            ));
+        }
+    }
+
+    let mut prompt = String::new();
+    prompt.push_str(&format!(
+        "{INTERNAL_RUN_MARKER}\n你是 Sevo 工作流 Skill 自愈总编。请针对以下客观体检问题，对现有 `SKILL.md` 进行精准修订，输出完整、可直接落地的新版 `SKILL.md`（保留或完善 YAML frontmatter 的 `name` 与 `description`，步骤清晰精炼 ≤220 行），严禁返回 JSON 以外的解释文字。\n\n"
+    ));
+    prompt.push_str(&format!(
+        "## 目标工作流 Skill\n- slug: `{}`\n- name: {}\n- 当前触发描述: {}\n",
+        detail.slug, detail.name, detail.description
+    ));
+    prompt.push_str(&format!(
+        "\n### 当前 SKILL.md 全文\n```markdown\n{}\n```\n\n",
+        truncate_chars(&detail.content, 5000)
+    ));
+    prompt.push_str(&context_block);
+    if !habits.is_empty() {
+        prompt.push_str("\n## 用户习惯偏好\n");
+        for h in &habits {
+            prompt.push_str(&format!("- {}\n", h.rule_text));
+        }
+    }
+    prompt.push_str(
+        "\n## 输出要求\n返回严格 JSON：`{\"title\":\"简洁修订提案标题\",\"trigger_hint\":\"一句精准的 Skill 触发条件 description（含适用与不适用边界，≤120字）\",\"scene\":\"本次自愈修订原因（1句话）\",\"skill_markdown\":\"修订后的完整 SKILL.md 正文（含 frontmatter、明确步骤清单与校验点）\"}`\n",
+    );
+
+    let schema = skill_heal_output_schema();
+    let schema_pretty =
+        serde_json::to_string_pretty(&schema).map_err(|e| format!("序列化 Schema 失败: {e}"))?;
+    let schema_compact =
+        serde_json::to_string(&schema).map_err(|e| format!("序列化紧凑 Schema 失败: {e}"))?;
+
+    let temp_dir = data_dir
+        .join("temp")
+        .join(format!("skill-heal-{}", Local::now().timestamp_millis()));
+    fs::create_dir_all(&temp_dir).map_err(|e| format!("创建 Skill 自愈临时目录失败: {e}"))?;
+    let _temp_guard = TempDirGuard {
+        path: temp_dir.clone(),
+    };
+    let schema_path = temp_dir.join("skill_heal_schema.json");
+    fs::write(&schema_path, &schema_pretty).map_err(|e| format!("写入 Schema 文件失败: {e}"))?;
+
+    let (raw_stdout, raw_stderr) = invoke_curator_cli(
+        &chosen_engine,
+        &temp_dir,
+        &schema_path,
+        &schema_compact,
+        &prompt,
+        None,
+        None,
+    )
+    .map_err(|err| {
+        save_editor_error_log(&data_dir, &chosen_engine.id, &err);
+        err
+    })?;
+
+    let parsed = parse_skill_heal_output(&raw_stdout).map_err(|err| {
+        save_editor_error_log(
+            &data_dir,
+            &chosen_engine.id,
+            &format!("SKILL-HEAL ERR: {err}\n--- STDOUT ---\n{raw_stdout}\n--- STDERR ---\n{raw_stderr}"),
+        );
+        format!("{err}（原始输出已保存至 logs/editor_last_error.txt）")
+    })?;
+
+    let title = if parsed.title.trim().is_empty() {
+        format!("修订工作流 Skill《{}》", detail.name)
+    } else {
+        parsed.title.trim().to_string()
+    };
+    let scene = if parsed.scene.trim().is_empty() {
+        match heal_kind {
+            "stale_anchor" => "RSI Skill 失效锚点自愈修订".to_string(),
+            "overlap" => "RSI Skill 触发边界去重修订".to_string(),
+            _ => "RSI Skill 流程踩坑复发强化修订".to_string(),
+        }
+    } else {
+        parsed.scene.trim().to_string()
+    };
+    let trigger_hint = if parsed.trigger_hint.trim().is_empty() {
+        detail.description.clone()
+    } else {
+        parsed.trigger_hint.trim().to_string()
+    };
+    let skill_markdown = parsed.skill_markdown.trim().to_string();
+    if skill_markdown.is_empty() {
+        return Err("AI 引擎未生成有效 SKILL.md 修订内容，请重试".to_string());
+    }
+
+    let proposal = store.submit_skill_proposal(
+        &detail.slug,
+        "修正",
+        &title,
+        "工作流Skill",
+        &scene,
+        &detail.content,
+        &skill_markdown,
+        &trigger_hint,
+        if linked_clue_ids.is_empty() {
+            None
+        } else {
+            Some(&linked_clue_ids)
+        },
+    )?;
+
+    let engine_used = if chosen_engine.model.trim().is_empty() {
+        chosen_engine.id
+    } else {
+        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
+    };
+
+    Ok(SelfHealResult {
+        proposal_id: proposal.id,
+        title: proposal.title,
+        project: proposal.project,
+        engine_used,
+    })
+}
+
+/// 从近期项目经验与线索中提炼可复用多步骤工作流 Skill（带严格 ≥3 步 SOP 准入门槛，进入提案审批队列）
+pub fn synthesize_workflow_skill(
+    data_dir: PathBuf,
+    project: Option<&str>,
+    focus_hint: Option<&str>,
+    preferred_engine: Option<&str>,
+) -> Result<SelfHealResult, String> {
+    let _guard = SingleFlightGuard::acquire()?;
+    let store = SevoStore::open(data_dir.clone())?;
+    let chosen_engine = resolve_quality_engine(&store, preferred_engine)?;
+    let habits = store.list_habits().unwrap_or_default();
+
+    let project_filter = project
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "全部" && *s != "all");
+    let focus = focus_hint.map(str::trim).unwrap_or("");
+
+    let existing_skills = skill_hub::get_skill_hub_state(&data_dir, &store)
+        .map(|s| s.workflow_skills)
+        .unwrap_or_default();
+
+    // 收集相关笔记（最多 12 条）
+    let mut notes = store.search_notes(None, project_filter, Some("personal"))?;
+    notes.truncate(12);
+    let mut note_blocks = Vec::new();
+    for item in &notes {
+        if let Ok(full) = store.read_note(&item.id) {
+            note_blocks.push(format!(
+                "### [{}] {}\n- trigger_hint: {}\n{}\n",
+                full.project,
+                full.title,
+                full.trigger_hint,
+                truncate_chars(&full.content, 700)
+            ));
+        }
+    }
+
+    // 收集近期线索（最多 18 条，优先未丢弃的）
+    let mut clues = store.list_clues(Some("all")).unwrap_or_default();
+    clues.retain(|c| c.status != "dismissed");
+    if let Some(proj) = project_filter {
+        clues.retain(|c| c.project == proj || c.project == "通用");
+    }
+    clues.truncate(18);
+    let linked_clue_ids: Vec<String> = clues.iter().take(6).map(|c| c.id.clone()).collect();
+
+    if note_blocks.is_empty() && clues.is_empty() && focus.is_empty() {
+        return Err("当前范围内暂无足够的项目笔记或近期线索可供总结工作流 Skill".to_string());
+    }
+
+    let mut prompt = String::new();
+    prompt.push_str(&format!(
+        "{INTERNAL_RUN_MARKER}\n你是 Sevo 工作流 Skill 架构师。请审视以下已有笔记与近期会话线索，判断是否已经沉淀出**真正可复用、多步骤（≥3 个明确步骤）、含校验点与避坑检查的标准作业流程（SOP）**。\n\n"
+    ));
+    prompt.push_str("## 严守准入门槛（宁缺毋滥）\n");
+    prompt.push_str("1. 如果素材只是零散知识点、单条命令、偏好事实或一次性排错，必须返回 `\"eligible\": false` 并在 `reason` 中说明原因，绝不要强行凑一个低质量 Skill。\n");
+    prompt.push_str("2. 如果某主题已经存在功能相近的托管 Skill，必须复用其既有 `slug` 做增量升级修订，绝不要重复造轮子。\n");
+    prompt.push_str("3. 新建 `slug` 必须为小写英文短横线风格（如 `release-desktop-app`），严禁以 `sevo-` 开头。\n");
+    prompt.push_str("4. 生成的 `skill_markdown` 须包含 YAML frontmatter（`name`、`description`）、清晰分步流程（≥3 步）、防错红线与最终验证清单，精炼控制在 220 行以内。\n\n");
+
+    if let Some(proj) = project_filter {
+        prompt.push_str(&format!("## 指定聚焦项目\n- `{proj}`\n\n"));
+    }
+    if !focus.is_empty() {
+        prompt.push_str(&format!("## 用户指定的流程主题/方向\n- {focus}\n\n"));
+    }
+
+    if !existing_skills.is_empty() {
+        prompt.push_str("## 现有已托管工作流 Skills（避免重复，优先复用 slug 升级）\n");
+        for sk in &existing_skills {
+            prompt.push_str(&format!(
+                "- `{}` ({}): {}\n",
+                sk.slug, sk.name, sk.description
+            ));
+        }
+        prompt.push('\n');
+    }
+
+    if !note_blocks.is_empty() {
+        prompt.push_str("## 已有项目知识笔记\n");
+        for nb in &note_blocks {
+            prompt.push_str(nb);
+            prompt.push('\n');
+        }
+    }
+
+    if !clues.is_empty() {
+        prompt.push_str("## 近期线索与实战避坑记录\n");
+        for c in &clues {
+            prompt.push_str(&format!(
+                "- [{} | {}] {}：{}\n",
+                c.project,
+                c.signal_kind,
+                c.title,
+                truncate_chars(&c.summary, 240)
+            ));
+        }
+        prompt.push('\n');
+    }
+
+    if !habits.is_empty() {
+        prompt.push_str("## 用户习惯偏好\n");
+        for h in &habits {
+            prompt.push_str(&format!("- {}\n", h.rule_text));
+        }
+        prompt.push('\n');
+    }
+
+    prompt.push_str(
+        "## 输出要求\n仅返回严格 JSON：`{\"eligible\":true/false,\"reason\":\"判断理由或不可提炼原因\",\"slug\":\"kebab-case-slug\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"精准触发描述 description（≤120字）\",\"scene\":\"本次总结沉淀背景（1句话）\",\"skill_markdown\":\"完整 SKILL.md 内容（eligible=false 时留空）\"}`\n",
+    );
+
+    let schema = synthesize_skill_output_schema();
+    let schema_pretty =
+        serde_json::to_string_pretty(&schema).map_err(|e| format!("序列化 Schema 失败: {e}"))?;
+    let schema_compact =
+        serde_json::to_string(&schema).map_err(|e| format!("序列化紧凑 Schema 失败: {e}"))?;
+
+    let temp_dir = data_dir
+        .join("temp")
+        .join(format!("skill-synth-{}", Local::now().timestamp_millis()));
+    fs::create_dir_all(&temp_dir).map_err(|e| format!("创建 Skill 提炼临时目录失败: {e}"))?;
+    let _temp_guard = TempDirGuard {
+        path: temp_dir.clone(),
+    };
+    let schema_path = temp_dir.join("skill_synth_schema.json");
+    fs::write(&schema_path, &schema_pretty).map_err(|e| format!("写入 Schema 文件失败: {e}"))?;
+
+    let (raw_stdout, raw_stderr) = invoke_curator_cli(
+        &chosen_engine,
+        &temp_dir,
+        &schema_path,
+        &schema_compact,
+        &prompt,
+        None,
+        None,
+    )
+    .map_err(|err| {
+        save_editor_error_log(&data_dir, &chosen_engine.id, &err);
+        err
+    })?;
+
+    let parsed = parse_synthesize_skill_output(&raw_stdout).map_err(|err| {
+        save_editor_error_log(
+            &data_dir,
+            &chosen_engine.id,
+            &format!("SKILL-SYNTH ERR: {err}\n--- STDOUT ---\n{raw_stdout}\n--- STDERR ---\n{raw_stderr}"),
+        );
+        format!("{err}（原始输出已保存至 logs/editor_last_error.txt）")
+    })?;
+
+    if !parsed.eligible {
+        let reason = if parsed.reason.trim().is_empty() {
+            "当前素材尚未形成可复用的多步骤工作流 SOP，暂不建议新建工作流 Skill（继续留在普通笔记中更合适）"
+                .to_string()
+        } else {
+            format!("未达到工作流 Skill 准入门槛：{}", parsed.reason.trim())
+        };
+        return Err(reason);
+    }
+
+    let slug = sanitize_generated_skill_slug(&parsed.slug);
+    if slug.is_empty() {
+        return Err("AI 引擎生成的 Skill slug 不合法，请重试或补充主题说明".to_string());
+    }
+    let skill_markdown = parsed.skill_markdown.trim().to_string();
+    if skill_markdown.is_empty() {
+        return Err("AI 引擎未生成有效 SKILL.md 正文，请重试".to_string());
+    }
+
+    let existing_detail = skill_hub::read_workflow_skill(&data_dir, &slug).ok();
+    let (kind, before_text) = match existing_detail {
+        Some(existing) => ("修正", existing.content),
+        None => ("新增", String::new()),
+    };
+
+    let title = if parsed.title.trim().is_empty() {
+        if kind == "修正" {
+            format!("升级工作流 Skill《{slug}》")
+        } else {
+            format!("新建工作流 Skill《{slug}》")
+        }
+    } else {
+        parsed.title.trim().to_string()
+    };
+    let scene = if parsed.scene.trim().is_empty() {
+        if let Some(proj) = project_filter {
+            format!("从「{proj}」近期经验与避坑线索沉淀标准工作流 Skill")
+        } else {
+            "从近期高频经验与避坑线索沉淀标准工作流 Skill".to_string()
+        }
+    } else {
+        parsed.scene.trim().to_string()
+    };
+    let trigger_hint = parsed.trigger_hint.trim().to_string();
+    let target_project = project_filter.unwrap_or("工作流Skill");
+
+    let proposal = store.submit_skill_proposal(
+        &slug,
+        kind,
+        &title,
+        target_project,
+        &scene,
+        &before_text,
+        &skill_markdown,
+        &trigger_hint,
+        if linked_clue_ids.is_empty() {
+            None
+        } else {
+            Some(&linked_clue_ids)
+        },
+    )?;
+
+    let engine_used = if chosen_engine.model.trim().is_empty() {
+        chosen_engine.id
+    } else {
+        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
+    };
+
+    Ok(SelfHealResult {
+        proposal_id: proposal.id,
+        title: proposal.title,
+        project: proposal.project,
         engine_used,
     })
 }

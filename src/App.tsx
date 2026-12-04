@@ -372,6 +372,7 @@ export default function App() {
               rsiLoading={ws.rsiLoading}
               sanitizingClues={ws.sanitizingClues}
               healingNoteKey={ws.healingNoteKey}
+              healingSkillKey={ws.healingSkillKey}
               automationSettings={ws.automationSettings}
               automationRuntime={ws.automationRuntime}
               savingAutomation={ws.savingAutomation}
@@ -381,6 +382,8 @@ export default function App() {
               onSelfHealNote={(kind, noteId, clueId) =>
                 void ws.handleSelfHealRsiNote(kind, noteId, clueId)
               }
+              onSelfHealSkill={(item) => void ws.handleSelfHealRsiSkill(item)}
+              onSyncSkillDrift={(slug) => void ws.handleSyncSkillDrift(slug)}
               onUpdateAutomation={(next) => void ws.handleUpdateAutomation(next)}
               onRunAutomationNow={() => void ws.handleRunAutomationNow()}
               onStopAutomation={() => void ws.handleStopAutomation()}
@@ -520,6 +523,7 @@ export default function App() {
               onSyncAllPeers={ws.handleSyncAllPeers}
               onRemovePeer={ws.handleRemovePeer}
               onOpenKnowledge={handleOpenKnowledge}
+              onProposalCreated={() => void ws.refreshAll()}
               onNotify={showToast}
             />
           )}

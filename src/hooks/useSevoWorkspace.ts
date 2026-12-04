@@ -21,6 +21,7 @@ import type {
   ProjectSpaceRole,
   Proposal,
   RsiHealthReport,
+  RsiSkillIssueItem,
   ScanSessionsResult,
   SkillSyncState,
   SyncPeerResult,
@@ -85,6 +86,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [rsiLoading, setRsiLoading] = useState(false)
   const [sanitizingClues, setSanitizingClues] = useState(false)
   const [healingNoteKey, setHealingNoteKey] = useState<string | null>(null)
+  const [healingSkillKey, setHealingSkillKey] = useState<string | null>(null)
   const [automationSettings, setAutomationSettings] = useState<AutomationSettings | null>(null)
   const [automationRuntime, setAutomationRuntime] = useState<AutomationRuntimeState | null>(null)
   const [savingAutomation, setSavingAutomation] = useState(false)
@@ -549,6 +551,45 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
       setHealingNoteKey(null)
+    }
+  }
+
+  const handleSelfHealRsiSkill = async (item: RsiSkillIssueItem) => {
+    if (healingSkillKey !== null) return
+    const key = `${item.issueKind}:${item.slug}:${item.relatedClueId || item.overlapSlug}`
+    setHealingSkillKey(key)
+    try {
+      const res = await api.selfHealRsiSkill(item.slug, item.issueKind, {
+        clueId: item.relatedClueId || undefined,
+        overlapSlug: item.overlapSlug || undefined,
+      })
+      showToast(
+        `已生成工作流 Skill 修订提案《${res.title}》（${res.engineUsed}），请前往待处理审阅`,
+        'success'
+      )
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setHealingSkillKey(null)
+    }
+  }
+
+  const handleSyncSkillDrift = async (slug: string) => {
+    if (healingSkillKey !== null) return
+    const key = `drift:${slug}:`
+    setHealingSkillKey(key)
+    try {
+      const res = await api.syncAllSkillsMultiAgent()
+      showToast(
+        `已将「${slug}」等工作流 Skill 对齐真源并同步至 ${res.syncedDirs.length} 个 Agent 目录`,
+        'success'
+      )
+      await refreshRsiReport()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setHealingSkillKey(null)
     }
   }
 
@@ -1125,6 +1166,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     rsiLoading,
     sanitizingClues,
     healingNoteKey,
+    healingSkillKey,
     automationSettings,
     automationRuntime,
     savingAutomation,
@@ -1155,6 +1197,8 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handleSanitizeClues,
     handlePinRsiNote,
     handleSelfHealRsiNote,
+    handleSelfHealRsiSkill,
+    handleSyncSkillDrift,
     handleUpdateAutomation,
     handleRunAutomationNow,
     handleStopAutomation,

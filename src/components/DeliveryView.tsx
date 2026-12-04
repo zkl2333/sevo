@@ -102,6 +102,7 @@ interface DeliveryViewProps {
   onSyncAllPeers: () => Promise<void>
   onRemovePeer: (endpointId: string) => Promise<void>
   onOpenKnowledge: (project?: string) => void
+  onProposalCreated?: () => void
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
 }
 
@@ -163,6 +164,7 @@ export function DeliveryView({
   onSyncAllPeers,
   onRemovePeer,
   onOpenKnowledge,
+  onProposalCreated,
   onNotify,
 }: DeliveryViewProps) {
   const [copiedEndpointId, setCopiedEndpointId] = useState(false)
@@ -609,8 +611,10 @@ export function DeliveryView({
         <SkillHubPanel
           projectIndexEnabled={skillsEnabled}
           projectIndexBusy={skillSyncBusy}
+          projects={projects}
           onToggleProjectIndex={onToggleSkillSync}
           onOpenKnowledge={onOpenKnowledge}
+          onProposalCreated={onProposalCreated}
           onNotify={onNotify}
         />
       )}

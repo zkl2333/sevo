@@ -14,6 +14,8 @@ export interface Overview {
 export interface Proposal {
   id: string
   kind: '修正' | '新增' | '清理' | string
+  targetType?: 'note' | 'skill' | string
+  targetSkillSlug?: string
   title: string
   project: string
   targetNoteId: string
@@ -371,6 +373,19 @@ export interface RsiHealthReport {
   staleAnchors: RsiStaleAnchorItem[]
   recurringPitfalls: RsiRecurringItem[]
   dormantNotes: RsiDormantNoteItem[]
+  skillIssues?: RsiSkillIssueItem[]
+}
+
+export interface RsiSkillIssueItem {
+  slug: string
+  name: string
+  issueKind: 'stale_anchor' | 'post_use_correction' | 'drift' | 'overlap' | string
+  reason: string
+  detail: string
+  missingAnchors: string[]
+  relatedClueId: string
+  relatedClueTitle: string
+  overlapSlug: string
 }
 
 export interface SanitizeCluesResult {

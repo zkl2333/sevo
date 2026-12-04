@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   Unlink,
 } from 'lucide-react'
 import { api } from '../api'
@@ -41,8 +42,10 @@ import { Switch } from './ui/switch'
 interface SkillHubPanelProps {
   projectIndexEnabled: boolean
   projectIndexBusy: boolean
+  projects?: string[]
   onToggleProjectIndex: (enabled: boolean) => void
   onOpenKnowledge: (project?: string) => void
+  onProposalCreated?: () => void
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
 }
 
@@ -68,8 +71,10 @@ description: "描述何时触发该工作流 Skill（简明清晰）"
 export function SkillHubPanel({
   projectIndexEnabled,
   projectIndexBusy,
+  projects = [],
   onToggleProjectIndex,
   onOpenKnowledge,
+  onProposalCreated,
   onNotify,
 }: SkillHubPanelProps) {
   const [hub, setHub] = useState<SkillHubState | null>(null)
@@ -96,6 +101,12 @@ export function SkillHubPanel({
   const [editTargets, setEditTargets] = useState<string[]>([])
   const [editExtraFiles, setEditExtraFiles] = useState<string[]>([])
   const [savingSkill, setSavingSkill] = useState(false)
+
+  // 从近期经验总结工作流 Skill 弹窗状态
+  const [synthOpen, setSynthOpen] = useState(false)
+  const [synthProject, setSynthProject] = useState('')
+  const [synthFocus, setSynthFocus] = useState('')
+  const [synthesizing, setSynthesizing] = useState(false)
 
   const refreshHub = useCallback(async () => {
     try {
@@ -295,6 +306,27 @@ export function SkillHubPanel({
     }
   }
 
+  const handleSynthesizeSkill = async () => {
+    setSynthesizing(true)
+    try {
+      const res = await api.synthesizeWorkflowSkill({
+        project: synthProject.trim() || undefined,
+        focusHint: synthFocus.trim() || undefined,
+      })
+      setSynthOpen(false)
+      setSynthFocus('')
+      onProposalCreated?.()
+      onNotify(
+        `已生成工作流 Skill 提案《${res.title}》（${res.engineUsed}），请前往「待处理 → 提案」审阅批准后落盘同步`,
+        'success'
+      )
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSynthesizing(false)
+    }
+  }
+
   const renderTargetChip = (
     target: AgentSkillTargetInfo,
     selected: boolean,
@@ -359,6 +391,11 @@ export function SkillHubPanel({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => setSynthOpen(true)}>
+              <Sparkles className="size-3.5 text-amber-500" strokeWidth={1.8} />
+              <span>从经验总结 Skill</span>
+            </Button>
+
             <Button variant="outline" size="sm" onClick={openNewSkillEditor}>
               <Plus className="size-3.5" strokeWidth={1.8} />
               <span>新建工作流 Skill</span>
@@ -853,6 +890,67 @@ export function SkillHubPanel({
           <Button variant="default" disabled={savingSkill} onClick={() => void handleSaveSkill()}>
             {savingSkill && <Loader2 className="size-3.5 animate-spin" />}
             <span>保存并同步</span>
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* 从近期经验总结工作流 Skill 弹窗 */}
+      <Dialog
+        open={synthOpen}
+        onClose={() => {
+          if (!synthesizing) setSynthOpen(false)
+        }}
+        size="md"
+      >
+        <DialogTitle>从近期经验总结工作流 Skill</DialogTitle>
+        <DialogDescription>
+          由总编模型审视近期笔记与实战避坑线索，仅当沉淀出可复用的多步骤 SOP（≥3 步）时才会生成工作流 Skill 提案，并进入「待处理 → 提案」等待你确认后落盘并多端同步。
+        </DialogDescription>
+        <DialogBody className="space-y-3">
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">参考范围（可选）</label>
+            <select
+              value={synthProject}
+              onChange={(e) => setSynthProject(e.target.value)}
+              disabled={synthesizing}
+              className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs text-foreground shadow-2xs outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20"
+            >
+              <option value="">全部项目近期经验</option>
+              {projects.map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">
+              期望聚焦的流程主题（可选）
+            </label>
+            <Input
+              value={synthFocus}
+              onChange={(e) => setSynthFocus(e.target.value)}
+              disabled={synthesizing}
+              placeholder="例如：桌面端打包发布检查、后端数据库迁移 SOP、前端性能排查"
+            />
+          </div>
+        </DialogBody>
+        <DialogActions>
+          <Button variant="ghost" disabled={synthesizing} onClick={() => setSynthOpen(false)}>
+            取消
+          </Button>
+          <Button
+            variant="default"
+            disabled={synthesizing}
+            onClick={() => void handleSynthesizeSkill()}
+          >
+            {synthesizing ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="size-3.5" strokeWidth={1.8} />
+            )}
+            <span>{synthesizing ? '总编总结中…' : '生成 Skill 提案'}</span>
           </Button>
         </DialogActions>
       </Dialog>

@@ -207,6 +207,32 @@ export const api = {
       clueId: clueId ?? null,
       engine: engine ?? null,
     }),
+  selfHealRsiSkill: (
+    slug: string,
+    issueKind: 'stale_anchor' | 'post_use_correction' | 'overlap' | string,
+    options?: {
+      clueId?: string
+      overlapSlug?: string
+      engine?: string
+    }
+  ) =>
+    callCommand<SelfHealResult>('self_heal_rsi_skill', {
+      slug,
+      issueKind,
+      clueId: options?.clueId ?? null,
+      overlapSlug: options?.overlapSlug ?? null,
+      engine: options?.engine ?? null,
+    }),
+  synthesizeWorkflowSkill: (options?: {
+    project?: string
+    focusHint?: string
+    engine?: string
+  }) =>
+    callCommand<SelfHealResult>('synthesize_workflow_skill', {
+      project: options?.project ?? null,
+      focusHint: options?.focusHint ?? null,
+      engine: options?.engine ?? null,
+    }),
   getAutomationSettings: () => callCommand<AutomationSettings>('get_automation_settings'),
   saveAutomationSettings: (settings: AutomationSettings) =>
     callCommand<AutomationSettings>('save_automation_settings', { settings }),

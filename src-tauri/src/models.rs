@@ -17,11 +17,19 @@ pub struct Overview {
     pub synced_skill_count: usize,
 }
 
+fn default_proposal_target_type() -> String {
+    "note".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Proposal {
     pub id: String,
     pub kind: String,
+    #[serde(default = "default_proposal_target_type")]
+    pub target_type: String, // "note" | "skill"
+    #[serde(default)]
+    pub target_skill_slug: String,
     pub title: String,
     pub project: String,
     pub target_note_id: String,
@@ -873,6 +881,25 @@ pub struct RsiDormantNoteItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RsiSkillIssueItem {
+    pub slug: String,
+    pub name: String,
+    /// stale_anchor | post_use_correction | drift | overlap
+    pub issue_kind: String,
+    pub reason: String,
+    pub detail: String,
+    #[serde(default)]
+    pub missing_anchors: Vec<String>,
+    #[serde(default)]
+    pub related_clue_id: String,
+    #[serde(default)]
+    pub related_clue_title: String,
+    #[serde(default)]
+    pub overlap_slug: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RsiHealthReport {
     pub checked_at: String,
     pub total_notes: usize,
@@ -884,6 +911,8 @@ pub struct RsiHealthReport {
     pub stale_anchors: Vec<RsiStaleAnchorItem>,
     pub recurring_pitfalls: Vec<RsiRecurringItem>,
     pub dormant_notes: Vec<RsiDormantNoteItem>,
+    #[serde(default)]
+    pub skill_issues: Vec<RsiSkillIssueItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
