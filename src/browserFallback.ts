@@ -1,4 +1,5 @@
 import type {
+  AgentHubState,
   ApproveResult,
   AutomationRunLog,
   AutomationRuntimeState,
@@ -13,8 +14,10 @@ import type {
   DropClueInput,
   Habit,
   ImportFileInput,
+  ImportMcpsResult,
   IngestSourceStatus,
   IngestState,
+  McpServerConfigInput,
   NoteDetail,
   NoteRevision,
   NoteSummary,
@@ -32,6 +35,7 @@ import type {
   ScanSessionsResult,
   SelfCheckResult,
   SkillSyncState,
+  SyncMcpsResult,
   SyncedSkillSummary,
   SyncPeerResult,
   TeamInboxItem,
@@ -64,6 +68,110 @@ let mockUpdateState: UpdateStateSnapshot = {
   errorMessage: '',
   errorDetail: '',
   lastBackupPath: '',
+}
+
+let mockAgentHubState: AgentHubState = {
+  sevoMcpBinary: '/Applications/Sevo.app/Contents/Resources/sevo-mcp',
+  sevoMcpFound: true,
+  recentHookEventCount: 3,
+  lastHookEventAt: '2026-12-04 08:15:00',
+  agents: [
+    {
+      id: 'claude',
+      label: 'Claude Code',
+      installed: true,
+      hookInstalled: false,
+      memoryTakeoverInstalled: false,
+      supportsNativeAutoMemoryToggle: true,
+      nativeAutoMemoryDisabled: false,
+      sevoMcpConnected: false,
+      existingMcpNames: [],
+      hookConfigPath: '~/.claude/settings.json',
+      memoryConfigPath: '~/.claude/CLAUDE.md',
+      mcpConfigPath: '~/.claude.json',
+      mcpFormat: 'json',
+      notes: '支持 SessionStart/PreCompact/Stop/SessionEnd 钩子，以及关闭原生 Auto Memory',
+    },
+    {
+      id: 'codex',
+      label: 'Codex CLI',
+      installed: true,
+      hookInstalled: true,
+      memoryTakeoverInstalled: true,
+      supportsNativeAutoMemoryToggle: false,
+      nativeAutoMemoryDisabled: false,
+      sevoMcpConnected: true,
+      existingMcpNames: ['sevo'],
+      hookConfigPath: '~/.codex/hooks.json',
+      memoryConfigPath: '~/.codex/AGENTS.md',
+      mcpConfigPath: '~/.codex/config.toml',
+      mcpFormat: 'toml',
+      notes: 'MCP 通过 toml_edit 无损写入 config.toml，完整保留原有注释与配置',
+    },
+    {
+      id: 'antigravity',
+      label: 'Antigravity / Gemini',
+      installed: true,
+      hookInstalled: false,
+      memoryTakeoverInstalled: false,
+      supportsNativeAutoMemoryToggle: false,
+      nativeAutoMemoryDisabled: false,
+      sevoMcpConnected: false,
+      existingMcpNames: ['screeps-assistant'],
+      hookConfigPath: '~/.gemini/config/hooks.json',
+      memoryConfigPath: '~/.gemini/GEMINI.md',
+      mcpConfigPath: '~/.gemini/config/mcp_config.json',
+      mcpFormat: 'json',
+      notes: '钩子写入独立命名块 sevo-memory，与 TSpace canvas-activity 天然隔离',
+    },
+    {
+      id: 'cursor',
+      label: 'Cursor',
+      installed: false,
+      hookInstalled: false,
+      memoryTakeoverInstalled: false,
+      supportsNativeAutoMemoryToggle: false,
+      nativeAutoMemoryDisabled: false,
+      sevoMcpConnected: false,
+      existingMcpNames: [],
+      hookConfigPath: '~/.cursor/hooks.json',
+      memoryConfigPath: '~/.cursor/rules/sevo-memory.mdc',
+      mcpConfigPath: '~/.cursor/mcp.json',
+      mcpFormat: 'json',
+      notes: '支持 stop 钩子与标准 ~/.cursor/mcp.json，不改动 Cursor 私有数据库',
+    },
+    {
+      id: 'opencode',
+      label: 'OpenCode',
+      installed: true,
+      hookInstalled: false,
+      memoryTakeoverInstalled: false,
+      supportsNativeAutoMemoryToggle: false,
+      nativeAutoMemoryDisabled: false,
+      sevoMcpConnected: false,
+      existingMcpNames: [],
+      hookConfigPath: '~/.config/opencode/plugins/sevo-memory.js',
+      memoryConfigPath: '~/.config/opencode/AGENTS.md',
+      mcpConfigPath: '~/.config/opencode/opencode.json',
+      mcpFormat: 'json',
+      notes: '通过独立插件文件 sevo-memory.js 与 opencode.json mcp 区块接入',
+    },
+  ],
+  mcpServers: [
+    {
+      id: 'sevo',
+      transport: 'stdio',
+      command: '/Applications/Sevo.app/Contents/Resources/sevo-mcp',
+      args: [],
+      url: '',
+      env: {},
+      headers: {},
+      enabled: true,
+      targetAgents: ['codex'],
+      builtinSevo: true,
+      description: 'Sevo 本地知识工作台只读检索、线索沉淀与提案提交服务',
+    },
+  ],
 }
 
 let automationSettingsDb: AutomationSettings = {
@@ -2156,6 +2264,69 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         mockUpdateState.autoInstall = args.autoInstall
       }
       return { ...mockUpdateState } satisfies UpdateStateSnapshot
+    }
+    case 'get_agent_hub_state': {
+      return structuredClone(mockAgentHubState)
+    }
+    case 'toggle_agent_hooks': {
+      const aid = String(args.agentId ?? '')
+      const enabled = Boolean(args.enabled)
+      const target = mockAgentHubState.agents.find((a) => a.id === aid)
+      if (target) target.hookInstalled = enabled
+      return structuredClone(mockAgentHubState)
+    }
+    case 'toggle_agent_memory_takeover': {
+      const aid = String(args.agentId ?? '')
+      const enabled = Boolean(args.enabled)
+      const target = mockAgentHubState.agents.find((a) => a.id === aid)
+      if (target) {
+        target.memoryTakeoverInstalled = enabled
+        if (typeof args.disableNativeAutoMemory === 'boolean') {
+          target.nativeAutoMemoryDisabled = args.disableNativeAutoMemory
+        }
+      }
+      return structuredClone(mockAgentHubState)
+    }
+    case 'toggle_agent_sevo_mcp': {
+      const aid = String(args.agentId ?? '')
+      const enabled = Boolean(args.enabled)
+      const target = mockAgentHubState.agents.find((a) => a.id === aid)
+      if (target) target.sevoMcpConnected = enabled
+      const sevoRec = mockAgentHubState.mcpServers.find((m) => m.builtinSevo)
+      if (sevoRec) {
+        sevoRec.targetAgents = sevoRec.targetAgents.filter((x) => x !== aid)
+        if (enabled) sevoRec.targetAgents.push(aid)
+      }
+      return structuredClone(mockAgentHubState)
+    }
+    case 'import_existing_mcps': {
+      return {
+        importedCount: 0,
+        mergedCount: 0,
+        state: structuredClone(mockAgentHubState),
+      } satisfies ImportMcpsResult
+    }
+    case 'save_mcp_server': {
+      const input = args.input as McpServerConfigInput
+      const idx = mockAgentHubState.mcpServers.findIndex((m) => m.id === input.id)
+      const rec = { ...input, builtinSevo: input.id === 'sevo' }
+      if (idx >= 0) mockAgentHubState.mcpServers[idx] = rec
+      else mockAgentHubState.mcpServers.push(rec)
+      return structuredClone(mockAgentHubState)
+    }
+    case 'delete_mcp_server': {
+      const sid = String(args.serverId ?? '')
+      mockAgentHubState.mcpServers = mockAgentHubState.mcpServers.filter((m) => m.id !== sid)
+      return structuredClone(mockAgentHubState)
+    }
+    case 'sync_mcps_to_agents': {
+      return {
+        syncedAgents: ['claude', 'codex'],
+        writtenEntries: mockAgentHubState.mcpServers.length,
+        removedEntries: 0,
+        warnings: [],
+        state: structuredClone(mockAgentHubState),
+      } satisfies SyncMcpsResult
     }
     default:
       throw new Error(`Unknown command: ${cmd}`)

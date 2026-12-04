@@ -49,7 +49,7 @@ type NavTab = 'dashboard' | 'pending' | 'knowledge' | 'ingest' | 'delivery'
 export default function App() {
   const [tab, setTab] = useState<NavTab>('dashboard')
   const [ingestSubTab, setIngestSubTab] = useState<IngestSubTab>('sources')
-  const [deliverySubTab, setDeliverySubTab] = useState<DeliverySubTab>('skills')
+  const [deliverySubTab, setDeliverySubTab] = useState<DeliverySubTab>('agents')
   const [knowledgeInitialProject, setKnowledgeInitialProject] = useState<string | null>(null)
   const [knowledgeInitialNoteId, setKnowledgeInitialNoteId] = useState<string | null>(null)
 

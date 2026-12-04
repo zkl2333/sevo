@@ -657,6 +657,20 @@ fn process_request(store: &SevoStore, req: &Value) -> Option<Value> {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("hook") {
+        let agent = args.get(2).map(|s| s.as_str()).unwrap_or("claude");
+        let event = args.get(3).map(|s| s.as_str()).unwrap_or("stop");
+        let mut stdin_buf = String::new();
+        let _ = io::Read::read_to_string(&mut io::stdin(), &mut stdin_buf);
+        let data_dir = resolve_data_dir();
+        let out_val = sevo_lib::agent_hub::run_hook_command(&data_dir, agent, event, &stdin_buf);
+        let stdout = io::stdout();
+        let mut out = BufWriter::new(stdout.lock());
+        let _ = write_json_line(&mut out, &out_val);
+        return;
+    }
+
     let data_dir = resolve_data_dir();
     let store = match SevoStore::open(data_dir) {
         Ok(s) => s,

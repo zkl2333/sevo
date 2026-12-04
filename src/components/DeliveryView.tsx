@@ -20,6 +20,7 @@ import {
   LogOut,
   Pencil,
   Pin,
+  Plug,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -46,6 +47,7 @@ import type {
   TrustedPeerView,
 } from '../types'
 import { MarkdownViewer } from './MarkdownViewer'
+import { AgentHubPanel } from './AgentHubPanel'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import {
@@ -59,7 +61,7 @@ import { Heading, Subheading } from './ui/heading'
 import { UiSelect } from './ui/select'
 import { Switch } from './ui/switch'
 
-export type DeliverySubTab = 'skills' | 'p2p' | 'team'
+export type DeliverySubTab = 'agents' | 'skills' | 'p2p' | 'team'
 
 interface DeliveryViewProps {
   activeSubTab: DeliverySubTab
@@ -511,7 +513,7 @@ export function DeliveryView({
         <div className="min-w-0 space-y-0.5">
           <Heading>分发与同步</Heading>
           <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
-            将沉淀的知识分发到本机全局 Skills、我的多台设备或项目共享空间。
+            统一接管本机 Agent 的 Hook、记忆与 MCP 配置，或将知识分发到全局 Skills、我的多台设备与项目共享空间。
           </p>
         </div>
 
@@ -537,6 +539,22 @@ export function DeliveryView({
           aria-label="分发与同步子面板"
           className="inline-flex items-center rounded-lg bg-muted p-0.5"
         >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'agents'}
+            onClick={() => onSubTabChange('agents')}
+            className={clsx(
+              'inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+              activeSubTab === 'agents'
+                ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                : 'text-muted-foreground hover:text-foreground'
+            )}
+          >
+            <Plug className="size-3.5 shrink-0" strokeWidth={1.75} />
+            <span>Agent 接入中心</span>
+          </button>
+
           <button
             type="button"
             role="tab"
@@ -611,6 +629,9 @@ export function DeliveryView({
           </span>
         )}
       </div>
+
+      {/* 子面板 0：统一 Agent 接入中心（Hook + 记忆接管 + MCP 注册表） */}
+      {activeSubTab === 'agents' && <AgentHubPanel onNotify={onNotify} />}
 
       {/* 子面板 1：本机全局 Skills */}
       {activeSubTab === 'skills' && (

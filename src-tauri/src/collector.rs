@@ -60,6 +60,13 @@ const INGEST_SOURCE_CATALOG: &[IngestSourceDef] = &[
         location_hint: "~/.codex/sessions",
     },
     IngestSourceDef {
+        id: "claude",
+        category: "session",
+        label: "Claude Code 会话记录",
+        description: "增量读取 Claude Code 本地会话日志中的用户纠正与工具报错修复信号",
+        location_hint: "~/.claude/projects",
+    },
+    IngestSourceDef {
         id: "cursor",
         category: "session",
         label: "Cursor 对话记录",
@@ -235,6 +242,11 @@ fn detect_ingest_source(
             .as_ref()
             .map(|r| r.join("sessions").is_dir())
             .unwrap_or(false),
+        "claude" => roots
+            .claude_root
+            .as_ref()
+            .map(|r| r.join("projects").is_dir())
+            .unwrap_or(false),
         "cursor" => roots
             .cursor_root
             .as_ref()
@@ -375,7 +387,7 @@ pub fn scan_sessions_with_roots(
 
     // Order: native richer session sources first (antigravity, codex, cursor), then tspace so cross-source dedup prefers native details
     let mappings = store.list_project_mapping_records().unwrap_or_default();
-    let ordered_session_sources = ["antigravity", "codex", "cursor", "tspace"];
+    let ordered_session_sources = ["antigravity", "codex", "claude", "cursor", "tspace"];
     let ordered_memory_sources = [
         "codex_memory",
         "tspace_memory",
@@ -405,6 +417,13 @@ pub fn scan_sessions_with_roots(
                 store,
                 &mappings,
                 roots.codex_root.as_deref(),
+                now_ms,
+                &mut session_budget,
+            ),
+            "claude" => scan_claude(
+                store,
+                &mappings,
+                roots.claude_root.as_deref(),
                 now_ms,
                 &mut session_budget,
             ),
@@ -1877,6 +1896,283 @@ fn scan_codex(
             mtime_ms,
             byte_offset: cur_offset as i64,
             last_seq: last_ordinal,
+            extra_json: json!({
+                "cwd": cached_cwd,
+                "session_id": cached_session_id,
+                "internal_run": is_internal
+            })
+            .to_string(),
+            updated_at: String::new(),
+        });
+    }
+
+    stat
+}
+
+fn collect_claude_session_files(dir: &Path, out: &mut Vec<(i64, i64, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name != "memory" && !name.starts_with('.') {
+                collect_claude_session_files(&p, out);
+            }
+        } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            if let Ok(meta) = fs::metadata(&p) {
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                out.push((mtime_ms, meta.len() as i64, p));
+            }
+        }
+    }
+}
+
+fn extract_claude_message_content(msg: &Value) -> (String, Vec<String>, bool) {
+    let mut texts = Vec::new();
+    let mut tool_errors = Vec::new();
+    let mut saw_tool_ok = false;
+
+    if let Some(content) = msg.get("content") {
+        if let Some(s) = content.as_str() {
+            if !s.trim().is_empty() {
+                texts.push(s.trim().to_string());
+            }
+        } else if let Some(arr) = content.as_array() {
+            for part in arr {
+                let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match ptype {
+                    "text" => {
+                        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                            if !t.trim().is_empty() {
+                                texts.push(t.trim().to_string());
+                            }
+                        }
+                    }
+                    "tool_result" => {
+                        let is_err = part
+                            .get("is_error")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let raw = part
+                            .get("content")
+                            .and_then(|c| {
+                                c.as_str().map(str::to_string).or_else(|| {
+                                    c.as_array().map(|a| {
+                                        a.iter()
+                                            .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                                })
+                            })
+                            .unwrap_or_default();
+                        if is_err || has_nonzero_exit_code(&raw) {
+                            tool_errors.push(raw);
+                        } else {
+                            saw_tool_ok = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    (texts.join("\n"), tool_errors, saw_tool_ok)
+}
+
+fn scan_claude(
+    store: &SevoStore,
+    mappings: &[ProjectMappingRecord],
+    root: Option<&Path>,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+) -> ScanSourceStat {
+    let mut stat = ScanSourceStat {
+        source: "claude".to_string(),
+        scanned_files: 0,
+        added_clues: 0,
+        skipped_reason: None,
+    };
+    let Some(root) = root.filter(|p| p.exists()) else {
+        stat.skipped_reason = Some("未检测到 Claude Code 本地目录".to_string());
+        return stat;
+    };
+
+    let projects_dir = root.join("projects");
+    if !projects_dir.is_dir() {
+        stat.skipped_reason = Some("未找到 Claude Code projects 会话目录".to_string());
+        return stat;
+    }
+
+    let is_cold_start = store.count_source_cursors("claude").unwrap_or(0) == 0;
+    let cutoff_ms = now_ms - COLD_START_WINDOW_MS;
+
+    let mut candidates = Vec::new();
+    collect_claude_session_files(&projects_dir, &mut candidates);
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (mtime_ms, size, session_path) in candidates {
+        let locator = session_path.to_string_lossy().to_string();
+        let prev_cursor = store.get_source_cursor("claude", &locator).ok().flatten();
+
+        if let Some(ref cur) = prev_cursor {
+            if mtime_ms <= cur.mtime_ms && size == cur.byte_offset {
+                continue;
+            }
+        }
+
+        if is_cold_start && mtime_ms < cutoff_ms {
+            let _ = store.upsert_source_cursor(&SourceCursor {
+                source: "claude".to_string(),
+                locator,
+                mtime_ms,
+                byte_offset: size,
+                last_seq: 0,
+                extra_json: json!({ "cold_skipped": true }).to_string(),
+                updated_at: String::new(),
+            });
+            continue;
+        }
+
+        if *remaining_budget == 0 {
+            break;
+        }
+
+        let prev_extra: Value = prev_cursor
+            .as_ref()
+            .and_then(|c| serde_json::from_str(&c.extra_json).ok())
+            .unwrap_or_else(|| json!({}));
+        let mut cached_cwd = prev_extra
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let mut cached_session_id = prev_extra
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let mut is_internal = prev_extra
+            .get("internal_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut start_offset = prev_cursor
+            .as_ref()
+            .map(|c| c.byte_offset.max(0) as u64)
+            .unwrap_or(0);
+        if (size as u64) < start_offset {
+            start_offset = 0;
+            is_internal = false;
+        }
+
+        let Ok(mut file) = File::open(&session_path) else {
+            continue;
+        };
+        if file.seek(SeekFrom::Start(start_offset)).is_err() {
+            continue;
+        }
+
+        stat.scanned_files += 1;
+        let mut reader = BufReader::new(file);
+        let mut cur_offset = start_offset;
+        let mut turns = Vec::new();
+        let mut line_buf = String::new();
+        let mut user_msgs_seen = 0usize;
+
+        loop {
+            line_buf.clear();
+            let n = match reader.read_line(&mut line_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            let trimmed = line_buf.trim();
+            if trimmed.is_empty() {
+                cur_offset += n as u64;
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                break;
+            };
+            cur_offset += n as u64;
+
+            if let Some(cwd) = val
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                cached_cwd = Some(cwd.to_string());
+            }
+            if let Some(sid) = val
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                cached_session_id = Some(sid.to_string());
+            }
+
+            if is_internal {
+                continue;
+            }
+
+            let rec_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(msg) = val.get("message") else {
+                continue;
+            };
+            if rec_type == "user" {
+                let (text, tool_errors, saw_tool_ok) = extract_claude_message_content(msg);
+                for err_detail in tool_errors {
+                    turns.push(TurnEvent::ToolError {
+                        tool: "claude_tool".to_string(),
+                        detail: err_detail,
+                    });
+                }
+                if saw_tool_ok {
+                    turns.push(TurnEvent::ToolOk);
+                }
+                if !text.trim().is_empty() {
+                    user_msgs_seen += 1;
+                    if user_msgs_seen <= 3 && is_internal_run_text(&text) {
+                        is_internal = true;
+                        turns.clear();
+                        continue;
+                    }
+                    turns.push(TurnEvent::User { text });
+                }
+            } else if rec_type == "assistant" {
+                let (text, _, _) = extract_claude_message_content(msg);
+                if !text.trim().is_empty() {
+                    turns.push(TurnEvent::Assistant { text });
+                }
+            }
+        }
+
+        if !is_internal && !turns.is_empty() {
+            let signals = extract_signals_from_turns(&turns);
+            stat.added_clues += persist_signals(
+                store,
+                mappings,
+                "claude",
+                cached_session_id.as_deref(),
+                cached_cwd.as_deref(),
+                signals,
+                remaining_budget,
+            );
+        }
+
+        let _ = store.upsert_source_cursor(&SourceCursor {
+            source: "claude".to_string(),
+            locator,
+            mtime_ms,
+            byte_offset: cur_offset as i64,
+            last_seq: 0,
             extra_json: json!({
                 "cwd": cached_cwd,
                 "session_id": cached_session_id,
@@ -5623,16 +5919,16 @@ pnpm test
             ..Default::default()
         };
 
-        // 1. Default ingest state has 10 sources (4 session + 6 memory), all enabled
+        // 1. Default ingest state has 11 sources (5 session + 6 memory), all enabled
         let initial = build_ingest_state(&store, &roots).expect("initial ingest state");
-        assert_eq!(initial.sources.len(), 10);
+        assert_eq!(initial.sources.len(), 11);
         assert_eq!(
             initial
                 .sources
                 .iter()
                 .filter(|s| s.category == "session")
                 .count(),
-            4
+            5
         );
         assert_eq!(
             initial

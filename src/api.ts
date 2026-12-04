@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { runBrowserFallback } from './browserFallback'
 import type {
+  AgentHubState,
   ApproveResult,
   AutomationRuntimeState,
   AutomationSettings,
@@ -14,7 +15,9 @@ import type {
   DropClueInput,
   Habit,
   ImportFileInput,
+  ImportMcpsResult,
   IngestState,
+  McpServerConfigInput,
   NoteDetail,
   NoteRevision,
   NoteSummary,
@@ -34,6 +37,7 @@ import type {
   SelfCheckResult,
   SelfHealResult,
   SkillSyncState,
+  SyncMcpsResult,
   SyncPeerResult,
   TeamInboxItem,
   TeamState,
@@ -245,4 +249,34 @@ export const api = {
 
   setUpdatePreferences: (prefs: { autoDownload?: boolean; autoInstall?: boolean }) =>
     callCommand<UpdateStateSnapshot>('set_update_preferences', prefs),
+
+  getAgentHubState: () => callCommand<AgentHubState>('get_agent_hub_state'),
+
+  toggleAgentHooks: (agentId: string, enabled: boolean) =>
+    callCommand<AgentHubState>('toggle_agent_hooks', { agentId, enabled }),
+
+  toggleAgentMemoryTakeover: (
+    agentId: string,
+    enabled: boolean,
+    disableNativeAutoMemory?: boolean
+  ) =>
+    callCommand<AgentHubState>('toggle_agent_memory_takeover', {
+      agentId,
+      enabled,
+      disableNativeAutoMemory,
+    }),
+
+  toggleAgentSevoMcp: (agentId: string, enabled: boolean) =>
+    callCommand<AgentHubState>('toggle_agent_sevo_mcp', { agentId, enabled }),
+
+  importExistingMcps: () => callCommand<ImportMcpsResult>('import_existing_mcps'),
+
+  saveMcpServer: (input: McpServerConfigInput) =>
+    callCommand<AgentHubState>('save_mcp_server', { input }),
+
+  deleteMcpServer: (serverId: string) =>
+    callCommand<AgentHubState>('delete_mcp_server', { serverId }),
+
+  syncMcpsToAgents: (agentIds?: string[]) =>
+    callCommand<SyncMcpsResult>('sync_mcps_to_agents', { agentIds }),
 }

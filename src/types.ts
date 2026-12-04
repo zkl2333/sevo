@@ -570,3 +570,70 @@ export interface UpdateStateSnapshot {
   errorDetail: string
   lastBackupPath: string
 }
+
+export interface McpServerRecord {
+  id: string
+  transport: 'stdio' | 'http' | string
+  command: string
+  args: string[]
+  url: string
+  env: Record<string, string>
+  headers: Record<string, string>
+  enabled: boolean
+  targetAgents: string[]
+  builtinSevo: boolean
+  description: string
+}
+
+export interface McpServerConfigInput {
+  id: string
+  transport: 'stdio' | 'http'
+  command: string
+  args: string[]
+  url: string
+  env: Record<string, string>
+  headers: Record<string, string>
+  enabled: boolean
+  targetAgents: string[]
+  description: string
+}
+
+export interface AgentIntegrationStatus {
+  id: string
+  label: string
+  installed: boolean
+  hookInstalled: boolean
+  memoryTakeoverInstalled: boolean
+  supportsNativeAutoMemoryToggle: boolean
+  nativeAutoMemoryDisabled: boolean
+  sevoMcpConnected: boolean
+  existingMcpNames: string[]
+  hookConfigPath: string
+  memoryConfigPath: string
+  mcpConfigPath: string
+  mcpFormat: 'json' | 'toml' | string
+  notes: string
+}
+
+export interface AgentHubState {
+  sevoMcpBinary: string
+  sevoMcpFound: boolean
+  recentHookEventCount: number
+  lastHookEventAt: string
+  agents: AgentIntegrationStatus[]
+  mcpServers: McpServerRecord[]
+}
+
+export interface ImportMcpsResult {
+  importedCount: number
+  mergedCount: number
+  state: AgentHubState
+}
+
+export interface SyncMcpsResult {
+  syncedAgents: string[]
+  writtenEntries: number
+  removedEntries: number
+  warnings: string[]
+  state: AgentHubState
+}

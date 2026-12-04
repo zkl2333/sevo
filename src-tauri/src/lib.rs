@@ -1,4 +1,5 @@
 pub mod acp;
+pub mod agent_hub;
 pub mod collector;
 pub mod curator;
 pub mod models;
@@ -974,6 +975,73 @@ fn set_update_preferences(
     )
 }
 
+#[tauri::command]
+fn get_agent_hub_state(state: State<'_, AppState>) -> agent_hub::AgentHubState {
+    agent_hub::get_agent_hub_state(&state.data_dir)
+}
+
+#[tauri::command]
+fn toggle_agent_hooks(
+    state: State<'_, AppState>,
+    agent_id: String,
+    enabled: bool,
+) -> Result<agent_hub::AgentHubState, String> {
+    agent_hub::toggle_agent_hooks(&state.data_dir, &agent_id, enabled)
+}
+
+#[tauri::command]
+fn toggle_agent_memory_takeover(
+    state: State<'_, AppState>,
+    agent_id: String,
+    enabled: bool,
+    disable_native_auto_memory: Option<bool>,
+) -> Result<agent_hub::AgentHubState, String> {
+    agent_hub::toggle_agent_memory_takeover(
+        &state.data_dir,
+        &agent_id,
+        enabled,
+        disable_native_auto_memory,
+    )
+}
+
+#[tauri::command]
+fn toggle_agent_sevo_mcp(
+    state: State<'_, AppState>,
+    agent_id: String,
+    enabled: bool,
+) -> Result<agent_hub::AgentHubState, String> {
+    agent_hub::toggle_agent_sevo_mcp(&state.data_dir, &agent_id, enabled)
+}
+
+#[tauri::command]
+fn import_existing_mcps(state: State<'_, AppState>) -> Result<agent_hub::ImportMcpsResult, String> {
+    agent_hub::import_existing_mcps(&state.data_dir)
+}
+
+#[tauri::command]
+fn save_mcp_server(
+    state: State<'_, AppState>,
+    input: agent_hub::McpServerConfigInput,
+) -> Result<agent_hub::AgentHubState, String> {
+    agent_hub::save_mcp_server(&state.data_dir, input)
+}
+
+#[tauri::command]
+fn delete_mcp_server(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<agent_hub::AgentHubState, String> {
+    agent_hub::delete_mcp_server(&state.data_dir, &server_id)
+}
+
+#[tauri::command]
+fn sync_mcps_to_agents(
+    state: State<'_, AppState>,
+    agent_ids: Option<Vec<String>>,
+) -> Result<agent_hub::SyncMcpsResult, String> {
+    agent_hub::sync_mcps_to_agents(&state.data_dir, agent_ids)
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         state.updater.set_window_visible(true);
@@ -1068,6 +1136,30 @@ pub fn run() {
             let p2p_start = p2p_boot.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = p2p_start.start_if_enabled().await;
+            });
+
+            // 监听外部 Agent Hook（Stop / PreCompact / SessionEnd）写入的事件队列，5 秒内实时唤醒采集与清仓流
+            let hook_watch_dir = data_dir_auto.clone();
+            let hook_watch_auto = automation_bg.clone();
+            let hook_watch_store = store_auto.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_fp = agent_hub::hook_events_fingerprint(&hook_watch_dir);
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let cur_fp = agent_hub::hook_events_fingerprint(&hook_watch_dir);
+                    if cur_fp.is_some() && cur_fp != last_fp {
+                        last_fp = cur_fp;
+                        let mode = hook_watch_store
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get_automation_settings().ok())
+                            .map(|s| s.mode)
+                            .unwrap_or_else(|| "manual".to_string());
+                        if mode != "manual" {
+                            let _ = hook_watch_auto.request_run("hook_event");
+                        }
+                    }
+                }
             });
 
             // 后台无感升级调度器：15s 启动验活 + 4h 静默巡检预下载 + 托盘闲置 10 分钟无任务自动静默升级
@@ -1714,6 +1806,14 @@ pub fn run() {
             install_update_now,
             snooze_update,
             set_update_preferences,
+            get_agent_hub_state,
+            toggle_agent_hooks,
+            toggle_agent_memory_takeover,
+            toggle_agent_sevo_mcp,
+            import_existing_mcps,
+            save_mcp_server,
+            delete_mcp_server,
+            sync_mcps_to_agents,
         ])
         .build(tauri::generate_context!())
         .expect("构建 Sevo 桌面应用失败");
