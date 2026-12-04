@@ -395,15 +395,32 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
     assert_eq!(dismissed_record.related_note_id, "");
     assert_eq!(dismissed_record.related_skill_slug, "");
 
-    // RSI health report must surface both fast-model note recurrence & skill post_use_correction without bigram guessing
+    // RSI health report must surface both fast-model note recurrence (with dual-pane metadata) & skill post_use_correction without bigram guessing
     let rsi_report = store.get_rsi_health_report().unwrap();
+    let rec = rsi_report
+        .recurring_pitfalls
+        .iter()
+        .find(|r| r.clue_id == high_clue.id && r.note_id == seeded_note_id)
+        .expect("RSI report should surface fast-model related_note_id recurrence");
+    assert_eq!(rec.clue_summary, high_clue.summary);
+    assert_eq!(rec.clue_signal_kind, high_clue.signal_kind);
+    assert_eq!(rec.clue_priority, 5);
+    assert!(!rec.clue_created_at.is_empty());
     assert!(
-        rsi_report
-            .recurring_pitfalls
-            .iter()
-            .any(|r| r.clue_id == high_clue.id && r.note_id == seeded_note_id),
-        "RSI report should surface fast-model related_note_id recurrence: {:?}",
-        rsi_report.recurring_pitfalls
+        rec.clue_anchors.is_empty(),
+        "generic entry basename src-tauri/src/lib.rs should be filtered from display anchors: {:?}",
+        rec.clue_anchors
+    );
+    assert!(
+        rec.note_trigger_hint
+            .contains("编写 Tauri 后台任务读取共享状态时"),
+        "note_trigger_hint should contain seeded trigger text: {}",
+        rec.note_trigger_hint
+    );
+    assert!(
+        rec.note_excerpt.contains("避免锁竞争阻塞主线程"),
+        "note_excerpt should contain digest of note body: {}",
+        rec.note_excerpt
     );
     assert!(
         rsi_report
@@ -415,6 +432,66 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
         "RSI report should surface fast-model related_skill_slug issue: {:?}",
         rsi_report.skill_issues
     );
+
+    // Dismissing note + skill recurrence persists across get_rsi_health_report()
+    let extra_skill_dir = temp_dir.join("skills").join("skill-dismiss-check");
+    std::fs::create_dir_all(&extra_skill_dir).unwrap();
+    std::fs::write(
+        extra_skill_dir.join("SKILL.md"),
+        "---\nname: skill-dismiss-check\ndescription: \"验证数据库迁移与脚本部署校验\"\n---\n# Skill Dismiss Check\n",
+    )
+    .unwrap();
+    let extra_clue = store
+        .drop_clue(DropClueInput {
+            project: "Sevo".to_string(),
+            title: "二次验证判定无关".to_string(),
+            summary: "验证 dismiss_rsi_recurrence 持久化抑制".to_string(),
+            snippet: None,
+            anchors: vec!["src/main.ts".to_string()],
+            signal_kind: Some("correction".to_string()),
+            project_path: None,
+        })
+        .unwrap();
+    store
+        .apply_clue_triage_with_relations(
+            &extra_clue.id,
+            true,
+            3,
+            "重复踩坑复测",
+            &seeded_note_id,
+            "skill-dismiss-check",
+        )
+        .unwrap();
+    let rsi_with_extra = store.get_rsi_health_report().unwrap();
+    assert!(rsi_with_extra
+        .recurring_pitfalls
+        .iter()
+        .any(|r| r.clue_id == extra_clue.id && r.note_id == seeded_note_id));
+    assert!(rsi_with_extra
+        .skill_issues
+        .iter()
+        .any(|s| s.slug == "skill-dismiss-check"
+            && s.issue_kind == "post_use_correction"
+            && s.related_clue_id == extra_clue.id));
+
+    store
+        .dismiss_rsi_recurrence(&extra_clue.id, &seeded_note_id)
+        .unwrap();
+    store
+        .dismiss_rsi_recurrence(&extra_clue.id, "skill-dismiss-check")
+        .unwrap();
+    let rsi_after_dismiss = store.get_rsi_health_report().unwrap();
+    assert!(!rsi_after_dismiss
+        .recurring_pitfalls
+        .iter()
+        .any(|r| r.clue_id == extra_clue.id && r.note_id == seeded_note_id));
+    assert!(!rsi_after_dismiss
+        .skill_issues
+        .iter()
+        .any(|s| s.slug == "skill-dismiss-check"
+            && s.issue_kind == "post_use_correction"
+            && s.related_clue_id == extra_clue.id));
+    store.dismiss_clue_by_user(&extra_clue.id).unwrap();
 
     // Step B: Restore dismissed clue works cleanly (safety net)
     let restored_clue = store.restore_clue(&noise_clue.id).unwrap();

@@ -1669,6 +1669,11 @@ impl SevoStore {
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS rsi_dismissed_pairs (
+                    pair_key TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_clues_status ON clues(status);
                 CREATE INDEX IF NOT EXISTS idx_dismissal_feedback_created ON dismissal_feedback(created_at);
                 CREATE INDEX IF NOT EXISTS idx_clues_thread ON clues(canonical_thread_id);
@@ -5370,6 +5375,51 @@ impl SevoStore {
         })
     }
 
+    fn list_dismissed_rsi_pairs(&self) -> HashSet<String> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT pair_key FROM rsi_dismissed_pairs")
+        else {
+            return HashSet::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+            return HashSet::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    /// 持久化标记复发对照对为「判定无关」，不再在健康体检中重复提醒
+    pub fn dismiss_rsi_recurrence(&self, clue_id: &str, target_id: &str) -> Result<(), String> {
+        let clue_trimmed = clue_id.trim();
+        let target_trimmed = target_id.trim();
+        if clue_trimmed.is_empty() || target_trimmed.is_empty() {
+            return Err("clue_id 与 target_id 均不能为空".to_string());
+        }
+        let target_lower = target_trimmed.to_ascii_lowercase();
+        let pair_key = format!("{clue_trimmed}:{target_lower}");
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO rsi_dismissed_pairs (pair_key, created_at) VALUES (?1, ?2)",
+                params![pair_key, now_str()],
+            )
+            .map_err(|e| format!("记录判定无关复发对失败: {e}"))?;
+
+        self.conn
+            .execute(
+                "UPDATE clues SET related_note_id = '' WHERE id = ?1 AND related_note_id = ?2",
+                params![clue_trimmed, target_trimmed],
+            )
+            .map_err(|e| format!("清理线索关联笔记失败: {e}"))?;
+        self.conn
+            .execute(
+                "UPDATE clues SET related_skill_slug = '' WHERE id = ?1 AND LOWER(related_skill_slug) = ?2",
+                params![clue_trimmed, target_lower],
+            )
+            .map_err(|e| format!("清理线索关联 Skill 失败: {e}"))?;
+
+        Ok(())
+    }
+
     /// 汇总知识库健康与自进化体检报告（锚点失效 / 同类踩坑复发与命中后质检 / 沉睡条目 / 脏线索统计）
     pub fn get_rsi_health_report(&self) -> Result<RsiHealthReport, String> {
         let summaries = self.search_notes(None, Some("personal"), None)?;
@@ -5427,6 +5477,7 @@ impl SevoStore {
         }
 
         // 2. 同类踩坑复发检测 + 命中后仍复发反向质检 + 存量脏线索计数
+        let dismissed_pairs = self.list_dismissed_rsi_pairs();
         let mut recurring_pitfalls: Vec<RsiRecurringItem> = Vec::new();
         let mut dirty_clue_count: usize = 0;
         let pending_clues = self.list_clues(Some("pending"))?;
@@ -5490,27 +5541,20 @@ impl SevoStore {
                     })
                     .unwrap_or_else(|| clue.project.clone());
 
-                let matched_note = {
+                let matched_note = if !clue.triage_status.trim().is_empty() {
                     let rel_id = clue.related_note_id.trim();
-                    if !rel_id.is_empty() {
-                        note_meta.get(rel_id).map(|m| {
-                            let reason = if !clue.triage_reason.trim().is_empty() {
-                                format!("快模型初筛识别与已有笔记语义复发：{}", clue.triage_reason.trim())
-                            } else {
-                                "快模型初筛识别与已有笔记发生同类踩坑复发".to_string()
-                            };
-                            (
-                                m.id.clone(),
-                                m.title.clone(),
-                                reason,
-                                true,
-                            )
-                        })
-                    } else {
-                        None
+                    if rel_id.is_empty() {
+                        continue;
                     }
-                }
-                .or_else(|| {
+                    note_meta.get(rel_id).map(|m| {
+                        let reason = if !clue.triage_reason.trim().is_empty() {
+                            format!("快模型识别：{}", clue.triage_reason.trim())
+                        } else {
+                            "快模型识别为同一机制踩坑复发".to_string()
+                        };
+                        (m.id.clone(), m.title.clone(), reason, true)
+                    })
+                } else {
                     let notes = load_notes(&effective_project, &mut note_cache);
                     if notes.is_empty() {
                         None
@@ -5522,9 +5566,14 @@ impl SevoStore {
                             &notes,
                         )
                     }
-                });
+                };
 
                 if let Some((note_id, note_title, reason, high_confidence_match)) = matched_note {
+                    if dismissed_pairs
+                        .contains(&format!("{}:{}", clue.id, note_id.to_ascii_lowercase()))
+                    {
+                        continue;
+                    }
                     if !seen_pair.insert((clue.id.clone(), note_id.clone())) {
                         continue;
                     }
@@ -5542,6 +5591,13 @@ impl SevoStore {
                             hit_then_recurred || pinned_anchor_recurred
                         })
                         .unwrap_or(false);
+                    let note_excerpt = self
+                        .read_note(&note_id)
+                        .ok()
+                        .map(|d| build_pinned_digest(&d.content, 220))
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| meta.map(|m| m.excerpt.clone()))
+                        .unwrap_or_default();
 
                     recurring_pitfalls.push(RsiRecurringItem {
                         clue_id: clue.id.clone(),
@@ -5557,6 +5613,15 @@ impl SevoStore {
                         },
                         note_hit_count,
                         note_pinned,
+                        clue_summary: clue.summary.clone(),
+                        clue_signal_kind: clue.signal_kind.clone(),
+                        clue_priority: clue.triage_priority,
+                        clue_created_at: clue.created_at.clone(),
+                        clue_anchors: rsi::filter_display_clue_anchors(&clue.anchors),
+                        note_trigger_hint: meta
+                            .map(|m| m.trigger_hint.clone())
+                            .unwrap_or_default(),
+                        note_excerpt,
                     });
                 }
                 if recurring_pitfalls.len() >= 24 {
@@ -5595,13 +5660,22 @@ impl SevoStore {
             .flat_map(|v| v.iter().cloned())
             .collect();
         let all_recent_clues = self.list_clues(Some("all")).unwrap_or_default();
-        let skill_issues = crate::skill_hub::compute_skill_rsi_issues(
+        let mut skill_issues = crate::skill_hub::compute_skill_rsi_issues(
             &self.data_dir,
             &crate::agent_hub::user_home_dir(),
             self,
             &all_repo_dirs,
             &all_recent_clues,
         );
+        skill_issues.retain(|item| {
+            !(item.issue_kind == "post_use_correction"
+                && !item.related_clue_id.trim().is_empty()
+                && dismissed_pairs.contains(&format!(
+                    "{}:{}",
+                    item.related_clue_id.trim(),
+                    item.slug.to_ascii_lowercase()
+                )))
+        });
 
         Ok(RsiHealthReport {
             checked_at: now_str(),
@@ -10540,12 +10614,12 @@ mod tests {
             .update_note_trigger(&g_any.id, "查询第三方库文档或迁移版本时查阅")
             .expect("trigger any");
 
-        // Create a project note with a clean anchor
+        // Create a project note with a clean anchor and an exclusive symbol anchor
         let p_note = store
             .create_note(
                 "my-rust-app",
                 "配置加载规范",
-                "# 配置加载规范\n\n- 核心配置在 `src/config.rs`\n",
+                "# 配置加载规范\n\n- 核心配置在 `src/config.rs`，重载间隔使用 `CONFIG_RELOAD_INTERVAL`\n",
             )
             .expect("create proj note");
 
@@ -10566,7 +10640,7 @@ mod tests {
             params![
                 "clue-dirty-1",
                 "/tmp/my-rust-app.worktrees/fix-bad-wt",
-                r#"["config.rs](file:///tmp/my-rust-app.worktrees/fix-bad-wt/src/config.rs#L1-L5)","src/","Game\\?\\.shard|typeof"]"#,
+                r#"["config.rs](file:///tmp/my-rust-app.worktrees/fix-bad-wt/src/config.rs#L1-L5)","CONFIG_RELOAD_INTERVAL","src/","Game\\?\\.shard|typeof"]"#,
             ],
         );
         let _ = store.conn.execute(
@@ -10582,7 +10656,7 @@ mod tests {
             .recurring_pitfalls
             .iter()
             .find(|x| x.clue_id == "clue-dirty-1" && x.note_id == p_note.id)
-            .expect("must detect recurrence even through dirty markdown anchor & worktree");
+            .expect("must detect recurrence via symbol anchor even with dirty markdown anchor & worktree");
         assert_eq!(rec1.recurrence_kind, "recall_miss");
 
         // Record a hit on p_note -> clue created_at (2099) >= last_hit_at -> must flip to post_hit_recurrence!
@@ -10604,13 +10678,141 @@ mod tests {
         let clues_after = store.list_clues(Some("pending")).expect("list clues after");
         let c1 = clues_after.iter().find(|c| c.id == "clue-dirty-1").unwrap();
         assert_eq!(c1.project, "my-rust-app");
-        assert_eq!(c1.anchors, vec!["src/config.rs".to_string()]);
+        assert_eq!(
+            c1.anchors,
+            vec![
+                "src/config.rs".to_string(),
+                "CONFIG_RELOAD_INTERVAL".to_string()
+            ]
+        );
         let c2 = clues_after.iter().find(|c| c.id == "clue-uuid-2").unwrap();
         assert_eq!(c2.project, "通用");
         assert!(c2.anchors.is_empty());
 
         let r3 = store.get_rsi_health_report().expect("rsi report 3");
         assert_eq!(r3.dirty_clue_count, 0);
+    }
+
+    #[test]
+    fn test_rsi_recurrence_respects_triage_and_dismiss_pair() {
+        let tmp = TempDirGuard::new("rsi-triage-dismiss");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        let note = store
+            .create_note(
+                "sevo-app",
+                "主入口生命周期规范",
+                "# 主入口生命周期规范\n\n- 修改 `src/main.ts` 需保留初始化顺序\n- 若涉及 `ROUTE_GARRISON_WAVE` 须校验波次上限\n",
+            )
+            .expect("create note");
+        store
+            .update_note_trigger(&note.id, "调整应用启动或主入口初始化时查阅")
+            .expect("update trigger");
+
+        // Create a managed skill so post_use_correction filtering is also verified
+        let skill_dir = tmp.path.join("skills").join("pool-guard");
+        fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: pool-guard\ndescription: \"连接池边界检查\"\n---\n# Pool Guard\n",
+        )
+        .expect("write skill");
+
+        // 1. Triaged clue with empty related_note_id sharing src/main.ts (and even symbol anchor) must NEVER fall back
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES (?1, 'tspace', 'th-t1', '', 'sevo-app', '踩坑排障', '修改主入口构建脚本', '只是同文件改动', '[\"src/main.ts\",\"ROUTE_GARRISON_WAVE\"]', '', 'pending', NULL, '2026-12-04 10:00:00', 'keep', 3, '无关旧笔记', '', '')",
+                params!["clue-triaged-no-rel"],
+            )
+            .expect("insert clue-triaged-no-rel");
+
+        // 2. Untriaged clue sharing only file path src/main.ts must NOT false-positive either
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+                 VALUES (?1, 'tspace', 'th-t2', '', 'sevo-app', '踩坑排障', '仅共享入口文件', '修改 src/main.ts 样式', '[\"src/main.ts\"]', '', 'pending', NULL, '2026-12-04 10:05:00')",
+                params!["clue-untriaged-path"],
+            )
+            .expect("insert clue-untriaged-path");
+
+        // 3. Triaged clue with explicit related_note_id and related_skill_slug
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES (?1, 'tspace', 'th-t3', '', 'sevo-app', '用户纠正', '启动初始化顺序被破坏', '新逻辑在挂载前读取了配置，导致初始化竞态', '[\"src/main.ts\",\"ROUTE_GARRISON_WAVE\",\"src/boot.ts\"]', '', 'pending', NULL, '2026-12-04 10:10:00', 'keep', 4, '同一启动顺序竞态机制', ?2, 'pool-guard')",
+                params!["clue-triaged-hit", note.id],
+            )
+            .expect("insert clue-triaged-hit");
+
+        let report1 = store.get_rsi_health_report().expect("report 1");
+        assert!(
+            !report1
+                .recurring_pitfalls
+                .iter()
+                .any(|r| r.clue_id == "clue-triaged-no-rel" || r.clue_id == "clue-untriaged-path"),
+            "triaged empty-related and path-only clues must not trigger recurrence: {:?}",
+            report1.recurring_pitfalls
+        );
+        let hit = report1
+            .recurring_pitfalls
+            .iter()
+            .find(|r| r.clue_id == "clue-triaged-hit" && r.note_id == note.id)
+            .expect("must include triaged related_note_id recurrence");
+        assert_eq!(hit.reason, "快模型识别：同一启动顺序竞态机制");
+        assert_eq!(hit.clue_summary, "新逻辑在挂载前读取了配置，导致初始化竞态");
+        assert_eq!(hit.clue_signal_kind, "用户纠正");
+        assert_eq!(hit.clue_priority, 4);
+        assert_eq!(hit.clue_created_at, "2026-12-04 10:10:00");
+        assert_eq!(
+            hit.clue_anchors,
+            vec!["ROUTE_GARRISON_WAVE".to_string(), "src/boot.ts".to_string()]
+        );
+        assert_eq!(hit.note_trigger_hint, "调整应用启动或主入口初始化时查阅");
+        assert!(hit.note_excerpt.contains("ROUTE_GARRISON_WAVE"));
+
+        assert!(
+            report1
+                .skill_issues
+                .iter()
+                .any(|s| s.slug == "pool-guard"
+                    && s.issue_kind == "post_use_correction"
+                    && s.related_clue_id == "clue-triaged-hit"),
+            "skill post_use_correction should appear before dismiss"
+        );
+
+        // Dismiss note recurrence pair & skill recurrence pair
+        store
+            .dismiss_rsi_recurrence("clue-triaged-hit", &note.id)
+            .expect("dismiss note recurrence");
+        store
+            .dismiss_rsi_recurrence("clue-triaged-hit", "pool-guard")
+            .expect("dismiss skill recurrence");
+
+        let clue_after = store.get_clue("clue-triaged-hit").expect("get clue after");
+        assert_eq!(clue_after.related_note_id, "");
+        assert_eq!(clue_after.related_skill_slug, "");
+
+        let report2 = store.get_rsi_health_report().expect("report 2");
+        assert!(
+            !report2
+                .recurring_pitfalls
+                .iter()
+                .any(|r| r.clue_id == "clue-triaged-hit" && r.note_id == note.id),
+            "dismissed note recurrence must not reappear"
+        );
+        assert!(
+            !report2
+                .skill_issues
+                .iter()
+                .any(|s| s.slug == "pool-guard"
+                    && s.issue_kind == "post_use_correction"
+                    && s.related_clue_id == "clue-triaged-hit"),
+            "dismissed skill post_use_correction must not reappear"
+        );
     }
 
     #[test]

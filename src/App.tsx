@@ -418,6 +418,9 @@ export default function App() {
               onRefreshRsi={() => void ws.refreshRsiReport()}
               onSanitizeClues={() => void ws.handleSanitizeClues()}
               onPinRsiNote={(noteId, pinned) => void ws.handlePinRsiNote(noteId, pinned)}
+              onDismissRsiRecurrence={(clueId, targetId) =>
+                void ws.handleDismissRsiRecurrence(clueId, targetId)
+              }
               onSelfHealNote={(kind, noteId, clueId) =>
                 void ws.handleSelfHealRsiNote(kind, noteId, clueId)
               }

@@ -882,6 +882,20 @@ pub struct RsiRecurringItem {
     pub note_hit_count: u32,
     #[serde(default)]
     pub note_pinned: bool,
+    #[serde(default)]
+    pub clue_summary: String,
+    #[serde(default)]
+    pub clue_signal_kind: String,
+    #[serde(default)]
+    pub clue_priority: u8,
+    #[serde(default)]
+    pub clue_created_at: String,
+    #[serde(default)]
+    pub clue_anchors: Vec<String>,
+    #[serde(default)]
+    pub note_trigger_hint: String,
+    #[serde(default)]
+    pub note_excerpt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

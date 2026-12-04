@@ -439,6 +439,15 @@ async fn get_rsi_health_report(state: State<'_, AppState>) -> Result<RsiHealthRe
 }
 
 #[tauri::command]
+fn dismiss_rsi_recurrence(
+    clue_id: String,
+    target_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    lock_store(&state)?.dismiss_rsi_recurrence(&clue_id, &target_id)
+}
+
+#[tauri::command]
 fn get_automation_settings(state: State<AppState>) -> Result<AutomationSettings, String> {
     lock_store(&state)?.get_automation_settings()
 }
@@ -2159,6 +2168,7 @@ pub fn run() {
             curate_clues,
             cancel_curate,
             get_rsi_health_report,
+            dismiss_rsi_recurrence,
             sanitize_existing_clues,
             self_heal_rsi_note,
             self_heal_rsi_skill,

@@ -195,6 +195,8 @@ export const api = {
   cancelCurate: (runId: string) => callCommand<boolean>('cancel_curate', { runId }),
 
   getRsiHealthReport: () => callCommand<RsiHealthReport>('get_rsi_health_report'),
+  dismissRsiRecurrence: (clueId: string, targetId: string) =>
+    callCommand<void>('dismiss_rsi_recurrence', { clueId, targetId }),
   sanitizeExistingClues: () => callCommand<SanitizeCluesResult>('sanitize_existing_clues'),
   selfHealRsiNote: (
     kind: 'stale_anchor' | 'recurrence',

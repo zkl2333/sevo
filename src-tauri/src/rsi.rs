@@ -760,12 +760,21 @@ pub fn find_missing_anchors(markdown: &str, repo_roots: &[String]) -> Vec<String
     missing
 }
 
-fn is_generic_basename(anchor_lower: &str) -> bool {
-    let leaf = anchor_lower.rsplit('/').next().unwrap_or(anchor_lower);
-    !anchor_lower.contains('/') && GENERIC_BASENAMES.contains(&leaf)
+fn is_generic_anchor_leaf(anchor: &str) -> bool {
+    let leaf = anchor.rsplit('/').next().unwrap_or(anchor).to_ascii_lowercase();
+    GENERIC_BASENAMES.contains(&leaf.as_str())
 }
 
-/// 确定性源码/符号锚点复发检测（零滑窗猜词，语义级复发统一由快模型初筛关联 `related_note_id`）：
+/// 过滤掉通用入口文件名（无论是否包含 `/` 路径前缀），供审阅卡片展示核心锚点（最多保留 4 个）
+pub fn filter_display_clue_anchors(anchors: &[String]) -> Vec<String> {
+    clean_clue_anchors(anchors)
+        .into_iter()
+        .filter(|a| !is_generic_anchor_leaf(a))
+        .take(4)
+        .collect()
+}
+
+/// 确定性专属符号锚点回退检测（零文件路径盲猜与零滑窗猜词，语义级复发统一由快模型初筛关联 `related_note_id`）：
 /// `notes`: `(note_id, title, trigger_hint, content)`
 /// 返回 `(note_id, note_title, reason, matched_by_anchor)`
 pub fn detect_clue_note_recurrence(
@@ -784,37 +793,7 @@ pub fn detect_clue_note_recurrence(
         return None;
     }
 
-    // 1a. 按非通用源码路径锚点精确重合判定
-    for (note_id, title, _hint, content) in notes {
-        let note_anchors = extract_code_anchors(content);
-        for na in note_anchors {
-            let na_lower = na.to_ascii_lowercase();
-            let na_leaf = na_lower.rsplit('/').next().unwrap_or(&na_lower);
-            for ca in &normalized_clue_anchors {
-                if is_generic_basename(ca) {
-                    continue;
-                }
-                let matched = if ca.contains('/') {
-                    ca == &na_lower
-                        || ca.ends_with(&format!("/{na_lower}"))
-                        || na_lower.ends_with(&format!("/{ca}"))
-                } else {
-                    // 单文件名锚点仅在非通用文件名时匹配笔记锚点的文件名
-                    !GENERIC_BASENAMES.contains(&na_leaf) && ca == na_leaf
-                };
-                if matched {
-                    return Some((
-                        note_id.clone(),
-                        title.clone(),
-                        format!("再次命中已记录源码锚点 {na}"),
-                        true,
-                    ));
-                }
-            }
-        }
-    }
-
-    // 1b. 独立代码符号/常量锚点（长度 >= 8 且含下划线）在笔记正文中按词边界精确命中
+    // 仅保留 1b：非通用独立代码符号/常量锚点（长度 >= 8 且含下划线）在笔记正文中按词边界精确命中
     let symbol_anchors: Vec<&String> = normalized_clue_anchors
         .iter()
         .filter(|a| !a.contains('/') && !a.contains('.') && a.contains('_') && a.len() >= 8)
@@ -827,7 +806,7 @@ pub fn detect_clue_note_recurrence(
                     return Some((
                         note_id.clone(),
                         title.clone(),
-                        format!("再次命中已记录符号锚点 {sym}"),
+                        format!("命中专属符号 {sym}"),
                         true,
                     ));
                 }
@@ -979,22 +958,25 @@ mod tests {
             "note-1".to_string(),
             "按 shard 覆盖配置避免硬编码 shard 判断".to_string(),
             "修改 shard 配置时查阅".to_string(),
-            "核心配置在 `src/config/profiles/official.ts`".to_string(),
+            "核心配置在 `src/config/profiles/official.ts` 与 `src/main.ts`".to_string(),
         )];
 
-        // Dirty Markdown link anchor from real TSpace/Antigravity session must still match!
-        let hit1 = detect_clue_note_recurrence(
+        // Shared file paths (even non-generic paths like src/config/profiles/official.ts or generic src/main.ts)
+        // must NOT trigger false-positive recurrence in Rust fallback layer.
+        let path_only_1 = detect_clue_note_recurrence(
             "用户纠正：不应该是是个配置吗？",
             "之前直接改了配置文件",
             &[
                 "official.ts](file:///Users/zkl2333/workspace/game/screepsWorld/screeps-bot.worktrees/antigravity-2/src/config/profiles/official.ts#L9-L20)"
                     .to_string(),
+                "src/main.ts".to_string(),
             ],
             &notes,
-        )
-        .expect("must match dirty markdown link anchor");
-        assert_eq!(hit1.0, "note-1");
-        assert!(hit1.3);
+        );
+        assert!(
+            path_only_1.is_none(),
+            "file-path-only overlap must not false-positive as pitfall recurrence: {path_only_1:?}"
+        );
 
         // Exact symbol anchor hit (>= 8 chars with underscore)
         let notes2 = vec![(
@@ -1011,6 +993,7 @@ mod tests {
         )
         .expect("must match exact symbol anchor");
         assert_eq!(hit2.0, "note-2");
+        assert!(hit2.2.contains("route_garrison_wave"));
         assert!(hit2.3);
 
         // Pure text bigram overlap without deterministic code/symbol anchors must NOT false-positive in Rust layer
@@ -1023,6 +1006,29 @@ mod tests {
         assert!(
             no_hit.is_none(),
             "pseudo-semantic bigram overlap must not match in Rust layer"
+        );
+
+        // filter_display_clue_anchors must strip generic entry basenames even with path prefixes and cap at 4
+        let filtered = filter_display_clue_anchors(&[
+            "src/main.ts".to_string(),
+            "src/index.ts".to_string(),
+            "src-tauri/src/lib.rs".to_string(),
+            "src/App.tsx".to_string(),
+            "package.json".to_string(),
+            "ROUTE_GARRISON_WAVE".to_string(),
+            "src/config/profiles/official.ts".to_string(),
+            "src/store.rs".to_string(),
+            "src/rsi.rs".to_string(),
+            "EXTRA_IGNORED_SYM".to_string(),
+        ]);
+        assert_eq!(
+            filtered,
+            vec![
+                "ROUTE_GARRISON_WAVE",
+                "src/config/profiles/official.ts",
+                "src/store.rs",
+                "src/rsi.rs",
+            ]
         );
     }
 }

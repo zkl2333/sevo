@@ -65,6 +65,7 @@ interface DashboardViewProps {
   onRefreshRsi: () => void
   onSanitizeClues: () => void
   onPinRsiNote: (noteId: string, pinned: boolean) => void
+  onDismissRsiRecurrence: (clueId: string, targetId: string) => void
   onSelfHealNote: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
   onSelfHealSkill: (item: RsiSkillIssueItem) => void
   onSyncSkillDrift: (slug: string) => void
@@ -111,6 +112,7 @@ export function DashboardView({
   onRefreshRsi,
   onSanitizeClues,
   onPinRsiNote,
+  onDismissRsiRecurrence,
   onSelfHealNote,
   onSelfHealSkill,
   onSyncSkillDrift,
@@ -419,6 +421,7 @@ export function DashboardView({
         onOpenSkills={onOpenSkills}
         onSanitizeClues={onSanitizeClues}
         onPinNote={onPinRsiNote}
+        onDismissRecurrence={onDismissRsiRecurrence}
         onSelfHealNote={onSelfHealNote}
         onSelfHealSkill={onSelfHealSkill}
         onSyncSkillDrift={onSyncSkillDrift}

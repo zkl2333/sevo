@@ -375,6 +375,13 @@ export interface RsiRecurringItem {
   recurrenceKind?: 'recall_miss' | 'post_hit_recurrence' | string
   noteHitCount?: number
   notePinned?: boolean
+  clueSummary?: string
+  clueSignalKind?: string
+  cluePriority?: number
+  clueCreatedAt?: string
+  clueAnchors?: string[]
+  noteTriggerHint?: string
+  noteExcerpt?: string
 }
 
 export interface RsiDormantNoteItem {

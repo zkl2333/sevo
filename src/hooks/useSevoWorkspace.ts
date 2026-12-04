@@ -550,6 +550,16 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     }
   }
 
+  const handleDismissRsiRecurrence = async (clueId: string, targetId: string) => {
+    try {
+      await api.dismissRsiRecurrence(clueId, targetId)
+      showToast('已标记为无关，后续不再重复提醒', 'info')
+      await refreshRsiReport(true)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
   const handleSelfHealRsiNote = async (
     kind: 'stale_anchor' | 'recurrence',
     noteId: string,
@@ -1253,6 +1263,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     refreshRsiReport,
     handleSanitizeClues,
     handlePinRsiNote,
+    handleDismissRsiRecurrence,
     handleSelfHealRsiNote,
     handleSelfHealRsiSkill,
     handleSyncSkillDrift,

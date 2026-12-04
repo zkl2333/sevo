@@ -51,6 +51,8 @@ import type {
   AdoptSkillInput,
 } from './types'
 
+let mockDismissedRsiPairs = new Set<string>()
+
 let mockUpdateState: UpdateStateSnapshot = {
   currentVersion: '0.3.5',
   supported: true,
@@ -2314,6 +2316,44 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
     }
     case 'get_rsi_health_report': {
       const totalHits = notesDb.reduce((acc, n) => acc + (n.hitCount ?? 0), 0)
+      const sampleRecurring = [
+        {
+          clueId: 'clue-tspace-demo-1',
+          clueTitle: '用户纠正：PC 客户端重连超时应查 ws_heartbeat_timeout 而非 http_timeout',
+          noteId: 'personal-desktop-client-client-identity',
+          project: '桌面客户端',
+          noteTitle: '客户端上报标识说明',
+          reason: '快模型识别：同一掉线排查日志字段混淆问题',
+          recurrenceKind: 'post_hit_recurrence',
+          noteHitCount: 3,
+          notePinned: true,
+          clueSummary: '用户在排查掉线工单时纠正了旧日志字段名，明确 PC 端心跳超时字段为 ws_heartbeat_timeout。',
+          clueSignalKind: '用户纠正',
+          cluePriority: 4,
+          clueCreatedAt: '2026-12-02 18:10:00',
+          clueAnchors: ['src/main/ws/heartbeat.ts', 'ws_heartbeat_timeout'],
+          noteTriggerHint: '排查桌面端掉线或查询客户端上报日志字段时查阅',
+          noteExcerpt: '排查掉线和登录异常时，先核对日志里的上报字段：统一使用 client_id 区分终端来源，旧字段 device_tag 已废弃。',
+        },
+        {
+          clueId: 'clue-codex-demo-3',
+          clueTitle: '排障修复：批量订单导出偶发 504 需检查 logs-east 慢查询索引',
+          noteId: 'personal-cloud-console-elk-domains',
+          project: '云端控制台',
+          noteTitle: '常用日志查询入口',
+          reason: '快模型识别：华东集群慢查询入口未命中',
+          recurrenceKind: 'recall_miss',
+          noteHitCount: 0,
+          notePinned: false,
+          clueSummary: '连续 2 次导出接口压测超时后定位到缺失分片时间范围条件，补齐日期范围后恢复 300ms 内响应。',
+          clueSignalKind: '踩坑排障',
+          cluePriority: 3,
+          clueCreatedAt: '2026-12-02 18:40:00',
+          clueAnchors: ['src/services/orderExport.ts'],
+          noteTriggerHint: '排查多区域异步订单日志、选择对应集群查询入口时阅读',
+          noteExcerpt: '排查多区域与异步订单问题时，按环境选择对应入口：主集群 logs.internal.example、华东集群 logs-east.internal.example。',
+        },
+      ].filter((item) => !mockDismissedRsiPairs.has(`${item.clueId}:${item.noteId.toLowerCase()}`))
       return {
         checkedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
         totalNotes: notesDb.filter((n) => n.scope === 'personal').length,
@@ -2322,10 +2362,18 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         dismissalFeedbackCount: 0,
         dirtyClueCount: 0,
         staleAnchors: [],
-        recurringPitfalls: [],
+        recurringPitfalls: sampleRecurring,
         dormantNotes: [],
         skillIssues: [],
       } satisfies RsiHealthReport
+    }
+    case 'dismiss_rsi_recurrence': {
+      const clueId = String(args.clueId ?? '').trim()
+      const targetId = String(args.targetId ?? '').trim().toLowerCase()
+      if (clueId && targetId) {
+        mockDismissedRsiPairs.add(`${clueId}:${targetId}`)
+      }
+      return undefined
     }
     case 'sanitize_existing_clues': {
       return {
