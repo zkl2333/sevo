@@ -1,17 +1,21 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import {
   ArrowRight,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   FolderGit2,
   Inbox,
   Layers,
   Loader2,
+  Radar,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Users,
+  Zap,
 } from 'lucide-react'
 import type {
   AutomationRuntimeState,
@@ -34,6 +38,8 @@ import { RsiHealthPanel } from './RsiHealthPanel'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card'
+import { UiSelect } from './ui/select'
+import { Switch } from './ui/switch'
 
 interface DashboardViewProps {
   overview: Overview | null
@@ -66,10 +72,13 @@ interface DashboardViewProps {
   onRunAutomationNow: () => void
   onStopAutomation: () => void
   onScanSessions: () => void
+  onToggleIngestSource?: (sourceId: string, enabled: boolean) => void
+  togglingSourceId?: string | null
   onSyncAllPeers: () => void
   onSyncPeer: (endpointId: string) => void
   onOpenPending: () => void
   onOpenKnowledge: (project?: string, noteId?: string) => void
+  onOpenRunHistory?: (runId?: string) => void
   onOpenIngestSources: () => void
   onOpenProjectMapping: () => void
   onOpenCuratorEngines: () => void
@@ -109,10 +118,13 @@ export function DashboardView({
   onRunAutomationNow,
   onStopAutomation,
   onScanSessions,
+  onToggleIngestSource,
+  togglingSourceId,
   onSyncAllPeers,
   onSyncPeer,
   onOpenPending,
   onOpenKnowledge,
+  onOpenRunHistory,
   onOpenIngestSources,
   onOpenProjectMapping,
   onOpenCuratorEngines,
@@ -141,17 +153,20 @@ export function DashboardView({
   const peers = p2pState?.peers ?? []
   const onlinePeerCount = peers.filter((p) => p.lanOnline).length
 
+  const [showSourceSwitches, setShowSourceSwitches] = useState(false)
+
+  const availableEngines = useMemo(
+    () => curatorEngines.filter((e) => e.available),
+    [curatorEngines]
+  )
   const preferredEngine = useMemo(
     () =>
-      curatorEngines.find((e) => e.preferred && e.available) ??
-      curatorEngines.find((e) => e.available) ??
+      availableEngines.find((e) => e.preferred) ??
+      availableEngines[0] ??
       null,
-    [curatorEngines]
+    [availableEngines]
   )
-  const readyEngineCount = useMemo(
-    () => curatorEngines.filter((e) => e.available).length,
-    [curatorEngines]
-  )
+  const readyEngineCount = availableEngines.length
 
   const enabledIngestSources = useMemo(
     () => (ingestState?.sources ?? []).filter((s) => s.enabled).length,
@@ -388,6 +403,7 @@ export function DashboardView({
         onStop={onStopAutomation}
         onOpenModels={onOpenCuratorEngines}
         onOpenPending={onOpenPending}
+        onOpenRunHistory={onOpenRunHistory}
       />
 
       {/* 知识库健康与自进化体检 */}
@@ -554,88 +570,304 @@ export function DashboardView({
           <Card>
             <CardHeader className="flex flex-wrap items-center justify-between gap-2 pb-3">
               <div>
-                <CardTitle>提炼引擎与采集</CardTitle>
-                <CardDescription>默认总编模型与本机数据源状态。</CardDescription>
+                <div className="flex items-center gap-2">
+                  <CardTitle>提炼引擎与采集</CardTitle>
+                  <span
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground"
+                    title="本机可用的 CLI / HTTP API 模型连接数"
+                  >
+                    <span
+                      className={`size-1.5 rounded-full ${
+                        preferredEngine ? 'bg-emerald-500' : 'bg-amber-400'
+                      }`}
+                    />
+                    <span>{preferredEngine ? `${readyEngineCount} 个就绪` : '未就绪'}</span>
+                  </span>
+                </div>
+                <CardDescription>快速切换双模型槽位与本机采集源开关。</CardDescription>
               </div>
               <Button variant="ghost" size="xs" onClick={onOpenCuratorEngines}>
                 <Cpu className="size-3.5 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
-                <span>配置引擎</span>
+                <span>详细配置</span>
               </Button>
             </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="rounded-lg bg-zinc-900/[0.028] dark:bg-white/[0.04] px-3.5 py-3 space-y-2.5">
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">高质量总编</span>
-                    <Badge tone={preferredEngine ? 'emerald' : 'amber'}>
-                      {preferredEngine ? `已就绪 (${readyEngineCount})` : '未检测到'}
-                    </Badge>
+
+            <CardContent className="divide-y divide-border/65 pt-0">
+              {/* 1. 双模型快捷切换 */}
+              {(() => {
+                const qId = automationSettings?.qualityEngineId?.trim() || ''
+                const qEngine =
+                  (qId ? availableEngines.find((e) => e.id === qId) : null) ?? preferredEngine
+                const qModel = automationSettings?.qualityModel?.trim() || qEngine?.model || ''
+                const qModels = qEngine?.availableModels ?? []
+                const qModelOptions = [
+                  {
+                    value: '',
+                    label: qEngine?.model ? `默认 (${qEngine.model.split('/').pop()})` : '连接默认',
+                  },
+                  ...qModels.map((m) => ({
+                    value: m.id,
+                    label: m.id.split('/').pop() || m.id,
+                  })),
+                ]
+                if (
+                  automationSettings?.qualityModel &&
+                  !qModels.some((m) => m.id === automationSettings.qualityModel)
+                ) {
+                  qModelOptions.push({
+                    value: automationSettings.qualityModel,
+                    label: automationSettings.qualityModel.split('/').pop() || automationSettings.qualityModel,
+                  })
+                }
+
+                const fastId = automationSettings?.fastEngineId?.trim() || ''
+                const fastEngine =
+                  (fastId ? availableEngines.find((e) => e.id === fastId) : null) ?? qEngine
+                const fastModel = automationSettings?.fastModel?.trim() || ''
+                const fastModels = fastEngine?.availableModels ?? []
+                const fastModelOptions = [
+                  {
+                    value: '',
+                    label: fastEngine?.model
+                      ? `默认 (${fastEngine.model.split('/').pop()})`
+                      : '跟随默认',
+                  },
+                  ...fastModels.map((m) => ({
+                    value: m.id,
+                    label: m.id.split('/').pop() || m.id,
+                  })),
+                ]
+                if (fastModel && !fastModels.some((m) => m.id === fastModel)) {
+                  fastModelOptions.push({
+                    value: fastModel,
+                    label: fastModel.split('/').pop() || fastModel,
+                  })
+                }
+
+                const engineOptions = availableEngines.map((e) => ({
+                  value: e.id,
+                  label: e.label,
+                }))
+
+                return (
+                  <div className="space-y-3 pb-3.5">
+                    {!preferredEngine || !automationSettings ? (
+                      <div className="rounded-lg border border-dashed border-border bg-muted/30 px-3.5 py-3 text-xs text-muted-foreground">
+                        尚未检测到可用 CLI 或 HTTP API 连接，点击右上角「详细配置」接入模型。
+                      </div>
+                    ) : (
+                      <>
+                        {/* 主力模型 */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                              <Sparkles className="size-3.5 text-amber-500" strokeWidth={1.9} />
+                              <span>主力提炼</span>
+                            </span>
+                            {qModel && (
+                              <span
+                                title={qModel}
+                                className="max-w-[160px] truncate font-mono text-[11px] text-muted-foreground"
+                              >
+                                {qModel.split('/').pop()}
+                              </span>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <UiSelect
+                              ariaLabel="快捷切换主力提炼引擎"
+                              size="xs"
+                              disabled={savingAutomation || engineOptions.length === 0}
+                              value={qEngine?.id ?? ''}
+                              onValueChange={(val) => {
+                                const picked = availableEngines.find((e) => e.id === val)
+                                onUpdateAutomation({
+                                  ...automationSettings,
+                                  qualityEngineId: val,
+                                  qualityModel: picked?.model || '',
+                                })
+                              }}
+                              options={engineOptions}
+                            />
+                            <UiSelect
+                              ariaLabel="快捷切换主力提炼模型"
+                              size="xs"
+                              disabled={savingAutomation || !qEngine}
+                              value={automationSettings.qualityModel || ''}
+                              onValueChange={(val) =>
+                                onUpdateAutomation({
+                                  ...automationSettings,
+                                  qualityModel: val,
+                                })
+                              }
+                              options={qModelOptions}
+                            />
+                          </div>
+                        </div>
+
+                        {/* 批量初筛快模型 */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                              <Zap className="size-3.5 text-emerald-500" strokeWidth={1.9} />
+                              <span>批量初筛</span>
+                            </span>
+                            <span
+                              title={fastModel || fastEngine?.model || '跟随主力'}
+                              className="max-w-[160px] truncate font-mono text-[11px] text-muted-foreground"
+                            >
+                              {fastId || fastModel
+                                ? (fastModel || fastEngine?.model || fastEngine?.label || '').split('/').pop()
+                                : '跟随主力'}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <UiSelect
+                              ariaLabel="快捷切换批量初筛引擎"
+                              size="xs"
+                              disabled={savingAutomation}
+                              value={fastId}
+                              onValueChange={(val) => {
+                                const picked = availableEngines.find((e) => e.id === val)
+                                onUpdateAutomation({
+                                  ...automationSettings,
+                                  fastEngineId: val,
+                                  fastModel: val ? picked?.model || '' : '',
+                                })
+                              }}
+                              options={[
+                                { value: '', label: '跟随主力连接' },
+                                ...engineOptions,
+                              ]}
+                            />
+                            <UiSelect
+                              ariaLabel="快捷切换批量初筛模型"
+                              size="xs"
+                              disabled={savingAutomation || !fastEngine}
+                              value={fastModel}
+                              onValueChange={(val) =>
+                                onUpdateAutomation({
+                                  ...automationSettings,
+                                  fastModel: val,
+                                })
+                              }
+                              options={fastModelOptions}
+                            />
+                          </div>
+                        </div>
+                      </>
+                    )}
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                    {(() => {
-                      const qId = automationSettings?.qualityEngineId?.trim() || ''
-                      const qEngine =
-                        (qId ? curatorEngines.find((e) => e.id === qId && e.available) : null) ??
-                        preferredEngine
-                      const qModel = automationSettings?.qualityModel?.trim() || qEngine?.model || ''
-                      return (
-                        <>
-                          <span className="text-[13.5px] font-medium text-zinc-900 dark:text-zinc-100">
-                            {qEngine ? qEngine.label : '尚未就绪任何 CLI 或 HTTP API 连接'}
-                          </span>
-                          {qModel && (
-                            <Badge tone="violet" className="font-mono text-[10.5px]">
-                              {qModel}
-                            </Badge>
-                          )}
-                        </>
-                      )
-                    })()}
+                )
+              })()}
+
+              {/* 2. 采集来源状态与快捷开关 */}
+              <div className="space-y-2.5 pt-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                      <Radar className="size-3.5 text-muted-foreground" strokeWidth={1.8} />
+                      <span>本机采集来源</span>
+                      <span className="tabular-nums text-muted-foreground">
+                        {enabledIngestSources}/{totalIngestSources}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
+                      上次扫描：{ingestState?.lastScannedAt || '尚未扫描'}
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      disabled={scanningSessions || enabledIngestSources === 0}
+                      onClick={onScanSessions}
+                      title="立即扫描所有已启用采集源"
+                      aria-label="立即扫描采集源"
+                    >
+                      <RefreshCw
+                        className={`size-3.5 text-muted-foreground ${scanningSessions ? 'animate-spin' : ''}`}
+                        strokeWidth={1.8}
+                      />
+                    </Button>
+                    {onToggleIngestSource && (ingestState?.sources?.length ?? 0) > 0 && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => setShowSourceSwitches((prev) => !prev)}
+                      >
+                        <span>{showSourceSwitches ? '收起' : '快捷开关'}</span>
+                        {showSourceSwitches ? (
+                          <ChevronUp className="size-3" strokeWidth={1.9} />
+                        ) : (
+                          <ChevronDown className="size-3" strokeWidth={1.9} />
+                        )}
+                      </Button>
+                    )}
                   </div>
                 </div>
 
-                {preferredEngine && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11.5px]">
-                    <span className="text-zinc-500 dark:text-zinc-400">快模型（批量初筛）</span>
-                    <span className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-300">
-                      {(() => {
-                        const fastId = automationSettings?.fastEngineId?.trim() || ''
-                        const fastModel = automationSettings?.fastModel?.trim() || ''
-                        const fastEngine = fastId
-                          ? curatorEngines.find((e) => e.id === fastId && e.available) ?? preferredEngine
-                          : preferredEngine
-                        const label = fastId || fastModel ? fastEngine.label : '跟随总编'
-                        return (
-                          <>
-                            <span>{label}</span>
-                            {fastModel && (
-                              <Badge tone="emerald" className="font-mono text-[10px]">
-                                {fastModel}
-                              </Badge>
-                            )}
-                          </>
-                        )
-                      })()}
-                    </span>
+                {/* 极简启用占比条 */}
+                {totalIngestSources > 0 && (
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full rounded-full bg-foreground/75 transition-all duration-300"
+                      style={{
+                        width: `${Math.round((enabledIngestSources / totalIngestSources) * 100)}%`,
+                      }}
+                    />
                   </div>
                 )}
-              </div>
 
-              <button
-                type="button"
-                onClick={onOpenIngestSources}
-                className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-border px-3.5 py-2.5 text-left transition-colors hover:border-foreground/20 hover:bg-accent"
-              >
-                <div className="space-y-0.5">
-                  <div className="text-xs font-medium text-zinc-800 dark:text-zinc-200">
-                    已启用 {enabledIngestSources} / {totalIngestSources} 个采集来源
-                  </div>
-                  <div className="text-[11.5px] tabular-nums text-zinc-400 dark:text-zinc-500">
-                    上次扫描：{ingestState?.lastScannedAt || '尚未扫描'}
-                  </div>
+                {showSourceSwitches && onToggleIngestSource && ingestState && (
+                  <ul className="max-h-52 divide-y divide-border/55 overflow-y-auto rounded-lg border border-border/75 bg-muted/25">
+                    {ingestState.sources.map((src) => {
+                      const busy = togglingSourceId === src.id || scanningSessions
+                      return (
+                        <li
+                          key={src.id}
+                          className="flex items-center justify-between gap-2 px-2.5 py-2 text-xs"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={`size-1.5 shrink-0 rounded-full ${
+                                src.detected ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
+                              }`}
+                              title={src.detected ? '本机已检测到' : '未检测到数据'}
+                            />
+                            <span
+                              className={`truncate ${
+                                src.enabled ? 'text-foreground' : 'text-muted-foreground'
+                              }`}
+                            >
+                              {src.label}
+                            </span>
+                          </div>
+                          <Switch
+                            aria-label={`切换采集源 ${src.label}`}
+                            color="dark/zinc"
+                            checked={src.enabled}
+                            disabled={busy}
+                            onChange={(val) => onToggleIngestSource(src.id, val)}
+                          />
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={onOpenIngestSources}
+                    className="inline-flex cursor-pointer items-center gap-1 text-[11.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    <span>管理全部采集源</span>
+                    <ArrowRight className="size-3" strokeWidth={1.85} />
+                  </button>
                 </div>
-                <ArrowRight className="size-3.5 text-zinc-400 dark:text-zinc-500" />
-              </button>
+              </div>
             </CardContent>
           </Card>
 

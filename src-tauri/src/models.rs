@@ -775,7 +775,7 @@ pub struct AutomationSettings {
     /// 高质量模型思考级别：`""`（默认）| `"off"` | `"low"` | `"medium"` | `"high"`
     #[serde(default)]
     pub quality_reasoning_effort: String,
-    /// 快模型（量大管饱）引擎 ID；空表示与高质量模型共用同一引擎
+    /// 快模型（批量初筛）引擎 ID；空表示与高质量模型共用同一引擎
     #[serde(default)]
     pub fast_engine_id: String,
     /// 快模型 ID（空表示跟随所选引擎默认模型）

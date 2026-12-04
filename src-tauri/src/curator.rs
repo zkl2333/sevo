@@ -771,6 +771,63 @@ fn build_http_endpoint(base_url: &str, suffix: &str) -> String {
     format!("{base}/{suf}")
 }
 
+/// 将上游 API 返回的报错正文整理为可读摘要：优先提取 JSON error.message，若返回 HTML 网关页则剥离标签提取标题。
+fn summarize_http_error_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "空响应".to_string();
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            for candidate in [
+                val.get("error").and_then(|e| e.get("message")).and_then(|v| v.as_str()),
+                val.get("error").and_then(|v| v.as_str()),
+                val.get("message").and_then(|v| v.as_str()),
+                val.get("detail").and_then(|v| v.as_str()),
+            ] {
+                if let Some(msg) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+                    return truncate_chars(&msg.split_whitespace().collect::<Vec<_>>().join(" "), 220);
+                }
+            }
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("<html") || lower.contains("<!doctype") || lower.contains("<title>") {
+        if let (Some(start), Some(end)) = (lower.find("<title>"), lower.find("</title>")) {
+            let title_start = start + "<title>".len();
+            if end > title_start && end <= trimmed.len() {
+                let title = trimmed[title_start..end]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !title.is_empty() {
+                    return format!("网关返回错误页（{title}）");
+                }
+            }
+        }
+        // 剥离 HTML 标签保留纯文本
+        let mut plain = String::with_capacity(trimmed.len().min(256));
+        let mut in_tag = false;
+        for ch in trimmed.chars() {
+            match ch {
+                '<' => {
+                    in_tag = true;
+                    plain.push(' ');
+                }
+                '>' => in_tag = false,
+                _ if !in_tag => plain.push(ch),
+                _ => {}
+            }
+        }
+        let cleaned = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !cleaned.is_empty() {
+            return format!("网关返回错误页（{}）", truncate_chars(&cleaned, 120));
+        }
+        return "上游网关返回 HTML 错误页".to_string();
+    }
+    truncate_chars(&trimmed.split_whitespace().collect::<Vec<_>>().join(" "), 240)
+}
+
 fn run_http_future<F, T>(fut: F) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>>,
@@ -854,7 +911,7 @@ async fn probe_http_api_engine(
         Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            last_err = format!("GET {models_url} 返回 HTTP {status}: {}", truncate_chars(&body, 180));
+            last_err = format!("GET {models_url} 返回 HTTP {status}: {}", summarize_http_error_body(&body));
         }
         Err(err) => {
             last_err = format!("连接 {models_url} 失败: {err}");
@@ -989,7 +1046,7 @@ async fn invoke_http_api_async(
                 if !status.is_success() {
                     return Err((
                         status.as_u16(),
-                        format!("Anthropic API 返回 HTTP {status}: {}", truncate_chars(&text, 320)),
+                        format!("Anthropic API 返回 HTTP {status}: {}", summarize_http_error_body(&text)),
                     ));
                 }
                 let parsed: Value = serde_json::from_str(&text)
@@ -1053,7 +1110,7 @@ async fn invoke_http_api_async(
                         status.as_u16(),
                         format!(
                             "OpenAI 兼容 API 返回 HTTP {status}: {}",
-                            truncate_chars(&text, 320)
+                            summarize_http_error_body(&text)
                         ),
                     ));
                 }
@@ -3388,7 +3445,7 @@ pub fn resolve_quality_engine(
     Ok(chosen)
 }
 
-/// 解析「快模型（量大管饱）」槽位：读取 `fast_engine_id + fast_model`；未指定连接时自动复用高质量模型连接。
+/// 解析「快模型（批量初筛）」槽位：读取 `fast_engine_id + fast_model`；未指定连接时自动复用高质量模型连接。
 pub fn resolve_fast_engine(store: &SevoStore) -> Result<CuratorEngineInfo, String> {
     let settings = store.get_automation_settings().unwrap_or_default();
     let engines = list_curator_engines(store)?;
@@ -3431,7 +3488,7 @@ pub fn triage_pending_clues(
     triage_pending_clues_with_progress(data_dir, clue_ids, project_filter, max_batch, None, None, cancel)
 }
 
-/// 使用快模型（量大管饱）对未初筛待处理线索做大批量去噪与优先级打分（支持实时进度推送）：
+/// 使用快模型（批量初筛）对未初筛待处理线索做批量去噪与优先级打分（支持实时进度推送）：
 /// - 过程态废话、一次性琐事、已完全被现有笔记覆盖的线索自动归档（可随时一键恢复）；
 /// - 真正有长期复用价值的踩坑/规范/纠偏保留并标记 1..5 优先级，供高质量模型精准提炼。
 pub fn triage_pending_clues_with_progress(

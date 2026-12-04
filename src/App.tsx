@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Download,
   FolderOpen,
+  History,
   Inbox,
   Info,
   LayoutDashboard,
@@ -35,6 +36,7 @@ import { DeliveryView, type DeliverySubTab } from './components/DeliveryView'
 import { IngestView, type IngestSubTab } from './components/IngestView'
 import { KnowledgeView } from './components/KnowledgeView'
 import { PendingView } from './components/PendingView'
+import { RunHistoryView } from './components/RunHistoryView'
 import { UpdateModal } from './components/UpdateModal'
 import { WindowTitleBar, isMacOverlayTitleBar } from './components/WindowTitleBar'
 import { useSevoWorkspace } from './hooks/useSevoWorkspace'
@@ -44,7 +46,7 @@ import { useTheme } from './hooks/useTheme'
 
 export type { ToastTone } from './hooks/useToast'
 
-type NavTab = 'dashboard' | 'pending' | 'knowledge' | 'ingest' | 'delivery'
+type NavTab = 'dashboard' | 'pending' | 'knowledge' | 'runs' | 'ingest' | 'delivery'
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>('dashboard')
@@ -52,6 +54,7 @@ export default function App() {
   const [deliverySubTab, setDeliverySubTab] = useState<DeliverySubTab>('agents')
   const [knowledgeInitialProject, setKnowledgeInitialProject] = useState<string | null>(null)
   const [knowledgeInitialNoteId, setKnowledgeInitialNoteId] = useState<string | null>(null)
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
 
   const { toast, showToast, dismissToast } = useToast()
   const updater = useUpdater(showToast)
@@ -92,6 +95,11 @@ export default function App() {
   const handleOpenSkills = useCallback(() => {
     setDeliverySubTab('skills')
     setTab('delivery')
+  }, [])
+
+  const handleOpenRuns = useCallback((runId?: string) => {
+    setSelectedRunId(runId?.trim() || null)
+    setTab('runs')
   }, [])
 
   const inTauri = isTauriRuntime()
@@ -219,6 +227,21 @@ export default function App() {
                           {totalNoteCount}
                         </span>
                       )}
+                    </SidebarItem>
+
+                    <SidebarItem
+                      current={tab === 'runs'}
+                      onClick={() => handleOpenRuns()}
+                    >
+                      <History data-slot="icon" strokeWidth={1.75} />
+                      <SidebarLabel className="text-[13px]">运行记录</SidebarLabel>
+                      {ws.automationRuntime?.running ? (
+                        <span className="ml-auto size-2 rounded-full bg-sky-500 animate-pulse" />
+                      ) : (ws.automationRuntime?.recentRuns?.length ?? 0) > 0 ? (
+                        <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
+                          {ws.automationRuntime?.recentRuns.length}
+                        </span>
+                      ) : null}
                     </SidebarItem>
                   </SidebarSection>
                 </div>
@@ -388,10 +411,15 @@ export default function App() {
               onRunAutomationNow={() => void ws.handleRunAutomationNow()}
               onStopAutomation={() => void ws.handleStopAutomation()}
               onScanSessions={() => void ws.handleScanSessions()}
+              onToggleIngestSource={(sourceId, enabled) =>
+                void ws.handleToggleIngestSource(sourceId, enabled)
+              }
+              togglingSourceId={ws.togglingSourceId}
               onSyncAllPeers={() => void ws.handleSyncAllPeers()}
               onSyncPeer={(id) => void ws.handleSyncPeer(id)}
               onOpenPending={() => setTab('pending')}
               onOpenKnowledge={handleOpenKnowledge}
+              onOpenRunHistory={handleOpenRuns}
               onOpenIngestSources={handleOpenIngestSources}
               onOpenProjectMapping={handleOpenProjectMapping}
               onOpenCuratorEngines={handleOpenCuratorEngines}
@@ -458,6 +486,20 @@ export default function App() {
               initialNoteId={knowledgeInitialNoteId}
               onInitialProjectConsumed={() => setKnowledgeInitialProject(null)}
               onInitialNoteConsumed={() => setKnowledgeInitialNoteId(null)}
+            />
+          )}
+
+          {tab === 'runs' && (
+            <RunHistoryView
+              runtime={ws.automationRuntime}
+              settings={ws.automationSettings}
+              canRunNow={ws.curatorEngines.some((e) => e.available)}
+              initialSelectedRunId={selectedRunId}
+              onInitialSelectedConsumed={() => setSelectedRunId(null)}
+              onRunNow={() => void ws.handleRunAutomationNow()}
+              onStop={() => void ws.handleStopAutomation()}
+              onOpenPending={() => setTab('pending')}
+              onOpenModels={handleOpenCuratorEngines}
             />
           )}
 

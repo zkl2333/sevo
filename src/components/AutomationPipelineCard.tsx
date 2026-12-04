@@ -25,6 +25,7 @@ import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { UiSelect } from './ui/select'
 import { Switch } from './ui/switch'
+import { cleanRunErrorText, formatRunDuration, triggerDisplay } from './RunHistoryView'
 
 interface AutomationPipelineCardProps {
   settings: AutomationSettings | null
@@ -36,6 +37,7 @@ interface AutomationPipelineCardProps {
   onStop: () => void
   onOpenModels: () => void
   onOpenPending: () => void
+  onOpenRunHistory?: (runId?: string) => void
 }
 
 function phaseLabel(phase: string, running: boolean): { text: string; tone: 'zinc' | 'sky' | 'emerald' | 'amber' } {
@@ -47,12 +49,6 @@ function phaseLabel(phase: string, running: boolean): { text: string; tone: 'zin
   }
   if (phase === 'paused') return { text: '已触达上限暂停', tone: 'amber' }
   return { text: '空闲', tone: 'zinc' }
-}
-
-function triggerLabel(trigger: string): string {
-  if (trigger === 'manual') return '手动触发'
-  if (trigger === 'scan_event') return '新线索触发'
-  return '定时巡检'
 }
 
 function formatSlotSummary(
@@ -81,6 +77,7 @@ export function AutomationPipelineCard({
   onStop,
   onOpenModels,
   onOpenPending,
+  onOpenRunHistory,
 }: AutomationPipelineCardProps) {
   const [showLogs, setShowLogs] = useState(false)
   const [showTuning, setShowTuning] = useState(false)
@@ -143,7 +140,7 @@ export function AutomationPipelineCard({
             {running && runtime?.detail
               ? runtime.detail
               : runtime?.lastError
-                ? `上次运行异常：${runtime.lastError}`
+                ? `上次运行异常：${cleanRunErrorText(runtime.lastError).clean}`
                 : runtime?.detail
                   ? runtime.detail
                   : modeOptions.find((m) => m.value === settings.mode)?.hint}
@@ -261,6 +258,17 @@ export function AutomationPipelineCard({
             <span>最近运行记录 ({recentRuns.length})</span>
           </button>
 
+          {onOpenRunHistory && (
+            <button
+              type="button"
+              onClick={() => onOpenRunHistory()}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-muted hover:text-foreground dark:text-zinc-400"
+            >
+              <span>查看详情战报</span>
+              <ArrowRight className="size-3" strokeWidth={1.9} />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowTuning((prev) => !prev)}
@@ -316,28 +324,35 @@ export function AutomationPipelineCard({
             </div>
           ) : (
             <ul className="divide-y divide-border/70">
-              {recentRuns.slice(0, 8).map((log) => (
-                <li key={log.id} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs">
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                    {log.ok ? (
-                      <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.9} />
-                    ) : (
-                      <AlertCircle className="size-3.5 shrink-0 text-red-500" strokeWidth={1.9} />
-                    )}
-                    <Badge tone="zinc">{triggerLabel(log.trigger)}</Badge>
-                    <span className="truncate text-foreground">{log.summary}</span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
-                    {log.fastEngineUsed && (
-                      <span className="hidden font-mono sm:inline">快:{log.fastEngineUsed}</span>
-                    )}
-                    {log.qualityEngineUsed && (
-                      <span className="hidden font-mono sm:inline">主:{log.qualityEngineUsed}</span>
-                    )}
-                    <span className="tabular-nums">{log.finishedAt.slice(5, 16)}</span>
-                  </div>
-                </li>
-              ))}
+              {recentRuns.slice(0, 6).map((log) => {
+                const trig = triggerDisplay(log.trigger)
+                const cleanSummary = cleanRunErrorText(log.summary).clean
+                const dur = formatRunDuration(log.startedAt, log.finishedAt)
+                return (
+                  <li key={log.id}>
+                    <button
+                      type="button"
+                      onClick={() => onOpenRunHistory?.(log.id)}
+                      className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors hover:bg-muted/70"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        {log.ok ? (
+                          <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.9} />
+                        ) : (
+                          <AlertCircle className="size-3.5 shrink-0 text-red-500" strokeWidth={1.9} />
+                        )}
+                        <Badge tone={trig.tone}>{trig.label}</Badge>
+                        <span className="truncate text-foreground">{cleanSummary}</span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
+                        {dur !== '--' && <span className="hidden tabular-nums sm:inline">{dur}</span>}
+                        <span className="tabular-nums">{log.finishedAt.slice(5, 16)}</span>
+                        {onOpenRunHistory && <ArrowRight className="size-3 opacity-60" strokeWidth={1.8} />}
+                      </div>
+                    </button>
+                  </li>
+                )
+              })}
             </ul>
           )}
         </div>

@@ -4984,7 +4984,7 @@ impl SevoStore {
     pub fn append_automation_run_log(&self, entry: AutomationRunLog) -> Result<Vec<AutomationRunLog>, String> {
         let mut logs = self.list_automation_run_logs().unwrap_or_default();
         logs.insert(0, entry);
-        logs.truncate(15);
+        logs.truncate(100);
         let raw = serde_json::to_string(&logs)
             .map_err(|e| format!("序列化自动化运行日志失败: {e}"))?;
         self.set_setting("automation_run_logs_json", &raw)?;

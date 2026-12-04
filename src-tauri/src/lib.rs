@@ -839,6 +839,7 @@ async fn triage_clues(
     run_id: Option<String>,
 ) -> Result<TriageResult, String> {
     let data_dir = state.data_dir.clone();
+    let started_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let run_key = run_id
         .as_deref()
         .map(str::trim)
@@ -878,7 +879,61 @@ async fn triage_clues(
         }
     }
 
-    res?
+    let final_res = res?;
+    let finished_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let cancelled = cancel_flag.load(Ordering::SeqCst);
+    let log_entry = match &final_res {
+        Ok(r) if r.scanned_count > 0 => Some(AutomationRunLog {
+            id: format!("run-{}", chrono::Local::now().timestamp_millis()),
+            started_at,
+            finished_at: finished_at.clone(),
+            trigger: "manual_triage".to_string(),
+            ok: true,
+            summary: format!(
+                "手动初筛 {} 条（留 {} / 归 {}）",
+                r.scanned_count, r.kept_count, r.dismissed_count
+            ),
+            scanned_added: 0,
+            triaged_kept: r.kept_count,
+            triaged_dismissed: r.dismissed_count,
+            proposals_created: 0,
+            fast_engine_used: r.engine_used.clone(),
+            quality_engine_used: String::new(),
+            error: String::new(),
+        }),
+        Err(err) if !cancelled => Some(AutomationRunLog {
+            id: format!("run-{}", chrono::Local::now().timestamp_millis()),
+            started_at,
+            finished_at: finished_at.clone(),
+            trigger: "manual_triage".to_string(),
+            ok: false,
+            summary: format!("快模型初筛失败：{err}"),
+            scanned_added: 0,
+            triaged_kept: 0,
+            triaged_dismissed: 0,
+            proposals_created: 0,
+            fast_engine_used: String::new(),
+            quality_engine_used: String::new(),
+            error: err.clone(),
+        }),
+        _ => None,
+    };
+    if let Some(entry) = log_entry {
+        let mut updated_logs = None;
+        if let Ok(guard) = state.store.lock() {
+            if let Ok(logs) = guard.append_automation_run_log(entry) {
+                updated_logs = Some(logs);
+            }
+        }
+        if let Some(logs) = updated_logs {
+            state.automation.update_and_emit(&app, &state.store, |rt| {
+                rt.recent_runs = logs;
+                rt.last_run_at = finished_at;
+            });
+        }
+    }
+
+    final_res
 }
 
 #[tauri::command]
@@ -890,6 +945,7 @@ async fn curate_clues(
     run_id: Option<String>,
 ) -> Result<CurateResult, String> {
     let data_dir = state.data_dir.clone();
+    let started_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let run_id = run_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -905,10 +961,12 @@ async fn curate_clues(
     }
     let cancel_registry = state.curate_cancel.clone();
     let run_id_for_task = run_id.clone();
+    let app_for_sink = app.clone();
+    let cancel_for_task = cancel_flag.clone();
 
     let result = tauri::async_runtime::spawn_blocking(move || {
         let sink: curator::CurateProgressSink = Arc::new(move |event: CurateProgressEvent| {
-            let _ = app.emit("sevo:curate-progress", &event);
+            let _ = app_for_sink.emit("sevo:curate-progress", &event);
         });
         curator::curate_clues_with_cli(
             data_dir,
@@ -916,7 +974,7 @@ async fn curate_clues(
             engine,
             Some(run_id_for_task),
             Some(sink),
-            Some(cancel_flag),
+            Some(cancel_for_task),
         )
     })
     .await
@@ -925,6 +983,64 @@ async fn curate_clues(
     if let Ok(mut map) = cancel_registry.lock() {
         map.remove(&run_id);
     }
+
+    let finished_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let cancelled = cancel_flag.load(Ordering::SeqCst);
+    let log_entry = match &result {
+        Ok(r) if r.processed_count > 0 || r.created_proposal_count > 0 => Some(AutomationRunLog {
+            id: format!("run-{}", chrono::Local::now().timestamp_millis()),
+            started_at,
+            finished_at: finished_at.clone(),
+            trigger: "manual_curate".to_string(),
+            ok: true,
+            summary: if r.created_proposal_count > 0 {
+                format!(
+                    "手动提炼 {} 条线索 · 生成 {} 条待审提案",
+                    r.processed_count, r.created_proposal_count
+                )
+            } else {
+                format!("手动提炼 {} 条线索 · 归档 {} 条无需成稿", r.processed_count, r.dismissed_count)
+            },
+            scanned_added: 0,
+            triaged_kept: 0,
+            triaged_dismissed: r.dismissed_count,
+            proposals_created: r.created_proposal_count,
+            fast_engine_used: String::new(),
+            quality_engine_used: r.engine_used.clone(),
+            error: String::new(),
+        }),
+        Err(err) if !cancelled => Some(AutomationRunLog {
+            id: format!("run-{}", chrono::Local::now().timestamp_millis()),
+            started_at,
+            finished_at: finished_at.clone(),
+            trigger: "manual_curate".to_string(),
+            ok: false,
+            summary: format!("高质量提炼失败：{err}"),
+            scanned_added: 0,
+            triaged_kept: 0,
+            triaged_dismissed: 0,
+            proposals_created: 0,
+            fast_engine_used: String::new(),
+            quality_engine_used: String::new(),
+            error: err.clone(),
+        }),
+        _ => None,
+    };
+    if let Some(entry) = log_entry {
+        let mut updated_logs = None;
+        if let Ok(guard) = state.store.lock() {
+            if let Ok(logs) = guard.append_automation_run_log(entry) {
+                updated_logs = Some(logs);
+            }
+        }
+        if let Some(logs) = updated_logs {
+            state.automation.update_and_emit(&app, &state.store, |rt| {
+                rt.recent_runs = logs;
+                rt.last_run_at = finished_at;
+            });
+        }
+    }
+
     result
 }
 

@@ -665,7 +665,7 @@ export function PendingView({
                   type="button"
                   disabled={!canTriage}
                   onClick={() => void onTriageClues(effectiveProjectFilter || undefined)}
-                  title="使用快模型（量大管饱）每批初筛最多 25 条未筛选线索，静音归档过程态噪音并按价值分级"
+                  title="使用快模型每批初筛最多 25 条未筛选线索，静音归档过程态噪音并按价值分级"
                   className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50/90 dark:hover:bg-zinc-800/90 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {triagingClues ? (

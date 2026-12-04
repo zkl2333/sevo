@@ -3,6 +3,8 @@ import clsx from 'clsx'
 import {
   AlertCircle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -56,6 +58,49 @@ function basenameFromPath(dirPath: string): string {
   return dirPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? ''
 }
 
+function splitPathSegments(dirPath: string): string[] {
+  return dirPath.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean)
+}
+
+function computeCommonParentDir(dirPaths: string[]): string {
+  if (dirPaths.length < 2) return ''
+  const segmented = dirPaths.map(splitPathSegments)
+  if (segmented.some((segs) => segs.length < 2)) return ''
+  const first = segmented[0]
+  let commonLen = 0
+  const maxCommon = Math.min(...segmented.map((s) => s.length - 1))
+  for (let i = 0; i < maxCommon; i += 1) {
+    const seg = first[i]
+    if (segmented.every((s) => s[i].toLowerCase() === seg.toLowerCase())) {
+      commonLen = i + 1
+    } else {
+      break
+    }
+  }
+  if (commonLen < 2) return ''
+  const leadingSlash = dirPaths[0].startsWith('/')
+  const prefix = first.slice(0, commonLen).join('/')
+  return leadingSlash ? `/${prefix}` : prefix
+}
+
+function stripCommonParent(dirPath: string, commonParent: string): string {
+  if (!commonParent) return dirPath
+  const normalized = dirPath.replace(/\\/g, '/').replace(/\/+$/, '')
+  const normPrefix = commonParent.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (normalized.toLowerCase().startsWith(`${normPrefix.toLowerCase()}/`)) {
+    return normalized.slice(normPrefix.length + 1)
+  }
+  return dirPath
+}
+
+function isWorktreePath(dirPath: string): boolean {
+  return /(?:^|[\\/])[^\\/]*worktrees?(?:[\\/]|$)/i.test(dirPath)
+}
+
+function compactIdentityLabel(identity: string): string {
+  return identity.replace(/^github\.com\//i, '')
+}
+
 export function ProjectMappingPanel({
   active = true,
   embedded = false,
@@ -82,6 +127,11 @@ export function ProjectMappingPanel({
   const [renamingProject, setRenamingProject] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renamingBusy, setRenamingBusy] = useState(false)
+
+  // 卡片折叠态、仓库标识展开态与卡片内目录筛选
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
+  const [expandedIdentities, setExpandedIdentities] = useState<Record<string, boolean>>({})
+  const [projectPathFilter, setProjectPathFilter] = useState<Record<string, string>>({})
 
   // 轻量 Git 仓库扫描发现面板
   const [showDiscover, setShowDiscover] = useState(false)
@@ -1028,13 +1078,38 @@ export function ProjectMappingPanel({
             const isRenaming = renamingProject === group.project
             const isAddingThis = addingForProject === group.project
             const isInlineOpen = inlineAddProject === group.project
+            const identities = group.identities ?? []
+            const missingCount = group.paths.filter((p) => !p.exists).length
+            const isLargeProject = group.paths.length > 3 || identities.length > 3
+            const hasDetails = group.paths.length > 0 || identities.length > 0
+            const isExpanded =
+              expandedProjects[group.project] ?? (!isLargeProject && hasDetails)
+            const showAllIdentities =
+              expandedIdentities[group.project] ?? identities.length <= 3
+            const filterText = projectPathFilter[group.project] ?? ''
+            const cleanFilter = filterText.trim().toLowerCase()
+            const commonParent = computeCommonParentDir(group.paths.map((p) => p.dirPath))
+            const visiblePaths = cleanFilter
+              ? group.paths.filter((p) => p.dirPath.toLowerCase().includes(cleanFilter))
+              : group.paths
+            const visibleIdentities = cleanFilter
+              ? identities.filter((id) => id.toLowerCase().includes(cleanFilter))
+              : identities
+
+            const toggleExpand = () => {
+              if (!hasDetails) return
+              setExpandedProjects((prev) => ({
+                ...prev,
+                [group.project]: !isExpanded,
+              }))
+            }
 
             return (
               <section
                 key={group.project}
-                className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.025)]"
+                className="rounded-xl border border-zinc-200/70 dark:border-zinc-800/70 bg-white dark:bg-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition-colors"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
                   {isRenaming ? (
                     <div className="flex flex-1 flex-wrap items-center gap-2">
                       <Input
@@ -1081,15 +1156,51 @@ export function ProjectMappingPanel({
                     </div>
                   ) : (
                     <>
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={toggleExpand}
+                        disabled={!hasDetails}
+                        className={clsx(
+                          'flex min-w-0 flex-1 flex-wrap items-center gap-2 text-left',
+                          hasDetails ? 'cursor-pointer' : 'cursor-default'
+                        )}
+                      >
+                        {hasDetails && (
+                          <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700 dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-300">
+                            {isExpanded ? (
+                              <ChevronDown className="size-3.5" strokeWidth={1.9} />
+                            ) : (
+                              <ChevronRight className="size-3.5" strokeWidth={1.9} />
+                            )}
+                          </span>
+                        )}
                         <span className="text-[14px] leading-snug font-semibold text-zinc-900 dark:text-zinc-100">
                           {group.project}
                         </span>
                         <span className="text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
                           {group.noteCount} 篇笔记 · {group.clueCount} 条线索
                         </span>
+
+                        {group.paths.length > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-zinc-900/[0.045] dark:bg-white/[0.05] px-1.5 py-0.5 text-[11px] leading-none tabular-nums text-zinc-600 dark:text-zinc-400">
+                            <Folder className="size-3 text-zinc-400" strokeWidth={1.75} />
+                            <span>{group.paths.length} 目录</span>
+                          </span>
+                        )}
+                        {identities.length > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-zinc-900/[0.045] dark:bg-white/[0.05] px-1.5 py-0.5 text-[11px] leading-none tabular-nums text-zinc-600 dark:text-zinc-400">
+                            <Link2 className="size-3 text-emerald-600/80 dark:text-emerald-400/80" strokeWidth={1.8} />
+                            <span>{identities.length} 仓库</span>
+                          </span>
+                        )}
+                        {missingCount > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-amber-400/20 px-1.5 py-0.5 text-[11px] leading-none font-medium tabular-nums text-amber-700 dark:text-amber-400">
+                            <AlertCircle className="size-3" strokeWidth={1.85} />
+                            <span>{missingCount} 失效</span>
+                          </span>
+                        )}
                         {group.paths.length === 0 && (
-                          (group.identities?.length ?? 0) > 0 ? (
+                          identities.length > 0 ? (
                             <span className="rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[11px] leading-none text-emerald-700 dark:text-emerald-400">
                               跨设备已关联
                             </span>
@@ -1099,14 +1210,14 @@ export function ProjectMappingPanel({
                             </span>
                           )
                         )}
-                      </div>
+                      </button>
 
                       <div className="flex shrink-0 items-center gap-1">
                         <button
                           type="button"
                           disabled={isAddingThis}
                           onClick={() => void handleAddDirToExistingProject(group.project)}
-                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
+                          className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-colors hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
                         >
                           {isAddingThis ? (
                             <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
@@ -1119,7 +1230,7 @@ export function ProjectMappingPanel({
                         <button
                           type="button"
                           onClick={() => startRename(group.project)}
-                          className="inline-flex h-7 items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100"
+                          className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md px-2 text-xs leading-none font-medium text-zinc-500 dark:text-zinc-400 transition-colors hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100"
                         >
                           <Pencil className="size-3 shrink-0" strokeWidth={1.75} />
                           <span>重命名</span>
@@ -1131,7 +1242,7 @@ export function ProjectMappingPanel({
 
                 {/* 浏览器预览模式下的行内添加目录输入条 */}
                 {isInlineOpen && (
-                  <div className="mt-2.5 flex items-center gap-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 p-2">
+                  <div className="mx-4 mb-3 flex items-center gap-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 p-2">
                     <Input
                       autoFocus
                       aria-label={`为 ${group.project} 输入本地目录路径`}
@@ -1166,76 +1277,192 @@ export function ProjectMappingPanel({
                   </div>
                 )}
 
-                {/* 已关联的跨设备 Git 仓库地址 */}
-                {(group.identities?.length ?? 0) > 0 && (
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {group.identities!.map((identity) => (
-                      <span
-                        key={identity}
-                        title="已同步仓库标识，换设备或改目录名仍自动识别为同一项目"
-                        className="inline-flex max-w-full items-center gap-1 rounded-md border border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/80 dark:bg-zinc-800/60 px-2 py-0.5 font-mono text-[11px] text-zinc-500 dark:text-zinc-400"
-                      >
-                        <Link2 className="size-3 shrink-0 text-emerald-600/75 dark:text-emerald-400/75" strokeWidth={1.75} />
-                        <span className="truncate">{identity}</span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {/* 已绑定的本地文件夹列表 */}
-                {group.paths.length > 0 && (
-                  <ul className="mt-2.5 divide-y divide-zinc-200/50 dark:divide-zinc-800/50 rounded-lg bg-zinc-900/[0.025] dark:bg-white/[0.04]">
-                    {group.paths.map((item) => {
-                      const removing = removingPathId === item.id
-                      return (
-                        <li
-                          key={item.id}
-                          className="flex items-center justify-between gap-2.5 px-3 py-2"
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            {item.isGit ? (
-                              <GitBranch
-                                className="size-3.5 shrink-0 text-emerald-600/80 dark:text-emerald-400/80"
-                                strokeWidth={1.75}
-                              />
-                            ) : (
-                              <Folder
-                                className="size-3.5 shrink-0 text-zinc-400 dark:text-zinc-500"
-                                strokeWidth={1.75}
-                              />
-                            )}
-                            <span
-                              title={item.dirPath}
-                              className="min-w-0 truncate font-mono text-[12px] leading-none text-zinc-700 dark:text-zinc-300"
-                            >
-                              {item.dirPath}
+                {/* 展开详情区：跨设备仓库标识 + 本地目录列表 */}
+                {isExpanded && hasDetails && (
+                  <div className="space-y-3 border-t border-zinc-200/55 dark:border-zinc-800/60 px-4 py-3">
+                    {/* 大项目卡片内快速筛选 + 公共根目录提示 */}
+                    {(group.paths.length > 6 || commonParent) && (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        {commonParent ? (
+                          <div
+                            title={`公共根目录：${commonParent}`}
+                            className="flex min-w-0 items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400"
+                          >
+                            <FolderOpen className="size-3.5 shrink-0 text-zinc-400" strokeWidth={1.7} />
+                            <span className="shrink-0">公共根目录</span>
+                            <span className="truncate rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 font-mono text-zinc-600 dark:text-zinc-300">
+                              {commonParent}
                             </span>
-                            {!item.exists && (
-                              <span className="inline-flex shrink-0 items-center justify-center gap-1 rounded-md bg-amber-400/20 px-1.5 py-[3px] text-[11px] leading-none font-medium text-amber-700 dark:text-amber-400">
-                                <AlertCircle className="size-3 shrink-0" strokeWidth={1.85} />
-                                <span>路径不存在</span>
-                              </span>
+                          </div>
+                        ) : (
+                          <span />
+                        )}
+
+                        {group.paths.length > 6 && (
+                          <div className="relative w-full sm:w-56">
+                            <Search
+                              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-zinc-400"
+                              strokeWidth={1.75}
+                            />
+                            <input
+                              type="text"
+                              value={filterText}
+                              onChange={(e) =>
+                                setProjectPathFilter((prev) => ({
+                                  ...prev,
+                                  [group.project]: e.target.value,
+                                }))
+                              }
+                              placeholder={`筛选 ${group.paths.length} 个目录或仓库…`}
+                              className="h-7 w-full rounded-md border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-800/60 pr-6 pl-8 text-xs text-zinc-800 dark:text-zinc-200 placeholder:text-zinc-400 focus:border-zinc-400 focus:bg-white focus:outline-none dark:focus:border-zinc-600 dark:focus:bg-zinc-900"
+                            />
+                            {filterText && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setProjectPathFilter((prev) => ({
+                                    ...prev,
+                                    [group.project]: '',
+                                  }))
+                                }
+                                aria-label="清空筛选"
+                                className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                              >
+                                <X className="size-3" strokeWidth={2} />
+                              </button>
                             )}
                           </div>
+                        )}
+                      </div>
+                    )}
 
+                    {/* 已绑定的本地文件夹列表（限高可滚动 + 公共前缀压缩） */}
+                    {group.paths.length > 0 && (
+                      <div className="overflow-hidden rounded-lg border border-zinc-200/60 dark:border-zinc-800/65 bg-zinc-50/50 dark:bg-zinc-800/35">
+                        {visiblePaths.length === 0 ? (
+                          <div className="px-3 py-4 text-center text-xs text-zinc-400">
+                            没有匹配「{filterText}」的本地目录
+                          </div>
+                        ) : (
+                          <ul className="max-h-64 divide-y divide-zinc-200/50 dark:divide-zinc-800/55 overflow-y-auto">
+                            {visiblePaths.map((item) => {
+                              const removing = removingPathId === item.id
+                              const displayPath = stripCommonParent(item.dirPath, commonParent)
+                              const worktree = isWorktreePath(item.dirPath)
+                              return (
+                                <li
+                                  key={item.id}
+                                  className="flex items-center justify-between gap-2.5 px-3 py-2 transition-colors hover:bg-white/80 dark:hover:bg-zinc-800/70"
+                                >
+                                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                                    {item.isGit ? (
+                                      <GitBranch
+                                        className="size-3.5 shrink-0 text-emerald-600/80 dark:text-emerald-400/80"
+                                        strokeWidth={1.75}
+                                      />
+                                    ) : (
+                                      <Folder
+                                        className="size-3.5 shrink-0 text-zinc-400 dark:text-zinc-500"
+                                        strokeWidth={1.75}
+                                      />
+                                    )}
+                                    <span
+                                      title={item.dirPath}
+                                      className="min-w-0 truncate font-mono text-[12px] leading-snug text-zinc-700 dark:text-zinc-300"
+                                    >
+                                      {displayPath}
+                                    </span>
+                                    {worktree && (
+                                      <span className="shrink-0 rounded bg-zinc-200/75 dark:bg-zinc-700/70 px-1.5 py-[2px] text-[10px] leading-none font-medium text-zinc-600 dark:text-zinc-300">
+                                        worktree
+                                      </span>
+                                    )}
+                                    {!item.exists && (
+                                      <span className="inline-flex shrink-0 items-center justify-center gap-1 rounded-md bg-amber-400/20 px-1.5 py-[3px] text-[11px] leading-none font-medium text-amber-700 dark:text-amber-400">
+                                        <AlertCircle className="size-3 shrink-0" strokeWidth={1.85} />
+                                        <span>路径不存在</span>
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    disabled={removingPathId !== null}
+                                    onClick={() => void handleRemovePath(group.project, item.id)}
+                                    title="解绑此目录"
+                                    aria-label={`解绑 ${item.dirPath}`}
+                                    className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-colors hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40"
+                                  >
+                                    {removing ? (
+                                      <Loader2 className="size-3.5 animate-spin" strokeWidth={1.8} />
+                                    ) : (
+                                      <Unlink className="size-3.5" strokeWidth={1.75} />
+                                    )}
+                                  </button>
+                                </li>
+                              )
+                            })}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+
+                    {/* 跨设备 Git 仓库标识（多仓自动收进可折叠整齐网格） */}
+                    {identities.length > 0 && (
+                      <div className="space-y-2">
+                        {identities.length > 3 ? (
                           <button
                             type="button"
-                            disabled={removingPathId !== null}
-                            onClick={() => void handleRemovePath(group.project, item.id)}
-                            title="解绑此目录"
-                            aria-label={`解绑 ${item.dirPath}`}
-                            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-colors hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40"
+                            onClick={() =>
+                              setExpandedIdentities((prev) => ({
+                                ...prev,
+                                [group.project]: !showAllIdentities,
+                              }))
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] font-medium text-zinc-500 transition-colors hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
                           >
-                            {removing ? (
-                              <Loader2 className="size-3.5 animate-spin" strokeWidth={1.8} />
+                            {showAllIdentities ? (
+                              <ChevronDown className="size-3.5" strokeWidth={1.85} />
                             ) : (
-                              <Unlink className="size-3.5" strokeWidth={1.75} />
+                              <ChevronRight className="size-3.5" strokeWidth={1.85} />
                             )}
+                            <Link2 className="size-3 text-emerald-600/80 dark:text-emerald-400/80" strokeWidth={1.8} />
+                            <span>
+                              已关联 {identities.length} 个跨设备 Git 仓库标识
+                              {!showAllIdentities ? '（点击展开）' : ''}
+                            </span>
                           </button>
-                        </li>
-                      )
-                    })}
-                  </ul>
+                        ) : (
+                          <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
+                            <Link2 className="size-3 text-emerald-600/75 dark:text-emerald-400/75" strokeWidth={1.8} />
+                            <span>已关联跨设备仓库标识</span>
+                          </div>
+                        )}
+
+                        {showAllIdentities && (
+                          <div className="max-h-40 overflow-y-auto rounded-lg border border-zinc-200/55 dark:border-zinc-800/60 bg-zinc-50/45 dark:bg-zinc-800/25 p-2">
+                            {visibleIdentities.length === 0 ? (
+                              <div className="py-2 text-center text-[11.5px] text-zinc-400">
+                                没有匹配「{filterText}」的仓库标识
+                              </div>
+                            ) : (
+                              <div className="grid grid-cols-1 gap-1 sm:grid-cols-2 lg:grid-cols-3">
+                                {visibleIdentities.map((identity) => (
+                                  <div
+                                    key={identity}
+                                    title={identity}
+                                    className="truncate rounded-md px-2 py-1 font-mono text-[11px] text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/50 dark:hover:bg-zinc-800"
+                                  >
+                                    {compactIdentityLabel(identity)}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </section>
             )

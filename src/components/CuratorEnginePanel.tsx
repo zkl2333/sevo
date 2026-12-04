@@ -440,13 +440,13 @@ export function CuratorEnginePanel({
                 <Zap className="size-3.5 shrink-0 text-emerald-500" strokeWidth={1.95} />
               )}
               <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
-                {isQuality ? '高质量模型（主力）' : '快模型（量大管饱）'}
+                {isQuality ? '高质量模型（主力）' : '快模型（批量初筛）'}
               </span>
             </div>
             <p className="text-[11.5px] leading-4 text-zinc-500 dark:text-zinc-400">
               {isQuality
                 ? '核实源码、撰写知识提案、体检自愈与项目整理'
-                : '大批量初筛去噪（25 条/批）与线索优先级分级'}
+                : '批量初筛去噪（25 条/批）与线索优先级分级'}
             </p>
           </div>
 
