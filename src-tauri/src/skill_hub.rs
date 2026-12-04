@@ -1500,21 +1500,77 @@ pub fn compute_skill_rsi_issues(
         let enabled = smeta.map(|m| m.enabled).unwrap_or(true);
         let target_agents = smeta.map(|m| m.target_agents.as_slice()).unwrap_or(&[]);
 
-        // 1. 锚点失效检测（复用 rsi::find_missing_anchors）
-        if !repo_dirs.is_empty() {
-            let missing = rsi::find_missing_anchors(&content, repo_dirs);
-            if !missing.is_empty() {
-                issues.push(RsiSkillIssueItem {
-                    slug: slug.clone(),
-                    name: name.clone(),
-                    issue_kind: "stale_anchor".to_string(),
-                    reason: format!("Skill 引用的 {} 处源码或脚本路径在绑定仓库中已失效", missing.len()),
-                    detail: format!("失效路径：{}", missing.iter().take(4).cloned().collect::<Vec<_>>().join("、")),
-                    missing_anchors: missing,
-                    related_clue_id: String::new(),
-                    related_clue_title: String::new(),
-                    overlap_slug: String::new(),
-                });
+        // 1. 锚点失效检测：
+        // - 先纳入 Skill 自身目录 `cdir`（识别包内自带的 `references/`、`scripts/` 等附属文件）；
+        // - 全局 Skill 未必属于当前绑定的业务仓库：仅当某 `repo_dir` 在 `SKILL.md` 中至少命中 1 处真实锚点或被显式点名仓库名时，才将该 `repo_dir` 视为此 Skill 的关联仓库做失效路径比对，避免拿无关业务仓库误判第三方/跨仓 CLI Skill。
+        {
+            let all_anchors = rsi::extract_code_anchors(&content);
+            if !all_anchors.is_empty() {
+                let content_lower = content.to_ascii_lowercase();
+                let mut candidate_roots: Vec<String> =
+                    vec![cdir.to_string_lossy().to_string()];
+                let mut matched_any_repo = false;
+                for rdir in repo_dirs {
+                    let rpath = Path::new(rdir);
+                    let leaf_mentioned = rpath
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.trim().to_ascii_lowercase())
+                        .filter(|n| n.len() >= 3)
+                        .map(|leaf| contains_skill_slug_token(&content_lower, &leaf))
+                        .unwrap_or(false);
+                    let has_existing_anchor = all_anchors.iter().any(|a| rpath.join(a).exists());
+                    if leaf_mentioned || has_existing_anchor {
+                        matched_any_repo = true;
+                        candidate_roots.push(rdir.clone());
+                    }
+                }
+                let has_local_bundle_dirs = ["references", "scripts", "assets", "templates"]
+                    .iter()
+                    .any(|sub| cdir.join(sub).is_dir());
+
+                if matched_any_repo || has_local_bundle_dirs {
+                    // 若仅命中包内附属目录而未关联任何业务仓库，只检查包内附属前缀路径，不误伤文档示例路径
+                    let missing_raw = rsi::find_missing_anchors(&content, &candidate_roots);
+                    let missing: Vec<String> = if matched_any_repo {
+                        missing_raw
+                    } else {
+                        missing_raw
+                            .into_iter()
+                            .filter(|a| {
+                                let al = a.to_ascii_lowercase();
+                                al.starts_with("references/")
+                                    || al.starts_with("scripts/")
+                                    || al.starts_with("assets/")
+                                    || al.starts_with("templates/")
+                            })
+                            .collect()
+                    };
+                    if !missing.is_empty() {
+                        issues.push(RsiSkillIssueItem {
+                            slug: slug.clone(),
+                            name: name.clone(),
+                            issue_kind: "stale_anchor".to_string(),
+                            reason: format!(
+                                "Skill 引用的 {} 处源码或附属脚本路径已失效",
+                                missing.len()
+                            ),
+                            detail: format!(
+                                "失效路径：{}",
+                                missing
+                                    .iter()
+                                    .take(4)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join("、")
+                            ),
+                            missing_anchors: missing,
+                            related_clue_id: String::new(),
+                            related_clue_title: String::new(),
+                            overlap_slug: String::new(),
+                        });
+                    }
+                }
             }
         }
 

@@ -154,23 +154,41 @@ pub struct HookEventRecord {
     pub transcript_path: String,
 }
 
+fn backtrack_sandbox_home(raw_home: PathBuf) -> PathBuf {
+    let norm = raw_home.to_string_lossy().replace('\\', "/");
+    if !norm.contains("/.canvas-dev/data/agent-accounts/") {
+        return raw_home;
+    }
+    for prefix in ["/Users/", "/home/"] {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            if let Some(user_seg) = rest.split('/').next().filter(|s| !s.is_empty()) {
+                let candidate = PathBuf::from(format!("{prefix}{user_seg}"));
+                if candidate.is_dir() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    raw_home
+}
+
 pub fn user_home_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(p) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            return PathBuf::from(p);
+            return backtrack_sandbox_home(PathBuf::from(p));
         }
         if let Some(p) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(p);
+            return backtrack_sandbox_home(PathBuf::from(p));
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         if let Some(p) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(p);
+            return backtrack_sandbox_home(PathBuf::from(p));
         }
         if let Some(p) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            return PathBuf::from(p);
+            return backtrack_sandbox_home(PathBuf::from(p));
         }
     }
     PathBuf::from(".")

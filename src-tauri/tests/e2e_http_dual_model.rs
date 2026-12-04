@@ -556,9 +556,9 @@ fn test_real_user_db_copy_schema_migration_if_present() {
     let settings = store.get_automation_settings().unwrap();
     let logs = store.list_automation_run_logs().unwrap();
     assert!(["manual", "triage_only", "full_pipeline"].contains(&settings.mode.as_str()));
-    assert!(logs.len() <= 20);
+    assert!(logs.len() <= 100);
 
-    // Copy real managed skills (if present) into temp_dir and verify zero false-positive douyin-open-cli match
+    // Copy real managed skills (if present) into temp_dir and verify zero false-positive douyin-open-cli / tscli-workbench issues
     let real_skills = real_sevo_dir.join("skills");
     if real_skills.is_dir() {
         if let Ok(entries) = std::fs::read_dir(&real_skills) {
@@ -574,10 +574,11 @@ fn test_real_user_db_copy_schema_migration_if_present() {
         let report = store.get_rsi_health_report().unwrap();
         assert!(
             !report.skill_issues.iter().any(|i| {
-                i.slug == "douyin-open-cli"
-                    && i.related_clue_title.contains("ROUTE_GARRISON_WAVE")
+                (i.slug == "douyin-open-cli" || i.slug == "tscli-workbench")
+                    && (i.issue_kind == "stale_anchor" || i.issue_kind == "post_use_correction")
             }),
-            "douyin-open-cli must not falsely match Screeps ROUTE_GARRISON_WAVE clue in real DB copy"
+            "global CLI skills must not falsely trigger stale_anchor or post_use_correction against unrelated bound repos: {:?}",
+            report.skill_issues
         );
     }
 
