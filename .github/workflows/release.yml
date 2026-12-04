@@ -120,22 +120,41 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Resolved release tag: $TAG"
 
-          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
-          if [ -n "$PREV_TAG" ]; then
-            CHANGES=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s" | grep -vE '^- chore\(release\):' | head -n 20 || true)
+          CHANGELOG_SECTION=$(TAG="$TAG" node -e '
+            const fs = require("fs");
+            const ver = (process.env.TAG || "").replace(/^v/i, "").trim();
+            if (!ver || !fs.existsSync("CHANGELOG.md")) process.exit(0);
+            const raw = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n");
+            const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`^##\\s+\\[?v?${escaped}\\]?(?:\\s|$).*$`, "m");
+            const m = re.exec(raw);
+            if (!m) process.exit(0);
+            const after = raw.slice(m.index + m[0].length);
+            const next = after.search(/^##\s+/m);
+            const body = (next === -1 ? after : after.slice(0, next)).trim();
+            if (body) process.stdout.write(body);
+          ')
+
+          if [ -n "$CHANGELOG_SECTION" ]; then
+            NOTES_BLOCK="$CHANGELOG_SECTION"
           else
-            CHANGES=$(git log -n 10 --no-merges --pretty=format:"- %s" | grep -vE '^- chore\(release\):' || true)
-          fi
-          if [ -z "$CHANGES" ]; then
-            CHANGES="- 日常体验与稳定性优化"
+            PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+            if [ -n "$PREV_TAG" ]; then
+              CHANGES=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s" | grep -vE '^- chore\(release\):' | head -n 20 || true)
+            else
+              CHANGES=$(git log -n 10 --no-merges --pretty=format:"- %s" | grep -vE '^- chore\(release\):' || true)
+            fi
+            if [ -z "$CHANGES" ]; then
+              CHANGES="- 日常体验与稳定性优化"
+            fi
+            NOTES_BLOCK=$(printf "#### 本次更新\n%s" "$CHANGES")
           fi
 
           {
             echo "body<<SEVO_RELEASE_BODY_EOF"
             echo "### Sevo ${TAG}"
             echo ""
-            echo "#### 本次更新"
-            echo "${CHANGES}"
+            echo "${NOTES_BLOCK}"
             echo ""
             echo "---"
             echo ""
