@@ -115,6 +115,10 @@ pub struct DiscoveredSkillLocation {
     pub line_count: usize,
     pub extra_files_count: usize,
     pub description: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub preview: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -636,7 +640,8 @@ pub fn get_skill_hub_state_with_home(
     let mut unmanaged_by_slug: BTreeMap<String, Vec<DiscoveredSkillLocation>> = BTreeMap::new();
     let mut slug_display: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut hash_cache: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    let mut frontmatter_cache: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
+    let mut frontmatter_cache: BTreeMap<String, (String, String, usize, String, String)> =
+        BTreeMap::new();
 
     for (dir_key, owners) in &scan_dirs {
         let mut wf_cnt = 0usize;
@@ -671,14 +676,30 @@ pub fn get_skill_hub_state_with_home(
                     let phys_key = fs::canonicalize(&p)
                         .map(|cp| normalize_dir_key(&cp))
                         .unwrap_or_else(|_| normalize_dir_key(&p));
-                    let (name, desc, line_count) =
+                    let (name, desc, line_count, updated_at, preview) =
                         if let Some(cached) = frontmatter_cache.get(&phys_key) {
                             cached.clone()
                         } else {
                             let raw = fs::read_to_string(&skill_md).unwrap_or_default();
                             let (n, d) = parse_skill_frontmatter(&raw, &slug);
                             let lc = raw.lines().count();
-                            let val = (n, d, lc);
+                            let modified = fs::metadata(&skill_md)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .map(|st| {
+                                    let dt: chrono::DateTime<Local> = st.into();
+                                    dt.format("%Y-%m-%d %H:%M").to_string()
+                                })
+                                .unwrap_or_default();
+                            let body_excerpt: String = raw
+                                .lines()
+                                .take(24)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                                .chars()
+                                .take(900)
+                                .collect();
+                            let val = (n, d, lc, modified, body_excerpt);
                             frontmatter_cache.insert(phys_key, val.clone());
                             val
                         };
@@ -698,6 +719,8 @@ pub fn get_skill_hub_state_with_home(
                             line_count,
                             extra_files_count: extra,
                             description: desc,
+                            updated_at,
+                            preview,
                         });
                 }
             }

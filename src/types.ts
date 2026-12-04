@@ -732,6 +732,8 @@ export interface DiscoveredSkillLocation {
   lineCount: number
   extraFilesCount: number
   description: string
+  updatedAt?: string
+  preview?: string
 }
 
 export interface DiscoveredSkillGroup {

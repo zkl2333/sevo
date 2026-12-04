@@ -86,11 +86,13 @@ export function SkillHubPanel({
   const [targetQuery, setTargetQuery] = useState('')
   const [showProjectIndexes, setShowProjectIndexes] = useState(true)
 
-  // 一键收编（Adopt）弹窗状态
+  // 一键收编弹窗状态
   const [adoptGroup, setAdoptGroup] = useState<DiscoveredSkillGroup | null>(null)
   const [adoptSourcePath, setAdoptSourcePath] = useState('')
   const [adoptTargets, setAdoptTargets] = useState<string[]>([])
   const [adopting, setAdopting] = useState(false)
+  const [adoptPreviewHash, setAdoptPreviewHash] = useState<string | null>(null)
+  const [showAllAdoptTargets, setShowAllAdoptTargets] = useState(false)
 
   // 新建 / 编辑工作流 Skill 弹窗状态
   const [editorOpen, setEditorOpen] = useState(false)
@@ -196,10 +198,68 @@ export function SkillHubPanel({
     }
   }
 
+  const adoptVersionGroups = useMemo(() => {
+    if (!adoptGroup) return []
+    const byHash = new Map<
+      string,
+      {
+        hash: string
+        primaryLoc: DiscoveredSkillLocation
+        locations: DiscoveredSkillLocation[]
+        agentLabels: string[]
+        lineCount: number
+        extraFilesCount: number
+        updatedAt: string
+        preview: string
+      }
+    >()
+    for (const loc of adoptGroup.locations) {
+      const key = loc.contentHash || loc.dirPath
+      const existing = byHash.get(key)
+      if (!existing) {
+        byHash.set(key, {
+          hash: key,
+          primaryLoc: loc,
+          locations: [loc],
+          agentLabels: [...loc.agentLabels],
+          lineCount: loc.lineCount,
+          extraFilesCount: loc.extraFilesCount,
+          updatedAt: loc.updatedAt || '',
+          preview: loc.preview || '',
+        })
+      } else {
+        existing.locations.push(loc)
+        for (const lbl of loc.agentLabels) {
+          if (!existing.agentLabels.includes(lbl)) existing.agentLabels.push(lbl)
+        }
+        if ((loc.updatedAt || '') > existing.updatedAt) {
+          existing.updatedAt = loc.updatedAt || ''
+          existing.primaryLoc = loc
+        }
+        if (!existing.preview && loc.preview) {
+          existing.preview = loc.preview
+        }
+      }
+    }
+    return Array.from(byHash.values()).sort((a, b) => {
+      if (a.updatedAt !== b.updatedAt) return b.updatedAt.localeCompare(a.updatedAt)
+      if (a.lineCount !== b.lineCount) return b.lineCount - a.lineCount
+      return b.locations.length - a.locations.length
+    })
+  }, [adoptGroup])
+
   const openAdoptModal = (group: DiscoveredSkillGroup) => {
-    const firstLoc: DiscoveredSkillLocation | undefined = group.locations[0]
+    const sorted = [...group.locations].sort((a, b) => {
+      const ta = a.updatedAt || ''
+      const tb = b.updatedAt || ''
+      if (ta !== tb) return tb.localeCompare(ta)
+      return b.lineCount - a.lineCount
+    })
+    const bestLoc: DiscoveredSkillLocation | undefined = sorted[0]
     setAdoptGroup(group)
-    setAdoptSourcePath(firstLoc?.dirPath ?? '')
+    setAdoptSourcePath(bestLoc?.dirPath ?? '')
+    setAdoptPreviewHash(null)
+    setShowAllAdoptTargets(false)
     const defaultIds = Array.from(
       new Set([
         ...group.locations.flatMap((l) => l.agentIds),
@@ -752,57 +812,186 @@ export function SkillHubPanel({
       <Dialog
         open={Boolean(adoptGroup)}
         onClose={() => !adopting && setAdoptGroup(null)}
-        size="md"
+        size="lg"
       >
         <DialogTitle>收编「{adoptGroup?.slug}」为统一真源</DialogTitle>
         <DialogDescription>
-          将复制该目录到 ~/.sevo/skills/{adoptGroup?.slug}，原位置保留文件并转交托管，同时镜像到所选 Harness。
+          将实体复制到 ~/.sevo/skills/{adoptGroup?.slug}，原位置保留文件并转交托管，同时同步到所选 Harness。
         </DialogDescription>
 
-        <DialogBody className="space-y-3.5">
-          {adoptGroup && adoptGroup.locations.length > 1 && (
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">
-                检测到多处副本，请选择以哪一份作为真源基准：
-              </label>
-              <div className="space-y-1.5">
-                {adoptGroup.locations.map((loc) => (
-                  <label
-                    key={loc.dirPath}
-                    className={clsx(
-                      'flex cursor-pointer items-start gap-2 rounded-lg border p-2.5 text-xs transition-colors',
-                      adoptSourcePath === loc.dirPath
-                        ? 'border-emerald-500/60 bg-emerald-500/[0.06]'
-                        : 'border-border/70 bg-muted/15'
-                    )}
-                  >
-                    <input
-                      type="radio"
-                      name="adopt_source"
-                      checked={adoptSourcePath === loc.dirPath}
-                      onChange={() => setAdoptSourcePath(loc.dirPath)}
-                      className="mt-0.5"
-                    />
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="font-medium text-foreground">
-                        {loc.agentLabels.join(' / ')} · {loc.lineCount} 行
-                      </div>
-                      <div className="truncate font-mono text-[10.5px] text-muted-foreground">
-                        {loc.dirPath}
-                      </div>
+        <DialogBody className="space-y-4">
+          {adoptGroup && adoptVersionGroups.length === 1 && (() => {
+            const ver = adoptVersionGroups[0]
+            const showPrev = adoptPreviewHash === ver.hash
+            return (
+              <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/[0.05] p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={2} />
+                    <span className="font-medium text-foreground">
+                      {ver.locations.length > 1
+                        ? `检测到 ${ver.locations.length} 处副本 · 内容完全一致`
+                        : '已定位本机副本'}
+                    </span>
+                    <span className="tabular-nums text-muted-foreground">
+                      {ver.lineCount} 行
+                      {ver.extraFilesCount > 0 ? ` · ${ver.extraFilesCount} 个附属文件` : ''}
+                      {ver.updatedAt ? ` · 更新于 ${ver.updatedAt}` : ''}
+                    </span>
+                  </div>
+                  {ver.preview && (
+                    <button
+                      type="button"
+                      onClick={() => setAdoptPreviewHash(showPrev ? null : ver.hash)}
+                      className="inline-flex cursor-pointer items-center gap-1 text-[11.5px] font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                    >
+                      <FileCode2 className="size-3.5" strokeWidth={1.8} />
+                      <span>{showPrev ? '收起预览' : '预览 SKILL.md'}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {ver.agentLabels.map((lbl) => (
+                    <span
+                      key={lbl}
+                      className="rounded-md bg-card px-2 py-0.5 text-[11px] font-medium text-muted-foreground ring-1 ring-border/70"
+                    >
+                      {lbl}
+                    </span>
+                  ))}
+                </div>
+
+                {showPrev && ver.preview && (
+                  <pre className="max-h-48 overflow-auto rounded-lg border border-border/70 bg-card p-2.5 font-mono text-[11px] leading-5 whitespace-pre-wrap text-foreground/90">
+                    {ver.preview}
+                  </pre>
+                )}
+              </div>
+            )
+          })()}
+
+          {adoptGroup && adoptVersionGroups.length > 1 && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-foreground">
+                  发现 {adoptVersionGroups.length} 个不同内容版本，请选择作为真源基准：
+                </span>
+                <span className="text-[11px] text-muted-foreground">
+                  相同内容副本已自动合并
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                {adoptVersionGroups.map((ver, idx) => {
+                  const selected = ver.locations.some((l) => l.dirPath === adoptSourcePath)
+                  const showPrev = adoptPreviewHash === ver.hash
+                  const baseLines = new Set(
+                    (adoptVersionGroups[0]?.preview || '').split('\n')
+                  )
+                  return (
+                    <div
+                      key={ver.hash}
+                      className={clsx(
+                        'rounded-xl border p-3 text-xs transition-colors',
+                        selected
+                          ? 'border-emerald-500/60 bg-emerald-500/[0.06]'
+                          : 'border-border/75 bg-muted/15 hover:border-border'
+                      )}
+                    >
+                      <label className="flex cursor-pointer items-start gap-2.5">
+                        <input
+                          type="radio"
+                          name="adopt_source"
+                          checked={selected}
+                          onChange={() => setAdoptSourcePath(ver.primaryLoc.dirPath)}
+                          className="mt-0.5 shrink-0"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-foreground">版本 {idx + 1}</span>
+                              {idx === 0 && <Badge color="emerald">最新</Badge>}
+                              <span className="tabular-nums text-muted-foreground">
+                                {ver.lineCount} 行
+                                {ver.extraFilesCount > 0 ? ` · ${ver.extraFilesCount} 附属文件` : ''}
+                                {ver.updatedAt ? ` · ${ver.updatedAt}` : ''}
+                              </span>
+                              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                #{ver.hash.slice(0, 6)}
+                              </span>
+                            </div>
+
+                            {ver.preview && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.preventDefault()
+                                  setAdoptPreviewHash(showPrev ? null : ver.hash)
+                                }}
+                                className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                              >
+                                <FileCode2 className="size-3" strokeWidth={1.8} />
+                                <span>{showPrev ? '收起内容' : '查看内容'}</span>
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1">
+                            {ver.agentLabels.map((lbl) => (
+                              <span
+                                key={lbl}
+                                className="rounded bg-card px-1.5 py-0.5 text-[10.5px] text-muted-foreground ring-1 ring-border/70"
+                              >
+                                {lbl}
+                              </span>
+                            ))}
+                          </div>
+
+                          <div
+                            title={ver.primaryLoc.dirPath}
+                            className="truncate font-mono text-[10.5px] text-muted-foreground/85"
+                          >
+                            {ver.primaryLoc.dirPath}
+                            {ver.locations.length > 1 ? ` 等 ${ver.locations.length} 处` : ''}
+                          </div>
+                        </div>
+                      </label>
+
+                      {showPrev && ver.preview && (
+                        <div className="mt-2.5 max-h-44 overflow-auto rounded-lg border border-border/70 bg-card p-2.5 font-mono text-[11px] leading-5">
+                          {ver.preview.split('\n').map((line, li) => {
+                            const isDiff = idx > 0 && line.trim() !== '' && !baseLines.has(line)
+                            return (
+                              <div
+                                key={li}
+                                className={clsx(
+                                  'whitespace-pre-wrap break-words',
+                                  isDiff && 'rounded bg-amber-500/15 px-1 text-amber-800 dark:text-amber-300'
+                                )}
+                              >
+                                {line || ' '}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
                     </div>
-                  </label>
-                ))}
+                  )
+                })}
               </div>
             </div>
           )}
 
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">
-              收编后同步到以下 Harness 目录：
-            </label>
-            <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-border/50 bg-muted/15 p-2">
-              {agentTargets.map((t) =>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <label className="font-medium text-foreground">同步目标 Harness</label>
+              <span className="tabular-nums text-muted-foreground">
+                已选 {adoptTargets.length} 个
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {(showAllAdoptTargets ? agentTargets : installedTargets).map((t) =>
                 renderTargetChip(t, adoptTargets.includes(t.id), () =>
                   setAdoptTargets((prev) =>
                     prev.includes(t.id) ? prev.filter((x) => x !== t.id) : [...prev, t.id]
@@ -810,6 +999,24 @@ export function SkillHubPanel({
                 )
               )}
             </div>
+            {agentTargets.length > installedTargets.length && (
+              <button
+                type="button"
+                onClick={() => setShowAllAdoptTargets((v) => !v)}
+                className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+              >
+                {showAllAdoptTargets ? (
+                  <ChevronUp className="size-3" />
+                ) : (
+                  <ChevronDown className="size-3" />
+                )}
+                <span>
+                  {showAllAdoptTargets
+                    ? '仅显示本机已安装的 Harness'
+                    : `展开其余 ${agentTargets.length - installedTargets.length} 个未安装 Harness`}
+                </span>
+              </button>
+            )}
           </div>
         </DialogBody>
 
@@ -836,7 +1043,7 @@ export function SkillHubPanel({
         <DialogBody className="space-y-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-foreground">Skill 标识（目录名 slug）</label>
+              <label className="text-xs font-medium text-foreground">Skill 标识</label>
               <Input
                 value={editSlug}
                 disabled={editingExisting}
