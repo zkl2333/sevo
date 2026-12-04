@@ -25,6 +25,7 @@ pub enum McpAdapterKind {
     CodexToml,
     OpenCodeJson,
     WindsurfJson,
+    ZCodeJson,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,17 +86,78 @@ pub struct ResolvedAgentSpec {
     pub notes: String,
 }
 
+fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断 Agent 根目录是否包含除 `skills/` 之外的真实 harness 证据（避免把 `npx skills` 自动创建的空壳目录误判为已安装）
+fn dir_has_non_skill_evidence(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if matches!(name.as_str(), "skills" | "skill" | ".ds_store" | "thumbs.db") {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// 判断独立 skills 目录里是否至少存在一个真实的非链接条目（排除 `npx skills` 批量建立的纯 symlink / NTFS Junction 空壳）
+fn skills_dir_has_real_non_link_entry(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if matches!(name.as_str(), ".ds_store" | "thumbs.db") {
+            continue;
+        }
+        if !is_symlink_or_reparse_point(&entry.path()) {
+            return true;
+        }
+    }
+    false
+}
+
 impl ResolvedAgentSpec {
     pub fn is_installed(&self) -> bool {
-        self.detect_paths.iter().any(|p| p.exists())
-            || self.skills_dir.exists() && !self.canonical_skills_shared
-            || self.mcp_config.as_ref().map(|p| p.exists()).unwrap_or(false)
-            || self.hook_config.as_ref().map(|p| p.exists()).unwrap_or(false)
-            || self
-                .memory_config
-                .as_ref()
-                .map(|p| p.exists())
-                .unwrap_or(false)
+        if self.mcp_config.as_ref().is_some_and(|p| p.is_file())
+            || self.hook_config.as_ref().is_some_and(|p| p.is_file())
+            || self.memory_config.as_ref().is_some_and(|p| p.is_file())
+        {
+            return true;
+        }
+        if self.detect_paths.iter().any(|p| {
+            if p.is_file() {
+                true
+            } else if p.is_dir() {
+                dir_has_non_skill_evidence(p)
+            } else {
+                false
+            }
+        }) {
+            return true;
+        }
+        !self.canonical_skills_shared
+            && self.skills_dir.is_dir()
+            && skills_dir_has_real_non_link_entry(&self.skills_dir)
     }
 
     pub fn supports_hooks(&self) -> bool {
@@ -284,6 +346,23 @@ const BUILTIN_AGENTS: &[BuiltinAgentDef] = &[
         mcp_adapter: McpAdapterKind::StandardJson,
         mcp_rel: Some(".trae-cn/mcp.json"),
         notes: "Trae 国内版配置目录（~/.trae-cn）全能力适配",
+    },
+    BuiltinAgentDef {
+        id: "zcode",
+        label: "ZCode",
+        tier: 1,
+        detect_rels: &[".zcode", ".zcode/cli/config.json"],
+        skills_rel: ".zcode/skills",
+        extra_scan_skills_rels: &[],
+        canonical_skills_shared: false,
+        hook_adapter: HookAdapterKind::None,
+        hook_rel: None,
+        memory_rule_kind: MemoryRuleKind::MarkdownFenced,
+        memory_rel: Some(".zcode/AGENTS.md"),
+        supports_native_auto_memory_toggle: false,
+        mcp_adapter: McpAdapterKind::ZCodeJson,
+        mcp_rel: Some(".zcode/cli/config.json"),
+        notes: "支持 ~/.zcode/cli/config.json (mcp.servers) 同步、~/.zcode/AGENTS.md 全局规则与 ~/.zcode/skills",
     },
     BuiltinAgentDef {
         id: "droid",
@@ -815,4 +894,46 @@ pub fn resolve_agent(data_dir: &Path, home: &Path, agent_id: &str) -> Option<Res
     resolve_all_agents(data_dir, home)
         .into_iter()
         .find(|a| a.id == target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sevo-catalog-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_npx_skills_stub_dir_not_detected_as_installed() {
+        let home = make_temp_dir("stub-home");
+        let data = make_temp_dir("stub-data");
+
+        // 1. Empty skills stub created by npx skills (e.g. ~/.roo/skills only, no real files)
+        fs::create_dir_all(home.join(".roo").join("skills")).unwrap();
+        let roo = resolve_agent(&data, &home, "roo").unwrap();
+        assert!(
+            !roo.is_installed(),
+            "empty .roo/skills stub must not be treated as installed"
+        );
+
+        // 2. Real non-skill config file under ~/.roo => installed
+        fs::write(home.join(".roo").join("settings.json"), "{}").unwrap();
+        assert!(roo.is_installed());
+
+        // 3. Real non-link skill directory under ~/.kiro/skills => installed
+        fs::create_dir_all(home.join(".kiro").join("skills").join("my-custom-skill")).unwrap();
+        let kiro = resolve_agent(&data, &home, "kiro-cli").unwrap();
+        assert!(kiro.is_installed());
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&data);
+    }
 }

@@ -148,12 +148,15 @@ export type ClueSource =
   | 'tspace'
   | 'antigravity'
   | 'codex'
+  | 'claude'
   | 'cursor'
+  | 'zcode'
   | 'codex_memory'
   | 'tspace_memory'
   | 'claude_memory'
   | 'gemini_memory'
   | 'opencode_memory'
+  | 'zcode_memory'
   | 'cursor_and_repo_rules'
   | string
 export type ClueSignalKind = '主动上报' | '用户纠正' | '踩坑排障' | '外部记忆' | '仓库规则' | string

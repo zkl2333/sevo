@@ -697,9 +697,16 @@ fn read_existing_mcps_for_agent(spec: &ResolvedAgentSpec) -> Vec<McpServerRecord
             }
             out
         }
-        McpAdapterKind::StandardJson | McpAdapterKind::WindsurfJson => {
+        McpAdapterKind::StandardJson | McpAdapterKind::WindsurfJson | McpAdapterKind::ZCodeJson => {
             let root = read_json_object(mcp_path);
-            let Some(servers) = root.get("mcpServers").and_then(|v| v.as_object()) else {
+            let servers_opt = match spec.mcp_adapter {
+                McpAdapterKind::ZCodeJson => root
+                    .get("mcp")
+                    .and_then(|v| v.get("servers"))
+                    .and_then(|v| v.as_object()),
+                _ => root.get("mcpServers").and_then(|v| v.as_object()),
+            };
+            let Some(servers) = servers_opt else {
                 return out;
             };
             for (name, val) in servers {
@@ -1619,6 +1626,7 @@ pub fn sync_mcps_to_agents_with_home(
             McpAdapterKind::StandardJson => {
                 sync_standard_json_mcps(mcp_path, &desired, &to_remove, false)
             }
+            McpAdapterKind::ZCodeJson => sync_zcode_json_mcps(mcp_path, &desired, &to_remove),
         };
 
         match res {
@@ -1679,6 +1687,61 @@ fn sync_standard_json_mcps(
                 entry.insert("headers".to_string(), json!(rec.headers));
             }
         } else {
+            entry.insert("command".to_string(), Value::String(rec.command.clone()));
+            if !rec.args.is_empty() {
+                entry.insert("args".to_string(), json!(rec.args));
+            }
+            if !rec.env.is_empty() {
+                entry.insert("env".to_string(), json!(rec.env));
+            }
+        }
+        servers.insert(rec.id.clone(), Value::Object(entry));
+        written += 1;
+    }
+
+    write_json_object(path, &root)?;
+    Ok((written, removed))
+}
+
+fn sync_zcode_json_mcps(
+    path: &Path,
+    desired: &[&McpServerRecord],
+    to_remove: &[String],
+) -> Result<(usize, usize), String> {
+    let mut root = read_json_object(path);
+    let mcp_val = root
+        .entry("mcp".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !mcp_val.is_object() {
+        *mcp_val = Value::Object(Map::new());
+    }
+    let mcp_obj = mcp_val.as_object_mut().unwrap();
+    let servers_val = mcp_obj
+        .entry("servers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !servers_val.is_object() {
+        *servers_val = Value::Object(Map::new());
+    }
+    let servers = servers_val.as_object_mut().unwrap();
+
+    let mut removed = 0usize;
+    for key in to_remove {
+        if servers.remove(key).is_some() {
+            removed += 1;
+        }
+    }
+
+    let mut written = 0usize;
+    for rec in desired {
+        let mut entry = Map::new();
+        if rec.transport == "http" {
+            entry.insert("type".to_string(), Value::String("http".to_string()));
+            entry.insert("url".to_string(), Value::String(rec.url.clone()));
+            if !rec.headers.is_empty() {
+                entry.insert("headers".to_string(), json!(rec.headers));
+            }
+        } else {
+            entry.insert("type".to_string(), Value::String("stdio".to_string()));
             entry.insert("command".to_string(), Value::String(rec.command.clone()));
             if !rec.args.is_empty() {
                 entry.insert("args".to_string(), json!(rec.args));
@@ -2067,6 +2130,62 @@ mod tests {
         assert_eq!(stop_out, json!({}));
         assert!(hook_events_fingerprint(&data_dir).is_some());
 
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn test_zcode_mcp_read_and_sync_preserves_other_keys() {
+        let home = temp_dir("zcode-mcp-home");
+        let data_dir = temp_dir("zcode-mcp-data");
+        let cfg_path = home.join(".zcode").join("cli").join("config.json");
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "plugins": { "installed": ["demo-plugin"] },
+                "mcp": {
+                    "servers": {
+                        "codegraph": {
+                            "type": "stdio",
+                            "command": "codegraph",
+                            "args": ["serve", "--mcp"]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state = get_agent_hub_state_with_home(&data_dir, &home, Path::new("/bin/sevo-mcp"), true);
+        let zcode = state.agents.iter().find(|a| a.id == "zcode").expect("zcode agent");
+        assert!(zcode.installed);
+        assert_eq!(zcode.existing_mcp_names, vec!["codegraph".to_string()]);
+
+        let rec = McpServerRecord {
+            id: "sevo".to_string(),
+            transport: "stdio".to_string(),
+            command: "/bin/sevo-mcp".to_string(),
+            args: vec![],
+            url: String::new(),
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            enabled: true,
+            target_agents: vec!["zcode".to_string()],
+            builtin_sevo: true,
+            description: String::new(),
+        };
+        let (written, removed) = sync_zcode_json_mcps(&cfg_path, &[&rec], &[]).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(removed, 0);
+
+        let updated: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(updated["plugins"]["installed"][0], "demo-plugin");
+        assert_eq!(updated["mcp"]["servers"]["codegraph"]["command"], "codegraph");
+        assert_eq!(updated["mcp"]["servers"]["sevo"]["type"], "stdio");
+        assert_eq!(updated["mcp"]["servers"]["sevo"]["command"], "/bin/sevo-mcp");
+
+        let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&data_dir);
     }
 }

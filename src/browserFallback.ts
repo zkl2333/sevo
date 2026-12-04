@@ -790,6 +790,14 @@ const mockIngestCatalog: MockIngestSourceMeta[] = [
     detected: true,
   },
   {
+    id: 'zcode',
+    category: 'session',
+    label: 'ZCode 会话记录',
+    description: '只读增量读取 ZCode 本地会话数据库中的用户纠正与工具报错修复线索',
+    locationHint: '~/.zcode/cli/db/db.sqlite',
+    detected: true,
+  },
+  {
     id: 'codex_memory',
     category: 'memory',
     label: 'Codex 长期记忆',
@@ -827,6 +835,14 @@ const mockIngestCatalog: MockIngestSourceMeta[] = [
     label: 'OpenCode / Pi 全局规则',
     description: '增量采集 OpenCode 与 Pi 代理的全局 AGENTS.md 规则章节',
     locationHint: '~/.config/opencode/AGENTS.md · ~/.pi/agent/AGENTS.md',
+    detected: true,
+  },
+  {
+    id: 'zcode_memory',
+    category: 'memory',
+    label: 'ZCode 长期记忆与规则',
+    description: '增量采集 ZCode 全局 AGENTS.md 与各项目长期记忆卡片',
+    locationHint: '~/.zcode/AGENTS.md · ~/.zcode/cli/memories/projects/*/memory/*.md',
     detected: true,
   },
   {

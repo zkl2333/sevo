@@ -99,8 +99,12 @@ function clueSourceLabel(source: ClueSource): string {
       return 'Antigravity'
     case 'codex':
       return 'Codex'
+    case 'claude':
+      return 'Claude Code'
     case 'cursor':
       return 'Cursor'
+    case 'zcode':
+      return 'ZCode'
     case 'codex_memory':
       return 'Codex 记忆'
     case 'tspace_memory':
@@ -111,6 +115,8 @@ function clueSourceLabel(source: ClueSource): string {
       return 'Gemini 规则'
     case 'opencode_memory':
       return 'OpenCode 规则'
+    case 'zcode_memory':
+      return 'ZCode 记忆'
     case 'cursor_and_repo_rules':
       return 'Cursor / 仓库规则'
     default:

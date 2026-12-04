@@ -21,7 +21,8 @@ use crate::store::{
 pub const INTERNAL_RUN_MARKER: &str = "SEVO_EDITOR_INTERNAL_RUN";
 const INTERNAL_DIGEST_MARKER: &str = "[SEVO_INTERNAL_DIGEST]";
 const SEVO_MANAGED_COMMENT: &str = "<!-- SEVO_MANAGED -->";
-const COLD_START_WINDOW_MS: i64 = 48 * 3600 * 1000;
+const COLD_START_WINDOW_MS: i64 = 14 * 24 * 3600 * 1000;
+const SINGLE_SOURCE_BACKFILL_WINDOW_MS: i64 = 30 * 24 * 3600 * 1000;
 const MAX_CLUES_PER_SCAN: usize = 30;
 const MAX_MEMORY_CLUES_PER_SCAN: usize = 30;
 const MEMORY_DEDUP_SOURCE: &str = "__memory_dedup__";
@@ -79,6 +80,13 @@ const INGEST_SOURCE_CATALOG: &[IngestSourceDef] = &[
         location_hint: "~/.config/Cursor/User/globalStorage/state.vscdb",
     },
     IngestSourceDef {
+        id: "zcode",
+        category: "session",
+        label: "ZCode 会话记录",
+        description: "只读增量读取 ZCode 本地会话数据库中的用户纠正与工具报错修复线索",
+        location_hint: "~/.zcode/cli/db/db.sqlite",
+    },
+    IngestSourceDef {
         id: "codex_memory",
         category: "memory",
         label: "Codex 长期记忆",
@@ -112,6 +120,13 @@ const INGEST_SOURCE_CATALOG: &[IngestSourceDef] = &[
         label: "OpenCode / Pi 全局规则",
         description: "增量采集 OpenCode 与 Pi 代理的全局 AGENTS.md 规则章节",
         location_hint: "~/.config/opencode/AGENTS.md · ~/.pi/agent/AGENTS.md",
+    },
+    IngestSourceDef {
+        id: "zcode_memory",
+        category: "memory",
+        label: "ZCode 长期记忆与规则",
+        description: "增量采集 ZCode 全局 AGENTS.md 与各项目长期记忆卡片",
+        location_hint: "~/.zcode/AGENTS.md · ~/.zcode/cli/memories/projects/*/memory/*.md",
     },
     IngestSourceDef {
         id: "cursor_and_repo_rules",
@@ -154,6 +169,7 @@ pub struct CollectorRoots {
     pub gemini_root: Option<PathBuf>,
     pub opencode_root: Option<PathBuf>,
     pub pi_root: Option<PathBuf>,
+    pub zcode_root: Option<PathBuf>,
 }
 
 impl CollectorRoots {
@@ -217,6 +233,7 @@ impl CollectorRoots {
                 .as_ref()
                 .map(|h| h.join(".config").join("opencode")),
             pi_root: home.as_ref().map(|h| h.join(".pi")),
+            zcode_root: home.as_ref().map(|h| h.join(".zcode")),
         }
     }
 }
@@ -251,6 +268,11 @@ fn detect_ingest_source(
             .cursor_root
             .as_ref()
             .map(|r| r.join("globalStorage").join("state.vscdb").is_file())
+            .unwrap_or(false),
+        "zcode" => roots
+            .zcode_root
+            .as_ref()
+            .map(|r| r.join("cli").join("db").join("db.sqlite").is_file())
             .unwrap_or(false),
         "codex_memory" => roots
             .codex_root
@@ -288,6 +310,14 @@ fn detect_ingest_source(
                     .map(|r| r.join("agent").join("AGENTS.md").is_file())
                     .unwrap_or(false)
         }
+        "zcode_memory" => roots
+            .zcode_root
+            .as_ref()
+            .map(|r| {
+                r.join("AGENTS.md").is_file()
+                    || r.join("cli").join("memories").join("projects").is_dir()
+            })
+            .unwrap_or(false),
         "cursor_and_repo_rules" => {
             let has_cursor_db = roots
                 .cursor_root
@@ -406,15 +436,22 @@ pub fn scan_sessions_with_roots(
             .collect(),
     };
 
-    // Order: native richer session sources first (antigravity, codex, cursor), then tspace so cross-source dedup prefers native details
+    // Order: native richer session sources first (antigravity, codex, cursor, zcode), then tspace so cross-source dedup prefers native details
     let mappings = store.list_project_mapping_records().unwrap_or_default();
-    let ordered_session_sources = ["antigravity", "codex", "claude", "cursor", "tspace"];
+    let explicit_targeted = sources.is_some_and(|list| !list.is_empty());
+    let existing_clue_counts = if explicit_targeted {
+        store.count_clues_by_source().unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    let ordered_session_sources = ["antigravity", "codex", "claude", "cursor", "zcode", "tspace"];
     let ordered_memory_sources = [
         "codex_memory",
         "tspace_memory",
         "claude_memory",
         "gemini_memory",
         "opencode_memory",
+        "zcode_memory",
         "cursor_and_repo_rules",
     ];
     let mut stats = Vec::new();
@@ -426,6 +463,8 @@ pub fn scan_sessions_with_roots(
         if !selected.contains(src) {
             continue;
         }
+        let allow_zero_backfill =
+            explicit_targeted && existing_clue_counts.get(src).copied().unwrap_or(0) == 0;
         let stat = match src {
             "antigravity" => scan_antigravity(
                 store,
@@ -439,6 +478,7 @@ pub fn scan_sessions_with_roots(
                 &mappings,
                 roots.codex_root.as_deref(),
                 now_ms,
+                allow_zero_backfill,
                 &mut session_budget,
             ),
             "claude" => scan_claude(
@@ -453,6 +493,15 @@ pub fn scan_sessions_with_roots(
                 &mappings,
                 roots.cursor_root.as_deref(),
                 now_ms,
+                allow_zero_backfill,
+                &mut session_budget,
+            ),
+            "zcode" => scan_zcode(
+                store,
+                &mappings,
+                roots.zcode_root.as_deref(),
+                now_ms,
+                allow_zero_backfill,
                 &mut session_budget,
             ),
             "tspace" => scan_tspace(
@@ -513,6 +562,14 @@ pub fn scan_sessions_with_roots(
                     &mappings,
                     roots.opencode_root.as_deref(),
                     roots.pi_root.as_deref(),
+                    now_ms,
+                    &mut memory_budget,
+                    &mut dedup,
+                ),
+                "zcode_memory" => scan_zcode_memory(
+                    store,
+                    &mappings,
+                    roots.zcode_root.as_deref(),
                     now_ms,
                     &mut memory_budget,
                     &mut dedup,
@@ -886,14 +943,24 @@ fn has_nonzero_exit_code(text: &str) -> bool {
         "Command exited with code ",
         "Process exited with code ",
         "exited with status ",
+        "Exit code:",
+        "exit code:",
         "exit code ",
         "exit status ",
+        "\"exit_code\":",
+        "\"exitCode\":",
     ] {
-        if let Some(idx) = text.find(marker) {
+        for (idx, _) in text.match_indices(marker) {
             let rest = text[idx + marker.len()..].trim_start();
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let (neg, num_part) = if let Some(after) = rest.strip_prefix('-') {
+                (true, after)
+            } else {
+                (false, rest)
+            };
+            let digits: String = num_part.chars().take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(code) = digits.parse::<i32>() {
-                if code != 0 {
+                let signed = if neg { -code } else { code };
+                if signed != 0 {
                     return true;
                 }
             }
@@ -1661,6 +1728,7 @@ fn scan_codex(
     mappings: &[ProjectMappingRecord],
     root: Option<&Path>,
     now_ms: i64,
+    allow_zero_backfill: bool,
     remaining_budget: &mut usize,
 ) -> ScanSourceStat {
     let mut stat = ScanSourceStat {
@@ -1681,7 +1749,12 @@ fn scan_codex(
     }
 
     let is_cold_start = store.count_source_cursors("codex").unwrap_or(0) == 0;
-    let cutoff_ms = now_ms - COLD_START_WINDOW_MS;
+    let window_ms = if allow_zero_backfill {
+        SINGLE_SOURCE_BACKFILL_WINDOW_MS
+    } else {
+        COLD_START_WINDOW_MS
+    };
+    let cutoff_ms = now_ms - window_ms;
 
     let mut candidates = Vec::new();
     collect_codex_rollout_files(&sessions_dir, &mut candidates);
@@ -1690,9 +1763,18 @@ fn scan_codex(
     for (mtime_ms, size, rollout_path) in candidates {
         let locator = rollout_path.to_string_lossy().to_string();
         let prev_cursor = store.get_source_cursor("codex", &locator).ok().flatten();
+        let prev_extra: Value = prev_cursor
+            .as_ref()
+            .and_then(|c| serde_json::from_str(&c.extra_json).ok())
+            .unwrap_or_else(|| json!({}));
+        let was_cold_skipped = prev_extra
+            .get("cold_skipped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let should_backfill_cold = allow_zero_backfill && was_cold_skipped && mtime_ms >= cutoff_ms;
 
         if let Some(ref cur) = prev_cursor {
-            if mtime_ms <= cur.mtime_ms && size == cur.byte_offset {
+            if !should_backfill_cold && mtime_ms <= cur.mtime_ms && size == cur.byte_offset {
                 continue;
             }
         }
@@ -1714,10 +1796,6 @@ fn scan_codex(
             break;
         }
 
-        let prev_extra: Value = prev_cursor
-            .as_ref()
-            .and_then(|c| serde_json::from_str(&c.extra_json).ok())
-            .unwrap_or_else(|| json!({}));
         let mut cached_cwd = prev_extra
             .get("cwd")
             .and_then(|v| v.as_str())
@@ -1731,10 +1809,14 @@ fn scan_codex(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let mut start_offset = prev_cursor
-            .as_ref()
-            .map(|c| c.byte_offset.max(0) as u64)
-            .unwrap_or(0);
+        let mut start_offset = if should_backfill_cold {
+            0
+        } else {
+            prev_cursor
+                .as_ref()
+                .map(|c| c.byte_offset.max(0) as u64)
+                .unwrap_or(0)
+        };
         if (size as u64) < start_offset {
             start_offset = 0;
             is_internal = false;
@@ -2269,6 +2351,7 @@ fn scan_cursor(
     mappings: &[ProjectMappingRecord],
     root: Option<&Path>,
     now_ms: i64,
+    allow_zero_backfill: bool,
     remaining_budget: &mut usize,
 ) -> ScanSourceStat {
     let mut stat = ScanSourceStat {
@@ -2299,9 +2382,11 @@ fn scan_cursor(
         .flatten();
     let is_cold_start = global_cursor.is_none();
 
-    if let Some(ref gc) = global_cursor {
-        if combined_mtime > 0 && combined_mtime <= gc.mtime_ms {
-            return stat;
+    if !allow_zero_backfill {
+        if let Some(ref gc) = global_cursor {
+            if combined_mtime > 0 && combined_mtime <= gc.mtime_ms {
+                return stat;
+            }
         }
     }
 
@@ -2313,8 +2398,13 @@ fn scan_cursor(
         }
     };
 
-    let cutoff_ms = now_ms - COLD_START_WINDOW_MS;
-    let watermark = if is_cold_start {
+    let cutoff_ms = now_ms
+        - if allow_zero_backfill {
+            SINGLE_SOURCE_BACKFILL_WINDOW_MS
+        } else {
+            COLD_START_WINDOW_MS
+        };
+    let watermark = if is_cold_start || allow_zero_backfill {
         cutoff_ms
     } else {
         global_cursor.as_ref().map(|c| c.last_seq).unwrap_or(0)
@@ -2507,13 +2597,24 @@ fn scan_cursor(
                         .get("result")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
+                    let err_str = tool_data
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let has_err_field = !err_str.trim().is_empty() && err_str.trim() != "{}";
                     if status.eq_ignore_ascii_case("error")
                         || status.eq_ignore_ascii_case("failed")
+                        || has_err_field
                         || has_nonzero_exit_code(result_str)
                     {
+                        let detail = if !err_str.trim().is_empty() {
+                            err_str.to_string()
+                        } else {
+                            result_str.to_string()
+                        };
                         turns.push(TurnEvent::ToolError {
                             tool: tool_name,
-                            detail: result_str.to_string(),
+                            detail,
                         });
                     } else if status.eq_ignore_ascii_case("completed") {
                         turns.push(TurnEvent::ToolOk);
@@ -2567,6 +2668,386 @@ fn scan_cursor(
 
     let _ = store.upsert_source_cursor(&SourceCursor {
         source: "cursor".to_string(),
+        locator: "__global__".to_string(),
+        mtime_ms: combined_mtime,
+        byte_offset: 0,
+        last_seq: max_updated_in_db.max(watermark),
+        extra_json: "{}".to_string(),
+        updated_at: String::new(),
+    });
+
+    stat
+}
+
+// ==================== 4.5 ZCode Collector ====================
+
+fn is_zcode_ephemeral_workspace(path: &str) -> bool {
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/.zcode/workspace/")
+        || norm.ends_with("/.zcode/workspace")
+        || norm.contains("/.zcode/tmp/")
+}
+
+fn is_zcode_internal_user_message(meta: Option<&Value>) -> bool {
+    let Some(m) = meta.and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if m.get("visibility")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("model-only"))
+    {
+        return true;
+    }
+    if m.contains_key("runtimeMessage") {
+        return true;
+    }
+    if let Some(src) = m.get("source").and_then(|v| v.as_str()) {
+        if matches!(
+            src,
+            "model"
+                | "environment"
+                | "agent_listing_delta"
+                | "skills_listing"
+                | "total_tokens_reminder"
+                | "system"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_zcode(
+    store: &SevoStore,
+    mappings: &[ProjectMappingRecord],
+    root: Option<&Path>,
+    now_ms: i64,
+    allow_zero_backfill: bool,
+    remaining_budget: &mut usize,
+) -> ScanSourceStat {
+    let mut stat = ScanSourceStat {
+        source: "zcode".to_string(),
+        scanned_files: 0,
+        added_clues: 0,
+        skipped_reason: None,
+    };
+    let Some(root) = root.filter(|p| p.exists()) else {
+        stat.skipped_reason = Some("未检测到 ZCode 本地目录".to_string());
+        return stat;
+    };
+
+    let db_path = root.join("cli").join("db").join("db.sqlite");
+    if !db_path.is_file() {
+        stat.skipped_reason = Some("未找到 ZCode cli/db/db.sqlite".to_string());
+        return stat;
+    }
+
+    let wal_path = root.join("cli").join("db").join("db.sqlite-wal");
+    let db_mtime = file_mtime_and_size(&db_path).map(|(m, _)| m).unwrap_or(0);
+    let wal_mtime = file_mtime_and_size(&wal_path).map(|(m, _)| m).unwrap_or(0);
+    let combined_mtime = db_mtime.max(wal_mtime);
+
+    let global_cursor = store
+        .get_source_cursor("zcode", "__global__")
+        .ok()
+        .flatten();
+    let is_cold_start = global_cursor.is_none();
+
+    if !allow_zero_backfill {
+        if let Some(ref gc) = global_cursor {
+            if combined_mtime > 0 && combined_mtime <= gc.mtime_ms {
+                return stat;
+            }
+        }
+    }
+
+    let conn = match open_sqlite_readonly(&db_path) {
+        Ok(c) => c,
+        Err(err) => {
+            stat.skipped_reason = Some(err);
+            return stat;
+        }
+    };
+
+    let cutoff_ms = now_ms
+        - if allow_zero_backfill {
+            SINGLE_SOURCE_BACKFILL_WINDOW_MS
+        } else {
+            COLD_START_WINDOW_MS
+        };
+    let watermark = if is_cold_start || allow_zero_backfill {
+        cutoff_ms
+    } else {
+        global_cursor.as_ref().map(|c| c.last_seq).unwrap_or(0)
+    };
+
+    let max_updated_in_db: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(time_updated), 0) FROM session WHERE time_deleted IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(watermark);
+
+    let mut sess_stmt = match conn.prepare(
+        "SELECT id, COALESCE(owner_project_path, directory, path, ''), COALESCE(time_updated, 0)
+         FROM session
+         WHERE time_updated > ?1
+           AND parent_id IS NULL
+           AND time_deleted IS NULL
+         ORDER BY time_updated DESC",
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            stat.skipped_reason = Some(format!("查询 ZCode session 失败: {err}"));
+            return stat;
+        }
+    };
+
+    let sessions: Vec<(String, String, i64)> = match sess_stmt.query_map(params![watermark], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok(rows) => rows.flatten().collect(),
+        Err(err) => {
+            stat.skipped_reason = Some(format!("读取 ZCode session 失败: {err}"));
+            return stat;
+        }
+    };
+
+    let mut msg_stmt = match conn.prepare(
+        "SELECT id, COALESCE(sequence, 0), COALESCE(time_created, 0), COALESCE(data, '')
+         FROM message
+         WHERE session_id = ?1
+         ORDER BY sequence ASC, time_created ASC, id ASC",
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            stat.skipped_reason = Some(format!("准备 ZCode message 查询失败: {err}"));
+            return stat;
+        }
+    };
+
+    let mut part_stmt = match conn.prepare(
+        "SELECT COALESCE(data, '')
+         FROM part
+         WHERE message_id = ?1
+         ORDER BY sequence ASC, time_created ASC, id ASC",
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            stat.skipped_reason = Some(format!("准备 ZCode part 查询失败: {err}"));
+            return stat;
+        }
+    };
+
+    for (session_id, raw_dir, time_updated) in sessions {
+        if *remaining_budget == 0 {
+            break;
+        }
+
+        let prev_sess = store
+            .get_source_cursor("zcode", &session_id)
+            .ok()
+            .flatten();
+        if let Some(ref cur) = prev_sess {
+            if time_updated <= cur.mtime_ms {
+                continue;
+            }
+        }
+        let prev_seq = prev_sess.as_ref().map(|c| c.last_seq).unwrap_or(-1);
+        let prev_extra: Value = prev_sess
+            .as_ref()
+            .and_then(|c| serde_json::from_str(&c.extra_json).ok())
+            .unwrap_or_else(|| json!({}));
+        let mut is_internal = prev_extra
+            .get("internal_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let messages: Vec<(String, i64, i64, String)> = match msg_stmt
+            .query_map(params![session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            }) {
+            Ok(rows) => rows.flatten().collect(),
+            Err(_) => continue,
+        };
+        stat.scanned_files += 1;
+
+        let mut max_seq = prev_seq;
+        let mut turns = Vec::new();
+        let mut real_user_seen = 0usize;
+
+        for (msg_id, seq, _tc, mdata) in messages {
+            if seq > max_seq {
+                max_seq = seq;
+            }
+            if seq <= prev_seq {
+                continue;
+            }
+            if is_internal {
+                continue;
+            }
+            let Ok(mval) = serde_json::from_str::<Value>(&mdata) else {
+                continue;
+            };
+            let role = mval.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if role == "user" && is_zcode_internal_user_message(mval.get("metadata")) {
+                continue;
+            }
+            if role != "user" && role != "assistant" {
+                continue;
+            }
+
+            let parts: Vec<String> = match part_stmt.query_map(params![msg_id], |row| row.get::<_, String>(0)) {
+                Ok(rows) => rows.flatten().collect(),
+                Err(_) => Vec::new(),
+            };
+
+            if role == "user" {
+                let mut texts = Vec::new();
+                for pstr in parts {
+                    let Ok(pval) = serde_json::from_str::<Value>(&pstr) else {
+                        continue;
+                    };
+                    if pval.get("synthetic").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        continue;
+                    }
+                    if pval.get("type").and_then(|v| v.as_str()) == Some("text") {
+                        if let Some(t) = pval.get("text").and_then(|v| v.as_str()) {
+                            let trimmed = t.trim();
+                            if !trimmed.is_empty() {
+                                texts.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+                let combined = texts.join("\n");
+                if !combined.is_empty() {
+                    real_user_seen += 1;
+                    if real_user_seen <= 3 && is_internal_run_text(&combined) {
+                        is_internal = true;
+                        turns.clear();
+                        continue;
+                    }
+                    turns.push(TurnEvent::User { text: combined });
+                }
+            } else if role == "assistant" {
+                let mut text_chunks = Vec::new();
+                for pstr in parts {
+                    let Ok(pval) = serde_json::from_str::<Value>(&pstr) else {
+                        continue;
+                    };
+                    if pval.get("synthetic").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        continue;
+                    }
+                    match pval.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                        "text" => {
+                            if let Some(t) = pval.get("text").and_then(|v| v.as_str()) {
+                                let trimmed = t.trim();
+                                if !trimmed.is_empty() {
+                                    text_chunks.push(trimmed.to_string());
+                                }
+                            }
+                        }
+                        "tool" => {
+                            if !text_chunks.is_empty() {
+                                turns.push(TurnEvent::Assistant {
+                                    text: text_chunks.join("\n"),
+                                });
+                                text_chunks.clear();
+                            }
+                            let tool_name = pval
+                                .get("tool")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("zcode_tool")
+                                .to_string();
+                            let state = pval.get("state").and_then(|v| v.as_object());
+                            let status = state
+                                .and_then(|s| s.get("status"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let err_str = state
+                                .and_then(|s| s.get("error"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let out_str = state
+                                .and_then(|s| s.get("output"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if status.eq_ignore_ascii_case("error")
+                                || status.eq_ignore_ascii_case("failed")
+                                || !err_str.trim().is_empty()
+                                || has_nonzero_exit_code(out_str)
+                            {
+                                let detail = if !err_str.trim().is_empty() {
+                                    err_str.to_string()
+                                } else {
+                                    out_str.to_string()
+                                };
+                                turns.push(TurnEvent::ToolError {
+                                    tool: tool_name,
+                                    detail,
+                                });
+                            } else if status.eq_ignore_ascii_case("completed") {
+                                turns.push(TurnEvent::ToolOk);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !text_chunks.is_empty() {
+                    turns.push(TurnEvent::Assistant {
+                        text: text_chunks.join("\n"),
+                    });
+                }
+            }
+        }
+
+        let project_path_opt = if raw_dir.trim().is_empty() || is_zcode_ephemeral_workspace(&raw_dir)
+        {
+            None
+        } else {
+            Some(raw_dir.as_str())
+        };
+
+        if !is_internal && !turns.is_empty() {
+            let signals = extract_signals_from_turns(&turns);
+            stat.added_clues += persist_signals(
+                store,
+                mappings,
+                "zcode",
+                Some(&session_id),
+                project_path_opt,
+                signals,
+                remaining_budget,
+            );
+        }
+
+        let _ = store.upsert_source_cursor(&SourceCursor {
+            source: "zcode".to_string(),
+            locator: session_id,
+            mtime_ms: time_updated,
+            byte_offset: 0,
+            last_seq: max_seq,
+            extra_json: json!({
+                "internal_run": is_internal
+            })
+            .to_string(),
+            updated_at: String::new(),
+        });
+    }
+
+    let _ = store.upsert_source_cursor(&SourceCursor {
+        source: "zcode".to_string(),
         locator: "__global__".to_string(),
         mtime_ms: combined_mtime,
         byte_offset: 0,
@@ -4502,6 +4983,200 @@ fn scan_opencode_memory(
     stat
 }
 
+// ==================== 9.5 ZCode Long-Term Memory & Global Rules ====================
+
+fn extract_zcode_origin_session_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    if !trimmed.starts_with("---") {
+        return None;
+    }
+    for line in trimmed.lines().skip(1).take(30) {
+        let lt = line.trim();
+        if lt == "---" {
+            break;
+        }
+        if let Some(rest) = lt.strip_prefix("originSessionId:") {
+            let sid = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+            if !sid.is_empty() {
+                return Some(sid.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn strip_zcode_memory_dir_hash(dir_name: &str) -> Option<&str> {
+    // Strip trailing -<16 hex chars>, e.g. "screeps-bot-14501dd5ef6eebf6" -> "screeps-bot"
+    let (prefix, suffix) = dir_name.rsplit_once('-')?;
+    if suffix.len() == 16 && suffix.chars().all(|c| c.is_ascii_hexdigit()) {
+        // Skip ephemeral numeric-timestamp workspace directories like "1792740058065-c5be72eb-..."
+        let first_seg = prefix.split('-').next().unwrap_or("");
+        if first_seg.len() >= 10 && first_seg.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        if !prefix.is_empty() {
+            return Some(prefix);
+        }
+    }
+    None
+}
+
+fn load_zcode_session_dir_map(root: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let db_path = root.join("cli").join("db").join("db.sqlite");
+    if !db_path.is_file() {
+        return map;
+    }
+    let Ok(conn) = open_sqlite_readonly(&db_path) else {
+        return map;
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, COALESCE(owner_project_path, directory, path, '') FROM session WHERE time_deleted IS NULL",
+    ) else {
+        return map;
+    };
+    if let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) {
+        for (sid, dir) in rows.flatten() {
+            if !dir.trim().is_empty() && !is_zcode_ephemeral_workspace(&dir) {
+                map.insert(sid, dir);
+            }
+        }
+    }
+    map
+}
+
+fn scan_zcode_memory(
+    store: &SevoStore,
+    mappings: &[ProjectMappingRecord],
+    root: Option<&Path>,
+    now_ms: i64,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+) -> ScanSourceStat {
+    let mut stat = ScanSourceStat {
+        source: "zcode_memory".to_string(),
+        scanned_files: 0,
+        added_clues: 0,
+        skipped_reason: None,
+    };
+    let Some(root) = root.filter(|p| p.exists()) else {
+        stat.skipped_reason = Some("未检测到 ZCode 本地目录".to_string());
+        return stat;
+    };
+
+    let agents_md = root.join("AGENTS.md");
+    let projects_dir = root.join("cli").join("memories").join("projects");
+    if !agents_md.is_file() && !projects_dir.is_dir() {
+        stat.skipped_reason = Some("未找到 ZCode AGENTS.md 或 cli/memories/projects 目录".to_string());
+        return stat;
+    }
+
+    if agents_md.is_file() {
+        scan_markdown_memory_file(
+            store,
+            "zcode_memory",
+            &agents_md,
+            "~/.zcode/AGENTS.md",
+            "通用",
+            None,
+            "外部记忆",
+            "外部规则",
+            "外部规则更新",
+            now_ms,
+            remaining_budget,
+            dedup,
+            &mut stat,
+        );
+    }
+
+    if projects_dir.is_dir() {
+        let session_dir_map = load_zcode_session_dir_map(root);
+        let identities = store.list_project_identities().unwrap_or_default();
+        let mut proj_entries: Vec<PathBuf> = fs::read_dir(&projects_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        proj_entries.sort();
+
+        for proj_dir in proj_entries {
+            if *remaining_budget == 0 {
+                break;
+            }
+            if !proj_dir.is_dir() || has_sevo_managed_marker(&proj_dir) {
+                continue;
+            }
+            let mem_dir = proj_dir.join("memory");
+            if !mem_dir.is_dir() {
+                continue;
+            }
+            let dir_name = proj_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let slug_fallback = strip_zcode_memory_dir_hash(dir_name)
+                .map(|slug| resolve_claude_project_slug(mappings, slug))
+                .unwrap_or_else(|| "通用".to_string());
+
+            let mut mem_files = Vec::new();
+            collect_md_files_under(&mem_dir, 2, &mut mem_files);
+            for file in mem_files {
+                if *remaining_budget == 0 {
+                    break;
+                }
+                let fname = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                // MEMORY.md in ZCode project memory dir is purely a link index of sibling topic cards
+                if fname.eq_ignore_ascii_case("MEMORY.md") {
+                    continue;
+                }
+
+                let mut resolved_project = slug_fallback.clone();
+                let mut resolved_path: Option<String> = None;
+                if let Ok(raw_head) = fs::read_to_string(&file) {
+                    if let Some(sid) = extract_zcode_origin_session_id(&raw_head) {
+                        if let Some(sess_dir) = session_dir_map.get(&sid) {
+                            resolved_project = classify_project_with_context(
+                                mappings,
+                                &identities,
+                                &[],
+                                Some(sess_dir.as_str()),
+                            );
+                            resolved_path = Some(sess_dir.clone());
+                        }
+                    }
+                }
+
+                let rel = file
+                    .strip_prefix(root)
+                    .map(|p| format!("~/.zcode/{}", p.to_string_lossy().replace('\\', "/")))
+                    .unwrap_or_else(|_| file.to_string_lossy().to_string());
+
+                scan_markdown_memory_file(
+                    store,
+                    "zcode_memory",
+                    &file,
+                    &rel,
+                    &resolved_project,
+                    resolved_path.as_deref(),
+                    "外部记忆",
+                    "ZCode 记忆",
+                    "ZCode 记忆更新",
+                    now_ms,
+                    remaining_budget,
+                    dedup,
+                    &mut stat,
+                );
+            }
+        }
+    }
+
+    stat
+}
+
 // ==================== 10. Cursor Rules/Memories & Bound Repo Rules ====================
 
 fn collect_repo_rule_files(
@@ -5149,15 +5824,15 @@ mod tests {
                 ],
             )
             .unwrap();
-            // Old composer > 48h ago must be skipped on cold start
+            // Old composer > COLD_START_WINDOW_MS (14d) ago must be skipped on cold start
             conn.execute(
                 "INSERT INTO composerHeaders (composerId, workspaceId, createdAt, lastUpdatedAt, isArchived, isSubagent, value)
                  VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
                 params![
                     "comp-old-999",
                     "ws-hash-01",
-                    now_ms - 100 * 3600 * 1000,
-                    now_ms - 96 * 3600 * 1000,
+                    now_ms - 21 * 24 * 3600 * 1000,
+                    now_ms - 20 * 24 * 3600 * 1000,
                     r#"{"name":"陈旧历史会话"}"#
                 ],
             )
@@ -5948,16 +6623,16 @@ pnpm test
             ..Default::default()
         };
 
-        // 1. Default ingest state has 11 sources (5 session + 6 memory), all enabled
+        // 1. Default ingest state has 13 sources (6 session + 7 memory), all enabled
         let initial = build_ingest_state(&store, &roots).expect("initial ingest state");
-        assert_eq!(initial.sources.len(), 11);
+        assert_eq!(initial.sources.len(), 13);
         assert_eq!(
             initial
                 .sources
                 .iter()
                 .filter(|s| s.category == "session")
                 .count(),
-            5
+            6
         );
         assert_eq!(
             initial
@@ -5965,7 +6640,7 @@ pnpm test
                 .iter()
                 .filter(|s| s.category == "memory")
                 .count(),
-            6
+            7
         );
         assert!(initial.sources.iter().all(|s| s.enabled));
         assert!(initial
@@ -6077,5 +6752,154 @@ pnpm test
             .sources
             .iter()
             .any(|s| s.source == "gemini_memory" && s.added_clues == 1));
+    }
+
+    #[test]
+    fn test_codex_json_exit_code_and_zcode_session_and_memory_collection() {
+        // 1. Codex new JSON exit_code format (including multi-item array with first 0 then 1)
+        assert!(has_nonzero_exit_code(
+            r#"[{"status":"fulfilled","value":{"exit_code":0}},{"status":"fulfilled","value":{"exit_code":1}}]"#
+        ));
+        assert!(!has_nonzero_exit_code(
+            r#"{"chunk_id":"abc","exit_code":0,"output":"ok"}"#
+        ));
+        assert!(has_nonzero_exit_code("Exit code: 2\nfailed"));
+
+        // 2. ZCode SQLite session + project memory collection
+        let tmp = TestTempDir::new("zcode-e2e");
+        let data_dir = tmp.path.join("sevo-data");
+        let zcode_root = tmp.path.join(".zcode");
+        let db_path = zcode_root.join("cli").join("db").join("db.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        let now_ms: i64 = 1_796_370_000_000;
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                directory TEXT,
+                path TEXT,
+                owner_project_path TEXT,
+                time_created INTEGER,
+                time_updated INTEGER,
+                time_deleted INTEGER
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                time_created INTEGER,
+                data TEXT,
+                sequence INTEGER
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                message_id TEXT,
+                session_id TEXT,
+                time_created INTEGER,
+                data TEXT,
+                sequence INTEGER
+            );",
+        )
+        .unwrap();
+
+        let repo_dir = tmp.path.join("my-zcode-app");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let repo_dir_str = repo_dir.to_string_lossy().to_string();
+
+        conn.execute(
+            "INSERT INTO session (id, parent_id, directory, path, owner_project_path, time_created, time_updated, time_deleted)
+             VALUES (?1, NULL, ?2, ?2, ?2, ?3, ?4, NULL)",
+            params!["sess_demo_1", &repo_dir_str, now_ms - 10_000, now_ms - 1_000],
+        )
+        .unwrap();
+
+        // Internal model-only user message (must be ignored even if containing correction keywords)
+        conn.execute(
+            "INSERT INTO message VALUES ('m0','sess_demo_1',?1,?2,0)",
+            params![
+                now_ms - 9_000,
+                json!({"role":"user","metadata":{"visibility":"model-only","runtimeMessage":{"source":"skills_listing"}}}).to_string()
+            ],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p0','m0','sess_demo_1',?1,?2,0)",
+            params![now_ms - 9_000, json!({"type":"text","text":"不对，这是内部注入消息","synthetic":true}).to_string()],
+        ).unwrap();
+
+        // Real user message + 2 tool errors + recovery + assistant summary
+        conn.execute(
+            "INSERT INTO message VALUES ('m1','sess_demo_1',?1,?2,1)",
+            params![now_ms - 8_000, json!({"role":"user","metadata":{"inputIntent":"chat"}}).to_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p1','m1','sess_demo_1',?1,?2,0)",
+            params![now_ms - 8_000, json!({"type":"text","text":"不对，不要用 fetch 直接请求后端，应该走 preload 代理 src/preload/api.ts"}).to_string()],
+        ).unwrap();
+
+        conn.execute(
+            "INSERT INTO message VALUES ('m2','sess_demo_1',?1,?2,2)",
+            params![now_ms - 7_000, json!({"role":"assistant"}).to_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p2','m2','sess_demo_1',?1,?2,0)",
+            params![now_ms - 7_000, json!({"type":"tool","tool":"Bash","state":{"status":"error","error":"ERR_CONNECTION_REFUSED on direct fetch"}}).to_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p3','m2','sess_demo_1',?1,?2,1)",
+            params![now_ms - 6_500, json!({"type":"tool","tool":"Bash","state":{"status":"error","error":"CORS blocked"}}).to_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p4','m2','sess_demo_1',?1,?2,2)",
+            params![now_ms - 6_000, json!({"type":"tool","tool":"Bash","state":{"status":"completed","output":"ok"}}).to_string()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('p5','m2','sess_demo_1',?1,?2,3)",
+            params![now_ms - 5_500, json!({"type":"text","text":"已改为通过 src/preload/api.ts 走 IPC 代理请求，彻底解决跨域报错。"}).to_string()],
+        ).unwrap();
+        drop(conn);
+
+        // ZCode project memory cards + MEMORY.md index (index must be skipped)
+        let mem_dir = zcode_root
+            .join("cli")
+            .join("memories")
+            .join("projects")
+            .join("my-zcode-app-14501dd5ef6eebf6")
+            .join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::write(
+            mem_dir.join("MEMORY.md"),
+            "- [代理规则](proxy-rule.md) — 索引项\n",
+        )
+        .unwrap();
+        fs::write(
+            mem_dir.join("proxy-rule.md"),
+            "---\nname: proxy-rule\ndescription: 前端代理规范\nmetadata:\n  type: project\n  originSessionId: sess_demo_1\n---\n\n## 前端代理约定\n\n所有接口请求统一通过 `src/preload/api.ts` 转发，禁止在渲染进程裸调 fetch，避免触发 Electron CORS 拦截。\n",
+        )
+        .unwrap();
+
+        let store = SevoStore::open(data_dir).unwrap();
+        let roots = CollectorRoots {
+            zcode_root: Some(zcode_root),
+            ..Default::default()
+        };
+
+        let res = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["zcode".to_string(), "zcode_memory".to_string()]),
+            now_ms,
+        )
+        .expect("zcode scan");
+
+        let zcode_stat = res.sources.iter().find(|s| s.source == "zcode").unwrap();
+        let zmem_stat = res.sources.iter().find(|s| s.source == "zcode_memory").unwrap();
+        assert!(zcode_stat.added_clues >= 1, "zcode_stat={:?}", zcode_stat);
+        assert_eq!(zmem_stat.added_clues, 1, "zmem_stat={:?}", zmem_stat);
+
+        let clues = store.list_clues(Some("pending")).unwrap();
+        assert!(clues.iter().all(|c| !c.title.contains("内部注入消息")));
+        assert!(clues.iter().any(|c| c.source == "zcode" && c.project == "my-zcode-app"));
+        assert!(clues.iter().any(|c| c.source == "zcode_memory" && c.project == "my-zcode-app"));
     }
 }
