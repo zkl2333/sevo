@@ -2414,6 +2414,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         title: note ? `修订《${note.title}》` : 'RSI 自愈修订提案',
         project: note?.project ?? '通用',
         engineUsed: 'preview-mock',
+        action: 'updated',
+        summary: '已对照当前代码生成修订建议',
       }
     }
     case 'self_heal_rsi_skill': {
@@ -2423,15 +2425,19 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         title: `修订工作流 Skill《${slug}》`,
         project: '工作流Skill',
         engineUsed: 'preview-mock',
+        action: 'updated',
+        summary: '已生成工作流 Skill 修订建议',
       }
     }
     case 'synthesize_workflow_skill': {
       const project = String(args.project ?? '工作流Skill') || '工作流Skill'
       return {
         proposalId: `prop-skill-synth-${Date.now()}`,
-        title: `新建工作流 Skill（${project}）`,
+        title: `新建工作流 Skill：${project}`,
         project,
         engineUsed: 'preview-mock',
+        action: 'created',
+        summary: '已生成工作流 Skill 提案',
       }
     }
     case 'get_update_state': {

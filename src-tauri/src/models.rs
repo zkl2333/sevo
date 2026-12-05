@@ -979,6 +979,10 @@ pub struct SelfHealResult {
     pub title: String,
     pub project: String,
     pub engine_used: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

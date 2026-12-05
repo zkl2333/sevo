@@ -138,7 +138,7 @@ export function RsiHealthPanel({
       {report && issueTotal === 0 ? (
         <div className="flex items-center gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/8 px-3.5 py-2.5 text-xs text-emerald-700 dark:border-emerald-400/20 dark:bg-emerald-500/10 dark:text-emerald-300">
           <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.9} />
-          <span>所有已绑定仓库的引用路径均有效，暂未发现同类踩坑复发或长期未命中条目。</span>
+          <span>所有已绑定仓库的笔记路径均有效，暂未发现踩坑复发、疑似过时或长期未用条目。</span>
         </div>
       ) : report ? (
         <div className="space-y-2.5">
@@ -149,10 +149,10 @@ export function RsiHealthPanel({
           >
             {(
               [
-                { key: 'recurring', label: '同类踩坑复发', count: recurringCount },
-                { key: 'stale', label: '引用路径变动', count: staleCount },
-                { key: 'skills', label: '工作流 Skill', count: skillIssueCount },
-                { key: 'dormant', label: '长期未命中', count: dormantCount },
+                { key: 'recurring', label: '踩坑复发', count: recurringCount },
+                { key: 'stale', label: '疑似过时', count: staleCount },
+                { key: 'skills', label: 'Skill 待升级', count: skillIssueCount },
+                { key: 'dormant', label: '长期未用', count: dormantCount },
               ] as const
             ).map((item) => {
               const active = effectiveTab === item.key
@@ -191,6 +191,16 @@ export function RsiHealthPanel({
               )
             })}
           </div>
+
+          <p className="px-0.5 text-[11.5px] leading-relaxed text-muted-foreground">
+            {effectiveTab === 'recurring'
+              ? '已有同类笔记仍再次遇到问题；点「AI 合并修订」将在待处理生成强化建议，不会直接改动原笔记。'
+              : effectiveTab === 'stale'
+                ? '笔记提到的代码文件已移动或删除，结论可能随重构过时；点「AI 核查代码」将对照当前仓库生成修订或清理建议，不会直接改动原笔记。'
+                : effectiveTab === 'skills'
+                  ? '近期实战发现了关联全局工作流 Skill 的新经验或副本漂移；点升级将在待处理生成新版说明供你确认。'
+                  : '在同项目开局目录累计曝光满 25 场仍从未命中；点「一键清理」将移除条目并自动在本地留存原稿备份。'}
+          </p>
 
           {effectiveTab === 'recurring' && (
             <div className="space-y-2.5">
@@ -390,7 +400,7 @@ export function RsiHealthPanel({
           {effectiveTab === 'stale' && (
             <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-muted/60">
               {report.staleAnchors.length === 0 ? (
-                <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无引用路径变动</li>
+                <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无疑似过时条目</li>
               ) : (
                 report.staleAnchors.slice(0, 8).map((item) => {
                   const healKey = `stale_anchor:${item.noteId}:`
@@ -431,14 +441,14 @@ export function RsiHealthPanel({
                             disabled={healingNoteKey !== null}
                             onClick={() => onSelfHealNote('stale_anchor', item.noteId)}
                             className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
-                            title="调用本机总编核实当前仓库路径并生成修正提案"
+                            title="对照当前仓库代码与 Git 重构历史，生成修订或清理建议"
                           >
                             {isHealingThis ? (
                               <Loader2 className="size-3 animate-spin" strokeWidth={2} />
                             ) : (
                               <Sparkles className="size-3" strokeWidth={1.8} />
                             )}
-                            <span>{isHealingThis ? '生成中…' : 'AI 更新路径'}</span>
+                            <span>{isHealingThis ? '核查中…' : 'AI 核查代码'}</span>
                           </button>
                         )}
                         {onDismissRecurrence && (
@@ -583,7 +593,7 @@ export function RsiHealthPanel({
           {effectiveTab === 'dormant' && (
             <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-muted/60">
               {report.dormantNotes.length === 0 ? (
-                <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无长期未命中条目</li>
+                <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无长期未用条目</li>
               ) : (
                 report.dormantNotes.slice(0, 8).map((item) => {
                   const isCleaningThis = cleaningNoteId === item.noteId

@@ -1,13 +1,17 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use sevo_lib::curator::{
-    curate_clues_with_cli, test_curator_engine, test_model_slot, triage_pending_clues,
+    curate_clues_with_cli, self_heal_rsi_note, test_curator_engine, test_model_slot,
+    triage_pending_clues,
 };
+
+static CURATOR_E2E_LOCK: Mutex<()> = Mutex::new(());
 use sevo_lib::models::{
     AutomationSettings, CuratorEngineConfigInput, DropClueInput, ImportFileInput,
 };
@@ -90,6 +94,7 @@ where
 
 #[test]
 fn test_e2e_dual_http_engines_triage_curate_and_restore() {
+    let _curator_guard = CURATOR_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_dir = std::env::temp_dir().join(format!(
         "sevo-e2e-http-{}-{}",
         std::process::id(),
@@ -524,6 +529,235 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
     assert_eq!(proposals[0].title, "Rust MutexGuard 严禁跨 await 持有");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_e2e_stale_anchor_three_state_self_heal() {
+    let _curator_guard = CURATOR_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_millis()
+    );
+    let temp_dir = std::env::temp_dir().join(format!("sevo-e2e-stale-heal-{suffix}"));
+    let repo_dir = std::env::temp_dir().join(format!("sevo-e2e-stale-repo-{suffix}"));
+    let utils_dir = repo_dir.join("src").join("utils");
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    std::fs::create_dir_all(&utils_dir).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "Sevo E2E"]);
+    run_git(&["config", "user.email", "sevo-e2e@example.com"]);
+    std::fs::write(
+        utils_dir.join("utilities.ts"),
+        "export function groupByKey<T>(items: T[]) { return items; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_dir.join("src").join("index.ts"),
+        "import { groupByKey } from './utils/utilities';\nexport const run = () => groupByKey([]);\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "feat: add utilities helper"]);
+
+    run_git(&["rm", "src/utils/utilities.ts"]);
+    std::fs::create_dir_all(&utils_dir).unwrap();
+    std::fs::write(
+        utils_dir.join("collections.ts"),
+        "export function groupByKey<T>(items: T[], key: keyof T) { return items; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_dir.join("src").join("index.ts"),
+        "import { groupByKey } from './utils/collections';\nexport const run = () => groupByKey([], 'id' as never);\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "refactor: replace utilities with collections"]);
+
+    let store = SevoStore::open(temp_dir.clone()).unwrap();
+    store
+        .add_project_path("Sevo", &repo_dir.to_string_lossy())
+        .unwrap();
+
+    let notes = store
+        .import_markdown_files(
+            "Sevo",
+            vec![
+                ImportFileInput {
+                    filename: "stale-delete.md".to_string(),
+                    content: "# 旧版兼容开关\n\n> 适用场景：排查旧版兼容开关时\n\n依赖 `src/utils/utilities.ts` 中的旧机制。\n".to_string(),
+                },
+                ImportFileInput {
+                    filename: "stale-keep.md".to_string(),
+                    content: "# 全局类型约束\n\n> 适用场景：编写严格类型校验时\n\n核心类型约束仍有效，历史曾放在 `src/utils/utilities.ts`。\n".to_string(),
+                },
+                ImportFileInput {
+                    filename: "stale-update.md".to_string(),
+                    content: "# 集合分组入口约定\n\n> 适用场景：调用 `groupByKey` 做数据分组时\n\n当前应从 `src/utils/utilities.ts` 引入 `groupByKey`，入口在 `src/index.ts`。\n".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+    let note_delete_id = notes[0].id.clone();
+    let note_keep_id = notes[1].id.clone();
+    let note_update_id = notes[2].id.clone();
+
+    let initial_report = store.get_rsi_health_report().unwrap();
+    assert_eq!(initial_report.stale_anchors.len(), 3);
+
+    let (mock_base, _mock_handle) = spawn_mock_http_server(move |method, path_and_head, body| {
+        let path = path_and_head.lines().next().unwrap_or("");
+        if method == "POST" && path.ends_with("/messages") {
+            assert!(
+                body.contains("collections.ts") && body.contains("utilities.ts"),
+                "stale_anchor prompt must include gathered git/repo evidence"
+            );
+            let tool_input = if body.contains("stale-delete") || body.contains("旧版兼容开关") {
+                serde_json::json!({
+                    "decision": "delete",
+                    "title": "清理过时笔记：《旧版兼容开关》",
+                    "trigger_hint": "",
+                    "scene": "utilities.ts 与旧兼容机制已随重构删除",
+                    "before_text": "",
+                    "after_text": ""
+                })
+            } else if body.contains("stale-keep") || body.contains("全局类型约束") {
+                serde_json::json!({
+                    "decision": "keep",
+                    "title": "",
+                    "trigger_hint": "",
+                    "scene": "缺失路径仅为历史背景提及，核心类型约束仍有效",
+                    "before_text": "",
+                    "after_text": ""
+                })
+            } else {
+                serde_json::json!({
+                    "decision": "update",
+                    "title": "更新《集合分组入口约定》为 collections.ts",
+                    "trigger_hint": "调用 groupByKey 进行数据分组时",
+                    "scene": "utilities.ts 已重命名为 collections.ts 并新增 key 参数",
+                    "before_text": "",
+                    "after_text": "# 集合分组入口约定\n\n- 请从 `src/utils/collections.ts` 引入 `groupByKey(items, key)`，入口见 `src/index.ts`。\n"
+                })
+            };
+            return (
+                200,
+                serde_json::json!({
+                    "id": "msg_stale_heal",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_stale_heal",
+                        "name": "submit_result",
+                        "input": tool_input
+                    }]
+                })
+                .to_string(),
+            );
+        }
+        (404, "{}".to_string())
+    });
+
+    store
+        .save_curator_engine_override(&CuratorEngineConfigInput {
+            id: "api-anthropic-stale-test".to_string(),
+            label: "Anthropic Stale Test".to_string(),
+            protocol: "anthropic_api".to_string(),
+            command: String::new(),
+            base_url: mock_base,
+            api_key: "sk-ant-stale-test".to_string(),
+            args: vec![],
+            env: Default::default(),
+            model: "claude-sonnet-4-6".to_string(),
+            note: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+    store
+        .save_automation_settings(&AutomationSettings {
+            mode: "full_pipeline".to_string(),
+            quality_engine_id: "api-anthropic-stale-test".to_string(),
+            quality_model: "claude-sonnet-4-6".to_string(),
+            ..AutomationSettings::default()
+        })
+        .unwrap();
+
+    // 1. decision = "delete" -> kind == "清理" 待审提案
+    let delete_res = self_heal_rsi_note(
+        temp_dir.clone(),
+        "stale_anchor",
+        &note_delete_id,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(delete_res.action, "delete_proposed");
+    assert!(!delete_res.proposal_id.is_empty());
+    let proposals_after_delete = store.list_proposals().unwrap();
+    assert_eq!(proposals_after_delete.len(), 1);
+    assert_eq!(proposals_after_delete[0].kind, "清理");
+    assert_eq!(proposals_after_delete[0].after_text, "");
+    assert_eq!(proposals_after_delete[0].target_note_id, note_delete_id);
+
+    // 2. decision = "keep" -> 无新增提案且 stale_anchors 中消失
+    let keep_res = self_heal_rsi_note(
+        temp_dir.clone(),
+        "stale_anchor",
+        &note_keep_id,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(keep_res.action, "still_valid");
+    assert!(keep_res.proposal_id.is_empty());
+    assert_eq!(store.list_proposals().unwrap().len(), 1);
+    let report_after_keep = store.get_rsi_health_report().unwrap();
+    assert!(
+        !report_after_keep
+            .stale_anchors
+            .iter()
+            .any(|item| item.note_id == note_keep_id),
+        "keep decision must dismiss stale_anchor alert for note_keep_id"
+    );
+
+    // 3. decision = "update" -> kind == "修正" 待审提案
+    let update_res = self_heal_rsi_note(
+        temp_dir.clone(),
+        "stale_anchor",
+        &note_update_id,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(update_res.action, "updated");
+    assert!(!update_res.proposal_id.is_empty());
+    let proposals_after_update = store.list_proposals().unwrap();
+    assert_eq!(proposals_after_update.len(), 2);
+    let update_prop = proposals_after_update
+        .iter()
+        .find(|p| p.id == update_res.proposal_id)
+        .unwrap();
+    assert_eq!(update_prop.kind, "修正");
+    assert!(update_prop.after_text.contains("src/utils/collections.ts"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let _ = std::fs::remove_dir_all(&repo_dir);
 }
 
 #[test]

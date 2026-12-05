@@ -576,7 +576,13 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     setHealingNoteKey(key)
     try {
       const res = await api.selfHealRsiNote(kind, noteId, clueId)
-      showToast(`已生成修订提案《${res.title}》（${res.engineUsed}），请前往待处理审阅`, 'success')
+      const msg =
+        res.action === 'delete_proposed'
+          ? '核查发现该笔记核心机制已随代码重构过时，已在待处理生成清理建议'
+          : res.action === 'still_valid'
+            ? `核查确认《${res.title}》核心结论仍有效，已自动解除过时提醒`
+            : `已对照当前代码生成修订建议《${res.title}》，请前往待处理审阅`
+      showToast(msg, 'success')
       await Promise.all([refreshAll(), refreshRsiReport(true)])
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -595,7 +601,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
         overlapSlug: item.overlapSlug || undefined,
       })
       showToast(
-        `已生成工作流 Skill 修订提案《${res.title}》（${res.engineUsed}），请前往待处理审阅`,
+        `已生成工作流 Skill 修订提案《${res.title}》，请前往待处理审阅`,
         'success'
       )
       await Promise.all([refreshAll(), refreshRsiReport(true)])
@@ -767,7 +773,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
         focusHint: options.focusHint,
       })
       showToast(
-        `已生成工作流 Skill 提案《${res.title}》（${res.engineUsed}），请前往「待处理 → 提案」审阅`,
+        `已生成工作流 Skill 提案《${res.title}》，请前往「待处理 → 提案」审阅`,
         'success'
       )
       await refreshAll()

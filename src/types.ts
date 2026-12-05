@@ -431,6 +431,8 @@ export interface SelfHealResult {
   title: string
   project: string
   engineUsed: string
+  action?: 'updated' | 'delete_proposed' | 'still_valid' | 'created' | string
+  summary?: string
 }
 
 export interface ProjectBoundPath {

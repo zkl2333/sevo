@@ -378,7 +378,7 @@ export function SkillHubPanel({
       setSynthFocus('')
       onProposalCreated?.()
       onNotify(
-        `已生成工作流 Skill 提案《${res.title}》（${res.engineUsed}），请前往「待处理 → 提案」审阅批准后落盘同步`,
+        `已生成工作流 Skill 提案《${res.title}》，请前往「待处理 → 提案」审阅批准后落盘同步`,
         'success'
       )
     } catch (err) {
