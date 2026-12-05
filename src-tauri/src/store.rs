@@ -16,8 +16,8 @@ use crate::models::{
     Overview, P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncHabit, PersonalSyncNote,
     PersonalSyncSnapshot, PersonalSyncTombstone, PrepareChangeNote, PrepareChangeResult,
     ProjectBoundPath,
-    ProjectMappingRecord, ProjectRuleGroup, ProjectSpaceView, Proposal, PublishResult,
-    RecallMemoryItem, RecallResult,
+    ProjectMappingRecord, ProjectRuleGroup, ProjectSpaceView, Proposal, ProposalSourceClue,
+    PublishResult, RecallMemoryItem, RecallResult,
     RejectedProposalHint, ResubmitRejectedResult, RsiDormantNoteItem, RsiHealthReport,
     RsiRecurringItem, RsiStaleAnchorItem, SanitizeCluesResult, SelfCheckItem, SelfCheckResult,
     SkillSyncState, SourceCursor, SubmitChangeInput, SubmitChangeResult, SyncProjectIdentity,
@@ -1399,6 +1399,262 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+pub fn humanize_clue_source(source: &str) -> String {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "claude" => "Claude Code 会话".to_string(),
+        "claude_memory" => "Claude 项目记忆".to_string(),
+        "antigravity" => "Antigravity 会话".to_string(),
+        "codex" => "Codex CLI 会话".to_string(),
+        "cursor" => "Cursor 会话".to_string(),
+        "opencode" => "OpenCode 会话".to_string(),
+        "zcode" => "ZCode 会话".to_string(),
+        "zcode_memory" => "ZCode 项目记忆".to_string(),
+        "dsh" => "DeepSeek Harness".to_string(),
+        "tspace" => "TSpace 会话".to_string(),
+        "tspace_memory" => "TSpace 记忆".to_string(),
+        "mcp" => "Harness 主动上报".to_string(),
+        other if !other.is_empty() => format!("{other} 采集"),
+        _ => "本机采集".to_string(),
+    }
+}
+
+fn clean_summary_points(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let mut s = item.trim();
+        while let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("• "))
+            .or_else(|| s.strip_prefix("* "))
+        {
+            s = rest.trim();
+        }
+        if s.is_empty() {
+            continue;
+        }
+        let owned = s.to_string();
+        if !out.contains(&owned) {
+            out.push(owned);
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn extract_markdown_headings(raw: &str) -> Vec<(usize, String)> {
+    let mut headings = Vec::new();
+    let normalized = raw.replace("\r\n", "\n");
+    let mut lines = normalized.lines().peekable();
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                break;
+            }
+        }
+    }
+    let mut in_fence = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            let h = rest.trim().to_string();
+            if !h.is_empty() {
+                headings.push((3, h));
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            let h = rest.trim().to_string();
+            if !h.is_empty() {
+                headings.push((2, h));
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("# ") {
+            let h = rest.trim().to_string();
+            if !h.is_empty() {
+                headings.push((1, h));
+            }
+        }
+    }
+    headings
+}
+
+fn extract_markdown_bullets(raw: &str) -> Vec<String> {
+    let mut bullets = Vec::new();
+    let normalized = raw.replace("\r\n", "\n");
+    let mut lines = normalized.lines().peekable();
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                break;
+            }
+        }
+    }
+    let mut in_fence = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            if !rest.starts_with("---") {
+                bullets.push(rest.trim().to_string());
+            }
+        }
+    }
+    bullets
+}
+
+fn derive_fallback_summary_points(
+    kind: &str,
+    title: &str,
+    source_context: &str,
+    before_text: &str,
+    after_text: &str,
+    trigger_hint: &str,
+) -> Vec<String> {
+    let mut points: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, item: String| {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || list.len() >= 4 {
+            return;
+        }
+        if !list.iter().any(|existing| existing == trimmed) {
+            list.push(trimmed.to_string());
+        }
+    };
+
+    let ctx = source_context.trim();
+    if !ctx.is_empty() && ctx != title.trim() {
+        push_unique(&mut points, truncate_chars(ctx, 68));
+    }
+
+    if kind == "清理" && after_text.trim().is_empty() {
+        push_unique(
+            &mut points,
+            "整篇移除已过时条目并同步清理检索索引，删除前自动留存历史快照".to_string(),
+        );
+        return points;
+    }
+
+    let before_headings: HashSet<String> = extract_markdown_headings(before_text)
+        .into_iter()
+        .map(|(_, h)| h)
+        .collect();
+    let after_headings = extract_markdown_headings(after_text);
+
+    let mut new_headings: Vec<String> = Vec::new();
+    if before_text.trim().is_empty() {
+        let h2_headings: Vec<String> = after_headings
+            .iter()
+            .filter(|(lvl, _)| *lvl == 2)
+            .map(|(_, h)| h.clone())
+            .collect();
+        let chosen = if !h2_headings.is_empty() {
+            h2_headings
+        } else {
+            after_headings.into_iter().map(|(_, h)| h).collect()
+        };
+        for h in chosen {
+            if !new_headings.contains(&h) {
+                new_headings.push(h);
+            }
+        }
+    } else {
+        for (_, h) in after_headings {
+            if !before_headings.contains(&h) && !new_headings.contains(&h) {
+                new_headings.push(h);
+            }
+        }
+    }
+
+    if !new_headings.is_empty() {
+        let shown: Vec<String> = new_headings.iter().take(3).cloned().collect();
+        let suffix = if new_headings.len() > 3 { " 等" } else { "" };
+        push_unique(&mut points, format!("新增章节：{}{}", shown.join("、"), suffix));
+    }
+
+    if points.len() < 3 {
+        let before_bullets: HashSet<String> = extract_markdown_bullets(before_text)
+            .into_iter()
+            .collect();
+        let mut added_bullets = 0usize;
+        for b in extract_markdown_bullets(after_text) {
+            if before_bullets.contains(&b) {
+                continue;
+            }
+            let cleaned = b.replace("**", "");
+            let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            if compact.is_empty() {
+                continue;
+            }
+            let prev_len = points.len();
+            push_unique(&mut points, truncate_chars(&compact, 56));
+            if points.len() > prev_len {
+                added_bullets += 1;
+            }
+            if points.len() >= 3 || added_bullets >= 2 {
+                break;
+            }
+        }
+    }
+
+    if points.len() < 2 && !trigger_hint.trim().is_empty() {
+        push_unique(
+            &mut points,
+            format!("明确触发场景：{}", truncate_chars(trigger_hint.trim(), 52)),
+        );
+    }
+
+    points
+}
+
+fn compute_proposal_origin_label(
+    proposal_id: &str,
+    target_type: &str,
+    source_context: &str,
+    source_clues: &[ProposalSourceClue],
+) -> String {
+    if !source_clues.is_empty() {
+        let mut labels: Vec<String> = Vec::new();
+        for clue in source_clues {
+            let lbl = clue.source_label.trim();
+            if !lbl.is_empty() && !labels.iter().any(|existing| existing == lbl) {
+                labels.push(lbl.to_string());
+            }
+        }
+        if !labels.is_empty() {
+            if labels.len() <= 2 {
+                return labels.join(" · ");
+            }
+            return format!("{} · {} 等", labels[0], labels[1]);
+        }
+    }
+    if proposal_id.starts_with("prop-sync-") {
+        "我的设备同步".to_string()
+    } else if target_type == "skill" {
+        "Skill 健康核查".to_string()
+    } else if source_context.contains("核查")
+        || source_context.contains("RSI")
+        || source_context.contains("复发")
+    {
+        "知识体检核查".to_string()
+    } else {
+        "Harness 提交".to_string()
+    }
+}
+
 fn truncate_within_max(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -1796,6 +2052,7 @@ impl SevoStore {
                     after_text TEXT NOT NULL,
                     compact_after_text TEXT NOT NULL,
                     trigger_hint TEXT NOT NULL DEFAULT '',
+                    summary_json TEXT NOT NULL DEFAULT '[]',
                     status TEXT NOT NULL DEFAULT 'pending',
                     reject_reason TEXT,
                     needs_rewrite INTEGER NOT NULL DEFAULT 0,
@@ -2096,6 +2353,14 @@ impl SevoStore {
                     [],
                 )
                 .map_err(|e| format!("迁移 proposals.target_type 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "summary_json") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN summary_json TEXT NOT NULL DEFAULT '[]'",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.summary_json 失败: {e}"))?;
         }
         Ok(())
     }
@@ -2591,13 +2856,14 @@ impl SevoStore {
     }
 
     pub fn list_proposals(&self) -> Result<Vec<Proposal>, String> {
+        let source_clues_map = self.load_proposal_source_clues_map()?;
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT p.id, p.kind, p.title, p.project, p.target_note_id,
                         COALESCE(n.file_path, ''), p.target_slug, p.source_context, p.before_text,
                         p.after_text, p.trigger_hint, p.status, p.reject_reason, p.revision_count,
-                        p.created_at, COALESCE(p.target_type, 'note')
+                        p.created_at, COALESCE(p.target_type, 'note'), COALESCE(p.summary_json, '[]')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.status != 'dismissed'
@@ -2607,12 +2873,19 @@ impl SevoStore {
 
         let rows = stmt
             .query_map([], |row| {
-                let project: String = row.get(3)?;
+                let id: String = row.get(0)?;
+                let kind: String = row.get(1)?;
                 let title: String = row.get(2)?;
+                let project: String = row.get(3)?;
                 let target_note_id: String = row.get(4)?;
                 let db_file_path: String = row.get(5)?;
                 let target_slug: String = row.get(6)?;
+                let source_context: String = row.get(7)?;
+                let before_text: String = row.get(8)?;
+                let after_text: String = row.get(9)?;
+                let trigger_hint: String = row.get(10)?;
                 let target_type: String = row.get(15)?;
+                let summary_json: String = row.get(16)?;
                 let target_file_path = if target_type == "skill" {
                     self.data_dir
                         .join("skills")
@@ -2629,27 +2902,45 @@ impl SevoStore {
                         &title,
                     )
                 };
+                let stored_points: Vec<String> = serde_json::from_str(&summary_json).unwrap_or_default();
+                let mut summary_points = clean_summary_points(&stored_points);
+                if summary_points.is_empty() {
+                    summary_points = derive_fallback_summary_points(
+                        &kind,
+                        &title,
+                        &source_context,
+                        &before_text,
+                        &after_text,
+                        &trigger_hint,
+                    );
+                }
+                let source_clues = source_clues_map.get(&id).cloned().unwrap_or_default();
+                let origin_label =
+                    compute_proposal_origin_label(&id, &target_type, &source_context, &source_clues);
                 Ok(Proposal {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
+                    id,
+                    kind,
                     target_type: target_type.clone(),
                     target_skill_slug: if target_type == "skill" {
                         target_slug.clone()
                     } else {
                         String::new()
                     },
-                    title: title.clone(),
-                    project: project.clone(),
-                    target_note_id: target_note_id.clone(),
+                    title,
+                    project,
+                    target_note_id,
                     target_file_path,
-                    source_context: row.get(7)?,
-                    before_text: row.get(8)?,
-                    after_text: row.get(9)?,
-                    trigger_hint: row.get(10)?,
+                    source_context,
+                    before_text,
+                    after_text,
+                    trigger_hint,
                     status: row.get(11)?,
                     reject_reason: row.get(12)?,
                     revision_count: row.get::<_, u32>(13)?,
                     created_at: row.get(14)?,
+                    summary_points,
+                    origin_label,
+                    source_clues,
                 })
             })
             .map_err(|e| format!("映射建议列表失败: {e}"))?;
@@ -2661,24 +2952,123 @@ impl SevoStore {
         Ok(list)
     }
 
+    fn load_proposal_source_clues_map(
+        &self,
+    ) -> Result<HashMap<String, Vec<ProposalSourceClue>>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT proposal_id, id, source, signal_kind, project, project_path,
+                        title, summary, anchors_json, created_at
+                 FROM clues
+                 WHERE COALESCE(proposal_id, '') != ''
+                 ORDER BY rowid ASC",
+            )
+            .map_err(|e| format!("查询提案来源线索失败: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let proposal_id: String = row.get(0)?;
+                let source: String = row.get(2)?;
+                let anchors_json: String = row.get(8)?;
+                let raw_anchors: Vec<String> = serde_json::from_str(&anchors_json).unwrap_or_default();
+                let anchors = rsi::filter_display_clue_anchors(&raw_anchors);
+                Ok((
+                    proposal_id,
+                    ProposalSourceClue {
+                        id: row.get(1)?,
+                        source_label: humanize_clue_source(&source),
+                        source,
+                        signal_kind: row.get(3)?,
+                        project: row.get(4)?,
+                        project_path: row.get(5)?,
+                        title: row.get(6)?,
+                        summary: row.get(7)?,
+                        anchors,
+                        created_at: row.get(9)?,
+                    },
+                ))
+            })
+            .map_err(|e| format!("映射提案来源线索失败: {e}"))?;
+
+        let mut map: HashMap<String, Vec<ProposalSourceClue>> = HashMap::new();
+        for item in rows {
+            let (proposal_id, clue) = item.map_err(|e| format!("读取提案来源线索失败: {e}"))?;
+            map.entry(proposal_id).or_default().push(clue);
+        }
+        Ok(map)
+    }
+
+    fn load_source_clues_for_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<ProposalSourceClue>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source, signal_kind, project, project_path,
+                        title, summary, anchors_json, created_at
+                 FROM clues
+                 WHERE proposal_id = ?1
+                 ORDER BY rowid ASC",
+            )
+            .map_err(|e| format!("查询单条提案来源线索失败: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![proposal_id], |row| {
+                let source: String = row.get(1)?;
+                let anchors_json: String = row.get(7)?;
+                let raw_anchors: Vec<String> = serde_json::from_str(&anchors_json).unwrap_or_default();
+                let anchors = rsi::filter_display_clue_anchors(&raw_anchors);
+                Ok(ProposalSourceClue {
+                    id: row.get(0)?,
+                    source_label: humanize_clue_source(&source),
+                    source,
+                    signal_kind: row.get(2)?,
+                    project: row.get(3)?,
+                    project_path: row.get(4)?,
+                    title: row.get(5)?,
+                    summary: row.get(6)?,
+                    anchors,
+                    created_at: row.get(8)?,
+                })
+            })
+            .map_err(|e| format!("映射单条提案来源线索失败: {e}"))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("读取单条提案来源线索失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
     fn get_proposal_raw(&self, proposal_id: &str) -> Result<(Proposal, String, String), String> {
+        let source_clues = self.load_source_clues_for_proposal(proposal_id)?;
         self.conn
             .query_row(
                 "SELECT p.id, p.kind, p.title, p.project, p.target_note_id,
                         COALESCE(n.file_path, ''), p.target_slug, p.source_context, p.before_text,
                         p.after_text, p.trigger_hint, p.status, p.reject_reason, p.revision_count,
-                        p.created_at, p.compact_after_text, COALESCE(p.target_type, 'note')
+                        p.created_at, p.compact_after_text, COALESCE(p.target_type, 'note'),
+                        COALESCE(p.summary_json, '[]')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.id = ?1",
                 params![proposal_id],
                 |row| {
-                    let project: String = row.get(3)?;
+                    let id: String = row.get(0)?;
+                    let kind: String = row.get(1)?;
                     let title: String = row.get(2)?;
+                    let project: String = row.get(3)?;
                     let target_note_id: String = row.get(4)?;
                     let db_file_path: String = row.get(5)?;
                     let target_slug: String = row.get(6)?;
+                    let source_context: String = row.get(7)?;
+                    let before_text: String = row.get(8)?;
+                    let after_text: String = row.get(9)?;
+                    let trigger_hint: String = row.get(10)?;
                     let target_type: String = row.get(16)?;
+                    let summary_json: String = row.get(17)?;
                     let target_file_path = if target_type == "skill" {
                         self.data_dir
                             .join("skills")
@@ -2695,28 +3085,50 @@ impl SevoStore {
                             &title,
                         )
                     };
+                    let stored_points: Vec<String> =
+                        serde_json::from_str(&summary_json).unwrap_or_default();
+                    let mut summary_points = clean_summary_points(&stored_points);
+                    if summary_points.is_empty() {
+                        summary_points = derive_fallback_summary_points(
+                            &kind,
+                            &title,
+                            &source_context,
+                            &before_text,
+                            &after_text,
+                            &trigger_hint,
+                        );
+                    }
+                    let origin_label = compute_proposal_origin_label(
+                        &id,
+                        &target_type,
+                        &source_context,
+                        &source_clues,
+                    );
                     Ok((
                         Proposal {
-                            id: row.get(0)?,
-                            kind: row.get(1)?,
+                            id,
+                            kind,
                             target_type: target_type.clone(),
                             target_skill_slug: if target_type == "skill" {
                                 target_slug.clone()
                             } else {
                                 String::new()
                             },
-                            title: title.clone(),
-                            project: project.clone(),
-                            target_note_id: target_note_id.clone(),
+                            title,
+                            project,
+                            target_note_id,
                             target_file_path,
-                            source_context: row.get(7)?,
-                            before_text: row.get(8)?,
-                            after_text: row.get(9)?,
-                            trigger_hint: row.get(10)?,
+                            source_context,
+                            before_text,
+                            after_text,
+                            trigger_hint,
                             status: row.get(11)?,
                             reject_reason: row.get(12)?,
                             revision_count: row.get::<_, u32>(13)?,
                             created_at: row.get(14)?,
+                            summary_points,
+                            origin_label,
+                            source_clues: source_clues.clone(),
                         },
                         row.get::<_, String>(15)?,
                         target_slug,
@@ -2943,6 +3355,7 @@ impl SevoStore {
         after_text: &str,
         trigger_hint: &str,
         source_clue_ids: Option<&[String]>,
+        summary_points: Option<&[String]>,
     ) -> Result<Proposal, String> {
         let clean_slug = slug.trim().to_ascii_lowercase();
         if clean_slug.is_empty() || clean_slug.starts_with("sevo-") {
@@ -2973,6 +3386,9 @@ impl SevoStore {
         let final_kind = if kind.trim().is_empty() { "新增" } else { kind.trim() };
         let final_project = if project.trim().is_empty() { "通用" } else { project.trim() };
         let clean_trigger = clean_inline_trigger_text(trigger_hint);
+        let cleaned_summary = summary_points.map(clean_summary_points).unwrap_or_default();
+        let summary_json = serde_json::to_string(&cleaned_summary)
+            .map_err(|e| format!("序列化提案改动要点失败: {e}"))?;
 
         let proposal_id = if let Some((existing_id, existing_rev)) = existing_pending {
             self.conn
@@ -2986,11 +3402,12 @@ impl SevoStore {
                          after_text = ?7,
                          compact_after_text = '',
                          trigger_hint = ?8,
+                         summary_json = ?9,
                          status = 'pending',
                          reject_reason = NULL,
                          needs_rewrite = 0,
-                         revision_count = ?9,
-                         created_at = ?10
+                         revision_count = ?10,
+                         created_at = ?11
                      WHERE id = ?1",
                     params![
                         existing_id,
@@ -3001,6 +3418,7 @@ impl SevoStore {
                         before_text,
                         after_text,
                         clean_trigger,
+                        summary_json,
                         existing_rev + 1,
                         now
                     ],
@@ -3015,8 +3433,8 @@ impl SevoStore {
                     "INSERT INTO proposals (
                         id, kind, target_type, title, project, target_note_id, target_slug,
                         source_context, before_text, after_text, compact_after_text, trigger_hint,
-                        status, reject_reason, needs_rewrite, revision_count, created_at
-                     ) VALUES (?1, ?2, 'skill', ?3, ?4, '', ?5, ?6, ?7, ?8, '', ?9, 'pending', NULL, 0, 0, ?10)",
+                        summary_json, status, reject_reason, needs_rewrite, revision_count, created_at
+                     ) VALUES (?1, ?2, 'skill', ?3, ?4, '', ?5, ?6, ?7, ?8, '', ?9, ?10, 'pending', NULL, 0, 0, ?11)",
                     params![
                         new_id,
                         final_kind,
@@ -3027,6 +3445,7 @@ impl SevoStore {
                         before_text,
                         after_text,
                         clean_trigger,
+                        summary_json,
                         now
                     ],
                 )
@@ -4041,6 +4460,13 @@ impl SevoStore {
             .as_deref()
             .map(clean_inline_trigger_text)
             .unwrap_or_default();
+        let cleaned_summary = input
+            .summary_points
+            .as_deref()
+            .map(clean_summary_points)
+            .unwrap_or_default();
+        let summary_json = serde_json::to_string(&cleaned_summary)
+            .map_err(|e| format!("序列化提案改动要点失败: {e}"))?;
 
         if let Some((_, existing_rev)) = existing_pending {
             self.conn
@@ -4054,11 +4480,12 @@ impl SevoStore {
                          after_text = ?7,
                          compact_after_text = '',
                          trigger_hint = ?8,
+                         summary_json = ?9,
                          status = 'pending',
                          reject_reason = NULL,
                          needs_rewrite = 0,
-                         revision_count = ?9,
-                         created_at = ?10
+                         revision_count = ?10,
+                         created_at = ?11
                      WHERE id = ?1",
                     params![
                         proposal_id,
@@ -4069,6 +4496,7 @@ impl SevoStore {
                         before_text,
                         after_text,
                         clean_trigger_hint,
+                        summary_json,
                         existing_rev + 1,
                         now
                     ],
@@ -4080,8 +4508,8 @@ impl SevoStore {
                     "INSERT INTO proposals (
                         id, kind, title, project, target_note_id, target_slug,
                         source_context, before_text, after_text, compact_after_text, trigger_hint,
-                        status, reject_reason, needs_rewrite, revision_count, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, 'pending', NULL, 0, 0, ?11)",
+                        summary_json, status, reject_reason, needs_rewrite, revision_count, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, 'pending', NULL, 0, 0, ?12)",
                     params![
                         proposal_id,
                         kind,
@@ -4093,6 +4521,7 @@ impl SevoStore {
                         before_text,
                         after_text,
                         clean_trigger_hint,
+                        summary_json,
                         now
                     ],
                 )
@@ -10502,6 +10931,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("platform markers no longer blocked");
         assert_eq!(submitted.proposal.status, "pending");
@@ -10821,6 +11251,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("submit fix proposal");
         let approved_fix = store
@@ -10847,6 +11278,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("submit clean new note proposal");
 
@@ -10907,6 +11339,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("config example should not be blocked by redaction rules");
         assert!(submitted.self_check.all_passed);
@@ -11431,6 +11864,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: Some(vec![clue1.id.clone()]),
+                summary_points: None,
             })
             .expect("submit linked proposal");
 
@@ -11720,6 +12154,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("submit proposal");
         let clue = store
@@ -11945,6 +12380,7 @@ mod tests {
                 trigger_hint: Some("编写批量更新 SQL 或排查事务死锁时阅读".to_string()),
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("submit new proposal with trigger");
         assert_eq!(
@@ -11973,6 +12409,7 @@ mod tests {
                 trigger_hint: Some("修改批量 SQL 或调整锁等待超时阈值时必读".to_string()),
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("submit edit proposal with new trigger");
         let approved_edit = store
@@ -12458,6 +12895,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("submit proposal");
         store
@@ -13008,6 +13446,7 @@ mod tests {
                 trigger_hint: Some("排查计费回调 trace_id 时".to_string()),
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .unwrap();
         let approved_append = store.approve_proposal(&append_prop.proposal.id).unwrap();
@@ -13030,6 +13469,7 @@ mod tests {
                 trigger_hint: Some("开发 ModelDial 模型调用、配额与计费回调时查阅".to_string()),
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .unwrap();
         let approved_rewrite = store.approve_proposal(&rewrite_prop.proposal.id).unwrap();
@@ -13059,6 +13499,7 @@ mod tests {
                 trigger_hint: Some("修改 zhengdian iOS 视图状态时查阅".to_string()),
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .unwrap();
         assert!(bad_anchor_sub.self_check.all_passed);
@@ -13083,6 +13524,7 @@ mod tests {
                 trigger_hint: Some("修改 zhengdian iOS 视图状态时查阅".to_string()),
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .unwrap();
         assert!(good_anchor_sub.self_check.warnings.is_empty());
@@ -13156,6 +13598,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("delete cleanup proposal should pass self-check");
         assert!(del_sub.self_check.all_passed);
@@ -13198,6 +13641,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: Some(false),
                 source_clue_ids: None,
+                summary_points: None,
             })
             .unwrap();
         store.dismiss_proposal(&noisy_prop.proposal.id).unwrap();
@@ -13706,6 +14150,7 @@ mod tests {
                 trigger_hint: Some("排查状态同步时查阅".to_string()),
                 force_draft: None,
                 source_clue_ids: Some(vec!["clue-sup-1".to_string()]),
+                summary_points: None,
             })
             .expect("first submit_change");
         assert_eq!(first.proposal.revision_count, 0);
@@ -13723,6 +14168,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: None,
                 source_clue_ids: Some(vec!["clue-sup-2".to_string()]),
+                summary_points: None,
             })
             .expect("second submit_change supersedes in-place");
 
@@ -13873,6 +14319,7 @@ mod tests {
                 trigger_hint: None,
                 force_draft: None,
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("submit pending proposal");
 
@@ -13925,6 +14372,7 @@ mod tests {
                 trigger_hint: Some("部署整点公开站时查阅".to_string()),
                 force_draft: None,
                 source_clue_ids: None,
+                summary_points: None,
             })
             .expect("submit whole-note rewrite");
 
@@ -13981,6 +14429,100 @@ mod tests {
                 .iter()
                 .any(|h| h.id == legacy.id && h.title == "对齐后的新标题"),
             "FTS must be updated by migration_v066_sync_note_h1_titles_v1"
+        );
+    }
+
+    #[test]
+    fn test_proposal_summary_points_and_source_clue_provenance_hydration() {
+        let tmp = TempDirGuard::new("v067-proposal-provenance");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        let repo_dir = tmp.path.join("sevo-repo");
+        fs::create_dir_all(repo_dir.join("src")).expect("create repo src");
+        fs::write(repo_dir.join("src/store.rs"), "// store\n").expect("write store.rs");
+
+        let clue = store
+            .drop_clue(DropClueInput {
+                project: "sevo".to_string(),
+                project_path: Some(repo_dir.to_string_lossy().to_string()),
+                signal_kind: Some("踩坑排障".to_string()),
+                title: "两阶段子路径构建导致 expiresAt 丢失".to_string(),
+                summary: "构建后未回传 expiresAt 导致前端校验失败".to_string(),
+                anchors: vec!["src/store.rs".to_string()],
+                snippet: Some("expiresAt missing after subpath build".to_string()),
+            })
+            .expect("drop clue");
+
+        let submitted = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "两阶段子路径构建规范".to_string(),
+                scene: "修复构建后 expiresAt 未回传问题".to_string(),
+                note_id: None,
+                target_slug: Some("subpath-build-guide".to_string()),
+                before_text: None,
+                after_text: "# 两阶段子路径构建规范\n\n- 第一步构建子路径产物\n- 第二步校验 expiresAt 回传字段\n".to_string(),
+                trigger_hint: Some("执行子路径构建或排查 expiresAt 校验失败时查阅".to_string()),
+                force_draft: Some(false),
+                source_clue_ids: Some(vec![clue.id.clone()]),
+                summary_points: Some(vec![
+                    "新增两阶段子路径构建步骤".to_string(),
+                    "补充 expiresAt 回传校验".to_string(),
+                ]),
+            })
+            .expect("submit explicit summary proposal");
+
+        let fallback_submitted = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "防错核查补充".to_string(),
+                scene: "补充发布前防错清单".to_string(),
+                note_id: None,
+                target_slug: Some("error-proof-checklist".to_string()),
+                before_text: None,
+                after_text: "# 防错核查补充\n\n## 防错清单\n- 确认产物签名与版本号一致\n".to_string(),
+                trigger_hint: Some("执行发布前核查时查阅".to_string()),
+                force_draft: Some(false),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit fallback summary proposal");
+
+        let proposals = store.list_proposals().expect("list proposals");
+        let hydrated = proposals
+            .iter()
+            .find(|p| p.id == submitted.proposal.id)
+            .expect("hydrated proposal");
+        assert_eq!(
+            hydrated.summary_points,
+            vec![
+                "新增两阶段子路径构建步骤".to_string(),
+                "补充 expiresAt 回传校验".to_string()
+            ]
+        );
+        assert_eq!(hydrated.origin_label, "Harness 主动上报");
+        assert_eq!(hydrated.source_clues.len(), 1);
+        assert_eq!(hydrated.source_clues[0].id, clue.id);
+        assert_eq!(hydrated.source_clues[0].title, clue.title);
+        assert_eq!(hydrated.source_clues[0].source_label, "Harness 主动上报");
+
+        let fallback_hydrated = proposals
+            .iter()
+            .find(|p| p.id == fallback_submitted.proposal.id)
+            .expect("fallback hydrated proposal");
+        assert!(
+            !fallback_hydrated.summary_points.is_empty(),
+            "fallback summary_points should be populated"
+        );
+        assert!(
+            fallback_hydrated
+                .summary_points
+                .iter()
+                .any(|s| s.contains("防错清单")),
+            "fallback summary_points should mention new section: {:?}",
+            fallback_hydrated.summary_points
         );
     }
 }

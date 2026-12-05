@@ -1,6 +1,9 @@
 import { useMemo, useState } from 'react'
+import clsx from 'clsx'
 import {
   ChevronDown,
+  Eye,
+  FileDiff,
   Loader2,
   Pencil,
   Plus,
@@ -13,6 +16,8 @@ import {
   X,
   Zap,
 } from 'lucide-react'
+import { computeLineDiff } from '../lib/lineDiff'
+import { MarkdownViewer } from './MarkdownViewer'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import {
@@ -144,6 +149,13 @@ function countTextLines(text: string): number {
   return text.split('\n').length
 }
 
+function stripFrontmatterIfSkill(proposal: Proposal): string {
+  if (proposal.targetType !== 'skill') return proposal.afterText
+  const normalized = proposal.afterText.replace(/\r\n/g, '\n')
+  const match = /^---\n[\s\S]*?\n---\n*/.exec(normalized)
+  return match ? normalized.slice(match[0].length).trimStart() : proposal.afterText
+}
+
 function shouldOfferSkillEscalation(proposal: Proposal, noteVersion?: number): boolean {
   if (proposal.targetType === 'skill') return false
   if (proposal.kind === '清理' && !proposal.afterText.trim()) return false
@@ -207,6 +219,9 @@ export function PendingView({
   const [clueSubFilter, setClueSubFilter] = useState<ClueSubFilter>('pending')
   const [projectFilter, setProjectFilter] = useState<string>('')
   const [expandedSnippets, setExpandedSnippets] = useState<Record<string, boolean>>({})
+  const [expandedSourceClues, setExpandedSourceClues] = useState<Record<string, boolean>>({})
+  const [proposalViewMode, setProposalViewMode] = useState<Record<string, 'diff' | 'preview'>>({})
+  const [expandedFullDiff, setExpandedFullDiff] = useState<Record<string, boolean>>({})
   const [dismissTarget, setDismissTarget] = useState<Proposal | null>(null)
   const [dismissSubmitting, setDismissSubmitting] = useState(false)
 
@@ -242,7 +257,7 @@ export function PendingView({
       })
       .map(([name, stat]) => ({
         value: name,
-        label: stat.pending > 0 ? `${name} (${stat.pending})` : name,
+        label: stat.pending > 0 ? `${name} · ${stat.pending}` : name,
         description: `共 ${stat.total} 条`,
       }))
   }, [proposals, clues])
@@ -430,10 +445,10 @@ export function PendingView({
           >
             {(
               [
-                { key: 'pending', label: `待确认 (${pendingCount})` },
-                { key: 'approved', label: `已采纳 (${approvedCount})` },
+                { key: 'pending', label: `待确认 ${pendingCount}` },
+                { key: 'approved', label: `已采纳 ${approvedCount}` },
                 { key: 'all', label: '全部' },
-                { key: 'clues', label: `线索池 (${pendingClueCount})` },
+                { key: 'clues', label: `线索池 ${pendingClueCount}` },
               ] as const
             ).map((item) => {
               const active = filter === item.key
@@ -469,8 +484,8 @@ export function PendingView({
               >
                 {(
                   [
-                    { key: 'pending', label: `待提炼 (${pendingClueCount})` },
-                    { key: 'processed', label: `已处理 (${processedClueCount})` },
+                    { key: 'pending', label: `待提炼 ${pendingClueCount}` },
+                    { key: 'processed', label: `已处理 ${processedClueCount}` },
                   ] as const
                 ).map((item) => {
                   const active = clueSubFilter === item.key
@@ -569,7 +584,7 @@ export function PendingView({
                     {triagingClues
                       ? '快模型初筛中…'
                       : untriagedClueCount > 0
-                        ? `快模型初筛 (${untriagedClueCount})`
+                        ? `快模型初筛 ${untriagedClueCount} 条`
                         : '已全部初筛'}
                   </span>
                 </Button>
@@ -692,7 +707,7 @@ export function PendingView({
                         onClick={() => setClueSubFilter('processed')}
                         className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
                       >
-                        查看已处理 ({processedClueCount})
+                        查看已处理 {processedClueCount} 条
                       </button>
                     )}
                   </div>
@@ -710,7 +725,7 @@ export function PendingView({
                         onClick={() => setClueSubFilter('pending')}
                         className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium tabular-nums text-zinc-700 dark:text-zinc-300 transition-[background-color,border-color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50 dark:hover:bg-zinc-800"
                       >
-                        查看待提炼 ({pendingClueCount})
+                        查看待提炼 {pendingClueCount} 条
                       </button>
                     </div>
                   )}
@@ -890,7 +905,7 @@ export function PendingView({
                       onClick={() => setFilter('clues')}
                       className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium tabular-nums text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
                     >
-                      <span>查看线索池 ({pendingClueCount})</span>
+                      <span>查看线索池 {pendingClueCount} 条</span>
                     </button>
                     {availableEngines.length > 0 && (
                       <button
@@ -950,7 +965,7 @@ export function PendingView({
                       onClick={() => setFilter('clues')}
                       className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 px-3 text-xs leading-none font-medium tabular-nums text-zinc-700 dark:text-zinc-300 shadow-[0_1px_2px_rgba(15,23,42,0.02)] transition-[background-color,border-color,color] duration-150 hover:border-zinc-300/80 dark:hover:border-zinc-700/80 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
                     >
-                      <span>查看线索池 ({pendingClueCount})</span>
+                      <span>查看线索池 {pendingClueCount} 条</span>
                     </button>
                     {availableEngines.length > 0 && (
                       <button
@@ -979,7 +994,7 @@ export function PendingView({
                         onClick={() => setFilter('approved')}
                         className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
                       >
-                        查看已采纳 ({approvedCount})
+                        查看已采纳 {approvedCount} 条
                       </button>
                     )}
                   </div>
@@ -993,7 +1008,7 @@ export function PendingView({
                   </p>
                   <div className="mt-4">
                     <Button variant="outline" onClick={() => setFilter('approved')}>
-                      <span className="tabular-nums">查看已采纳 ({approvedCount})</span>
+                      <span className="tabular-nums">查看已采纳 {approvedCount} 条</span>
                     </Button>
                   </div>
                 </>
@@ -1006,7 +1021,7 @@ export function PendingView({
                   {pendingCount > 0 && (
                     <div className="mt-4">
                       <Button variant="outline" onClick={() => setFilter('pending')}>
-                        <span className="tabular-nums">查看待确认 ({pendingCount})</span>
+                        <span className="tabular-nums">查看待确认 {pendingCount} 条</span>
                       </Button>
                     </div>
                   )}
@@ -1028,8 +1043,22 @@ export function PendingView({
               const isApproved = proposal.status === 'approved'
               const isDeleteCleanup = proposal.kind === '清理' && !proposal.afterText.trim()
               const pushed = Boolean(pushedNoteIds[proposal.targetNoteId])
-              const removedLines = countTextLines(proposal.beforeText)
-              const addedLines = countTextLines(proposal.afterText)
+              const defaultViewMode: 'diff' | 'preview' =
+                proposal.kind === '新增' && !proposal.beforeText.trim() ? 'preview' : 'diff'
+              const viewMode = isDeleteCleanup
+                ? 'diff'
+                : (proposalViewMode[proposal.id] ?? defaultViewMode)
+              const isFullDiff = Boolean(expandedFullDiff[proposal.id])
+              const diff = computeLineDiff(
+                proposal.beforeText,
+                proposal.afterText,
+                isFullDiff ? 9999 : 3
+              )
+              const hasHunks = diff.lines.some((line) => line.kind === 'hunk')
+              const removedLines = isDeleteCleanup
+                ? countTextLines(proposal.beforeText)
+                : diff.removedCount
+              const addedLines = diff.addedCount
               const targetVersion = proposal.targetNoteId
                 ? noteVersions?.[proposal.targetNoteId]
                 : undefined
@@ -1047,12 +1076,21 @@ export function PendingView({
                     <div className="space-y-1.5">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge tone={kindBadgeColor(proposal.kind)}>{proposal.kind}</Badge>
-                        {proposal.targetType === 'skill' && (
-                          <Badge tone="sky">
-                            工作流 Skill{proposal.targetSkillSlug ? ` · ${proposal.targetSkillSlug}` : ''}
-                          </Badge>
+                        {proposal.targetType === 'skill' ? (
+                          <>
+                            <Badge tone="sky">
+                              工作流 Skill{proposal.targetSkillSlug ? ` · ${proposal.targetSkillSlug}` : ''}
+                            </Badge>
+                            {proposal.project && proposal.project !== '工作流Skill' && (
+                              <Badge tone="zinc">{proposal.project}</Badge>
+                            )}
+                          </>
+                        ) : (
+                          <Badge tone="zinc">{proposal.project}</Badge>
                         )}
-                        <Badge tone="zinc">{proposal.project}</Badge>
+                        {proposal.originLabel && (
+                          <Badge tone="zinc">来源 · {proposal.originLabel}</Badge>
+                        )}
                         {isApproved && <Badge tone="green">已采纳落盘</Badge>}
                       </div>
                       <Subheading className="text-[15px]/6 text-zinc-900 dark:text-zinc-100">
@@ -1074,20 +1112,173 @@ export function PendingView({
                   </div>
 
                   <div className="mt-3.5 space-y-3">
-                    {/* 1. 来源现场 — 浅底色差替代套框 */}
-                    <div className="rounded-lg bg-zinc-900/[0.028] dark:bg-white/[0.04] px-3.5 py-2.5">
-                      <div className="text-[11px] font-medium text-zinc-400 dark:text-zinc-500">来源现场</div>
-                      <p className="mt-1 text-[13px] leading-5 text-pretty text-zinc-700 dark:text-zinc-300">
+                    {/* 1. 改动要点 */}
+                    {proposal.summaryPoints && proposal.summaryPoints.length > 0 && (
+                      <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04] px-3.5 py-2.5 dark:border-emerald-400/20 dark:bg-emerald-500/[0.06]">
+                        <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                          改动要点
+                        </div>
+                        <ul className="mt-1 space-y-1 text-[13px] leading-5 text-foreground">
+                          {proposal.summaryPoints.map((point, idx) => (
+                            <li key={idx} className="flex items-start gap-2">
+                              <span
+                                className="mt-2 size-1.5 shrink-0 rounded-full bg-emerald-500/80 dark:bg-emerald-400/80"
+                                aria-hidden="true"
+                              />
+                              <span className="min-w-0 flex-1 text-pretty">{point}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {/* 2. 溯源依据 */}
+                    <div className="rounded-lg bg-muted/45 px-3.5 py-2.5 space-y-2">
+                      <div className="text-[11px] font-medium text-muted-foreground">溯源依据</div>
+                      <p className="text-[12.5px] leading-5 text-pretty text-foreground/90">
                         {proposal.sourceContext}
                       </p>
+                      {proposal.sourceClues && proposal.sourceClues.length > 0 && (
+                        <div className="space-y-1.5 border-t border-border/60 pt-2">
+                          {proposal.sourceClues.map((clue) => {
+                            const clueKey = `${proposal.id}:${clue.id}`
+                            const isClueExpanded = Boolean(expandedSourceClues[clueKey])
+                            return (
+                              <div
+                                key={clue.id}
+                                className="rounded-md bg-background/60 px-2.5 py-2 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                    <Badge tone={clueSignalBadgeColor(clue.signalKind)}>
+                                      {clue.signalKind}
+                                    </Badge>
+                                    <span className="text-[11px] font-medium text-muted-foreground">
+                                      {clue.sourceLabel || clueSourceLabel(clue.source)}
+                                    </span>
+                                    <span className="min-w-0 break-words font-medium text-xs text-foreground">
+                                      《{clue.title}》
+                                    </span>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-2">
+                                    <span className="text-[11px] tabular-nums text-muted-foreground">
+                                      {clue.createdAt}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedSourceClues((prev) => ({
+                                          ...prev,
+                                          [clueKey]: !prev[clueKey],
+                                        }))
+                                      }
+                                      aria-expanded={isClueExpanded}
+                                      className="inline-flex h-6 cursor-pointer items-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                                    >
+                                      <span>{isClueExpanded ? '收起 ▴' : '详情 ▾'}</span>
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {isClueExpanded && (
+                                  <div className="mt-2 space-y-1.5 border-t border-border/50 pt-2 text-[12px] leading-5 text-muted-foreground">
+                                    {clue.summary && (
+                                      <p className="text-pretty text-foreground/85">{clue.summary}</p>
+                                    )}
+                                    {clue.projectPath && (
+                                      <div className="break-all font-mono text-[11px] text-muted-foreground">
+                                        目录：
+                                        <code className="rounded bg-muted px-1 py-0.5">
+                                          {clue.projectPath}
+                                        </code>
+                                      </div>
+                                    )}
+                                    {clue.anchors && clue.anchors.length > 0 && (
+                                      <div className="flex flex-wrap items-center gap-1">
+                                        {clue.anchors.map((anchor, aIdx) => (
+                                          <code
+                                            key={`${clue.id}-a-${aIdx}`}
+                                            className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground/80"
+                                          >
+                                            {anchor}
+                                          </code>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
                     </div>
 
-                    {/* 2. 改动对比 — 轻描边 + 柔润色块 */}
+                    {/* 3. 改动对比 / 排版预览 */}
                     <div className="overflow-hidden rounded-lg border border-zinc-200/60 dark:border-zinc-800/60 bg-white dark:bg-zinc-900">
-                      <div className="flex items-center justify-between gap-3 border-b border-zinc-200/50 dark:border-zinc-800/50 bg-zinc-50/75 dark:bg-zinc-800/75 px-3.5 py-1.5 text-xs">
-                        <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
-                          {isDeleteCleanup ? '整篇移除预览' : '改动对比'}
-                        </span>
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/50 dark:border-zinc-800/50 bg-zinc-50/75 dark:bg-zinc-800/75 px-3.5 py-1.5 text-xs">
+                        <div className="flex items-center gap-2">
+                          {isDeleteCleanup ? (
+                            <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
+                              整篇移除预览
+                            </span>
+                          ) : (
+                            <>
+                              <div className="inline-flex h-7 items-center rounded-md bg-muted/80 p-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProposalViewMode((prev) => ({
+                                      ...prev,
+                                      [proposal.id]: 'diff',
+                                    }))
+                                  }
+                                  className={clsx(
+                                    'inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[11.5px] font-medium transition-colors',
+                                    viewMode === 'diff'
+                                      ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                                      : 'text-muted-foreground hover:text-foreground'
+                                  )}
+                                >
+                                  <FileDiff className="size-3" strokeWidth={1.75} />
+                                  <span>改动对比</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProposalViewMode((prev) => ({
+                                      ...prev,
+                                      [proposal.id]: 'preview',
+                                    }))
+                                  }
+                                  className={clsx(
+                                    'inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[11.5px] font-medium transition-colors',
+                                    viewMode === 'preview'
+                                      ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                                      : 'text-muted-foreground hover:text-foreground'
+                                  )}
+                                >
+                                  <Eye className="size-3" strokeWidth={1.75} />
+                                  <span>排版预览</span>
+                                </button>
+                              </div>
+                              {viewMode === 'diff' && (hasHunks || isFullDiff) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedFullDiff((prev) => ({
+                                      ...prev,
+                                      [proposal.id]: !prev[proposal.id],
+                                    }))
+                                  }
+                                  className="inline-flex h-6 cursor-pointer items-center rounded px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                                >
+                                  {isFullDiff ? '折叠未改段落' : '展开上下文'}
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
                         <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
                           <span className="text-red-600/85 dark:text-red-400/85">-{removedLines} 行</span>
                           {isDeleteCleanup ? (
@@ -1100,8 +1291,9 @@ export function PendingView({
                           )}
                         </span>
                       </div>
-                      <div className="max-h-96 divide-y divide-zinc-200/50 dark:divide-zinc-800/50 overflow-y-auto font-mono text-xs/5">
-                        {isDeleteCleanup ? (
+
+                      {isDeleteCleanup ? (
+                        <div className="max-h-96 overflow-y-auto font-mono text-xs/5">
                           <div className="bg-red-500/10 px-3.5 py-2.5 text-red-900 dark:bg-red-500/15 dark:text-red-300">
                             {proposal.beforeText.trim() ? (
                               proposal.beforeText.split('\n').map((line, idx) => (
@@ -1113,35 +1305,57 @@ export function PendingView({
                               <div className="italic">将整篇移除该过期笔记并清理本地检索索引</div>
                             )}
                           </div>
-                        ) : (
-                          <>
-                            {proposal.beforeText.trim() ? (
-                              <div className="bg-red-500/10 px-3.5 py-2 text-red-900 dark:bg-red-500/15 dark:text-red-300">
-                                {proposal.beforeText.split('\n').map((line, idx) => (
-                                  <div key={idx} className="whitespace-pre-wrap break-words">
-                                    - {line}
-                                  </div>
-                                ))}
+                        </div>
+                      ) : viewMode === 'preview' ? (
+                        <div className="max-h-[440px] overflow-y-auto px-4 py-3.5">
+                          <MarkdownViewer content={stripFrontmatterIfSkill(proposal)} />
+                        </div>
+                      ) : !diff.hasChanges ? (
+                        <div className="px-4 py-6 text-center text-xs text-muted-foreground">
+                          内容无逐行差异，可切换「排版预览」核对全文。
+                        </div>
+                      ) : (
+                        <div className="max-h-96 overflow-y-auto font-mono text-xs leading-5">
+                          {diff.lines.map((line, idx) => {
+                            if (line.kind === 'hunk') {
+                              return (
+                                <div
+                                  key={idx}
+                                  className="border-y border-border/60 bg-muted/70 px-3.5 py-1 text-center text-[11px] text-muted-foreground select-none"
+                                >
+                                  {line.text}
+                                </div>
+                              )
+                            }
+                            return (
+                              <div
+                                key={idx}
+                                className={clsx(
+                                  'flex items-start px-3 py-0.5',
+                                  line.kind === 'add' &&
+                                    'bg-emerald-500/10 text-emerald-900 dark:bg-emerald-500/15 dark:text-emerald-300',
+                                  line.kind === 'remove' &&
+                                    'bg-red-500/10 text-red-900 dark:bg-red-500/15 dark:text-red-300',
+                                  line.kind === 'context' && 'text-muted-foreground'
+                                )}
+                              >
+                                <span className="w-8 shrink-0 pr-2 text-right text-[10.5px] tabular-nums text-muted-foreground/70 select-none">
+                                  {line.oldLine ?? ''}
+                                </span>
+                                <span className="w-8 shrink-0 pr-2 text-right text-[10.5px] tabular-nums text-muted-foreground/70 select-none">
+                                  {line.newLine ?? ''}
+                                </span>
+                                <span className="w-4 shrink-0 font-semibold opacity-70 select-none">
+                                  {line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' '}
+                                </span>
+                                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                                  {line.text || ' '}
+                                </span>
                               </div>
-                            ) : (
-                              <div className="bg-muted px-3.5 py-2 text-muted-foreground italic">
-                                （新建个人笔记，无旧内容替换）
-                              </div>
-                            )}
-                            <div className="bg-emerald-500/10 px-3.5 py-2 text-emerald-900 dark:bg-emerald-500/15 dark:text-emerald-300">
-                              {proposal.afterText.trim() ? (
-                                proposal.afterText.split('\n').map((line, idx) => (
-                                  <div key={idx} className="whitespace-pre-wrap break-words">
-                                    + {line}
-                                  </div>
-                                ))
-                              ) : (
-                                <div className="italic text-emerald-800 dark:text-emerald-400">+ （直接删除该条失效说明）</div>
-                              )}
-                            </div>
-                          </>
-                        )}
-                      </div>
+                            )
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1300,7 +1514,7 @@ export function PendingView({
                     <>
                       <div className="min-w-0">
                         <span className="font-medium text-zinc-800 dark:text-zinc-200">{habit.ruleText}</span>
-                        <span className="ml-2 text-xs text-zinc-400 dark:text-zinc-500">（{habit.sourceReason}）</span>
+                        <span className="ml-2 text-xs text-zinc-400 dark:text-zinc-500">· {habit.sourceReason}</span>
                       </div>
                       <div className="flex shrink-0 items-center gap-0.5">
                         <button

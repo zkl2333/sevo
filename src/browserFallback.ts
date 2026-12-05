@@ -384,6 +384,12 @@ const proposalsDb: Proposal[] = [
     rejectReason: null,
     revisionCount: 0,
     createdAt: '2026-12-02 10:00:00',
+    summaryPoints: [
+      '区分 PC 端 `pc_client_id` 与移动端 `mobile_device_id` 上报字段',
+      '补充 `src/main/telemetry.ts` 源码定位锚点，避免排查混查',
+    ],
+    originLabel: 'Harness 主动上报',
+    sourceClues: [],
   },
   {
     id: 'prop-remove-old-domain',
@@ -401,6 +407,11 @@ const proposalsDb: Proposal[] = [
     rejectReason: null,
     revisionCount: 0,
     createdAt: '2026-12-02 10:00:00',
+    summaryPoints: [
+      '移除已下线域名 `legacy-logs.internal.example` 排查条目',
+    ],
+    originLabel: 'Harness 提交',
+    sourceClues: [],
   },
   {
     id: 'prop-gray-script',
@@ -2033,6 +2044,22 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           rejectReason: null,
           revisionCount: 0,
           createdAt: '刚刚',
+          summaryPoints: [clue.summary],
+          originLabel: `${clue.source} 会话`,
+          sourceClues: [
+            {
+              id: clue.id,
+              source: clue.source,
+              sourceLabel: clue.source,
+              signalKind: clue.signalKind,
+              project: clue.project,
+              projectPath: clue.projectPath,
+              title: clue.title,
+              summary: clue.summary,
+              anchors: clue.anchors,
+              createdAt: clue.createdAt,
+            },
+          ],
         })
         clue.status = 'curated'
         clue.proposalId = pid

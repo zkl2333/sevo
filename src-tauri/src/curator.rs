@@ -140,6 +140,8 @@ pub(crate) struct CuratorAction {
     pub after_text: String,
     #[serde(default)]
     pub trigger_hint: String,
+    #[serde(default, alias = "summaryPoints")]
+    pub summary_points: Vec<String>,
 }
 
 fn configure_no_window(cmd: &mut Command, extra_env: &BTreeMap<String, String>) {
@@ -1577,7 +1579,11 @@ fn build_curator_json_schema() -> Value {
                         "target_slug": { "type": "string" },
                         "before_text": { "type": "string" },
                         "after_text": { "type": "string" },
-                        "trigger_hint": { "type": "string" }
+                        "trigger_hint": { "type": "string" },
+                        "summary_points": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        }
                     }
                 }
             }
@@ -1765,11 +1771,12 @@ fn build_curator_prompt_with_rsi_feedback(
     prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！`dismiss` 时 `kind` 及其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
     prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如 Screeps 房间/孵化/市场、特定 iOS 页面或专有组件等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
     prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤450 字），`trigger_hint` 用一句简短的话（≤38 字）概括适用场景。\n");
-    prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。\n");
+    prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比。\n");
     prompt.push_str("5. **DELETE（`decision: \"propose\"`, `kind: \"清理\"`）**：当新事实证明某篇旧笔记已完全过时、错误或已被新机制彻底取代应当移除时，指定 `target_note_id`，`before_text` 传 `\"\"`，`after_text` 传 `\"\"`，生成整篇清理归档提案！\n");
     prompt.push_str("6. **Note → Skill 升维提示**：若某篇规范包含明确可执行命令或多步核查清单且适合跨会话固定执行，可在 `scene` 中简要注明“可考虑进一步提炼为工作流 Skill”。\n");
     prompt.push_str("7. 严守用户整理习惯：结论先行、保留真实源码路径/字段名/日志索引；每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n");
-    prompt.push_str("8. 对照下方「用户近期忽略记录」与「用户标记无关对照对」：若线索命中同类噪音则直接 `dismiss`；被用户标记无关的对照对严禁再强行关联。\n\n");
+    prompt.push_str("8. 对照下方「用户近期忽略记录」与「用户标记无关对照对」：若线索命中同类噪音则直接 `dismiss`；被用户标记无关的对照对严禁再强行关联。\n");
+    prompt.push_str("9. **改动要点（`summary_points`）**：每条 `propose` 动作均应附带 2~3 条简明中文 `summary_points`（每条 ≤40 字），直接点明新增、修订或删除的核心内容（`dismiss` 时传 `[]`）。\n\n");
 
     prompt.push_str("## 用户整理习惯 (Habits)\n");
     if habits.is_empty() {
@@ -2548,6 +2555,11 @@ pub fn curate_clues_with_cli(
                     },
                     force_draft: Some(force_draft),
                     source_clue_ids: Some(valid_cids.clone()),
+                    summary_points: if action.summary_points.is_empty() {
+                        None
+                    } else {
+                        Some(action.summary_points.clone())
+                    },
                 };
 
                 match store.submit_change(make_input(false)) {
@@ -2615,6 +2627,8 @@ struct RawSelfHealOutput {
     before_text: String,
     #[serde(default, alias = "afterText")]
     after_text: String,
+    #[serde(default, alias = "summaryPoints")]
+    summary_points: Vec<String>,
 }
 
 fn self_heal_output_schema() -> Value {
@@ -2631,7 +2645,11 @@ fn self_heal_output_schema() -> Value {
             "trigger_hint": { "type": "string" },
             "scene": { "type": "string" },
             "before_text": { "type": "string" },
-            "after_text": { "type": "string" }
+            "after_text": { "type": "string" },
+            "summary_points": {
+                "type": "array",
+                "items": { "type": "string" }
+            }
         }
     })
 }
@@ -3197,11 +3215,11 @@ pub fn self_heal_rsi_note(
     }
     if heal_kind == "stale_anchor" {
         prompt.push_str(
-            "\n## 输出要求\n返回严格 JSON：`{\"decision\":\"update|delete|keep\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇适用场景（≤38字，delete/keep 时可留空）\",\"scene\":\"本次核查结论与依据（1句话）\",\"before_text\":\"\",\"after_text\":\"decision=update 时填整篇完整新版 Markdown（含 # 标题，≤550字）；decision=delete 或 keep 时填 \\\"\\\"\"}`\n",
+            "\n## 输出要求\n修订已有中文笔记时，未涉及本次问题的段落尽量逐字保留原文，避免制造整篇冗余 Diff。\n返回严格 JSON：`{\"decision\":\"update|delete|keep\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇适用场景（≤38字，delete/keep 时可留空）\",\"scene\":\"本次核查结论与依据（1句话）\",\"summary_points\":[\"2~3条简明中文改动要点（每条≤40字）\"],\"before_text\":\"\",\"after_text\":\"decision=update 时填整篇完整新版 Markdown（含 # 标题，≤550字）；decision=delete 或 keep 时填 \\\"\\\"\"}`\n",
         );
     } else {
         prompt.push_str(
-            "\n## 输出要求\n返回严格 JSON：`{\"decision\":\"update\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇适用场景（≤38字）\",\"scene\":\"本次修订背景（1句话）\",\"before_text\":\"\",\"after_text\":\"融入修订后的整篇完整新版 Markdown（含 # 标题，≤550字）\"}`\n",
+            "\n## 输出要求\n修订已有中文笔记时，未涉及本次问题的段落尽量逐字保留原文，避免制造整篇冗余 Diff。\n返回严格 JSON：`{\"decision\":\"update\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇适用场景（≤38字）\",\"scene\":\"本次修订背景（1句话）\",\"summary_points\":[\"2~3条简明中文改动要点（每条≤40字）\"],\"before_text\":\"\",\"after_text\":\"融入修订后的整篇完整新版 Markdown（含 # 标题，≤550字）\"}`\n",
         );
     }
 
@@ -3320,6 +3338,11 @@ pub fn self_heal_rsi_note(
             } else {
                 Some(linked_clue_ids.clone())
             },
+            summary_points: if parsed.summary_points.is_empty() {
+                None
+            } else {
+                Some(parsed.summary_points.clone())
+            },
         };
 
         let submit_res = match store.submit_change(make_input(false)) {
@@ -3388,6 +3411,11 @@ pub fn self_heal_rsi_note(
             None
         } else {
             Some(linked_clue_ids.clone())
+        },
+        summary_points: if parsed.summary_points.is_empty() {
+            None
+        } else {
+            Some(parsed.summary_points.clone())
         },
     };
 
@@ -3773,6 +3801,8 @@ struct RawSkillHealOutput {
     scene: String,
     #[serde(default, alias = "skillMarkdown")]
     skill_markdown: String,
+    #[serde(default, alias = "summaryPoints")]
+    summary_points: Vec<String>,
 }
 
 fn skill_heal_output_schema() -> Value {
@@ -3784,7 +3814,11 @@ fn skill_heal_output_schema() -> Value {
             "title": { "type": "string" },
             "trigger_hint": { "type": "string" },
             "scene": { "type": "string" },
-            "skill_markdown": { "type": "string" }
+            "skill_markdown": { "type": "string" },
+            "summary_points": {
+                "type": "array",
+                "items": { "type": "string" }
+            }
         }
     })
 }
@@ -3834,6 +3868,8 @@ struct RawSynthesizeSkillOutput {
     scene: String,
     #[serde(default, alias = "skillMarkdown")]
     skill_markdown: String,
+    #[serde(default, alias = "summaryPoints")]
+    summary_points: Vec<String>,
 }
 
 fn synthesize_skill_output_schema() -> Value {
@@ -3848,7 +3884,11 @@ fn synthesize_skill_output_schema() -> Value {
             "title": { "type": "string" },
             "trigger_hint": { "type": "string" },
             "scene": { "type": "string" },
-            "skill_markdown": { "type": "string" }
+            "skill_markdown": { "type": "string" },
+            "summary_points": {
+                "type": "array",
+                "items": { "type": "string" }
+            }
         }
     })
 }
@@ -3993,7 +4033,7 @@ pub fn self_heal_rsi_skill(
 
     let mut prompt = String::new();
     prompt.push_str(&format!(
-        "{INTERNAL_RUN_MARKER}\n你是 Sevo 工作流 Skill 自愈总编。请针对以下客观体检问题，对现有 `SKILL.md` 进行精准修订，输出完整、可直接落地的新版 `SKILL.md`（保留或完善 YAML frontmatter 的 `name` 与 `description`，步骤清晰精炼 ≤220 行），严禁返回 JSON 以外的解释文字。\n\n"
+        "{INTERNAL_RUN_MARKER}\n你是 Sevo 工作流 Skill 自愈总编。请针对以下客观体检问题，对现有 `SKILL.md` 进行精准修订，输出完整、可直接落地的新版 `SKILL.md`（保留或完善 YAML frontmatter 的 `name` 与 `description`），严禁返回 JSON 以外的解释文字。\n\n## 撰写与 Diff 纪律\n1. **中文撰写规范**：除非用户习惯偏好另有明确要求，`SKILL.md` 的各级标题、适用场景、执行步骤、避坑红线以及 YAML frontmatter 的 `description` **必须统一使用简明清晰的中文撰写**（CLI 命令、参数标志、路径、环境变量与代码标识符保持反引号英文原样）；若原 `SKILL.md` 为英文，本次一并整理为结构清晰的精炼中文版（≤150 行）。\n2. **最小改动纪律**：若原 `SKILL.md` 已是中文，未涉及本次问题的原有章节必须**逐字保留原文**，严禁无故改写措辞制造整篇冗余 Diff！\n\n"
     ));
     prompt.push_str(&format!(
         "## 目标工作流 Skill\n- slug: `{}`\n- name: {}\n- 当前触发描述: {}\n",
@@ -4011,7 +4051,7 @@ pub fn self_heal_rsi_skill(
         }
     }
     prompt.push_str(
-        "\n## 输出要求\n返回严格 JSON：`{\"title\":\"简洁修订提案标题\",\"trigger_hint\":\"一句精准的 Skill 触发条件 description（含适用与不适用边界，≤120字）\",\"scene\":\"本次自愈修订原因（1句话）\",\"skill_markdown\":\"修订后的完整 SKILL.md 正文（含 frontmatter、明确步骤清单与校验点）\"}`\n",
+        "\n## 输出要求\n返回严格 JSON：`{\"title\":\"简洁修订提案标题\",\"trigger_hint\":\"一句精准的中文 Skill 触发条件 description（含适用与不适用边界，≤120字）\",\"scene\":\"本次自愈修订原因（1句话）\",\"summary_points\":[\"2~4条简明中文改动要点，每条≤42字，直接点明新增/修改/删减的核心内容\"],\"skill_markdown\":\"修订后的完整 SKILL.md 正文（含 frontmatter、明确步骤清单与校验点）\"}`\n",
     );
 
     let schema = skill_heal_output_schema();
@@ -4091,6 +4131,11 @@ pub fn self_heal_rsi_skill(
         } else {
             Some(&linked_clue_ids)
         },
+        if parsed.summary_points.is_empty() {
+            None
+        } else {
+            Some(parsed.summary_points.as_slice())
+        },
     )?;
 
     let engine_used = if chosen_engine.model.trim().is_empty() {
@@ -4167,7 +4212,8 @@ pub fn synthesize_workflow_skill(
     prompt.push_str("1. 如果素材只是零散知识点、单条命令、偏好事实或一次性排错，必须返回 `\"eligible\": false` 并在 `reason` 中说明原因，绝不要强行凑一个低质量 Skill。\n");
     prompt.push_str("2. 如果某主题已经存在功能相近的托管 Skill，必须复用其既有 `slug` 做增量升级修订，绝不要重复造轮子。\n");
     prompt.push_str("3. 新建 `slug` 必须为小写英文短横线风格（如 `release-desktop-app`），严禁以 `sevo-` 开头。\n");
-    prompt.push_str("4. 生成的 `skill_markdown` 须包含 YAML frontmatter（`name`、`description`）、清晰分步流程（≥3 步）、防错红线与最终验证清单，精炼控制在 220 行以内。\n\n");
+    prompt.push_str("4. 生成的 `skill_markdown` 须包含 YAML frontmatter（`name`、`description`）、清晰分步流程（≥3 步）、防错红线与最终验证清单。\n");
+    prompt.push_str("5. 除非用户习惯另有指定，生成的 `SKILL.md` 正文与 `description` 统一使用简明清晰的中文撰写（命令、标志与代码标识符保持英文原样），总行数精炼控制在 150 行以内。\n\n");
 
     if let Some(proj) = project_filter {
         prompt.push_str(&format!("## 指定聚焦项目\n- `{proj}`\n\n"));
@@ -4218,7 +4264,7 @@ pub fn synthesize_workflow_skill(
     }
 
     prompt.push_str(
-        "## 输出要求\n仅返回严格 JSON：`{\"eligible\":true/false,\"reason\":\"判断理由或不可提炼原因\",\"slug\":\"kebab-case-slug\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"精准触发描述 description（≤120字）\",\"scene\":\"本次总结沉淀背景（1句话）\",\"skill_markdown\":\"完整 SKILL.md 内容（eligible=false 时留空）\"}`\n",
+        "## 输出要求\n仅返回严格 JSON：`{\"eligible\":true/false,\"reason\":\"判断理由或不可提炼原因\",\"slug\":\"kebab-case-slug\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"精准中文触发描述 description（≤120字）\",\"scene\":\"本次总结沉淀背景（1句话）\",\"summary_points\":[\"2~4条简明中文要点，概括该 Skill 的核心流程与防错红线\"],\"skill_markdown\":\"完整 SKILL.md 内容（eligible=false 时留空）\"}`\n",
     );
 
     let schema = synthesize_skill_output_schema();
@@ -4319,6 +4365,11 @@ pub fn synthesize_workflow_skill(
             None
         } else {
             Some(&linked_clue_ids)
+        },
+        if parsed.summary_points.is_empty() {
+            None
+        } else {
+            Some(parsed.summary_points.as_slice())
         },
     )?;
 

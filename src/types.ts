@@ -11,6 +11,19 @@ export interface Overview {
   syncedSkillCount: number
 }
 
+export interface ProposalSourceClue {
+  id: string
+  source: string
+  sourceLabel: string
+  signalKind: string
+  project: string
+  projectPath?: string | null
+  title: string
+  summary: string
+  anchors: string[]
+  createdAt: string
+}
+
 export interface Proposal {
   id: string
   kind: '修正' | '新增' | '清理' | string
@@ -28,6 +41,9 @@ export interface Proposal {
   rejectReason: string | null
   revisionCount: number
   createdAt: string
+  summaryPoints?: string[]
+  originLabel?: string
+  sourceClues?: ProposalSourceClue[]
 }
 
 export interface SelfCheckItem {

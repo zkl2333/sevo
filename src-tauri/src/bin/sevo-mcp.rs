@@ -228,6 +228,11 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "可选，该提案提炼自哪些待处理线索 ID；提交成功后会自动将对应线索标记为 curated 并关联本提案"
+                    },
+                    "summary_points": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选，2~4 条简明中文改动要点（每条 ≤42 字），直白说明本次新增、修订或清理的核心内容"
                     }
                 },
                 "required": ["project", "kind", "title", "scene", "after_text"],
@@ -546,6 +551,7 @@ fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value
                 trigger_hint: optional_str(args, "trigger_hint"),
                 force_draft: args.get("force_draft").and_then(|v| v.as_bool()),
                 source_clue_ids: optional_str_vec(args, "source_clue_ids"),
+                summary_points: optional_str_vec(args, "summary_points"),
             };
             match store.submit_change(input) {
                 Ok(res) => Ok(tool_ok(json!(res))),

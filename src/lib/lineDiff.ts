@@ -14,7 +14,7 @@ export interface LineDiffResult {
   hasChanges: boolean
 }
 
-const MAX_LCS_CELLS = 160_000
+const MAX_LCS_CELLS = 360_000
 
 /**
  * 轻量逐行 Diff：中短笔记使用精确 LCS 算法，超长文本退化为前后公共前缀/后缀比对，

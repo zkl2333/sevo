@@ -1873,6 +1873,7 @@ mod tests {
                 skill_v1,
                 "Build and release desktop app packages",
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(proposal.target_type, "skill");

@@ -23,6 +23,23 @@ fn default_proposal_target_type() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProposalSourceClue {
+    pub id: String,
+    pub source: String,
+    pub source_label: String,
+    pub signal_kind: String,
+    pub project: String,
+    #[serde(default)]
+    pub project_path: Option<String>,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub anchors: Vec<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Proposal {
     pub id: String,
     pub kind: String,
@@ -42,6 +59,12 @@ pub struct Proposal {
     pub reject_reason: Option<String>,
     pub revision_count: u32,
     pub created_at: String,
+    #[serde(default)]
+    pub summary_points: Vec<String>,
+    #[serde(default)]
+    pub origin_label: String,
+    #[serde(default)]
+    pub source_clues: Vec<ProposalSourceClue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +261,8 @@ pub struct SubmitChangeInput {
     pub force_draft: Option<bool>,
     #[serde(default, alias = "source_clue_ids")]
     pub source_clue_ids: Option<Vec<String>>,
+    #[serde(default, alias = "summary_points")]
+    pub summary_points: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
