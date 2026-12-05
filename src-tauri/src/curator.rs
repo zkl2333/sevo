@@ -3103,6 +3103,7 @@ pub fn self_heal_rsi_note(
     let heal_kind = kind.trim();
     let mut context_block = String::new();
     let mut linked_clue_ids: Vec<String> = Vec::new();
+    let mut stale_missing_anchors: Vec<String> = Vec::new();
 
     match heal_kind {
         "stale_anchor" => {
@@ -3119,6 +3120,7 @@ pub fn self_heal_rsi_note(
                 && project_repo_identities.len() > repo_dirs.len();
             let missing =
                 rsi::find_missing_anchors_scoped(&note.content, &repo_dirs, multi_repo_project);
+            stale_missing_anchors = missing.clone();
             context_block.push_str("## 体检问题类型：引用路径变动与代码核查\n");
             if missing.is_empty() {
                 context_block.push_str("请对照当前仓库真实代码核查笔记中的路径与结论，判断应重写更新、整篇清理或保留解除提醒。\n");
@@ -3248,9 +3250,26 @@ pub fn self_heal_rsi_note(
         format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
     };
     let decision = parsed.decision.trim().to_ascii_lowercase();
+    let record_fingerprint = || {
+        if heal_kind == "stale_anchor" {
+            let fp = build_stale_anchor_fingerprint(&note.id, &stale_missing_anchors);
+            store.record_auto_heal_fingerprint(&fp);
+        } else if heal_kind == "recurrence" {
+            if let Some(cid) = linked_clue_ids
+                .first()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| clue_id.map(str::trim).filter(|s| !s.is_empty()))
+            {
+                let fp = build_recurrence_fingerprint(&note.id, cid);
+                store.record_auto_heal_fingerprint(&fp);
+            }
+        }
+    };
 
     if heal_kind == "stale_anchor" && decision == "keep" {
         store.dismiss_rsi_recurrence("stale_anchor", &note.id)?;
+        record_fingerprint();
         let summary = if parsed.scene.trim().is_empty() {
             "核查确认该笔记核心结论与当前仓库代码仍吻合，已解除过时提醒".to_string()
         } else {
@@ -3307,6 +3326,7 @@ pub fn self_heal_rsi_note(
             Ok(res) => res,
             Err(_) => store.submit_change(make_input(true))?,
         };
+        record_fingerprint();
 
         return Ok(SelfHealResult {
             proposal_id: submit_res.proposal.id,
@@ -3375,6 +3395,7 @@ pub fn self_heal_rsi_note(
         Ok(res) => res,
         Err(_) => store.submit_change(make_input(true))?,
     };
+    record_fingerprint();
 
     Ok(SelfHealResult {
         proposal_id: submit_res.proposal.id,
@@ -3384,6 +3405,362 @@ pub fn self_heal_rsi_note(
         action: "updated".to_string(),
         summary: scene,
     })
+}
+
+fn fnv1a_64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub fn build_stale_anchor_fingerprint(note_id: &str, missing_anchors: &[String]) -> String {
+    let mut anchors: Vec<String> = missing_anchors
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    anchors.sort();
+    anchors.dedup();
+    format!("stale:{}:{}", note_id.trim(), anchors.join("|"))
+}
+
+pub fn build_recurrence_fingerprint(note_id: &str, clue_id: &str) -> String {
+    format!("rec:{}:{}", note_id.trim(), clue_id.trim())
+}
+
+pub fn build_skill_issue_fingerprint(
+    slug: &str,
+    issue_kind: &str,
+    related_clue_id: &str,
+    detail: &str,
+) -> String {
+    format!(
+        "skill:{}:{}:{}:{}",
+        slug.trim().to_ascii_lowercase(),
+        issue_kind.trim(),
+        related_clue_id.trim(),
+        fnv1a_64_hex(detail.trim())
+    )
+}
+
+fn run_git_stdout_raw(repo_dir: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_dir).args(args);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.stdin(Stdio::null());
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn run_git_stdout(repo_dir: &Path, args: &[&str]) -> Option<String> {
+    let text = run_git_stdout_raw(repo_dir, args)?;
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// 安全门禁：校验绑定仓库是否全部处于默认主分支、无进行中的合并/变基、工作区无未提交 tracked 改动，且最近提交已静默超过 `min_idle_secs`
+pub fn is_repo_clean_and_settled_on_default_branch(
+    repo_dirs: &[String],
+    min_idle_secs: u64,
+) -> bool {
+    let existing_dirs: Vec<PathBuf> = repo_dirs
+        .iter()
+        .map(|d| PathBuf::from(d.trim()))
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .collect();
+    if existing_dirs.is_empty() {
+        return false;
+    }
+
+    let now_ts = chrono::Utc::now().timestamp();
+    for dir in existing_dirs {
+        let Some(raw_git_dir) = run_git_stdout(&dir, &["rev-parse", "--git-dir"]) else {
+            return false;
+        };
+        let git_dir = if Path::new(&raw_git_dir).is_absolute() {
+            PathBuf::from(&raw_git_dir)
+        } else {
+            dir.join(&raw_git_dir)
+        };
+        for state_marker in ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD"] {
+            if git_dir.join(state_marker).exists() {
+                return false;
+            }
+        }
+
+        let Some(branch) = run_git_stdout(&dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        else {
+            return false;
+        };
+
+        if let Some(origin_head) =
+            run_git_stdout(&dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+        {
+            let default_branch = origin_head
+                .split_once('/')
+                .map(|(_, b)| b)
+                .unwrap_or(origin_head.as_str());
+            if branch != default_branch {
+                return false;
+            }
+        } else if !matches!(branch.as_str(), "main" | "master" | "trunk") {
+            return false;
+        }
+
+        let Some(status_out) =
+            run_git_stdout_raw(&dir, &["status", "--porcelain", "--untracked-files=no"])
+        else {
+            return false;
+        };
+        if !status_out.is_empty() {
+            return false;
+        }
+
+        let Some(commit_ts_raw) = run_git_stdout(&dir, &["log", "-1", "--format=%ct"]) else {
+            return false;
+        };
+        let Ok(commit_ts) = commit_ts_raw.parse::<i64>() else {
+            return false;
+        };
+        if now_ts.saturating_sub(commit_ts) < min_idle_secs as i64 {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AutoSelfHealPassResult {
+    pub proposals_created: usize,
+    pub silent_resolved_count: usize,
+    pub engine_used: String,
+}
+
+enum AutoHealCandidate {
+    Note {
+        fp: String,
+        kind: String,
+        note_id: String,
+        clue_id: Option<String>,
+    },
+    Skill {
+        fp: String,
+        slug: String,
+        issue_kind: String,
+        clue_id: Option<String>,
+        overlap_slug: Option<String>,
+    },
+}
+
+/// 后台全自动 RSI 健康巡检自愈：受限于待审上限、主分支稳定门禁及指纹去重，最多处理 `max_items` 项
+pub fn run_autonomous_rsi_self_heal_pass(
+    data_dir: PathBuf,
+    max_items: usize,
+    min_repo_idle_secs: u64,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<AutoSelfHealPassResult, String> {
+    if max_items == 0 || cancel_requested(&cancel) {
+        return Ok(AutoSelfHealPassResult::default());
+    }
+
+    let store = SevoStore::open(data_dir.clone())?;
+    if resolve_quality_engine(&store, None).is_err() {
+        return Ok(AutoSelfHealPassResult::default());
+    }
+
+    let settings = store.get_automation_settings()?;
+    let initial_pending = store
+        .list_proposals()?
+        .into_iter()
+        .filter(|p| p.status == "pending")
+        .count();
+    if initial_pending >= settings.max_pending_proposals as usize {
+        return Ok(AutoSelfHealPassResult::default());
+    }
+
+    let report = store.get_rsi_health_report()?;
+    let mut project_dirs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut all_repo_dirs: Vec<String> = Vec::new();
+    for group in store.list_project_mappings()? {
+        let dirs: Vec<String> = group
+            .paths
+            .iter()
+            .filter(|p| p.exists)
+            .map(|p| p.dir_path.clone())
+            .collect();
+        if !dirs.is_empty() {
+            all_repo_dirs.extend(dirs.iter().cloned());
+            project_dirs.insert(group.project, dirs);
+        }
+    }
+    all_repo_dirs.sort();
+    all_repo_dirs.dedup();
+
+    let mut project_clean_cache: HashMap<String, bool> = HashMap::new();
+    let mut all_repos_clean_cache: Option<bool> = None;
+    let mut candidates: Vec<AutoHealCandidate> = Vec::new();
+
+    // Priority 1: 同类踩坑复发
+    for item in &report.recurring_pitfalls {
+        let fp = build_recurrence_fingerprint(&item.note_id, &item.clue_id);
+        if store.has_auto_heal_fingerprint(&fp) {
+            continue;
+        }
+        candidates.push(AutoHealCandidate::Note {
+            fp,
+            kind: "recurrence".to_string(),
+            note_id: item.note_id.clone(),
+            clue_id: Some(item.clue_id.clone()),
+        });
+    }
+
+    // Priority 2: 失效锚点（需对应项目仓库主分支干净且已静默足够时间）
+    for item in &report.stale_anchors {
+        let fp = build_stale_anchor_fingerprint(&item.note_id, &item.missing_anchors);
+        if store.has_auto_heal_fingerprint(&fp) {
+            continue;
+        }
+        let repo_ok = *project_clean_cache
+            .entry(item.project.clone())
+            .or_insert_with(|| {
+                project_dirs
+                    .get(&item.project)
+                    .map(|dirs| is_repo_clean_and_settled_on_default_branch(dirs, min_repo_idle_secs))
+                    .unwrap_or(false)
+            });
+        if !repo_ok {
+            continue;
+        }
+        candidates.push(AutoHealCandidate::Note {
+            fp,
+            kind: "stale_anchor".to_string(),
+            note_id: item.note_id.clone(),
+            clue_id: None,
+        });
+    }
+
+    // Priority 3: 工作流 Skill 体检（排除仅需同步的 drift；stale_anchor 需仓库干净稳定）
+    for item in &report.skill_issues {
+        if item.issue_kind == "drift" {
+            continue;
+        }
+        let fp = build_skill_issue_fingerprint(
+            &item.slug,
+            &item.issue_kind,
+            &item.related_clue_id,
+            &item.detail,
+        );
+        if store.has_auto_heal_fingerprint(&fp) {
+            continue;
+        }
+        if item.issue_kind == "stale_anchor" {
+            let clean = *all_repos_clean_cache.get_or_insert_with(|| {
+                !all_repo_dirs.is_empty()
+                    && is_repo_clean_and_settled_on_default_branch(
+                        &all_repo_dirs,
+                        min_repo_idle_secs,
+                    )
+            });
+            if !clean {
+                continue;
+            }
+        }
+        candidates.push(AutoHealCandidate::Skill {
+            fp,
+            slug: item.slug.clone(),
+            issue_kind: item.issue_kind.clone(),
+            clue_id: (!item.related_clue_id.trim().is_empty())
+                .then(|| item.related_clue_id.clone()),
+            overlap_slug: (!item.overlap_slug.trim().is_empty())
+                .then(|| item.overlap_slug.clone()),
+        });
+    }
+
+    let mut out = AutoSelfHealPassResult::default();
+    let mut processed = 0usize;
+
+    for cand in candidates {
+        if processed >= max_items || cancel_requested(&cancel) {
+            break;
+        }
+        let current_pending = store
+            .list_proposals()?
+            .into_iter()
+            .filter(|p| p.status == "pending")
+            .count();
+        if current_pending >= settings.max_pending_proposals as usize {
+            break;
+        }
+
+        let (fp, res) = match cand {
+            AutoHealCandidate::Note {
+                fp,
+                kind,
+                note_id,
+                clue_id,
+            } => (
+                fp,
+                self_heal_rsi_note(
+                    data_dir.clone(),
+                    &kind,
+                    &note_id,
+                    clue_id.as_deref(),
+                    None,
+                ),
+            ),
+            AutoHealCandidate::Skill {
+                fp,
+                slug,
+                issue_kind,
+                clue_id,
+                overlap_slug,
+            } => (
+                fp,
+                self_heal_rsi_skill(
+                    data_dir.clone(),
+                    &slug,
+                    &issue_kind,
+                    clue_id.as_deref(),
+                    overlap_slug.as_deref(),
+                    None,
+                ),
+            ),
+        };
+
+        match res {
+            Ok(heal_res) => {
+                store.record_auto_heal_fingerprint(&fp);
+                if !heal_res.engine_used.is_empty() {
+                    out.engine_used = heal_res.engine_used;
+                }
+                if heal_res.action == "still_valid" {
+                    out.silent_resolved_count += 1;
+                } else if !heal_res.proposal_id.is_empty() {
+                    out.proposals_created += 1;
+                }
+                processed += 1;
+            }
+            Err(err) => {
+                eprintln!("[sevo-auto-heal] 跳过/中止后台自愈：{err}");
+                break;
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]
@@ -5438,6 +5815,68 @@ mod tests {
             evidence.contains("src/index.ts") && evidence.contains("groupByKey"),
             "missing existing anchor snippet or symbol hit:\n{evidence}"
         );
+
+        let _ = fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn test_is_repo_clean_and_settled_on_default_branch() {
+        let repo_dir = std::env::temp_dir().join(format!(
+            "sevo-git-gate-test-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&repo_dir);
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let run_git_env = |args: &[&str], envs: &[(&str, &str)]| {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C").arg(&repo_dir).args(args);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let output = cmd.output().expect("run git");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        run_git_env(&["init", "-b", "main"], &[]);
+        run_git_env(&["config", "user.name", "Sevo Test"], &[]);
+        run_git_env(&["config", "user.email", "sevo-test@example.com"], &[]);
+
+        fs::write(repo_dir.join("app.rs"), "fn main() {}\n").unwrap();
+        run_git_env(&["add", "app.rs"], &[]);
+        run_git_env(&["commit", "-m", "feat: fresh commit"], &[]);
+
+        let dirs = vec![repo_dir.to_string_lossy().to_string()];
+
+        // 1. main clean with fresh commit -> false when min_idle_secs = 900
+        assert!(!is_repo_clean_and_settled_on_default_branch(&dirs, 900));
+
+        // 2. feature branch feat/wip -> false
+        run_git_env(&["checkout", "-b", "feat/wip"], &[]);
+        assert!(!is_repo_clean_and_settled_on_default_branch(&dirs, 0));
+
+        // 3. back to main with tracked modification -> false
+        run_git_env(&["checkout", "main"], &[]);
+        fs::write(repo_dir.join("app.rs"), "fn main() { println!(\"wip\"); }\n").unwrap();
+        assert!(!is_repo_clean_and_settled_on_default_branch(&dirs, 0));
+
+        // 4. main clean with commit backdated 20 minutes -> true when min_idle_secs = 900
+        run_git_env(&["checkout", "--", "app.rs"], &[]);
+        let old_ts = chrono::Utc::now().timestamp() - 1200;
+        let old_git_date = format!("@{old_ts} +0000");
+        run_git_env(
+            &["commit", "--amend", "--no-edit", "--date", &old_git_date],
+            &[
+                ("GIT_AUTHOR_DATE", &old_git_date),
+                ("GIT_COMMITTER_DATE", &old_git_date),
+            ],
+        );
+        assert!(is_repo_clean_and_settled_on_default_branch(&dirs, 900));
 
         let _ = fs::remove_dir_all(&repo_dir);
     }

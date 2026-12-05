@@ -1901,6 +1901,54 @@ pub fn run() {
                                 }
                             }
 
+                            let mut auto_healed_silent = 0usize;
+                            if settings.mode == "full_pipeline"
+                                && run_error.is_empty()
+                                && !cancel_flag.load(Ordering::SeqCst)
+                            {
+                                let pending_props = store_auto
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.list_proposals().ok())
+                                    .map(|list| {
+                                        list.into_iter().filter(|p| p.status == "pending").count()
+                                    })
+                                    .unwrap_or(settings.max_pending_proposals as usize);
+                                if pending_props < settings.max_pending_proposals as usize {
+                                    automation_bg.update_and_emit(&auto_app, &store_auto, |rt| {
+                                        rt.running = true;
+                                        rt.phase = "curating".to_string();
+                                        rt.detail = "后台核查知识库健康与代码变动…".to_string();
+                                    });
+                                    let heal_dir = data_dir_auto.clone();
+                                    let flag_for_heal = cancel_flag.clone();
+                                    if let Ok(Ok(heal_res)) =
+                                        tauri::async_runtime::spawn_blocking(move || {
+                                            curator::run_autonomous_rsi_self_heal_pass(
+                                                heal_dir,
+                                                2,
+                                                15 * 60,
+                                                Some(flag_for_heal),
+                                            )
+                                        })
+                                        .await
+                                    {
+                                        proposals_created += heal_res.proposals_created;
+                                        auto_healed_silent += heal_res.silent_resolved_count;
+                                        if !heal_res.engine_used.is_empty()
+                                            && quality_engine_used.is_empty()
+                                        {
+                                            quality_engine_used = heal_res.engine_used;
+                                        }
+                                        if heal_res.proposals_created > 0
+                                            || heal_res.silent_resolved_count > 0
+                                        {
+                                            let _ = auto_app.emit("sevo:refresh", "auto");
+                                        }
+                                    }
+                                }
+                            }
+
                             let finished_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                             let ok = run_error.is_empty();
                             let mut parts = Vec::new();
@@ -1915,6 +1963,9 @@ pub fn run() {
                             }
                             if proposals_created > 0 {
                                 parts.push(format!("生成 {proposals_created} 条待审提案"));
+                            }
+                            if auto_healed_silent > 0 {
+                                parts.push(format!("核查消警 {auto_healed_silent} 项"));
                             }
                             if !pause_note.is_empty() {
                                 parts.push(pause_note.clone());
@@ -1933,6 +1984,7 @@ pub fn run() {
                                 || triaged_kept > 0
                                 || triaged_dismissed > 0
                                 || proposals_created > 0
+                                || auto_healed_silent > 0
                                 || !pause_note.is_empty();
 
                             let mut updated_logs = None;

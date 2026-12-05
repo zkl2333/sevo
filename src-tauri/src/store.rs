@@ -2229,6 +2229,87 @@ impl SevoStore {
             tx.commit()
                 .map_err(|e| format!("提交启动数据迁移事务失败: {e}"))?;
         }
+
+        if self.get_setting("migration_v065_retire_stale_duplicate_proposals_v1", "")? != "1" {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启 v0.6.5 提案去重迁移事务失败: {e}"))?;
+
+            // 1. 清理历史遗留的 dismissed 状态提案记录
+            tx.execute("DELETE FROM proposals WHERE status = 'dismissed'", [])
+                .map_err(|e| format!("清理历史 dismissed 提案失败: {e}"))?;
+
+            // 2. 清理目标笔记已在提案生成后更新、且待替换原文已失效的旧版待审「修正」提案
+            let mut stale_ids: Vec<String> = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT p.id, p.before_text, p.created_at, n.content, n.updated_at
+                         FROM proposals p
+                         JOIN notes n ON n.id = p.target_note_id
+                         WHERE p.status = 'pending'
+                           AND p.kind = '修正'
+                           AND p.id NOT LIKE 'prop-sync-%'",
+                    )
+                    .map_err(|e| format!("查询失效待审修正提案失败: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    })
+                    .map_err(|e| format!("读取失效待审修正提案失败: {e}"))?;
+                for row in rows {
+                    let (pid, before_text, p_created_at, n_content, n_updated_at) =
+                        row.map_err(|e| format!("解析失效待审修正提案行失败: {e}"))?;
+                    if !before_text.is_empty()
+                        && !n_content.contains(&before_text)
+                        && n_updated_at.as_str() > p_created_at.as_str()
+                    {
+                        stale_ids.push(pid);
+                    }
+                }
+            }
+            for pid in stale_ids {
+                tx.execute("DELETE FROM proposals WHERE id = ?1", params![pid])
+                    .map_err(|e| format!("清理已过时待审修正提案失败: {e}"))?;
+            }
+
+            // 3. 对同目标笔记保留最新一条待审非同步提案，清理较旧重复草稿
+            tx.execute(
+                "DELETE FROM proposals
+                 WHERE status = 'pending'
+                   AND COALESCE(target_type, 'note') != 'skill'
+                   AND TRIM(target_note_id) != ''
+                   AND id NOT LIKE 'prop-sync-%'
+                   AND rowid NOT IN (
+                       SELECT MAX(rowid)
+                       FROM proposals
+                       WHERE status = 'pending'
+                         AND COALESCE(target_type, 'note') != 'skill'
+                         AND TRIM(target_note_id) != ''
+                         AND id NOT LIKE 'prop-sync-%'
+                       GROUP BY target_note_id
+                   )",
+                [],
+            )
+            .map_err(|e| format!("去重同目标待审提案失败: {e}"))?;
+
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('migration_v065_retire_stale_duplicate_proposals_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|e| format!("写入 v0.6.5 迁移标记失败: {e}"))?;
+
+            tx.commit()
+                .map_err(|e| format!("提交 v0.6.5 提案去重迁移事务失败: {e}"))?;
+        }
         Ok(())
     }
 
@@ -2447,6 +2528,7 @@ impl SevoStore {
                         p.created_at, COALESCE(p.target_type, 'note')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
+                 WHERE p.status != 'dismissed'
                  ORDER BY CASE p.status WHEN 'pending' THEN 0 ELSE 1 END, p.rowid ASC",
             )
             .map_err(|e| format!("查询待处理建议失败: {e}"))?;
@@ -2797,33 +2879,88 @@ impl SevoStore {
         if after_text.trim().is_empty() {
             return Err("工作流 Skill 提案正文不能为空".to_string());
         }
-        let seq = PROPOSAL_SEQ.fetch_add(1, Ordering::SeqCst);
-        let proposal_id = format!("prop-skill-{}-{seq}", Local::now().timestamp_millis());
+
+        let existing_pending: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, revision_count
+                 FROM proposals
+                 WHERE status = 'pending'
+                   AND target_type = 'skill'
+                   AND LOWER(target_slug) = ?1
+                   AND id NOT LIKE 'prop-sync-%'
+                 ORDER BY rowid DESC
+                 LIMIT 1",
+                params![clean_slug],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("查询同目标待审 Skill 提案失败: {e}"))?;
+
         let now = now_str();
         let final_kind = if kind.trim().is_empty() { "新增" } else { kind.trim() };
         let final_project = if project.trim().is_empty() { "通用" } else { project.trim() };
+        let clean_trigger = clean_inline_trigger_text(trigger_hint);
 
-        self.conn
-            .execute(
-                "INSERT INTO proposals (
-                    id, kind, target_type, title, project, target_note_id, target_slug,
-                    source_context, before_text, after_text, compact_after_text, trigger_hint,
-                    status, reject_reason, needs_rewrite, revision_count, created_at
-                 ) VALUES (?1, ?2, 'skill', ?3, ?4, '', ?5, ?6, ?7, ?8, '', ?9, 'pending', NULL, 0, 0, ?10)",
-                params![
-                    proposal_id,
-                    final_kind,
-                    title.trim(),
-                    final_project,
-                    clean_slug,
-                    scene.trim(),
-                    before_text,
-                    after_text,
-                    clean_inline_trigger_text(trigger_hint),
-                    now
-                ],
-            )
-            .map_err(|e| format!("写入工作流 Skill 提案失败: {e}"))?;
+        let proposal_id = if let Some((existing_id, existing_rev)) = existing_pending {
+            self.conn
+                .execute(
+                    "UPDATE proposals
+                     SET kind = ?2,
+                         title = ?3,
+                         project = ?4,
+                         source_context = ?5,
+                         before_text = ?6,
+                         after_text = ?7,
+                         compact_after_text = '',
+                         trigger_hint = ?8,
+                         status = 'pending',
+                         reject_reason = NULL,
+                         needs_rewrite = 0,
+                         revision_count = ?9,
+                         created_at = ?10
+                     WHERE id = ?1",
+                    params![
+                        existing_id,
+                        final_kind,
+                        title.trim(),
+                        final_project,
+                        scene.trim(),
+                        before_text,
+                        after_text,
+                        clean_trigger,
+                        existing_rev + 1,
+                        now
+                    ],
+                )
+                .map_err(|e| format!("更新同目标工作流 Skill 提案失败: {e}"))?;
+            existing_id
+        } else {
+            let seq = PROPOSAL_SEQ.fetch_add(1, Ordering::SeqCst);
+            let new_id = format!("prop-skill-{}-{seq}", Local::now().timestamp_millis());
+            self.conn
+                .execute(
+                    "INSERT INTO proposals (
+                        id, kind, target_type, title, project, target_note_id, target_slug,
+                        source_context, before_text, after_text, compact_after_text, trigger_hint,
+                        status, reject_reason, needs_rewrite, revision_count, created_at
+                     ) VALUES (?1, ?2, 'skill', ?3, ?4, '', ?5, ?6, ?7, ?8, '', ?9, 'pending', NULL, 0, 0, ?10)",
+                    params![
+                        new_id,
+                        final_kind,
+                        title.trim(),
+                        final_project,
+                        clean_slug,
+                        scene.trim(),
+                        before_text,
+                        after_text,
+                        clean_trigger,
+                        now
+                    ],
+                )
+                .map_err(|e| format!("写入工作流 Skill 提案失败: {e}"))?;
+            new_id
+        };
 
         if let Some(cids) = source_clue_ids {
             if !cids.is_empty() {
@@ -2859,6 +2996,19 @@ impl SevoStore {
                         params![proposal.id],
                     )
                     .map_err(|e| format!("更新 Skill 提案状态失败: {e}"))?;
+                let _ = self.conn.execute(
+                    "DELETE FROM proposals
+                     WHERE status = 'pending'
+                       AND target_type = 'skill'
+                       AND LOWER(target_slug) = LOWER(?1)
+                       AND id != ?2
+                       AND id NOT LIKE 'prop-sync-%'",
+                    params![slug, proposal.id],
+                );
+                self.clear_auto_heal_fingerprints_for_prefix(&format!(
+                    "skill:{}:",
+                    slug.trim().to_ascii_lowercase()
+                ));
                 p
             };
             let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
@@ -3022,6 +3172,15 @@ impl SevoStore {
                 &now,
             )?;
             self.clear_stale_anchor_dismissal(&note.id);
+            let _ = self.conn.execute(
+                "DELETE FROM proposals
+                 WHERE status = 'pending'
+                   AND target_note_id = ?1
+                   AND id != ?2
+                   AND id NOT LIKE 'prop-sync-%'",
+                params![note.id, proposal.id],
+            );
+            self.clear_note_auto_heal_fingerprints(&note.id);
 
             self.maybe_auto_sync_skills();
 
@@ -3129,6 +3288,31 @@ impl SevoStore {
 
         self.clear_personal_note_tombstone(&note.project, &note.slug)?;
         self.clear_stale_anchor_dismissal(&note.id);
+        let sibling_pending: Vec<(String, String)> = self
+            .conn
+            .prepare(
+                "SELECT id, before_text
+                 FROM proposals
+                 WHERE status = 'pending'
+                   AND target_note_id = ?1
+                   AND id != ?2
+                   AND id NOT LIKE 'prop-sync-%'",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![note.id, proposal.id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default();
+        for (other_id, other_before_text) in sibling_pending {
+            if other_before_text.is_empty() || !updated_content.contains(&other_before_text) {
+                let _ = self
+                    .conn
+                    .execute("DELETE FROM proposals WHERE id = ?1", params![other_id]);
+            }
+        }
+        self.clear_note_auto_heal_fingerprints(&note.id);
 
         self.maybe_auto_sync_skills();
 
@@ -3454,6 +3638,7 @@ impl SevoStore {
 
         self.clear_personal_note_tombstone(&existing.project, &existing.slug)?;
         self.clear_stale_anchor_dismissal(&existing.id);
+        self.clear_note_auto_heal_fingerprints(&existing.id);
 
         self.maybe_auto_sync_skills();
         self.read_note(note_id)
@@ -3713,8 +3898,32 @@ impl SevoStore {
             return Err("未指定 note_id 时，仅支持提交「新增」型建议；修改或清理已有笔记请传入 note_id".to_string());
         }
 
-        let seq = PROPOSAL_SEQ.fetch_add(1, Ordering::SeqCst);
-        let proposal_id = format!("prop-mcp-{}-{seq}", Local::now().timestamp_millis());
+        let existing_pending: Option<(String, i64)> = if !note_id.is_empty() {
+            self.conn
+                .query_row(
+                    "SELECT id, revision_count
+                     FROM proposals
+                     WHERE status = 'pending'
+                       AND COALESCE(target_type, 'note') != 'skill'
+                       AND target_note_id = ?1
+                       AND id NOT LIKE 'prop-sync-%'
+                     ORDER BY rowid DESC
+                     LIMIT 1",
+                    params![note_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| format!("查询同目标待审提案失败: {e}"))?
+        } else {
+            None
+        };
+
+        let proposal_id = if let Some((ref existing_id, _)) = existing_pending {
+            existing_id.clone()
+        } else {
+            let seq = PROPOSAL_SEQ.fetch_add(1, Ordering::SeqCst);
+            format!("prop-mcp-{}-{seq}", Local::now().timestamp_millis())
+        };
 
         let self_check = self.evaluate_self_check(
             &proposal_id,
@@ -3754,28 +3963,62 @@ impl SevoStore {
             .map(clean_inline_trigger_text)
             .unwrap_or_default();
 
-        self.conn
-            .execute(
-                "INSERT INTO proposals (
-                    id, kind, title, project, target_note_id, target_slug,
-                    source_context, before_text, after_text, compact_after_text, trigger_hint,
-                    status, reject_reason, needs_rewrite, revision_count, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, 'pending', NULL, 0, 0, ?11)",
-                params![
-                    proposal_id,
-                    kind,
-                    title,
-                    project,
-                    note_id,
-                    clean_slug,
-                    scene,
-                    before_text,
-                    after_text,
-                    clean_trigger_hint,
-                    now
-                ],
-            )
-            .map_err(|e| format!("写入待处理建议失败: {e}"))?;
+        if let Some((_, existing_rev)) = existing_pending {
+            self.conn
+                .execute(
+                    "UPDATE proposals
+                     SET kind = ?2,
+                         title = ?3,
+                         project = ?4,
+                         source_context = ?5,
+                         before_text = ?6,
+                         after_text = ?7,
+                         compact_after_text = '',
+                         trigger_hint = ?8,
+                         status = 'pending',
+                         reject_reason = NULL,
+                         needs_rewrite = 0,
+                         revision_count = ?9,
+                         created_at = ?10
+                     WHERE id = ?1",
+                    params![
+                        proposal_id,
+                        kind,
+                        title,
+                        project,
+                        scene,
+                        before_text,
+                        after_text,
+                        clean_trigger_hint,
+                        existing_rev + 1,
+                        now
+                    ],
+                )
+                .map_err(|e| format!("更新同目标待审建议失败: {e}"))?;
+        } else {
+            self.conn
+                .execute(
+                    "INSERT INTO proposals (
+                        id, kind, title, project, target_note_id, target_slug,
+                        source_context, before_text, after_text, compact_after_text, trigger_hint,
+                        status, reject_reason, needs_rewrite, revision_count, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, 'pending', NULL, 0, 0, ?11)",
+                    params![
+                        proposal_id,
+                        kind,
+                        title,
+                        project,
+                        note_id,
+                        clean_slug,
+                        scene,
+                        before_text,
+                        after_text,
+                        clean_trigger_hint,
+                        now
+                    ],
+                )
+                .map_err(|e| format!("写入待处理建议失败: {e}"))?;
+        }
 
         if let Some(ref clue_ids) = input.source_clue_ids {
             if !clue_ids.is_empty() {
@@ -6110,6 +6353,65 @@ impl SevoStore {
         );
     }
 
+    pub fn has_auto_heal_fingerprint(&self, fp: &str) -> bool {
+        let trimmed = fp.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let raw = self
+            .get_setting("auto_self_heal_fingerprints_json", "[]")
+            .unwrap_or_else(|_| "[]".to_string());
+        let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        list.iter().any(|item| item == trimmed)
+    }
+
+    pub fn record_auto_heal_fingerprint(&self, fp: &str) {
+        let trimmed = fp.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let raw = self
+            .get_setting("auto_self_heal_fingerprints_json", "[]")
+            .unwrap_or_else(|_| "[]".to_string());
+        let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        list.retain(|item| item != trimmed);
+        list.push(trimmed.to_string());
+        if list.len() > 200 {
+            let excess = list.len() - 200;
+            list.drain(0..excess);
+        }
+        if let Ok(json) = serde_json::to_string(&list) {
+            let _ = self.set_setting("auto_self_heal_fingerprints_json", &json);
+        }
+    }
+
+    pub fn clear_auto_heal_fingerprints_for_prefix(&self, prefix: &str) {
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let raw = self
+            .get_setting("auto_self_heal_fingerprints_json", "[]")
+            .unwrap_or_else(|_| "[]".to_string());
+        let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        let before = list.len();
+        list.retain(|item| !item.starts_with(trimmed));
+        if list.len() != before {
+            if let Ok(json) = serde_json::to_string(&list) {
+                let _ = self.set_setting("auto_self_heal_fingerprints_json", &json);
+            }
+        }
+    }
+
+    fn clear_note_auto_heal_fingerprints(&self, note_id: &str) {
+        let trimmed = note_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("stale:{trimmed}:"));
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("rec:{trimmed}:"));
+    }
+
     /// 持久化标记复发对照对为「判定无关」，不再在健康体检中重复提醒
     pub fn dismiss_rsi_recurrence(&self, clue_id: &str, target_id: &str) -> Result<(), String> {
         let clue_trimmed = clue_id.trim();
@@ -6177,6 +6479,53 @@ impl SevoStore {
 
         let dismissed_pairs = self.list_dismissed_rsi_pairs();
 
+        let mut pending_note_ids: HashSet<String> = HashSet::new();
+        let mut pending_skill_slugs: HashSet<String> = HashSet::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT target_note_id, target_slug, COALESCE(target_type, 'note')
+             FROM proposals
+             WHERE status = 'pending'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (note_id, slug, target_type) = row;
+                    if target_type == "skill" {
+                        let clean = slug.trim().to_ascii_lowercase();
+                        if !clean.is_empty() {
+                            pending_skill_slugs.insert(clean);
+                        }
+                    } else {
+                        let clean = note_id.trim();
+                        if !clean.is_empty() {
+                            pending_note_ids.insert(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut pending_clue_ids: HashSet<String> = HashSet::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT c.id
+             FROM clues c
+             JOIN proposals p ON p.id = c.proposal_id
+             WHERE p.status = 'pending'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                for cid in rows.flatten() {
+                    let clean = cid.trim();
+                    if !clean.is_empty() {
+                        pending_clue_ids.insert(clean.to_string());
+                    }
+                }
+            }
+        }
+
         // 统计每个项目关联的不同仓库指纹数，用于识别多仓归并项目
         let mut project_repo_identities: HashMap<String, HashSet<String>> = HashMap::new();
         for ident in self.list_project_identities().unwrap_or_default() {
@@ -6193,6 +6542,9 @@ impl SevoStore {
         // 1. 引用路径变动体检（仅检查已绑定目录的项目，支持持久忽略与多仓/远端防误报）
         let mut stale_anchors: Vec<RsiStaleAnchorItem> = Vec::new();
         for summary in &summaries {
+            if pending_note_ids.contains(&summary.id) {
+                continue;
+            }
             if dismissed_pairs.contains(&format!("stale_anchor:{}", summary.id.to_ascii_lowercase()))
             {
                 continue;
@@ -6269,6 +6621,9 @@ impl SevoStore {
 
             let mut seen_pair: HashSet<(String, String)> = HashSet::new();
             for clue in pending_clues.iter().take(400) {
+                if pending_clue_ids.contains(&clue.id) {
+                    continue;
+                }
                 // 静态外部记忆/仓库规则快照不算「踩坑复发」，仅检测排障与用户纠正类线索
                 if matches!(
                     clue.signal_kind.as_str(),
@@ -6380,6 +6735,9 @@ impl SevoStore {
                 };
 
                 if let Some((note_id, note_title, mut reason, high_confidence_match)) = matched_note {
+                    if pending_note_ids.contains(&note_id) {
+                        continue;
+                    }
                     if dismissed_pairs
                         .contains(&format!("{}:{}", clue.id, note_id.to_ascii_lowercase()))
                     {
@@ -6491,12 +6849,16 @@ impl SevoStore {
             &all_recent_clues,
         );
         skill_issues.retain(|item| {
+            let slug_lower = item.slug.trim().to_ascii_lowercase();
+            if item.issue_kind != "drift" && pending_skill_slugs.contains(&slug_lower) {
+                return false;
+            }
             !(item.issue_kind == "post_use_correction"
                 && !item.related_clue_id.trim().is_empty()
                 && dismissed_pairs.contains(&format!(
                     "{}:{}",
                     item.related_clue_id.trim(),
-                    item.slug.to_ascii_lowercase()
+                    slug_lower
                 )))
         });
 
@@ -13164,7 +13526,11 @@ mod tests {
         );
 
         let proposals = migrated.list_proposals().unwrap();
-        let repo_prop = proposals.iter().find(|p| p.id == "prop-repo-1").unwrap();
+        assert!(
+            !proposals.iter().any(|p| p.id == "prop-repo-1"),
+            "dismissed proposal must be hidden from list_proposals()"
+        );
+        let (repo_prop, _, _) = migrated.get_proposal_raw("prop-repo-1").unwrap();
         assert_eq!(repo_prop.status, "dismissed");
         assert_eq!(
             repo_prop.reject_reason.as_deref(),
@@ -13223,5 +13589,233 @@ mod tests {
             .find(|c| c.id == "clue-zcode-whole")
             .expect("new whole-card clue must survive second open");
         assert_eq!(whole_clue.status, "pending");
+    }
+
+    #[test]
+    fn test_submit_change_supersedes_existing_pending_proposal_for_same_note() {
+        let tmp = TempDirGuard::new("submit-supersede-same-note");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let note = store
+            .create_note(
+                "sevo",
+                "共享状态规范",
+                "# 共享状态规范\n\n- 旧片段：使用 `src/old.rs` 处理状态。\n",
+            )
+            .expect("create note");
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+                 VALUES
+                 ('clue-sup-1', 'mcp', 'th-1', 'sevo', '踩坑排障', '线索1', 'summary1', '[\"src/old.rs\"]', '', 'pending', NULL, '2026-12-01 00:00:00'),
+                 ('clue-sup-2', 'mcp', 'th-2', 'sevo', '用户纠正', '线索2', 'summary2', '[\"src/new.rs\"]', '', 'pending', NULL, '2026-12-02 00:00:00')",
+                [],
+            )
+            .unwrap();
+
+        let first = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "第一版修订".to_string(),
+                scene: "首次发现路径变化".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: Some("- 旧片段：使用 `src/old.rs` 处理状态。".to_string()),
+                after_text: "- 新片段：使用 `src/mid.rs` 处理状态。".to_string(),
+                trigger_hint: Some("排查状态同步时查阅".to_string()),
+                force_draft: None,
+                source_clue_ids: Some(vec!["clue-sup-1".to_string()]),
+            })
+            .expect("first submit_change");
+        assert_eq!(first.proposal.revision_count, 0);
+
+        let second = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "清理".to_string(),
+                title: "第二版清理".to_string(),
+                scene: "确认整篇机制已废弃".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: None,
+                after_text: String::new(),
+                trigger_hint: None,
+                force_draft: None,
+                source_clue_ids: Some(vec!["clue-sup-2".to_string()]),
+            })
+            .expect("second submit_change supersedes in-place");
+
+        assert_eq!(second.proposal.id, first.proposal.id);
+        assert_eq!(second.self_check.proposal_id, first.proposal.id);
+        assert_eq!(second.proposal.revision_count, 1);
+        assert_eq!(second.proposal.kind, "清理");
+        assert_eq!(second.proposal.title, "第二版清理");
+
+        let pending: Vec<Proposal> = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.status == "pending")
+            .collect();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, first.proposal.id);
+
+        assert_eq!(
+            store.get_clue("clue-sup-1").unwrap().proposal_id.as_deref(),
+            Some(first.proposal.id.as_str())
+        );
+        assert_eq!(
+            store.get_clue("clue-sup-2").unwrap().proposal_id.as_deref(),
+            Some(first.proposal.id.as_str())
+        );
+    }
+
+    #[test]
+    fn test_approve_proposal_retires_stale_sibling_drafts_and_startup_migration_v065() {
+        let tmp = TempDirGuard::new("approve-retire-and-v065");
+        let data_dir = tmp.path.join("sevo-data");
+        let store = SevoStore::open(data_dir.clone()).expect("open store");
+
+        let note1 = store
+            .create_note(
+                "sevo",
+                "笔记一",
+                "# 笔记一\n\n第一段旧内容 alpha。\n第二段保留内容 beta。\n",
+            )
+            .expect("create note1");
+
+        // Simulate legacy DB with two pending 修正 proposals targeting note1
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, status, created_at)
+                 VALUES
+                 ('prop-legacy-a', '修正', '提案A', 'sevo', ?1, '', 'ctxA', '第一段旧内容 alpha。', '第一段新内容 alpha2。', '', '', 'pending', '2026-12-01 00:00:00'),
+                 ('prop-legacy-b', '修正', '提案B', 'sevo', ?1, '', 'ctxB', '第一段旧内容 alpha。', '第一段新内容 alpha3。', '', '', 'pending', '2026-12-01 00:01:00')",
+                params![note1.id],
+            )
+            .unwrap();
+
+        store
+            .approve_proposal("prop-legacy-a")
+            .expect("approve prop-legacy-a");
+
+        // Sibling prop-legacy-b relied on old before_text that no longer matches -> auto-deleted
+        let remaining_after_approve: Vec<Proposal> = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.status == "pending")
+            .collect();
+        assert!(remaining_after_approve.is_empty());
+
+        // Now test startup migration v0.6.5 retiring stale pending 修正 whose target note already advanced
+        let note2 = store
+            .create_note("sevo", "笔记二", "# 笔记二\n\n最新正文 v2。\n")
+            .expect("create note2");
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET updated_at = '2026-12-05 12:00:00' WHERE id = ?1",
+                params![note2.id],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, status, created_at)
+                 VALUES
+                 ('prop-stale-v065', '修正', '过时修正', 'sevo', ?1, '', 'ctx', '已被替换的旧内容 v1', '新内容', '', '', 'pending', '2026-12-01 00:00:00'),
+                 ('prop-dismissed-v065', '新增', '历史忽略', 'sevo', '', 'old-dismissed', 'ctx', '', 'body', '', '', 'dismissed', '2026-12-01 00:00:00')",
+                params![note2.id],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "DELETE FROM settings WHERE key = 'migration_v065_retire_stale_duplicate_proposals_v1'",
+                [],
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened = SevoStore::open(data_dir).expect("reopen triggers v065 migration");
+        assert_eq!(
+            reopened
+                .get_setting("migration_v065_retire_stale_duplicate_proposals_v1", "")
+                .unwrap(),
+            "1"
+        );
+        assert!(reopened.get_proposal_raw("prop-stale-v065").is_err());
+        assert!(reopened.get_proposal_raw("prop-dismissed-v065").is_err());
+    }
+
+    #[test]
+    fn test_rsi_health_report_hides_items_with_pending_proposals() {
+        let tmp = TempDirGuard::new("rsi-hide-pending");
+        let repo_dir = tmp.path.join("demo-repo");
+        fs::create_dir_all(repo_dir.join("src")).expect("mkdir repo");
+        fs::write(repo_dir.join("src/existing.rs"), "pub fn ok() {}\n").expect("write existing");
+
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        store
+            .add_project_path("demo-repo", &repo_dir.to_string_lossy())
+            .expect("bind repo");
+
+        let note = store
+            .create_note(
+                "demo-repo",
+                "锚点失效笔记",
+                "# 锚点失效笔记\n\n- 请参考 `src/missing_module.rs` 与 `src/existing.rs`。\n",
+            )
+            .expect("create note");
+
+        let report_before = store.get_rsi_health_report().expect("report before");
+        assert!(
+            report_before
+                .stale_anchors
+                .iter()
+                .any(|item| item.note_id == note.id),
+            "stale anchor should appear before pending proposal exists"
+        );
+
+        let submitted = store
+            .submit_change(SubmitChangeInput {
+                project: "demo-repo".to_string(),
+                kind: "修正".to_string(),
+                title: "更新失效路径".to_string(),
+                scene: "修复引用路径".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: Some("- 请参考 `src/missing_module.rs` 与 `src/existing.rs`。".to_string()),
+                after_text: "- 请参考 `src/existing.rs`。".to_string(),
+                trigger_hint: None,
+                force_draft: None,
+                source_clue_ids: None,
+            })
+            .expect("submit pending proposal");
+
+        let report_while_pending = store.get_rsi_health_report().expect("report while pending");
+        assert!(
+            !report_while_pending
+                .stale_anchors
+                .iter()
+                .any(|item| item.note_id == note.id),
+            "stale anchor must be hidden while pending proposal targets the note"
+        );
+
+        store
+            .dismiss_proposal(&submitted.proposal.id)
+            .expect("dismiss pending proposal");
+        let report_after_dismiss = store.get_rsi_health_report().expect("report after dismiss");
+        assert!(
+            report_after_dismiss
+                .stale_anchors
+                .iter()
+                .any(|item| item.note_id == note.id),
+            "stale anchor must reappear after pending proposal is dismissed"
+        );
     }
 }
