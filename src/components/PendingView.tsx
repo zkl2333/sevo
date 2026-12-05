@@ -1043,17 +1043,22 @@ export function PendingView({
               const isApproved = proposal.status === 'approved'
               const isDeleteCleanup = proposal.kind === '清理' && !proposal.afterText.trim()
               const pushed = Boolean(pushedNoteIds[proposal.targetNoteId])
-              const defaultViewMode: 'diff' | 'preview' =
-                proposal.kind === '新增' && !proposal.beforeText.trim() ? 'preview' : 'diff'
-              const viewMode = isDeleteCleanup
-                ? 'diff'
-                : (proposalViewMode[proposal.id] ?? defaultViewMode)
               const isFullDiff = Boolean(expandedFullDiff[proposal.id])
               const diff = computeLineDiff(
                 proposal.beforeText,
                 proposal.afterText,
                 isFullDiff ? 9999 : 3
               )
+              const contextLineCount = diff.lines.filter((line) => line.kind === 'context').length
+              const isWholesaleRewrite =
+                diff.removedCount > 25 && diff.addedCount > 25 && contextLineCount < 4
+              const defaultViewMode: 'diff' | 'preview' =
+                (proposal.kind === '新增' && !proposal.beforeText.trim()) || isWholesaleRewrite
+                  ? 'preview'
+                  : 'diff'
+              const viewMode = isDeleteCleanup
+                ? 'diff'
+                : (proposalViewMode[proposal.id] ?? defaultViewMode)
               const hasHunks = diff.lines.some((line) => line.kind === 'hunk')
               const removedLines = isDeleteCleanup
                 ? countTextLines(proposal.beforeText)
