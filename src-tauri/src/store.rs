@@ -149,6 +149,12 @@ fn now_str() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+pub fn parse_local_datetime(ts: &str) -> Option<chrono::DateTime<Local>> {
+    use chrono::TimeZone;
+    let naive = chrono::NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
+    Local.from_local_datetime(&naive).earliest()
+}
+
 fn now_hhmm() -> String {
     Local::now().format("%H:%M").to_string()
 }
@@ -2665,6 +2671,65 @@ impl SevoStore {
                 self.set_setting("automation_run_logs_json", &raw)?;
             }
             self.set_setting("migration_v068_clean_busy_conflict_run_logs_v1", "1")?;
+        }
+
+        if self.get_setting("migration_v068_retire_retriggered_skill_proposals_v1", "")? != "1" {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, target_slug
+                     FROM proposals
+                     WHERE status = 'pending'
+                       AND COALESCE(target_type, 'note') = 'skill'
+                       AND TRIM(target_slug) != ''",
+                )
+                .map_err(|e| format!("查询待处理 Skill 提案失败: {e}"))?;
+            let pending_skill_props: Vec<(String, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| format!("映射待处理 Skill 提案失败: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("读取待处理 Skill 提案失败: {e}"))?;
+
+            for (pid, slug) in pending_skill_props {
+                let last_approved_at: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT MAX(created_at)
+                         FROM proposals
+                         WHERE status = 'approved'
+                           AND COALESCE(target_type, 'note') = 'skill'
+                           AND LOWER(target_slug) = LOWER(?1)",
+                        params![slug.trim()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| format!("查询已采纳 Skill 提案时间失败: {e}"))?;
+
+                let Some(last_approved_at) = last_approved_at.filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+
+                let mut cstmt = self
+                    .conn
+                    .prepare("SELECT created_at FROM clues WHERE proposal_id = ?1")
+                    .map_err(|e| format!("查询提案关联线索失败: {e}"))?;
+                let linked_created_ats: Vec<String> = cstmt
+                    .query_map(params![pid], |row| row.get(0))
+                    .map_err(|e| format!("映射提案关联线索失败: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("读取提案关联线索失败: {e}"))?;
+
+                if !linked_created_ats.is_empty()
+                    && linked_created_ats
+                        .iter()
+                        .all(|c| c.as_str() < last_approved_at.as_str())
+                {
+                    self.conn
+                        .execute("DELETE FROM proposals WHERE id = ?1", params![pid])
+                        .map_err(|e| format!("清理重复触发的 Skill 提案失败: {e}"))?;
+                }
+            }
+
+            self.set_setting("migration_v068_retire_retriggered_skill_proposals_v1", "1")?;
         }
         Ok(())
     }
@@ -5853,6 +5918,110 @@ impl SevoStore {
         })
     }
 
+    fn normalize_overlap_anchor(raw: &str) -> Option<String> {
+        let clean = normalize_anchor_path(raw)
+            .replace('\\', "/")
+            .trim()
+            .to_ascii_lowercase();
+        if clean.chars().count() < 4 {
+            return None;
+        }
+        let leaf = clean.rsplit('/').next().unwrap_or(&clean);
+        if matches!(
+            leaf,
+            "package.json"
+                | "cargo.toml"
+                | "cargo.lock"
+                | "readme.md"
+                | "tsconfig.json"
+                | "index.ts"
+                | "index.tsx"
+                | "index.js"
+                | "main.rs"
+                | "lib.rs"
+                | "mod.rs"
+        ) {
+            return None;
+        }
+        Some(clean)
+    }
+
+    fn anchors_overlap(a: &[String], b: &[String]) -> bool {
+        let norm_a: Vec<String> = a
+            .iter()
+            .filter_map(|s| Self::normalize_overlap_anchor(s))
+            .collect();
+        let norm_b: Vec<String> = b
+            .iter()
+            .filter_map(|s| Self::normalize_overlap_anchor(s))
+            .collect();
+        for ca in &norm_a {
+            let leaf_a = ca.rsplit('/').next().unwrap_or(ca.as_str());
+            for cb in &norm_b {
+                if ca == cb {
+                    return true;
+                }
+                let leaf_b = cb.rsplit('/').next().unwrap_or(cb.as_str());
+                if leaf_a.chars().count() >= 4
+                    && leaf_a == leaf_b
+                    && (ca.ends_with(&format!("/{leaf_a}"))
+                        || cb.ends_with(&format!("/{leaf_b}"))
+                        || ca == leaf_b
+                        || cb == leaf_a)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_recent_overlapping_mcp_clue(
+        &self,
+        project: &str,
+        title: &str,
+        summary: &str,
+        anchors: &[String],
+        window_mins: i64,
+    ) -> Result<bool, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                 FROM clues
+                 WHERE source = 'mcp'
+                   AND status != 'dismissed'
+                   AND (project = ?1 OR project = '通用')
+                 ORDER BY rowid DESC
+                 LIMIT 30",
+            )
+            .map_err(|e| format!("查询近期 MCP 线索失败: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![project], Self::parse_clue_row)
+            .map_err(|e| format!("映射近期 MCP 线索失败: {e}"))?;
+
+        let cutoff = Local::now() - chrono::Duration::minutes(window_mins);
+        for row in rows {
+            let mcp_clue = row.map_err(|e| format!("读取近期 MCP 线索失败: {e}"))?;
+            let Some(created_dt) = parse_local_datetime(&mcp_clue.created_at) else {
+                continue;
+            };
+            if created_dt < cutoff {
+                continue;
+            }
+            if Self::anchors_overlap(anchors, &mcp_clue.anchors)
+                || text_highly_similar(&mcp_clue.title, title)
+                || text_highly_similar(&mcp_clue.summary, summary)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn find_duplicate_clue_in_project(
         &self,
         project: &str,
@@ -6094,6 +6263,20 @@ impl SevoStore {
         if self
             .find_duplicate_clue_in_project(clean_project, &clean_title, &clean_summary)?
             .is_some()
+        {
+            return Ok(None);
+        }
+
+        // 3. 同项目近期 MCP 主动上报抑制（避免被动会话扫描重复制造回声线索）
+        if source != "mcp"
+            && matches!(signal_kind, "用户纠正" | "踩坑排障")
+            && self.has_recent_overlapping_mcp_clue(
+                clean_project,
+                &clean_title,
+                &clean_summary,
+                &clean_anchors,
+                60,
+            )?
         {
             return Ok(None);
         }
@@ -7367,13 +7550,13 @@ impl SevoStore {
             .values()
             .flat_map(|v| v.iter().cloned())
             .collect();
-        let all_recent_clues = self.list_clues(Some("all")).unwrap_or_default();
+        let pending_recent_clues = self.list_clues(Some("pending")).unwrap_or_default();
         let mut skill_issues = crate::skill_hub::compute_skill_rsi_issues(
             &self.data_dir,
             &crate::agent_hub::user_home_dir(),
             self,
             &all_repo_dirs,
-            &all_recent_clues,
+            &pending_recent_clues,
         );
         skill_issues.retain(|item| {
             let slug_lower = item.slug.trim().to_ascii_lowercase();
@@ -14620,6 +14803,149 @@ mod tests {
             store
                 .get_setting("migration_v068_clean_busy_conflict_run_logs_v1", "")
                 .expect("read migration flag"),
+            "1"
+        );
+    }
+
+    #[test]
+    fn test_passive_collected_clue_yields_to_recent_mcp_clue_and_migration_v068_retires_retriggered_skill() {
+        let tmp = TempDirGuard::new("mcp-suppress-and-v068-retire");
+        let repo_dir = tmp.path.join("sevo");
+        fs::create_dir_all(repo_dir.join("scripts")).expect("create scripts dir");
+        fs::write(repo_dir.join("scripts/deploy_web.sh"), "#!/bin/sh\necho ok\n")
+            .expect("write deploy_web.sh");
+
+        let store = SevoStore::open(tmp.path.join("data")).expect("open store");
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        // 1. Active MCP drop_clue followed by passive tspace clue sharing anchor yields Ok(None)
+        let mcp_clue = store
+            .drop_clue(DropClueInput {
+                project: "sevo".to_string(),
+                project_path: Some(repo_str.clone()),
+                signal_kind: Some("踩坑排障".to_string()),
+                title: "官网构建脚本需要显式注入环境变量".to_string(),
+                summary: "未注入 DEPLOY_ENV 会导致静态资源校验失败".to_string(),
+                anchors: vec!["scripts/deploy_web.sh".to_string()],
+                snippet: Some("DEPLOY_ENV=prod ./scripts/deploy_web.sh".to_string()),
+            })
+            .expect("drop mcp clue");
+        assert_eq!(mcp_clue.source, "mcp");
+
+        let passive_echo = store
+            .insert_collected_clue(
+                "tspace",
+                Some("sess-echo-1"),
+                Some(&repo_str),
+                "sevo",
+                "踩坑排障",
+                "排查发布脚本报错问题",
+                "会话中执行部署脚本遇到校验异常并修正参数",
+                &[repo_dir.join("scripts/deploy_web.sh").to_string_lossy().to_string()],
+                "echo script fixed",
+            )
+            .expect("insert passive clue");
+        assert!(
+            passive_echo.is_none(),
+            "passive clue overlapping recent same-project MCP anchor must yield Ok(None), got {:?}",
+            passive_echo
+        );
+
+        // Generic basename like package.json must NOT suppress unrelated passive clue
+        let unrelated = store
+            .insert_collected_clue(
+                "tspace",
+                Some("sess-unrelated-1"),
+                Some(&repo_str),
+                "sevo",
+                "用户纠正",
+                "以后统一禁止在前端直接调用原生 alert",
+                "弹窗一律使用项目封装的确认组件，不要用 window.alert",
+                &["package.json".to_string(), "src/components/Modal.tsx".to_string()],
+                "use Modal component",
+            )
+            .expect("insert unrelated passive clue");
+        assert!(
+            unrelated.is_some(),
+            "unrelated passive clue must not be suppressed"
+        );
+
+        // 2. migration_v068_retire_retriggered_skill_proposals_v1 deletes pending skill proposal
+        //    whose linked clues all predate an already-approved skill proposal for the same slug.
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, target_type, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, summary_json, status, created_at)
+                 VALUES ('prop-skill-approved', '修正', 'skill', 'Release Workflow', '通用', '', 'release-workflow', '', '', '# approved', '', 'release', '[]', 'approved', '2026-12-05 12:00:00')",
+                [],
+            )
+            .expect("insert approved skill proposal");
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, target_type, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, summary_json, status, created_at)
+                 VALUES ('prop-skill-retriggered', '修正', 'skill', 'Release Workflow Retriggered', '通用', '', 'release-workflow', '', '', '# stale', '', 'release', '[]', 'pending', '2026-12-05 13:00:00')",
+                [],
+            )
+            .expect("insert retriggered pending skill proposal");
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, related_skill_slug)
+                 VALUES ('clue-old-skill', 'tspace', 'Sevo', '用户纠正', 'old skill clue', 'old summary', '[]', '', 'curated', 'prop-skill-retriggered', '2026-12-05 10:00:00', 'release-workflow')",
+                [],
+            )
+            .expect("insert old linked clue");
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, target_type, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, summary_json, status, created_at)
+                 VALUES ('prop-skill-fresh', '修正', 'skill', 'Release Workflow Fresh', '通用', '', 'release-workflow', '', '', '# fresh', '', 'release', '[]', 'pending', '2026-12-05 14:00:00')",
+                [],
+            )
+            .expect("insert fresh pending skill proposal");
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, related_skill_slug)
+                 VALUES ('clue-new-skill', 'tspace', 'Sevo', '用户纠正', 'new skill clue', 'new summary', '[]', '', 'curated', 'prop-skill-fresh', '2026-12-05 12:30:00', 'release-workflow')",
+                [],
+            )
+            .expect("insert new linked clue");
+
+        store
+            .set_setting("migration_v068_retire_retriggered_skill_proposals_v1", "")
+            .expect("reset v068 retire flag");
+        store
+            .run_startup_data_migrations()
+            .expect("run startup migrations");
+
+        let remaining_ids: Vec<String> = store
+            .list_proposals()
+            .expect("list proposals")
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert!(
+            !remaining_ids.iter().any(|id| id == "prop-skill-retriggered"),
+            "retriggered pending skill proposal must be deleted: {:?}",
+            remaining_ids
+        );
+        assert!(
+            remaining_ids.iter().any(|id| id == "prop-skill-fresh"),
+            "fresh pending skill proposal must be preserved: {:?}",
+            remaining_ids
+        );
+        assert!(
+            remaining_ids.iter().any(|id| id == "prop-skill-approved"),
+            "approved skill proposal must be preserved: {:?}",
+            remaining_ids
+        );
+        assert_eq!(
+            store
+                .get_setting("migration_v068_retire_retriggered_skill_proposals_v1", "")
+                .expect("read retire flag"),
             "1"
         );
     }

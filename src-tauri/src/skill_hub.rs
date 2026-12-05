@@ -1610,7 +1610,7 @@ pub fn compute_skill_rsi_issues(
         // 3. 流程踩坑复发（仅认快模型语义关联 `related_skill_slug` 或会话直接提及 Skill 标识符的确定性硬证据，杜绝双字滑窗跨领域误报）
         let slug_lower = slug.to_ascii_lowercase();
         for clue in recent_clues.iter().take(80) {
-            if clue.status == "dismissed"
+            if clue.status != "pending"
                 || clue.triage_status == "dismissed"
                 || clue.triage_status == "dismiss"
             {
@@ -2027,5 +2027,66 @@ mod tests {
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn test_curated_clue_never_retriggers_skill_post_use_correction() {
+        let data_dir = temp_dir("curated-clue-no-retrigger-data");
+        let home = temp_dir("curated-clue-no-retrigger-home");
+        let store = SevoStore::open(data_dir.clone()).expect("open store");
+
+        let skill_dir = canonical_root(&data_dir).join("release-workflow");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: release-workflow\ndescription: \"Release desktop build\"\n---\n# Release\n",
+        )
+        .unwrap();
+
+        let mut clue = Clue {
+            id: "clue-skill-once".to_string(),
+            source: "tspace".to_string(),
+            canonical_thread_id: Some("sess-rel".to_string()),
+            project_path: None,
+            project: "Sevo".to_string(),
+            signal_kind: "用户纠正".to_string(),
+            title: "release-workflow 发布前需要更新版本号".to_string(),
+            summary: "执行 release-workflow 时遗漏版本抬号步骤".to_string(),
+            anchors: vec!["src-tauri/tauri.conf.json".to_string()],
+            snippet: "missing version bump".to_string(),
+            status: "pending".to_string(),
+            proposal_id: None,
+            created_at: "2026-12-05 10:00:00".to_string(),
+            triage_status: "keep".to_string(),
+            triage_priority: 5,
+            triage_reason: "工作流缺步".to_string(),
+            related_note_id: String::new(),
+            related_skill_slug: "release-workflow".to_string(),
+        };
+
+        let issues_pending =
+            compute_skill_rsi_issues(&data_dir, &home, &store, &[], std::slice::from_ref(&clue));
+        assert!(
+            issues_pending
+                .iter()
+                .any(|i| i.slug == "release-workflow" && i.issue_kind == "post_use_correction"),
+            "pending clue should trigger post_use_correction: {:?}",
+            issues_pending
+        );
+
+        clue.status = "curated".to_string();
+        clue.proposal_id = Some("prop-skill-1".to_string());
+        let issues_curated =
+            compute_skill_rsi_issues(&data_dir, &home, &store, &[], std::slice::from_ref(&clue));
+        assert!(
+            !issues_curated
+                .iter()
+                .any(|i| i.issue_kind == "post_use_correction"),
+            "curated clue must NEVER retrigger post_use_correction: {:?}",
+            issues_curated
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&home);
     }
 }

@@ -124,7 +124,7 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
     )
     .unwrap();
 
-    // Seed two pending clues: one high-value architectural rule, one noisy status log
+    // Seed three pending clues: one note-bound rule, one skill-bound workflow correction, one noisy status log
     let high_clue = store
         .drop_clue(DropClueInput {
             project: "Sevo".to_string(),
@@ -132,6 +132,17 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
             summary: "在 Tauri async_runtime::spawn 里，match store.lock() 的 Err 分支若包含 tokio::time::sleep().await，会触发 future cannot be sent between threads safely，必须先释放锁再 await。".to_string(),
             snippet: None,
             anchors: vec!["src-tauri/src/lib.rs".to_string()],
+            signal_kind: Some("correction".to_string()),
+            project_path: None,
+        })
+        .unwrap();
+    let skill_clue = store
+        .drop_clue(DropClueInput {
+            project: "Sevo".to_string(),
+            title: "rust-async-audit 执行检查前须先确认 Cargo.lock 同步".to_string(),
+            summary: "按工作流排查 Tokio 异步任务时未先更新依赖树导致审计漏报。".to_string(),
+            snippet: None,
+            anchors: vec!["src-tauri/Cargo.toml".to_string()],
             signal_kind: Some("correction".to_string()),
             project_path: None,
         })
@@ -149,6 +160,7 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
         .unwrap();
 
     let high_id_for_openai = high_clue.id.clone();
+    let skill_id_for_openai = skill_clue.id.clone();
     let noise_id_for_openai = noise_clue.id.clone();
     let seeded_note_for_openai = seeded_note_id.clone();
     let json_mode_400_hits = Arc::new(AtomicUsize::new(0));
@@ -192,6 +204,14 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
                             "verdict": "keep",
                             "priority": 5,
                             "reason": "明确 Rust 异步锁避坑规则",
+                            "related_note_id": seeded_note_for_openai,
+                            "related_skill_slug": ""
+                        },
+                        {
+                            "clue_id": skill_id_for_openai,
+                            "verdict": "keep",
+                            "priority": 4,
+                            "reason": "工作流 Skill 补步（模型误同时填 note_id 应被互斥剥离）",
                             "related_note_id": seeded_note_for_openai,
                             "related_skill_slug": "rust-async-audit"
                         },
@@ -380,20 +400,30 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
 
     // Step A: Fast model triage
     let triage_res = triage_pending_clues(temp_dir.clone(), None, None, None, None).unwrap();
-    assert_eq!(triage_res.scanned_count, 2);
-    assert_eq!(triage_res.kept_count, 1);
+    assert_eq!(triage_res.scanned_count, 3);
+    assert_eq!(triage_res.kept_count, 2);
     assert_eq!(triage_res.dismissed_count, 1);
 
     let pending_after_triage = store.list_clues(Some("pending")).unwrap();
-    assert_eq!(pending_after_triage.len(), 1);
-    assert_eq!(pending_after_triage[0].id, high_clue.id);
-    assert_eq!(pending_after_triage[0].triage_status, "keep");
-    assert_eq!(pending_after_triage[0].triage_priority, 5);
-    assert_eq!(pending_after_triage[0].related_note_id, seeded_note_id);
-    assert_eq!(
-        pending_after_triage[0].related_skill_slug,
-        "rust-async-audit"
-    );
+    assert_eq!(pending_after_triage.len(), 2);
+    let triaged_high = pending_after_triage
+        .iter()
+        .find(|c| c.id == high_clue.id)
+        .expect("high_clue kept");
+    assert_eq!(triaged_high.triage_status, "keep");
+    assert_eq!(triaged_high.triage_priority, 5);
+    assert_eq!(triaged_high.related_note_id, seeded_note_id);
+    assert_eq!(triaged_high.related_skill_slug, "");
+
+    // Mutual exclusion: skill-routed clue must strip related_note_id even if fast model returned both
+    let triaged_skill = pending_after_triage
+        .iter()
+        .find(|c| c.id == skill_clue.id)
+        .expect("skill_clue kept");
+    assert_eq!(triaged_skill.triage_status, "keep");
+    assert_eq!(triaged_skill.triage_priority, 4);
+    assert_eq!(triaged_skill.related_note_id, "");
+    assert_eq!(triaged_skill.related_skill_slug, "rust-async-audit");
 
     // Hallucinated IDs on dismissed clue must have been stripped to "" by whitelist check
     let dismissed_record = store.get_clue(&noise_clue.id).unwrap();
@@ -433,7 +463,7 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
             .iter()
             .any(|s| s.slug == "rust-async-audit"
                 && s.issue_kind == "post_use_correction"
-                && s.related_clue_id == high_clue.id),
+                && s.related_clue_id == skill_clue.id),
         "RSI report should surface fast-model related_skill_slug issue: {:?}",
         rsi_report.skill_issues
     );
@@ -504,7 +534,7 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
     assert_eq!(restored_clue.triage_status, "keep");
     assert_eq!(restored_clue.triage_priority, 4);
     let pending_after_restore = store.list_clues(Some("pending")).unwrap();
-    assert_eq!(pending_after_restore.len(), 2);
+    assert_eq!(pending_after_restore.len(), 3);
     // High priority clue (P5) stays sorted first!
     assert_eq!(pending_after_restore[0].id, high_clue.id);
     let restored = pending_after_restore

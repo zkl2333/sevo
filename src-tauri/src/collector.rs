@@ -967,20 +967,74 @@ fn contains_ascii_phrase_boundary(haystack_lower: &str, phrase_lower: &str) -> b
     false
 }
 
+fn is_task_delegation_or_spec_prompt(trimmed: &str) -> bool {
+    let char_len = trimmed.chars().count();
+    let raw_first_line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let first_line = first_meaningful_line(trimmed);
+
+    const FIRST_LINE_PREFIXES: &[&str] = &[
+        "任务：",
+        "任务:",
+        "任务目标：",
+        "任务目标:",
+        "子任务：",
+        "子任务:",
+        "[TSpace ",
+        "【选择】",
+        "【表单】",
+        "【草稿",
+        "Implementation Spec",
+    ];
+    if FIRST_LINE_PREFIXES
+        .iter()
+        .any(|prefix| first_line.starts_with(prefix))
+        || raw_first_line.starts_with("# Sevo v")
+        || first_line.starts_with("# Sevo v")
+    {
+        return true;
+    }
+
+    const STRUCTURED_SPEC_MARKERS: &[&str] = &[
+        "## 验收标准",
+        "## 任务：",
+        "## 核心架构目标",
+        "# 任务目标：",
+        "[TSpace 委派约定]",
+        "[TSpace 子任务通知]",
+        "## Verification Commands",
+        "## Required Unit Tests",
+        "## Context & Goal",
+        "## Detailed Changes",
+    ];
+    if STRUCTURED_SPEC_MARKERS
+        .iter()
+        .any(|marker| trimmed.contains(marker))
+    {
+        return true;
+    }
+
+    if char_len > 120
+        && (first_line.ends_with("规格说明")
+            || first_line.ends_with("实施方案")
+            || first_line.ends_with("任务清单"))
+    {
+        return true;
+    }
+
+    false
+}
+
 fn is_high_signal_user_directive(cleaned_user_text: &str) -> bool {
     let trimmed = cleaned_user_text.trim();
     let char_len = trimmed.chars().count();
     if char_len < 4 {
         return false;
     }
-    // Avoid misclassifying long structured delegation/spec prompts as user directives
-    if char_len > 900
-        && (trimmed.contains("## 验收标准")
-            || trimmed.contains("## 任务：")
-            || trimmed.contains("## 核心架构目标")
-            || trimmed.contains("# 任务目标：")
-            || trimmed.contains("[TSpace 委派约定]"))
-    {
+    if is_task_delegation_or_spec_prompt(trimmed) {
         return false;
     }
 
@@ -8417,5 +8471,31 @@ pnpm test
         let backfilled_clues = store_backfill.list_clues(Some("pending")).unwrap();
         assert_eq!(backfilled_clues.len(), 1);
         assert!(backfilled_clues[0].title.contains("legacy-topic"));
+    }
+
+    #[test]
+    fn test_task_delegation_and_spec_prompts_are_not_extracted_as_user_corrections() {
+        assert!(!is_high_signal_user_directive(
+            "任务：将 iOS 版本号抬至 0.7.1、对齐发版 SOP 文档，并为每次构建递增 build 号"
+        ));
+
+        let spec_prompt = "# 个人主页接入博客 RSS 自动同步规格说明\n\
+            请在构建阶段拉取 RSS 源并生成静态 JSON 索引，注意不要破坏现有路由结构，严禁硬编码站点域名，确保首页和归档页保持兼容并补充对应的构建校验脚本与失败重试逻辑，同时在本地预览和 CI 发布流水线中输出摘要日志以便排查异常条目与格式变更。";
+        assert!(spec_prompt.chars().count() > 120);
+        assert!(!is_high_signal_user_directive(spec_prompt));
+
+        assert!(!is_high_signal_user_directive(
+            "【选择】接下来怎么推进？：一起改完合并发版"
+        ));
+        assert!(!is_high_signal_user_directive(
+            "# Sevo v0.6.8 Part 2 Spec: 4-Knife Funnel Separation\n不要改动版本号"
+        ));
+        assert!(!is_high_signal_user_directive(
+            "请按以下要求执行：\n## Verification Commands\ncargo test"
+        ));
+
+        assert!(is_high_signal_user_directive(
+            "以后统一不要再用 Vercel 部署整点官网，全部走 1Panel"
+        ));
     }
 }

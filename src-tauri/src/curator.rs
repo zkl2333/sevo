@@ -22,7 +22,7 @@ use crate::models::{
 };
 use crate::rsi;
 use crate::skill_hub;
-use crate::store::{truncate_chars, SevoStore};
+use crate::store::{parse_local_datetime, truncate_chars, SevoStore};
 
 /// 提炼进度推送回调（由 Tauri 层注入，用于向前端发送流式事件）
 pub type CurateProgressSink = Arc<dyn Fn(CurateProgressEvent) + Send + Sync>;
@@ -1807,7 +1807,7 @@ fn build_curator_prompt_with_rsi_feedback(
     prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
     prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
     prompt.push_str("## 审编规则（四态整篇归并：ADD | UPDATE | DELETE | NOOP）\n");
-    prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！`dismiss` 时 `kind` 及其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
+    prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 及其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
     prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如 Screeps 房间/孵化/市场、特定 iOS 页面或专有组件等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
     prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤450 字），`trigger_hint` 用一句简短的话（≤38 字）概括适用场景。\n");
     prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比。\n");
@@ -2227,6 +2227,48 @@ fn invoke_curator_cli(
     }
 }
 
+pub const AUTO_NOTE_COOLDOWN_SECS: i64 = 6 * 3600;
+
+pub fn clue_is_routed_to_managed_skill(data_dir: &Path, clue: &Clue) -> bool {
+    let raw_slug = clue.related_skill_slug.trim();
+    if raw_slug.is_empty() {
+        return false;
+    }
+    let slug_lower = raw_slug.to_ascii_lowercase();
+    data_dir
+        .join("skills")
+        .join(raw_slug)
+        .join("SKILL.md")
+        .is_file()
+        || data_dir
+            .join("skills")
+            .join(slug_lower)
+            .join("SKILL.md")
+            .is_file()
+}
+
+pub fn clue_is_in_note_micro_edit_cooldown(
+    clue: &Clue,
+    note_updated_at_map: &HashMap<String, String>,
+    now: chrono::DateTime<chrono::Local>,
+    cooldown_secs: i64,
+) -> bool {
+    let note_id = clue.related_note_id.trim();
+    if note_id.is_empty() {
+        return false;
+    }
+    if clue.signal_kind == "用户纠正" && clue.triage_priority >= 5 {
+        return false;
+    }
+    let Some(updated_at_raw) = note_updated_at_map.get(note_id) else {
+        return false;
+    };
+    let Some(updated_dt) = parse_local_datetime(updated_at_raw) else {
+        return false;
+    };
+    now.signed_duration_since(updated_dt).num_seconds() < cooldown_secs
+}
+
 fn score_curation_clue(c: &Clue) -> i64 {
     let mut score: i64 = 0;
     if !c.related_note_id.trim().is_empty() || !c.related_skill_slug.trim().is_empty() {
@@ -2327,8 +2369,12 @@ pub fn curate_clues_with_cli(
                 .collect()
         }
         _ => {
-            let selected_ids = select_priority_curation_batch(&pending_all, MAX_CLUES_PER_BATCH);
-            let mut by_id: HashMap<String, Clue> = pending_all
+            let note_pending: Vec<Clue> = pending_all
+                .into_iter()
+                .filter(|c| !clue_is_routed_to_managed_skill(&data_dir, c))
+                .collect();
+            let selected_ids = select_priority_curation_batch(&note_pending, MAX_CLUES_PER_BATCH);
+            let mut by_id: HashMap<String, Clue> = note_pending
                 .into_iter()
                 .map(|c| (c.id.clone(), c))
                 .collect();
@@ -5125,6 +5171,7 @@ pub fn triage_pending_clues_with_progress(
 1. 必须 `dismiss`（宁缺毋滥，积极去噪）：\n\
    - 未完结排查过程与中间播报（如「已定位原因，先跑一下单测」「正在运行类型检查/测试/构建/等待结果」「已推送 main」「探针已就绪」）；\n\
    - **已经随代码修复完结的一次性局部业务 Bug 或单次对局/用例现场数据**（如特定坐标、某局 tick 战报、`24/26 通过` 等，这类归宿应是 `git commit` 而非知识库）；\n\
+   - 当次任务派工单、功能需求规格书或单次发版抬号指令（如「任务：将版本号升至 x.y.z…」「某某功能规格说明」），这类属于一次性任务指令而非跨会话长期规则；\n\
    - 一次性迁移待办清单、偶发环境命令、缺乏跨会话长期复用价值的琐事；\n\
    - 与 `existing_notes_index` 中已有笔记结论完全一致且没有任何新信息（非踩坑复发）；\n\
    - 明显命中 `user_dismissal_preferences` 中用户反复忽略过的同类噪音。\n\
@@ -5133,7 +5180,7 @@ pub fn triage_pending_clues_with_progress(
    - 用户明确提出的持久规则、偏好、审美/术语红线或避坑要求（通常 4~5 分）；\n\
    - `外部记忆`（如 `tspace_memory` 等）中包含 `existing_notes_index` 尚未覆盖的新增条目或规则（请仔细核对 `snippet_preview` 末尾是否新增了尚未入库的规则，切勿只看首行误杀）；\n\
    - 已有笔记虽已记录但本次再次踩中同一坑点或暴露了遗漏场景（保留 `keep` 以便总编升级原笔记）。\n\
-3. 顺手识别复发关联（严格基于真实技术语义，宁空勿猜，绝不按「完成/更新/运行」等通用动词凑数）：\n\
+3. 顺手识别复发关联（严格基于真实技术语义，宁空勿猜，绝不按「完成/更新/运行」等通用动词凑数；**单点声明式规则/边界归笔记（`related_note_id`），多步标准操作流程补步归现有工作流 Skill（`related_skill_slug`），二者互斥不要同时填写**）：\n\
    - `related_note_id`：仅当该排障/纠正线索确实与 `existing_notes_index` 中某篇笔记属于**同一技术机制或同一坑点的复发/补充**时，填入该精确 `note_id`；无关或跨项目不相关时必须填 `\"\"`。\n\
    - `related_skill_slug`：仅当该排障/纠正线索确实是在执行或讨论 `managed_skills_index` 中某个具体工作流 Skill 时发生的**漏步、命令过时或流程踩坑**时，填入该精确 `slug`；跨领域无关（如游戏策略代码 vs 社媒发布 CLI）时必须填 `\"\"`。\n\
 4. 严禁编造 `clue_id`、`note_id` 或 `slug`；`reason` 用不超过 24 字的简明中文说明理由。\n\
@@ -5261,6 +5308,11 @@ pub fn triage_pending_clues_with_progress(
                     .unwrap_or_default()
             }
         };
+        let final_note_id = if !rel_skill_slug.is_empty() {
+            String::new()
+        } else {
+            rel_note_id
+        };
         match verdict.as_str() {
             "keep" => {
                 let prio = if dec.priority == 0 { 3 } else { dec.priority.clamp(1, 5) };
@@ -5269,7 +5321,7 @@ pub fn triage_pending_clues_with_progress(
                     true,
                     prio,
                     &reason,
-                    &rel_note_id,
+                    &final_note_id,
                     &rel_skill_slug,
                 )? {
                     kept_count += 1;
@@ -5281,7 +5333,7 @@ pub fn triage_pending_clues_with_progress(
                     false,
                     0,
                     &reason,
-                    &rel_note_id,
+                    &final_note_id,
                     &rel_skill_slug,
                 )? {
                     dismissed_count += 1;
@@ -5982,5 +6034,107 @@ mod tests {
         assert!(is_repo_clean_and_settled_on_default_branch(&dirs, 900));
 
         let _ = fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn test_skill_routed_clue_exclusion_and_note_cooldown_gate() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "sevo-curator-gate-test-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let skill_dir = data_dir.join("skills").join("release-workflow");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: release-workflow\ndescription: \"Release desktop build\"\n---\n# Release\n",
+        )
+        .unwrap();
+
+        let now = Local::now();
+        let recent_ts = (now - chrono::Duration::hours(2))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let old_ts = (now - chrono::Duration::hours(8))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let mut note_updated_at_map = HashMap::new();
+        note_updated_at_map.insert("note-recent".to_string(), recent_ts);
+        note_updated_at_map.insert("note-old".to_string(), old_ts);
+
+        let skill_clue = Clue {
+            id: "clue-skill-1".to_string(),
+            source: "tspace".to_string(),
+            canonical_thread_id: None,
+            project_path: None,
+            project: "sevo".to_string(),
+            signal_kind: "踩坑排障".to_string(),
+            title: "release-workflow 缺步".to_string(),
+            summary: "需要补齐签名".to_string(),
+            anchors: Vec::new(),
+            snippet: String::new(),
+            status: "pending".to_string(),
+            proposal_id: None,
+            created_at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+            triage_status: "keep".to_string(),
+            triage_priority: 4,
+            triage_reason: String::new(),
+            related_note_id: String::new(),
+            related_skill_slug: "release-workflow".to_string(),
+        };
+        assert!(clue_is_routed_to_managed_skill(&data_dir, &skill_clue));
+
+        let unconfigured_skill_clue = Clue {
+            related_skill_slug: "non-existent-skill".to_string(),
+            ..skill_clue.clone()
+        };
+        assert!(!clue_is_routed_to_managed_skill(
+            &data_dir,
+            &unconfigured_skill_clue
+        ));
+
+        let recent_p4_clue = Clue {
+            id: "clue-note-p4".to_string(),
+            signal_kind: "踩坑排障".to_string(),
+            triage_priority: 4,
+            related_note_id: "note-recent".to_string(),
+            related_skill_slug: String::new(),
+            ..skill_clue.clone()
+        };
+        assert!(clue_is_in_note_micro_edit_cooldown(
+            &recent_p4_clue,
+            &note_updated_at_map,
+            now,
+            AUTO_NOTE_COOLDOWN_SECS
+        ));
+
+        let recent_p5_correction = Clue {
+            id: "clue-note-p5".to_string(),
+            signal_kind: "用户纠正".to_string(),
+            triage_priority: 5,
+            related_note_id: "note-recent".to_string(),
+            related_skill_slug: String::new(),
+            ..skill_clue.clone()
+        };
+        assert!(!clue_is_in_note_micro_edit_cooldown(
+            &recent_p5_correction,
+            &note_updated_at_map,
+            now,
+            AUTO_NOTE_COOLDOWN_SECS
+        ));
+
+        let expired_p4_clue = Clue {
+            id: "clue-note-old".to_string(),
+            related_note_id: "note-old".to_string(),
+            ..recent_p4_clue
+        };
+        assert!(!clue_is_in_note_micro_edit_cooldown(
+            &expired_p4_clue,
+            &note_updated_at_map,
+            now,
+            AUTO_NOTE_COOLDOWN_SECS
+        ));
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

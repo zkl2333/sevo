@@ -1956,11 +1956,30 @@ pub fn run() {
                                                 .into_iter()
                                                 .filter(|p| p.status == "pending")
                                                 .count();
+                                            let note_updated_at_map: HashMap<String, String> = g
+                                                .search_notes(None, Some("personal"), None)
+                                                .unwrap_or_default()
+                                                .into_iter()
+                                                .map(|n| (n.id, n.updated_at))
+                                                .collect();
+                                            let now_local = chrono::Local::now();
                                             let kept_clues: Vec<models::Clue> = g
                                                 .list_clues(Some("pending"))
                                                 .ok()?
                                                 .into_iter()
-                                                .filter(|c| c.triage_status == "keep")
+                                                .filter(|c| {
+                                                    c.triage_status == "keep"
+                                                        && !curator::clue_is_routed_to_managed_skill(
+                                                            &data_dir_auto,
+                                                            c,
+                                                        )
+                                                        && !curator::clue_is_in_note_micro_edit_cooldown(
+                                                            c,
+                                                            &note_updated_at_map,
+                                                            now_local,
+                                                            curator::AUTO_NOTE_COOLDOWN_SECS,
+                                                        )
+                                                })
                                                 .collect();
                                             let kept_total = kept_clues.len();
                                             let prioritized_ids =
@@ -1982,7 +2001,10 @@ pub fn run() {
                                         );
                                         break;
                                     }
-                                    if kept_total < settings.min_clues_to_curate as usize {
+                                    if kept_total == 0
+                                        || kept_total < settings.min_clues_to_curate as usize
+                                        || ids_for_batch.is_empty()
+                                    {
                                         break;
                                     }
                                     automation_bg.update_and_emit(&auto_app, &store_auto, |rt| {
