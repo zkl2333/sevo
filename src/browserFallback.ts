@@ -1083,9 +1083,28 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
     }
     case 'approve_proposal': {
       const p = proposalsDb.find((x) => x.id === args.proposalId)!
-      const n = notesDb.find((x) => x.id === p.targetNoteId)!
+      const nIdx = notesDb.findIndex((x) => x.id === p.targetNoteId)
+      const n = nIdx >= 0 ? notesDb[nIdx] : undefined
       p.status = 'approved'
-      n.content = p.afterText ? n.content.replace(p.beforeText, p.afterText) : n.content.replace(p.beforeText, '')
+      if (n && p.kind === '清理' && !p.afterText.trim()) {
+        const snapshot = { ...n, version: n.version + 1, content: `已清理移除过时笔记《${n.title}》` }
+        revisionsDb.unshift({
+          id: revisionsDb.length + 1,
+          noteId: n.id,
+          version: snapshot.version,
+          content: n.content,
+          summary: `清理移除过时笔记：${p.title}`,
+          createdAt: '刚刚',
+        })
+        notesDb.splice(nIdx, 1)
+        return { proposal: { ...p }, updatedNote: snapshot } satisfies ApproveResult
+      }
+      if (!n) {
+        throw new Error(`未找到笔记: ${p.targetNoteId}`)
+      }
+      n.content = p.beforeText
+        ? n.content.replace(p.beforeText, p.afterText)
+        : p.afterText
       if (p.triggerHint?.trim()) {
         n.triggerHint = p.triggerHint.trim()
       }

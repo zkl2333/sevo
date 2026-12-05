@@ -482,6 +482,9 @@ export default function App() {
               onPromoteToTeam={(noteId, title, project) =>
                 void ws.handlePromoteToTeam(noteId, title, project)
               }
+              noteVersions={ws.noteVersions}
+              synthesizingSkillKey={ws.synthesizingSkillKey}
+              onSynthesizeSkill={ws.handleSynthesizeSkill}
               onAddHabit={ws.handleAddHabit}
               onUpdateHabit={ws.handleUpdateHabit}
               onDeleteHabit={ws.handleDeleteHabit}

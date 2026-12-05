@@ -12,11 +12,18 @@ use crate::agent_catalog::{
     delete_custom_agent_record, resolve_agent, resolve_all_agents, save_custom_agent_record,
     CustomAgentInput, HookAdapterKind, McpAdapterKind, MemoryRuleKind, ResolvedAgentSpec,
 };
-use crate::store::{truncate_chars, SevoStore};
+use crate::store::{
+    normalize_dir_path, normalize_path_for_compare, truncate_chars, SevoStore,
+};
 
 pub const HOOK_EVENTS_FILE: &str = "hook_events.jsonl";
 const HOOK_PROMPT_DEDUP_FILE: &str = "hook_prompt_dedup.json";
 const HOOK_PROMPT_DEDUP_MAX_ENTRIES: usize = 64;
+const SESSION_INJECTED_NOTES_FILE: &str = "session_injected_notes.json";
+const SESSION_INJECTED_NOTES_MAX_ENTRIES: usize = 80;
+const SESSION_START_MAX_CHARS: usize = 2600;
+const SESSION_START_MAX_PINNED_SUMMARIES: usize = 5;
+const SESSION_START_PINNED_DIGEST_CHARS: usize = 180;
 const MCP_REGISTRY_FILE: &str = "mcp_registry.json";
 const AGENT_HUB_META_FILE: &str = "agent_hub_meta.json";
 
@@ -366,7 +373,12 @@ pub fn run_hook_command(data_dir: &Path, agent: &str, event: &str, stdin_raw: &s
 
     match event_norm.as_str() {
         "session-start" | "session_start" | "sessionstart" => {
-            let context_md = build_session_start_context(data_dir, &cwd);
+            let session_key = extract_hook_session_key(&payload, &agent_norm, &cwd);
+            let (context_md, injected_note_ids) =
+                build_session_start_context_with_notes(data_dir, &cwd);
+            if !injected_note_ids.is_empty() {
+                record_session_injected_notes(data_dir, &session_key, &cwd, &injected_note_ids);
+            }
             if context_md.trim().is_empty() {
                 return json!({});
             }
@@ -385,7 +397,11 @@ pub fn run_hook_command(data_dir: &Path, agent: &str, event: &str, stdin_raw: &s
             if is_duplicate_hook_prompt_and_record(data_dir, &session_key, &dedup_sig) {
                 return json!({});
             }
-            let context_md = build_prompt_recall_context(data_dir, &cwd, &prompt_text);
+            let (context_md, recalled_note_ids) =
+                build_prompt_recall_context_with_notes(data_dir, &cwd, &prompt_text);
+            if !recalled_note_ids.is_empty() {
+                record_session_injected_notes(data_dir, &session_key, &cwd, &recalled_note_ids);
+            }
             if context_md.trim().is_empty() {
                 return json!({});
             }
@@ -595,9 +611,165 @@ fn is_duplicate_hook_prompt_and_record(
     false
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionInjectedNotesEntry {
+    session_id: String,
+    cwd: String,
+    note_ids: Vec<String>,
+    updated_at: String,
+}
+
+fn read_session_injected_notes_ledger(data_dir: &Path) -> Vec<SessionInjectedNotesEntry> {
+    let path = data_dir.join(SESSION_INJECTED_NOTES_FILE);
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<SessionInjectedNotesEntry>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_session_injected_notes_ledger(
+    data_dir: &Path,
+    entries: &[SessionInjectedNotesEntry],
+) {
+    let path = data_dir.join(SESSION_INJECTED_NOTES_FILE);
+    if let Ok(serialized) = serde_json::to_string_pretty(entries) {
+        let _ = fs::create_dir_all(data_dir);
+        let tmp_path = data_dir.join(format!(
+            ".{SESSION_INJECTED_NOTES_FILE}.tmp.{}",
+            std::process::id()
+        ));
+        if fs::write(&tmp_path, serialized.as_bytes()).is_ok() {
+            if fs::rename(&tmp_path, &path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::write(&path, serialized.as_bytes());
+            }
+        } else {
+            let _ = fs::write(&path, serialized.as_bytes());
+        }
+    }
+}
+
+fn record_session_injected_notes(
+    data_dir: &Path,
+    session_id: &str,
+    cwd: &str,
+    note_ids: &[String],
+) {
+    let clean_sid = session_id.trim();
+    if clean_sid.is_empty() || note_ids.is_empty() {
+        return;
+    }
+    let clean_cwd = normalize_dir_path(cwd);
+    let mut entries = read_session_injected_notes_ledger(data_dir);
+
+    let mut merged_ids: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    if let Some(pos) = entries.iter().position(|e| e.session_id == clean_sid) {
+        let existing = entries.remove(pos);
+        for nid in existing.note_ids {
+            let t = nid.trim();
+            if !t.is_empty() && seen.insert(t.to_string()) {
+                merged_ids.push(t.to_string());
+            }
+        }
+    }
+    for nid in note_ids {
+        let t = nid.trim();
+        if !t.is_empty() && seen.insert(t.to_string()) {
+            merged_ids.push(t.to_string());
+        }
+    }
+    if merged_ids.is_empty() {
+        return;
+    }
+
+    entries.push(SessionInjectedNotesEntry {
+        session_id: clean_sid.to_string(),
+        cwd: clean_cwd,
+        note_ids: merged_ids,
+        updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+    });
+    if entries.len() > SESSION_INJECTED_NOTES_MAX_ENTRIES {
+        let excess = entries.len() - SESSION_INJECTED_NOTES_MAX_ENTRIES;
+        entries.drain(0..excess);
+    }
+    write_session_injected_notes_ledger(data_dir, &entries);
+}
+
+pub fn lookup_injected_notes_for_session(
+    data_dir: &Path,
+    session_hint: Option<&str>,
+    cwd_hint: Option<&str>,
+) -> Vec<String> {
+    let entries = read_session_injected_notes_ledger(data_dir);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let sid_opt = session_hint.map(str::trim).filter(|s| !s.is_empty());
+    let cwd_norm_opt = cwd_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_path_for_compare)
+        .filter(|s| !s.is_empty());
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    fn push_entry(
+        entry: &SessionInjectedNotesEntry,
+        out: &mut Vec<String>,
+        seen: &mut BTreeSet<String>,
+    ) {
+        for nid in &entry.note_ids {
+            let t = nid.trim();
+            if !t.is_empty() && seen.insert(t.to_string()) {
+                out.push(t.to_string());
+            }
+        }
+    }
+
+    if let Some(sid) = sid_opt {
+        for entry in entries.iter().rev() {
+            if entry.session_id == sid {
+                push_entry(entry, &mut out, &mut seen);
+                break;
+            }
+        }
+        // Also merge synthetic `agent:cwd` session-start entries when cwd matches
+        if let Some(ref cn) = cwd_norm_opt {
+            for entry in entries.iter().rev() {
+                if entry.session_id.contains(':')
+                    && !entry.cwd.trim().is_empty()
+                    && normalize_path_for_compare(&entry.cwd) == *cn
+                {
+                    push_entry(entry, &mut out, &mut seen);
+                    break;
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        if let Some(ref cn) = cwd_norm_opt {
+            for entry in entries.iter().rev() {
+                if !entry.cwd.trim().is_empty() && normalize_path_for_compare(&entry.cwd) == *cn {
+                    push_entry(entry, &mut out, &mut seen);
+                    break;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[allow(dead_code)]
 fn build_session_start_context(data_dir: &Path, cwd: &str) -> String {
+    build_session_start_context_with_notes(data_dir, cwd).0
+}
+
+fn build_session_start_context_with_notes(data_dir: &Path, cwd: &str) -> (String, Vec<String>) {
     let Ok(store) = SevoStore::open(data_dir.to_path_buf()) else {
-        return String::new();
+        return (String::new(), Vec::new());
     };
     let cwd_opt = if cwd.trim().is_empty() {
         None
@@ -605,14 +777,18 @@ fn build_session_start_context(data_dir: &Path, cwd: &str) -> String {
         Some(cwd.trim())
     };
     let Ok(pack) = store.bootstrap_project(None, cwd_opt) else {
-        return String::new();
+        return (String::new(), Vec::new());
     };
 
     if pack.pinned_rules.is_empty() && pack.note_map.is_empty() && pack.habits.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
 
-    let mut out = String::with_capacity(2048);
+    const FOOTER: &str = "\n> 记忆接管提示：请勿在本地零散新建重复的 MEMORY 文件；如遇持久偏好、用户纠正或非显然排障坑点，请通过 `sevo_drop_clue` 沉淀至 Sevo 统一管理。\n";
+    let footer_chars = FOOTER.chars().count();
+    let body_budget = SESSION_START_MAX_CHARS.saturating_sub(footer_chars);
+
+    let mut out = String::with_capacity(SESSION_START_MAX_CHARS);
     let proj_label = if pack.resolved_project.trim().is_empty() {
         "通用".to_string()
     } else {
@@ -621,51 +797,140 @@ fn build_session_start_context(data_dir: &Path, cwd: &str) -> String {
     out.push_str(&format!(
         "## Sevo 本地记忆已自动注入（当前项目：{proj_label}）\n"
     ));
+    let mut used_chars = out.chars().count();
+
+    let mut injected_pinned_ids: Vec<String> = Vec::new();
+    let mut injected_pinned_set: BTreeSet<String> = BTreeSet::new();
 
     if !pack.pinned_rules.is_empty() {
-        out.push_str("\n### 置顶红线与重点\n");
-        for note in pack.pinned_rules.iter().take(6) {
+        let section_header = "\n### 置顶红线与重点\n";
+        let mut header_written = false;
+        for note in pack.pinned_rules.iter().take(SESSION_START_MAX_PINNED_SUMMARIES) {
             let scope_tag = if note.from_global { "[通用] " } else { "" };
-            let snippet = truncate_chars(note.digest.trim(), 220);
-            out.push_str(&format!(
+            let snippet = truncate_chars(note.digest.trim(), SESSION_START_PINNED_DIGEST_CHARS);
+            let line = format!(
                 "- **{scope_tag}{}**（`{}`）：{}\n",
                 note.title.trim(),
                 note.note_id,
                 snippet.replace('\n', " ")
-            ));
+            );
+            let extra = if header_written {
+                0
+            } else {
+                section_header.chars().count()
+            };
+            let line_chars = line.chars().count();
+            if used_chars + extra + line_chars > body_budget {
+                break;
+            }
+            if !header_written {
+                out.push_str(section_header);
+                used_chars += extra;
+                header_written = true;
+            }
+            out.push_str(&line);
+            used_chars += line_chars;
+            if injected_pinned_set.insert(note.note_id.clone()) {
+                injected_pinned_ids.push(note.note_id.clone());
+            }
         }
     }
 
-    if !pack.note_map.is_empty() {
-        out.push_str("\n### 按需查阅目录（命中场景时调用 `sevo_read` 读全文）\n");
-        for item in pack.note_map.iter().take(12) {
-            let scope_tag = if item.from_global { "[通用] " } else { "" };
-            let hint = if item.trigger_hint.trim().is_empty() {
-                format!("范围：{}", item.scope)
+    // Build one-line on-demand catalog: overflow pinned rules (>5 or budget-trimmed) degrade here first, then note_map
+    let mut catalog_lines: Vec<String> = Vec::new();
+    let mut catalog_seen: BTreeSet<String> = BTreeSet::new();
+    for note in &pack.pinned_rules {
+        if injected_pinned_set.contains(&note.note_id) || !catalog_seen.insert(note.note_id.clone()) {
+            continue;
+        }
+        let scope_tag = if note.from_global { "[通用] " } else { "" };
+        let hint = if note.trigger_hint.trim().is_empty() {
+            "置顶重点规范".to_string()
+        } else {
+            truncate_chars(&note.trigger_hint, 80)
+        };
+        catalog_lines.push(format!(
+            "- {scope_tag}**{}** (`{}`) — {}\n",
+            note.title.trim(),
+            note.note_id,
+            hint.replace('\n', " ")
+        ));
+    }
+    for item in &pack.note_map {
+        if injected_pinned_set.contains(&item.note_id) || !catalog_seen.insert(item.note_id.clone()) {
+            continue;
+        }
+        let scope_tag = if item.from_global { "[通用] " } else { "" };
+        let hint = if item.trigger_hint.trim().is_empty() {
+            format!("范围：{}", item.scope)
+        } else {
+            truncate_chars(&item.trigger_hint, 80)
+        };
+        catalog_lines.push(format!(
+            "- {scope_tag}**{}** (`{}`) — {}\n",
+            item.title.trim(),
+            item.note_id,
+            hint.replace('\n', " ")
+        ));
+    }
+
+    if !catalog_lines.is_empty() {
+        let section_header = "\n### 按需查阅目录（命中场景时调用 `sevo_read` 读全文）\n";
+        let mut header_written = false;
+        for line in catalog_lines {
+            let extra = if header_written {
+                0
             } else {
-                truncate_chars(&item.trigger_hint, 90)
+                section_header.chars().count()
             };
-            out.push_str(&format!(
-                "- {scope_tag}**{}** (`{}`) — {}\n",
-                item.title.trim(),
-                item.note_id,
-                hint.replace('\n', " ")
-            ));
+            let line_chars = line.chars().count();
+            if used_chars + extra + line_chars > body_budget {
+                break;
+            }
+            if !header_written {
+                out.push_str(section_header);
+                used_chars += extra;
+                header_written = true;
+            }
+            out.push_str(&line);
+            used_chars += line_chars;
         }
     }
 
     if !pack.habits.is_empty() {
-        out.push_str("\n### 用户协作习惯\n");
+        let section_header = "\n### 用户协作习惯\n";
+        let mut header_written = false;
         for h in pack.habits.iter().take(6) {
-            out.push_str(&format!("- {}\n", truncate_chars(h.trim(), 120)));
+            let line = format!("- {}\n", truncate_chars(h.trim(), 120));
+            let extra = if header_written {
+                0
+            } else {
+                section_header.chars().count()
+            };
+            let line_chars = line.chars().count();
+            if used_chars + extra + line_chars > body_budget {
+                break;
+            }
+            if !header_written {
+                out.push_str(section_header);
+                used_chars += extra;
+                header_written = true;
+            }
+            out.push_str(&line);
+            used_chars += line_chars;
         }
     }
 
-    out.push_str(
-        "\n> 记忆接管提示：请勿在本地零散新建重复的 MEMORY 文件；如遇持久偏好、用户纠正或非显然排障坑点，请通过 `sevo_drop_clue` 沉淀至 Sevo 统一管理。\n",
-    );
+    if used_chars + footer_chars <= SESSION_START_MAX_CHARS {
+        out.push_str(FOOTER);
+    }
 
-    truncate_chars(&out, 3200)
+    let final_md = if out.chars().count() > SESSION_START_MAX_CHARS {
+        truncate_chars(&out, SESSION_START_MAX_CHARS)
+    } else {
+        out
+    };
+    (final_md, injected_pinned_ids)
 }
 
 fn format_session_start_output(agent: &str, context_md: &str) -> Value {
@@ -691,9 +956,13 @@ fn format_session_start_output(agent: &str, context_md: &str) -> Value {
     }
 }
 
-fn build_prompt_recall_context(data_dir: &Path, cwd: &str, prompt: &str) -> String {
+fn build_prompt_recall_context_with_notes(
+    data_dir: &Path,
+    cwd: &str,
+    prompt: &str,
+) -> (String, Vec<String>) {
     let Ok(store) = SevoStore::open(data_dir.to_path_buf()) else {
-        return String::new();
+        return (String::new(), Vec::new());
     };
     let cwd_opt = if cwd.trim().is_empty() {
         None
@@ -701,12 +970,13 @@ fn build_prompt_recall_context(data_dir: &Path, cwd: &str, prompt: &str) -> Stri
         Some(cwd.trim())
     };
     let Ok(res) = store.recall_memories_isolated(prompt, None, cwd_opt, None, 3, true) else {
-        return String::new();
+        return (String::new(), Vec::new());
     };
     if res.items.is_empty() && res.matched_habits.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
 
+    let recalled_ids: Vec<String> = res.items.iter().map(|i| i.id.clone()).collect();
     let mut out = String::with_capacity(1200);
     out.push_str("## Sevo 相关记忆动态召回\n");
     for item in &res.items {
@@ -724,7 +994,7 @@ fn build_prompt_recall_context(data_dir: &Path, cwd: &str, prompt: &str) -> Stri
             out.push_str(&format!("- {}\n", truncate_chars(h.trim(), 120)));
         }
     }
-    truncate_chars(&out, 1600)
+    (truncate_chars(&out, 1600), recalled_ids)
 }
 
 fn format_prompt_recall_output(agent: &str, context_md: &str) -> Value {
@@ -1815,7 +2085,17 @@ fn build_takeover_markdown(kind: MemoryRuleKind) -> String {
 本机已由 **Sevo 本地知识工作台** 统一托管长期记忆与跨会话经验，请遵守以下约定：\n\n\
 1. **启动先查 Sevo**：进入仓库开发、排障或做架构修改前，优先参考已自动注入的 Sevo 上下文，或调用 `sevo_bootstrap(project_path)`、`sevo_recall` 与 `sevo_search`；命中适用场景时再调 `sevo_read` 读全文。\n\
 2. **停用重复零散记忆**：请勿在本工具自带的局部 MEMORY 文件中重复记述长期规则、项目架构红线或用户习惯。\n\
-3. **统一沉淀线索**：遇到用户明确纠正的持久规范、非显然的排障根因或稳定可复用方案时，调用 `sevo_drop_clue` 提交给 Sevo 总编统一去重提炼与人工审核。\n\
+3. **主动沉淀准入清单（仅限以下 4 类调用 `sevo_drop_clue`）**：\n\
+   - ① 用户明确的持久偏好、术语/审美红线或纠偏；\n\
+   - ② 代码无法自解释的反直觉环境/框架/引擎陷阱；\n\
+   - ③ 跨会话仍需遵守的项目边界契约；\n\
+   - ④ 关键外部工具/凭据位置指针。\n\
+4. **5 类严禁上报黑名单**：\n\
+   - ① 读当前源码或目录结构就能直接看出的事实；\n\
+   - ② Git 提交历史或单次任务进度播报；\n\
+   - ③ 已随本次代码修改彻底修毕的一次性局部 Bug 或单局测试数据；\n\
+   - ④ 已有笔记已覆盖的内容；\n\
+   - ⑤ 尚未验证通过的猜测。\n\
 {TAKEOVER_END}"
     );
     if kind == MemoryRuleKind::CursorMdc {
@@ -3338,5 +3618,139 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&repo_sevo);
+    }
+
+    #[test]
+    fn test_v060_takeover_rules_session_start_budget_and_causal_ledger() {
+        let data_dir = temp_dir("v060-hub-data");
+        let repo_dir = temp_dir("v060-hub-repo");
+
+        // 1. Takeover template includes 4 allowlist + 5 blacklist items and preserves fences
+        let claude_md = build_takeover_markdown(MemoryRuleKind::MarkdownFenced);
+        assert!(claude_md.contains(TAKEOVER_START));
+        assert!(claude_md.contains(TAKEOVER_END));
+        assert!(claude_md.contains("<!-- SEVO_MANAGED -->"));
+        assert!(claude_md.contains("4 类"));
+        assert!(claude_md.contains("5 类严禁上报黑名单"));
+        let cursor_mdc = build_takeover_markdown(MemoryRuleKind::CursorMdc);
+        assert!(cursor_mdc.starts_with("---\n"));
+        assert!(cursor_mdc.contains("5 类严禁上报黑名单"));
+
+        // 2. SessionStart context caps at <= 2600 chars, max 5 pinned summaries (<=180 each),
+        //    and degrades 6th+ pinned rules into one-line catalog
+        let store = SevoStore::open(data_dir.clone()).unwrap();
+        store
+            .add_project_path("sevo", &repo_dir.to_string_lossy())
+            .unwrap();
+
+        let mut pinned_ids = Vec::new();
+        for i in 1..=8 {
+            let long_body = format!(
+                "# 置顶契约 {i:02}\n\n- 关键约定 {i:02}：{}。\n",
+                "必须遵守项目边界与隔离规范".repeat(14)
+            );
+            let note = store
+                .create_note("sevo", &format!("置顶契约 {i:02}"), &long_body)
+                .unwrap();
+            store
+                .update_note_trigger(&note.id, &format!("触发场景提示 {i:02}"))
+                .unwrap();
+            store.toggle_note_pin(&note.id, true).unwrap();
+            pinned_ids.push(note.id);
+        }
+        // Also add a few non-pinned notes to ensure catalog + budget handling
+        for j in 1..=6 {
+            let n = store
+                .create_note(
+                    "sevo",
+                    &format!("按需目录条目 {j:02}"),
+                    &format!("# 按需目录条目 {j:02}\n\n- 目录内容 {j:02}\n"),
+                )
+                .unwrap();
+            store
+                .update_note_trigger(&n.id, &format!("按需查阅场景 {j:02}"))
+                .unwrap();
+        }
+        let recall_note = store
+            .create_note(
+                "sevo",
+                "热路径签名陷阱",
+                "# 热路径签名陷阱\n\n- 修改 `TAURI_SIGNING_PRIVATE_KEY` 签名逻辑前先核对发布脚本。\n",
+            )
+            .unwrap();
+        drop(store);
+
+        let repo_cwd = repo_dir.to_string_lossy().to_string();
+        let (ctx_md, injected_pinned) = build_session_start_context_with_notes(&data_dir, &repo_cwd);
+        assert!(
+            ctx_md.chars().count() <= SESSION_START_MAX_CHARS,
+            "SessionStart context exceeded 2600 chars: {}",
+            ctx_md.chars().count()
+        );
+        assert!(
+            injected_pinned.len() <= SESSION_START_MAX_PINNED_SUMMARIES,
+            "pinned summaries must cap at 5, got {}",
+            injected_pinned.len()
+        );
+        // Pinned notes beyond the first 5 must appear in the on-demand catalog
+        assert!(ctx_md.contains("按需查阅目录"));
+        let degraded_count = pinned_ids
+            .iter()
+            .filter(|id| !injected_pinned.contains(id) && ctx_md.contains(id.as_str()))
+            .count();
+        assert!(
+            degraded_count >= 1,
+            "overflow pinned rules must degrade into catalog: ctx_md={ctx_md}"
+        );
+
+        // 3. Causal ledger records both session-start and prompt injections, and caps at 80 sessions
+        let start_payload = serde_json::json!({
+            "conversationId": "conv-causal-1",
+            "cwd": repo_cwd.clone(),
+        })
+        .to_string();
+        let start_out = run_hook_command(&data_dir, "claude", "session-start", &start_payload);
+        assert!(start_out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+            .len()
+            > 0);
+
+        let prompt_payload = serde_json::json!({
+            "conversationId": "conv-causal-1",
+            "invocationNum": 1,
+            "cwd": repo_cwd.clone(),
+            "prompt": "排查 TAURI_SIGNING_PRIVATE_KEY 签名异常"
+        })
+        .to_string();
+        let _ = run_hook_command(&data_dir, "claude", "prompt", &prompt_payload);
+
+        let ledger_path = data_dir.join(SESSION_INJECTED_NOTES_FILE);
+        assert!(ledger_path.is_file());
+        let recorded =
+            lookup_injected_notes_for_session(&data_dir, Some("conv-causal-1"), Some(&repo_cwd));
+        assert!(recorded.contains(&recall_note.id));
+        assert!(recorded.iter().any(|id| injected_pinned.contains(id)));
+
+        // CWD fallback lookup when session_hint is unknown
+        let by_cwd = lookup_injected_notes_for_session(&data_dir, None, Some(&repo_cwd));
+        assert!(by_cwd.contains(&recall_note.id));
+
+        // 80-session cap eviction
+        for idx in 0..85 {
+            record_session_injected_notes(
+                &data_dir,
+                &format!("conv-cap-{idx}"),
+                &repo_cwd,
+                &[recall_note.id.clone()],
+            );
+        }
+        let entries = read_session_injected_notes_ledger(&data_dir);
+        assert_eq!(entries.len(), SESSION_INJECTED_NOTES_MAX_ENTRIES);
+        assert!(entries.iter().all(|e| e.session_id != "conv-causal-1"));
+        assert!(entries.iter().any(|e| e.session_id == "conv-cap-84"));
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&repo_dir);
     }
 }

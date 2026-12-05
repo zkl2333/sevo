@@ -1494,6 +1494,41 @@ fn test_curator_engine_with_model(
     }
 }
 
+pub(crate) fn normalize_whole_note_merge_fields(
+    store: &SevoStore,
+    kind: &str,
+    note_id: &str,
+    raw_before: &str,
+    raw_after: &str,
+) -> (String, String) {
+    let mut before_text = raw_before.to_string();
+    let mut after_text = raw_after.trim().to_string();
+    let clean_nid = note_id.trim();
+    if clean_nid.is_empty() {
+        return (before_text, after_text);
+    }
+    let Ok(existing) = store.read_note(clean_nid) else {
+        return (before_text, after_text);
+    };
+
+    if kind == "清理" {
+        if after_text.is_empty() {
+            before_text = existing.content;
+            after_text.clear();
+        } else if before_text.trim().is_empty() || !existing.content.contains(&before_text) {
+            before_text = existing.content;
+        }
+    } else if kind == "修正"
+        && (before_text.trim().is_empty()
+            || !existing.content.contains(&before_text)
+            || after_text.trim_start().starts_with("# "))
+    {
+        before_text = existing.content;
+    }
+
+    (before_text, after_text)
+}
+
 fn build_curator_json_schema() -> Value {
     json!({
         "type": "object",
@@ -1695,6 +1730,7 @@ fn collect_curator_context_notes(
     (existing_notes, other_note_catalog, valid_note_ids)
 }
 
+#[allow(dead_code)]
 fn build_curator_prompt(
     clues: &[Clue],
     habits: &[Habit],
@@ -1702,17 +1738,36 @@ fn build_curator_prompt(
     other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
     dismissal_feedback: &[DismissalFeedbackItem],
 ) -> String {
+    build_curator_prompt_with_rsi_feedback(
+        clues,
+        habits,
+        existing_notes,
+        other_note_catalog,
+        dismissal_feedback,
+        &[],
+    )
+}
+
+fn build_curator_prompt_with_rsi_feedback(
+    clues: &[Clue],
+    habits: &[Habit],
+    existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
+    other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
+    dismissal_feedback: &[DismissalFeedbackItem],
+    dismissed_rsi_pairs: &[String],
+) -> String {
     let mut prompt = String::with_capacity(8192);
     prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
     prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
-    prompt.push_str("## 审编规则\n");
-    prompt.push_str("1. **宁缺毋滥（局部 Bug 禁入库）**：已随代码修掉的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！只沉淀跨会话可复用的工程规律、隐蔽陷阱、架构契约与用户铁律；`dismiss` 时其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
+    prompt.push_str("## 审编规则（四态整篇归并：ADD | UPDATE | DELETE | NOOP）\n");
+    prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！`dismiss` 时 `kind` 及其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
     prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如 Screeps 房间/孵化/市场、特定 iOS 页面或专有组件等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
-    prompt.push_str("3. 若确有跨会话复用的排查锚点、架构边界、用户明确纠正或持久规则，合并同类线索输出 `decision: \"propose\"`，并填齐 `kind`（修正/新增/清理）、`project`、`title`、`scene`、`after_text`、`trigger_hint`、`source_clue_ids`。其中 `trigger_hint` 必须用一句简短的话（≤38 字）概括适用场景。\n");
-    prompt.push_str("4. **优先合并精炼，禁止无脑尾部追加**：若库内已有同主题笔记（见下方全文或目录），必须用 `kind: \"修正\"` 与对应 `target_note_id`；当原笔记已超过 400 字或存在同类段落时，**必须提供精确匹配的 `before_text` 将新旧要点整合重写为高密度段落**，禁止留空 `before_text` 反复往文末硬拼；且 `修正` 时的 `trigger_hint` 必须概括**整篇笔记**的适用场景（≤38 字），严禁缩窄为仅描述本次小修细节。仅在库内完全没有同主题笔记时才用 `kind: \"新增\"`、`target_note_id` 留空。\n");
-    prompt.push_str("5. 严守用户整理习惯：结论先行、精简不超 240 字、保留真实源码路径/字段名/日志索引；项目特有的边界约束以用户习惯为准。\n");
-    prompt.push_str("6. 每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n");
-    prompt.push_str("7. 对照下方「用户近期忽略记录」：若线索与其中条目属于同类噪音或同主题低价值内容，直接 `dismiss` 并在 `reason` 中注明与历史忽略同类。\n\n");
+    prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤450 字），`trigger_hint` 用一句简短的话（≤38 字）概括适用场景。\n");
+    prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。\n");
+    prompt.push_str("5. **DELETE（`decision: \"propose\"`, `kind: \"清理\"`）**：当新事实证明某篇旧笔记已完全过时、错误或已被新机制彻底取代应当移除时，指定 `target_note_id`，`before_text` 传 `\"\"`，`after_text` 传 `\"\"`，生成整篇清理归档提案！\n");
+    prompt.push_str("6. **Note → Skill 升维提示**：若某篇规范包含明确可执行命令或多步核查清单且适合跨会话固定执行，可在 `scene` 中简要注明“可考虑进一步提炼为工作流 Skill”。\n");
+    prompt.push_str("7. 严守用户整理习惯：结论先行、保留真实源码路径/字段名/日志索引；每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n");
+    prompt.push_str("8. 对照下方「用户近期忽略记录」与「用户标记无关对照对」：若线索命中同类噪音则直接 `dismiss`；被用户标记无关的对照对严禁再强行关联。\n\n");
 
     prompt.push_str("## 用户整理习惯 (Habits)\n");
     if habits.is_empty() {
@@ -1738,6 +1793,13 @@ fn build_curator_prompt(
                 item.title,
                 summary_part
             ));
+        }
+    }
+
+    if !dismissed_rsi_pairs.is_empty() {
+        prompt.push_str("\n## 用户标记无关对照对（禁止再将对应线索强行归并到这些笔记）\n");
+        for pair in dismissed_rsi_pairs {
+            prompt.push_str(&format!("- `{pair}`\n"));
         }
     }
 
@@ -2185,17 +2247,19 @@ pub fn curate_clues_with_cli(
 
     let habits = store.list_habits()?;
     let dismissal_feedback = store.list_dismissal_feedback(12).unwrap_or_default();
+    let dismissed_rsi_pairs = store.list_recent_dismissed_rsi_pairs(12);
 
     // Gather existing personal notes dynamically via FTS5 recall + related_note_id + catalog fallback
     let (existing_notes, other_note_catalog, valid_note_ids) =
         collect_curator_context_notes(&store, &batch);
 
-    let prompt = build_curator_prompt(
+    let prompt = build_curator_prompt_with_rsi_feedback(
         &batch,
         &habits,
         &existing_notes,
         &other_note_catalog,
         &dismissal_feedback,
+        &dismissed_rsi_pairs,
     );
     let schema = build_curator_json_schema();
     let schema_pretty =
@@ -2350,16 +2414,37 @@ pub fn curate_clues_with_cli(
                     }
                 };
                 let mut before_text = action.before_text.clone();
-                let after_text = action.after_text.trim().to_string();
+                let mut after_text = action.after_text.trim().to_string();
 
-                // Guard against hallucinated target_note_id
+                // Guard against hallucinated target_note_id or missing note_id on DELETE
                 if !note_id.is_empty() && !valid_note_ids.contains(&note_id) {
+                    if kind == "清理" {
+                        warnings.push(format!(
+                            "提案《{title}》引用的待清理笔记 `{note_id}` 不存在，已忽略"
+                        ));
+                        continue;
+                    }
                     warnings.push(format!(
                         "提案《{title}》引用的目标笔记 `{note_id}` 不存在，已自动转为新增笔记草稿"
                     ));
                     note_id.clear();
                     kind = "新增".to_string();
                     before_text.clear();
+                } else if note_id.is_empty() && kind == "清理" {
+                    warnings.push(format!("提案《{title}》为清理型但未指定 target_note_id，已忽略"));
+                    continue;
+                }
+
+                if !note_id.is_empty() {
+                    let (norm_before, norm_after) = normalize_whole_note_merge_fields(
+                        &store,
+                        &kind,
+                        &note_id,
+                        &before_text,
+                        &after_text,
+                    );
+                    before_text = norm_before;
+                    after_text = norm_after;
                 }
 
                 let make_input = |force_draft: bool| SubmitChangeInput {
@@ -2579,7 +2664,7 @@ pub fn self_heal_rsi_note(
 
     let mut prompt = String::new();
     prompt.push_str(&format!(
-        "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库自愈总编。请根据以下体检问题与现有笔记全文，输出**精准的局部修订 JSON**（只改受影响段落，保持精炼 ≤400 字），严禁返回 JSON 以外的解释文字。\n\n"
+        "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库自愈总编。请根据以下体检问题与现有笔记全文，输出**整篇归并重写后的完整新版 Markdown JSON**（合并重复项、修复过时信息并保持精炼 ≤550 字），严禁返回 JSON 以外的解释文字。\n\n"
     ));
     prompt.push_str(&format!(
         "## 目标笔记\n- note_id: `{}`\n- project: `{}`\n- title: {}\n- 当前 trigger_hint: {}\n- 命中次数: {} · 置顶: {}\n",
@@ -2600,7 +2685,7 @@ pub fn self_heal_rsi_note(
         }
     }
     prompt.push_str(
-        "\n## 输出要求\n返回严格 JSON：`{\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的适用场景（≤35字）\",\"scene\":\"本次修订背景（1句话）\",\"before_text\":\"从现有正文中逐字摘抄的待替换片段（必须精确匹配原文，若只需补充新节可留空）\",\"after_text\":\"修订或补充后的精炼 Markdown 内容（≤400字）\"}`\n",
+        "\n## 输出要求\n返回严格 JSON：`{\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇适用场景（≤38字）\",\"scene\":\"本次修订背景（1句话）\",\"before_text\":\"\",\"after_text\":\"融入修订后的整篇完整新版 Markdown（含 # 标题，≤550字）\"}`\n",
     );
 
     let schema = self_heal_output_schema();
@@ -2656,11 +2741,18 @@ pub fn self_heal_rsi_note(
     } else {
         parsed.scene.trim().to_string()
     };
-    let before_text = parsed.before_text.trim().to_string();
+    let raw_before = parsed.before_text.trim();
     let after_text = parsed.after_text.trim().to_string();
     if after_text.is_empty() {
         return Err("AI 引擎未生成有效修订内容，请重试".to_string());
     }
+    let (before_text, after_text) = normalize_whole_note_merge_fields(
+        &store,
+        "修正",
+        &note.id,
+        raw_before,
+        &after_text,
+    );
 
     let make_input = |force_draft: bool| SubmitChangeInput {
         project: note.project.clone(),
@@ -3922,6 +4014,8 @@ pub fn triage_pending_clues_with_progress(
         .collect();
 
     let dismissal_feedback = store.list_dismissal_feedback(10).unwrap_or_default();
+    let dismissed_rsi_pairs_vec = store.list_recent_dismissed_rsi_pairs(24);
+    let dismissed_rsi_pairs_set = store.list_dismissed_rsi_pairs_pub();
     let feedback_json: Vec<Value> = dismissal_feedback
         .iter()
         .map(|f| {
@@ -3953,6 +4047,7 @@ pub fn triage_pending_clues_with_progress(
         "existing_notes_index": existing_index,
         "managed_skills_index": skills_index,
         "user_dismissal_preferences": feedback_json,
+        "dismissed_recurrence_pairs": dismissed_rsi_pairs_vec,
     });
 
     let prompt = format!(
@@ -4079,7 +4174,9 @@ pub fn triage_pending_clues_with_progress(
         };
         let rel_note_id = {
             let candidate = dec.related_note_id.trim();
-            if !candidate.is_empty() && valid_note_ids.contains(candidate) {
+            let dismissed_pair =
+                dismissed_rsi_pairs_set.contains(&format!("{cid}:{}", candidate.to_ascii_lowercase()));
+            if !candidate.is_empty() && valid_note_ids.contains(candidate) && !dismissed_pair {
                 candidate.to_string()
             } else {
                 String::new()
@@ -4087,10 +4184,15 @@ pub fn triage_pending_clues_with_progress(
         };
         let rel_skill_slug = {
             let candidate = dec.related_skill_slug.trim().to_ascii_lowercase();
-            canonical_skill_by_lower
-                .get(&candidate)
-                .cloned()
-                .unwrap_or_default()
+            let dismissed_pair = dismissed_rsi_pairs_set.contains(&format!("{cid}:{candidate}"));
+            if dismissed_pair {
+                String::new()
+            } else {
+                canonical_skill_by_lower
+                    .get(&candidate)
+                    .cloned()
+                    .unwrap_or_default()
+            }
         };
         match verdict.as_str() {
             "keep" => {
@@ -4483,11 +4585,42 @@ mod tests {
         assert_eq!(store.read_note(&modeldial_note.id).unwrap().hit_count, 0);
         assert_eq!(store.read_note(&mobbin_note.id).unwrap().hit_count, 0);
 
-        let prompt = build_curator_prompt(&[clue_with_link], &[], &existing_notes, &other_catalog, &[]);
-        assert!(prompt.contains("局部 Bug 禁入库"));
+        let prompt = build_curator_prompt_with_rsi_feedback(
+            &[clue_with_link],
+            &[],
+            &existing_notes,
+            &other_catalog,
+            &[],
+            &["clue-old-1:note-old-1".to_string()],
+        );
+        assert!(prompt.contains("四态整篇归并"));
         assert!(prompt.contains("严禁错归 `通用`"));
-        assert!(prompt.contains("优先合并精炼，禁止无脑尾部追加"));
+        assert!(prompt.contains("整篇完整新版 Markdown"));
         assert!(prompt.contains("同项目与通用其余已有笔记目录"));
+        assert!(prompt.contains("clue-old-1:note-old-1"));
+
+        // Verify whole-note auto-fill for UPDATE (before_text = "") and DELETE (after_text = "")
+        let target = store
+            .create_note(
+                "zhengdian",
+                "缓存策略契约",
+                "# 缓存策略契约\n\n- 旧规则：默认 TTL 60s\n",
+            )
+            .unwrap();
+        let (update_before, update_after) = normalize_whole_note_merge_fields(
+            &store,
+            "修正",
+            &target.id,
+            "",
+            "# 缓存策略契约\n\n- 新规则：默认 TTL 300s 并校验版本号\n",
+        );
+        assert_eq!(update_before, target.content);
+        assert!(update_after.contains("300s"));
+
+        let (delete_before, delete_after) =
+            normalize_whole_note_merge_fields(&store, "清理", &target.id, "", "");
+        assert_eq!(delete_before, target.content);
+        assert_eq!(delete_after, "");
 
         let _ = fs::remove_dir_all(&dir);
     }

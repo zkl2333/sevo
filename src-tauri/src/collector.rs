@@ -25,6 +25,8 @@ const COLD_START_WINDOW_MS: i64 = 14 * 24 * 3600 * 1000;
 const SINGLE_SOURCE_BACKFILL_WINDOW_MS: i64 = 30 * 24 * 3600 * 1000;
 const MAX_CLUES_PER_SCAN: usize = 30;
 const MAX_MEMORY_CLUES_PER_SCAN: usize = 30;
+const MAX_TROUBLESHOOTING_SIGNALS_PER_SESSION: usize = 2;
+pub const DEFAULT_SESSION_IDLE_SECS: u64 = 900;
 const MEMORY_DEDUP_SOURCE: &str = "__memory_dedup__";
 const MEMORY_DEDUP_LOCATOR: &str = "__global__";
 const MAX_DEDUP_HASHES: usize = 2500;
@@ -165,6 +167,68 @@ const CORRECTION_KEYWORDS: &[&str] = &[
     "弄错了",
     "搞错了",
 ];
+
+const DIRECTIVE_ZH_KEYWORDS: &[&str] = &[
+    "统一",
+    "禁止",
+    "严禁",
+    "一律",
+    "默认",
+    "优先",
+    "以后",
+    "永远",
+    "避免",
+    "不要",
+    "不再",
+    "必须",
+    "记住",
+    "约定",
+    "原则",
+    "红线",
+    "看不懂",
+    "不方便",
+];
+
+const DIRECTIVE_EN_KEYWORDS: &[&str] = &[
+    "always",
+    "never",
+    "prefer",
+    "must not",
+    "instead of",
+    "convention",
+];
+
+const QUESTION_RULE_EXEMPT_MARKERS: &[&str] = &[
+    "不对",
+    "错了",
+    "搞混",
+    "不是这个",
+    "别再",
+    "不要用",
+    "写反了",
+    "漏了",
+    "别用",
+    "不是这样",
+    "改回",
+    "弄错了",
+    "搞错了",
+    "禁止",
+    "严禁",
+    "不要",
+    "不再",
+    "避免",
+    "统一",
+    "一律",
+    "必须",
+    "永远",
+    "记住",
+    "约定",
+    "原则",
+    "红线",
+];
+
+const QUESTION_RULE_EXEMPT_EN_MARKERS: &[&str] =
+    &["never", "must not", "don't", "do not", "avoid"];
 
 #[derive(Debug, Clone, Default)]
 pub struct CollectorRoots {
@@ -423,10 +487,18 @@ pub fn scan_sessions(
     data_dir: &Path,
     sources: Option<&[String]>,
 ) -> Result<ScanSessionsResult, String> {
+    scan_sessions_with_options(data_dir, sources, 0)
+}
+
+pub fn scan_sessions_with_options(
+    data_dir: &Path,
+    sources: Option<&[String]>,
+    idle_min_secs: u64,
+) -> Result<ScanSessionsResult, String> {
     let store = SevoStore::open(data_dir.to_path_buf())?;
     let roots = CollectorRoots::from_env();
     let now_ms = Local::now().timestamp_millis();
-    scan_sessions_with_roots(&store, &roots, sources, now_ms)
+    scan_sessions_with_roots_and_options(&store, &roots, sources, now_ms, idle_min_secs)
 }
 
 pub fn scan_sessions_with_roots(
@@ -434,6 +506,16 @@ pub fn scan_sessions_with_roots(
     roots: &CollectorRoots,
     sources: Option<&[String]>,
     now_ms: i64,
+) -> Result<ScanSessionsResult, String> {
+    scan_sessions_with_roots_and_options(store, roots, sources, now_ms, 0)
+}
+
+pub fn scan_sessions_with_roots_and_options(
+    store: &SevoStore,
+    roots: &CollectorRoots,
+    sources: Option<&[String]>,
+    now_ms: i64,
+    idle_min_secs: u64,
 ) -> Result<ScanSessionsResult, String> {
     let disabled = store.get_disabled_ingest_sources().unwrap_or_default();
     let selected: HashSet<String> = match sources {
@@ -493,6 +575,7 @@ pub fn scan_sessions_with_roots(
                 &mappings,
                 roots.antigravity_root.as_deref(),
                 now_ms,
+                idle_min_secs,
                 &mut session_budget,
             ),
             "codex" => scan_codex(
@@ -501,6 +584,7 @@ pub fn scan_sessions_with_roots(
                 roots.codex_root.as_deref(),
                 now_ms,
                 allow_zero_backfill,
+                idle_min_secs,
                 &mut session_budget,
             ),
             "claude" => scan_claude(
@@ -508,6 +592,7 @@ pub fn scan_sessions_with_roots(
                 &mappings,
                 roots.claude_root.as_deref(),
                 now_ms,
+                idle_min_secs,
                 &mut session_budget,
             ),
             "cursor" => scan_cursor(
@@ -516,6 +601,7 @@ pub fn scan_sessions_with_roots(
                 roots.cursor_root.as_deref(),
                 now_ms,
                 allow_zero_backfill,
+                idle_min_secs,
                 &mut session_budget,
             ),
             "zcode" => scan_zcode(
@@ -524,6 +610,7 @@ pub fn scan_sessions_with_roots(
                 roots.zcode_root.as_deref(),
                 now_ms,
                 allow_zero_backfill,
+                idle_min_secs,
                 &mut session_budget,
             ),
             "dsh" => scan_dsh(
@@ -532,6 +619,7 @@ pub fn scan_sessions_with_roots(
                 roots.dsh_root.as_deref(),
                 now_ms,
                 allow_zero_backfill,
+                idle_min_secs,
                 &mut session_budget,
             ),
             "tspace" => scan_tspace(
@@ -539,6 +627,7 @@ pub fn scan_sessions_with_roots(
                 &mappings,
                 roots.tspace_root.as_deref(),
                 now_ms,
+                idle_min_secs,
                 &mut session_budget,
             ),
             _ => continue,
@@ -856,22 +945,83 @@ pub fn clean_user_message(raw: &str) -> Option<String> {
     Some(clean.to_string())
 }
 
-fn is_user_correction(cleaned_user_text: &str) -> bool {
-    let char_len = cleaned_user_text.chars().count();
-    // Avoid misclassifying long structured delegation/spec prompts as user corrections
+fn is_session_still_active(now_ms: i64, session_mtime_ms: i64, idle_min_secs: u64) -> bool {
+    if idle_min_secs == 0 {
+        return false;
+    }
+    let idle_ms = (idle_min_secs as i64).saturating_mul(1_000);
+    now_ms.saturating_sub(session_mtime_ms) < idle_ms
+}
+
+fn contains_ascii_phrase_boundary(haystack_lower: &str, phrase_lower: &str) -> bool {
+    if phrase_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let p_len = phrase_lower.len();
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(phrase_lower) {
+        let idx = start + rel;
+        let end = idx + p_len;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn is_high_signal_user_directive(cleaned_user_text: &str) -> bool {
+    let trimmed = cleaned_user_text.trim();
+    let char_len = trimmed.chars().count();
+    if char_len < 4 {
+        return false;
+    }
+    // Avoid misclassifying long structured delegation/spec prompts as user directives
     if char_len > 900
-        && (cleaned_user_text.contains("## 验收标准")
-            || cleaned_user_text.contains("## 任务：")
-            || cleaned_user_text.contains("## 核心架构目标"))
+        && (trimmed.contains("## 验收标准")
+            || trimmed.contains("## 任务：")
+            || trimmed.contains("## 核心架构目标")
+            || trimmed.contains("# 任务目标：")
+            || trimmed.contains("[TSpace 委派约定]"))
     {
         return false;
     }
-    let head: String = cleaned_user_text.chars().take(360).collect();
-    if char_len > 1500 {
-        let short_head: String = cleaned_user_text.chars().take(160).collect();
-        return CORRECTION_KEYWORDS.iter().any(|kw| short_head.contains(kw));
+
+    // Filter out short pure consultation questions (< 25 chars ending with ?/？/吗/呢 without negation/rule words)
+    let ends_like_question = trimmed.ends_with('?')
+        || trimmed.ends_with('？')
+        || trimmed.ends_with('吗')
+        || trimmed.ends_with('呢');
+    if char_len < 25 && ends_like_question {
+        let lower_full = trimmed.to_ascii_lowercase();
+        let has_rule_or_negation = QUESTION_RULE_EXEMPT_MARKERS
+            .iter()
+            .any(|kw| trimmed.contains(kw))
+            || QUESTION_RULE_EXEMPT_EN_MARKERS
+                .iter()
+                .any(|kw| contains_ascii_phrase_boundary(&lower_full, kw));
+        if !has_rule_or_negation {
+            return false;
+        }
     }
-    CORRECTION_KEYWORDS.iter().any(|kw| head.contains(kw))
+
+    let head: String = if char_len > 1500 {
+        trimmed.chars().take(160).collect()
+    } else {
+        trimmed.chars().take(360).collect()
+    };
+    if CORRECTION_KEYWORDS.iter().any(|kw| head.contains(kw))
+        || DIRECTIVE_ZH_KEYWORDS.iter().any(|kw| head.contains(kw))
+    {
+        return true;
+    }
+    let head_lower = head.to_ascii_lowercase();
+    DIRECTIVE_EN_KEYWORDS
+        .iter()
+        .any(|kw| contains_ascii_phrase_boundary(&head_lower, kw))
 }
 
 fn first_meaningful_line(text: &str) -> String {
@@ -1074,8 +1224,84 @@ fn is_unfinished_progress_reply(clean_reply: &str) -> bool {
     !has_substantive_summary
 }
 
+fn has_code_identifier_token(text: &str) -> bool {
+    for raw in text.split_whitespace() {
+        let token = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '.' | '。' | '，' | '；'
+            )
+        });
+        if token.len() < 5 || token.len() > 100 || !token.is_ascii() {
+            continue;
+        }
+        if token.contains("::") || token.contains('/') || token.contains('\\') {
+            return true;
+        }
+        let lower_tok = token.to_ascii_lowercase();
+        if [
+            ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".toml", ".yaml", ".yml", ".json",
+            ".md", ".sh", ".sql", ".gradle",
+        ]
+        .iter()
+        .any(|ext| lower_tok.ends_with(ext))
+        {
+            return true;
+        }
+        if token.contains('_') && token.chars().any(|c| c.is_ascii_alphabetic()) {
+            return true;
+        }
+        // CamelCase / PascalCase identifier (e.g. MutexGuard, SevoStore)
+        let upper_count = token.chars().filter(|c| c.is_ascii_uppercase()).count();
+        let lower_count = token.chars().filter(|c| c.is_ascii_lowercase()).count();
+        if upper_count >= 2
+            && lower_count >= 2
+            && token.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_substantive_root_cause_with_anchor(
+    clean_reply: &str,
+    joined_errors: &str,
+    anchors: &[String],
+) -> bool {
+    if clean_reply.chars().count() < 32 {
+        return false;
+    }
+    let lower = clean_reply.to_ascii_lowercase();
+    let has_root_cause_marker = [
+        "根因",
+        "原因",
+        "改为",
+        "补充",
+        "配置",
+        "开关",
+        "范围",
+        "机制",
+        "边界",
+        "root cause",
+        "because",
+        "fixed by",
+        "changed to",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if !has_root_cause_marker {
+        return false;
+    }
+    !anchors.is_empty()
+        || clean_reply.contains('`')
+        || has_code_identifier_token(clean_reply)
+        || !extract_anchors_from_texts(&[joined_errors]).is_empty()
+}
+
 fn extract_signals_from_turns(turns: &[TurnEvent]) -> Vec<ExtractedSignal> {
     let mut signals = Vec::new();
+    let mut troubleshooting_candidates: Vec<(usize, usize, ExtractedSignal)> = Vec::new();
     let mut error_cluster: Vec<(String, String)> = Vec::new();
     let mut saw_recovery = false;
 
@@ -1089,7 +1315,7 @@ fn extract_signals_from_turns(turns: &[TurnEvent]) -> Vec<ExtractedSignal> {
                 let Some(cleaned_user) = clean_user_message(text) else {
                     continue;
                 };
-                if !is_user_correction(&cleaned_user) {
+                if !is_high_signal_user_directive(&cleaned_user) {
                     continue;
                 }
 
@@ -1189,33 +1415,71 @@ fn extract_signals_from_turns(turns: &[TurnEvent]) -> Vec<ExtractedSignal> {
                             .map(|(tool, err)| format!("{tool}: {err}"))
                             .collect();
                         let joined_errors = err_lines.join("\n");
-                        let reply_head = first_meaningful_line(clean_reply);
-                        let title = format!("排障修复：{}", truncate_chars(&reply_head, 36));
-                        let summary = format!(
-                            "连续 {} 次工具报错后修通：{}",
-                            error_cluster.len(),
-                            truncate_chars(&reply_head, 160)
-                        );
                         let anchors = extract_anchors_from_texts(&[&joined_errors, clean_reply]);
-                        let snippet = format!(
-                            "[连续报错({}次)]\n{}\n\n[最终修复]\n{}",
-                            error_cluster.len(),
-                            truncate_chars(&joined_errors, 450),
-                            truncate_chars(clean_reply, 600)
-                        );
 
-                        signals.push(ExtractedSignal {
-                            signal_kind: "踩坑排障",
-                            title,
-                            summary,
-                            anchors,
-                            snippet,
-                        });
-                        error_cluster.clear();
-                        saw_recovery = false;
+                        // Require >= 3 consecutive errors OR a substantive root-cause analysis with code/config anchor
+                        let qualifies = error_cluster.len() >= 3
+                            || has_substantive_root_cause_with_anchor(
+                                clean_reply,
+                                &joined_errors,
+                                &anchors,
+                            );
+
+                        if qualifies {
+                            let reply_head = first_meaningful_line(clean_reply);
+                            let title = format!("排障修复：{}", truncate_chars(&reply_head, 36));
+                            let summary = format!(
+                                "连续 {} 次工具报错后修通：{}",
+                                error_cluster.len(),
+                                truncate_chars(&reply_head, 160)
+                            );
+                            let snippet = format!(
+                                "[连续报错({}次)]\n{}\n\n[最终修复]\n{}",
+                                error_cluster.len(),
+                                truncate_chars(&joined_errors, 450),
+                                truncate_chars(clean_reply, 600)
+                            );
+
+                            let score = error_cluster.len() * 10
+                                + anchors.len() * 5
+                                + clean_reply.chars().count().min(200) / 20;
+                            let sig = ExtractedSignal {
+                                signal_kind: "踩坑排障",
+                                title,
+                                summary,
+                                anchors,
+                                snippet,
+                            };
+                            let slot_idx = signals.len() + troubleshooting_candidates.len();
+                            troubleshooting_candidates.push((slot_idx, score, sig));
+                            error_cluster.clear();
+                            saw_recovery = false;
+                        }
                     }
                 }
             }
+        }
+    }
+
+    // Deduplicate and cap troubleshooting signals per session to at most MAX_TROUBLESHOOTING_SIGNALS_PER_SESSION (2)
+    if !troubleshooting_candidates.is_empty() {
+        let mut deduped: Vec<(usize, usize, ExtractedSignal)> = Vec::new();
+        for (slot_idx, score, sig) in troubleshooting_candidates {
+            let is_dup = deduped.iter().any(|(_, _, existing)| {
+                existing.title == sig.title
+                    || crate::store::text_highly_similar(&existing.summary, &sig.summary)
+            });
+            if !is_dup {
+                deduped.push((slot_idx, score, sig));
+            }
+        }
+        if deduped.len() > MAX_TROUBLESHOOTING_SIGNALS_PER_SESSION {
+            deduped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            deduped.truncate(MAX_TROUBLESHOOTING_SIGNALS_PER_SESSION);
+            deduped.sort_by_key(|item| item.0);
+        }
+        for (_, _, sig) in deduped {
+            signals.push(sig);
         }
     }
 
@@ -1234,6 +1498,11 @@ fn persist_signals(
     if is_ignored_internal_project_path(project_path) {
         return 0;
     }
+    let injected_note_ids = crate::agent_hub::lookup_injected_notes_for_session(
+        store.data_dir(),
+        canonical_thread_id,
+        project_path,
+    );
     let mut added = 0usize;
     for sig in signals {
         if *remaining_budget == 0 {
@@ -1245,7 +1514,7 @@ fn persist_signals(
         } else {
             sig.anchors
         };
-        if let Ok(Some(_)) = store.insert_collected_clue(
+        if let Ok(Some(clue)) = store.insert_collected_clue(
             source,
             canonical_thread_id,
             project_path,
@@ -1256,6 +1525,9 @@ fn persist_signals(
             &anchors,
             &sig.snippet,
         ) {
+            if !injected_note_ids.is_empty() {
+                let _ = store.record_clue_injected_notes(&clue.id, &injected_note_ids);
+            }
             added += 1;
             *remaining_budget = remaining_budget.saturating_sub(1);
         }
@@ -1270,6 +1542,7 @@ fn scan_tspace(
     mappings: &[ProjectMappingRecord],
     root: Option<&Path>,
     now_ms: i64,
+    idle_min_secs: u64,
     remaining_budget: &mut usize,
 ) -> ScanSourceStat {
     let mut stat = ScanSourceStat {
@@ -1349,6 +1622,10 @@ fn scan_tspace(
                 extra_json: json!({ "cold_skipped": true }).to_string(),
                 updated_at: String::new(),
             });
+            continue;
+        }
+
+        if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
             continue;
         }
 
@@ -1559,6 +1836,7 @@ fn scan_antigravity(
     mappings: &[ProjectMappingRecord],
     root: Option<&Path>,
     now_ms: i64,
+    idle_min_secs: u64,
     remaining_budget: &mut usize,
 ) -> ScanSourceStat {
     let mut stat = ScanSourceStat {
@@ -1623,6 +1901,10 @@ fn scan_antigravity(
                 extra_json: json!({ "cold_skipped": true }).to_string(),
                 updated_at: String::new(),
             });
+            continue;
+        }
+
+        if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
             continue;
         }
 
@@ -1836,6 +2118,7 @@ fn scan_codex(
     root: Option<&Path>,
     now_ms: i64,
     allow_zero_backfill: bool,
+    idle_min_secs: u64,
     remaining_budget: &mut usize,
 ) -> ScanSourceStat {
     let mut stat = ScanSourceStat {
@@ -1896,6 +2179,10 @@ fn scan_codex(
                 extra_json: json!({ "cold_skipped": true }).to_string(),
                 updated_at: String::new(),
             });
+            continue;
+        }
+
+        if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
             continue;
         }
 
@@ -2203,6 +2490,7 @@ fn scan_claude(
     mappings: &[ProjectMappingRecord],
     root: Option<&Path>,
     now_ms: i64,
+    idle_min_secs: u64,
     remaining_budget: &mut usize,
 ) -> ScanSourceStat {
     let mut stat = ScanSourceStat {
@@ -2249,6 +2537,10 @@ fn scan_claude(
                 extra_json: json!({ "cold_skipped": true }).to_string(),
                 updated_at: String::new(),
             });
+            continue;
+        }
+
+        if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
             continue;
         }
 
@@ -2459,6 +2751,7 @@ fn scan_cursor(
     root: Option<&Path>,
     now_ms: i64,
     allow_zero_backfill: bool,
+    idle_min_secs: u64,
     remaining_budget: &mut usize,
 ) -> ScanSourceStat {
     let mut stat = ScanSourceStat {
@@ -2571,6 +2864,9 @@ fn scan_cursor(
         }
     };
 
+    let prev_global_mtime = global_cursor.as_ref().map(|c| c.mtime_ms).unwrap_or(0);
+    let mut min_deferred_ts: Option<i64> = None;
+
     for (composer_id, workspace_id, _created_at, last_updated_at, header_val_str) in headers {
         if *remaining_budget == 0 {
             break;
@@ -2584,6 +2880,13 @@ fn scan_cursor(
             if last_updated_at <= cur.mtime_ms {
                 continue;
             }
+        }
+        if is_session_still_active(now_ms, last_updated_at, idle_min_secs) {
+            min_deferred_ts = Some(match min_deferred_ts {
+                Some(prev) => prev.min(last_updated_at),
+                None => last_updated_at,
+            });
+            continue;
         }
         let prev_bubble_ts = prev_comp.as_ref().map(|c| c.last_seq).unwrap_or(-1);
         let prev_extra: Value = prev_comp
@@ -2773,12 +3076,21 @@ fn scan_cursor(
         });
     }
 
+    let (next_global_mtime, next_global_seq) = if let Some(deferred_ts) = min_deferred_ts {
+        (
+            prev_global_mtime,
+            deferred_ts.saturating_sub(1).max(watermark),
+        )
+    } else {
+        (combined_mtime, max_updated_in_db.max(watermark))
+    };
+
     let _ = store.upsert_source_cursor(&SourceCursor {
         source: "cursor".to_string(),
         locator: "__global__".to_string(),
-        mtime_ms: combined_mtime,
+        mtime_ms: next_global_mtime,
         byte_offset: 0,
-        last_seq: max_updated_in_db.max(watermark),
+        last_seq: next_global_seq,
         extra_json: "{}".to_string(),
         updated_at: String::new(),
     });
@@ -2830,6 +3142,7 @@ fn scan_zcode(
     root: Option<&Path>,
     now_ms: i64,
     allow_zero_backfill: bool,
+    idle_min_secs: u64,
     remaining_budget: &mut usize,
 ) -> ScanSourceStat {
     let mut stat = ScanSourceStat {
@@ -2951,6 +3264,9 @@ fn scan_zcode(
         }
     };
 
+    let prev_global_mtime = global_cursor.as_ref().map(|c| c.mtime_ms).unwrap_or(0);
+    let mut min_deferred_ts: Option<i64> = None;
+
     for (session_id, raw_dir, time_updated) in sessions {
         if *remaining_budget == 0 {
             break;
@@ -2964,6 +3280,13 @@ fn scan_zcode(
             if time_updated <= cur.mtime_ms {
                 continue;
             }
+        }
+        if is_session_still_active(now_ms, time_updated, idle_min_secs) {
+            min_deferred_ts = Some(match min_deferred_ts {
+                Some(prev) => prev.min(time_updated),
+                None => time_updated,
+            });
+            continue;
         }
         let prev_seq = prev_sess.as_ref().map(|c| c.last_seq).unwrap_or(-1);
         let prev_extra: Value = prev_sess
@@ -3153,12 +3476,21 @@ fn scan_zcode(
         });
     }
 
+    let (next_global_mtime, next_global_seq) = if let Some(deferred_ts) = min_deferred_ts {
+        (
+            prev_global_mtime,
+            deferred_ts.saturating_sub(1).max(watermark),
+        )
+    } else {
+        (combined_mtime, max_updated_in_db.max(watermark))
+    };
+
     let _ = store.upsert_source_cursor(&SourceCursor {
         source: "zcode".to_string(),
         locator: "__global__".to_string(),
-        mtime_ms: combined_mtime,
+        mtime_ms: next_global_mtime,
         byte_offset: 0,
-        last_seq: max_updated_in_db.max(watermark),
+        last_seq: next_global_seq,
         extra_json: "{}".to_string(),
         updated_at: String::new(),
     });
@@ -3272,6 +3604,7 @@ fn scan_dsh(
     root: Option<&Path>,
     now_ms: i64,
     allow_zero_backfill: bool,
+    idle_min_secs: u64,
     remaining_budget: &mut usize,
 ) -> ScanSourceStat {
     let mut stat = ScanSourceStat {
@@ -3332,6 +3665,10 @@ fn scan_dsh(
                 extra_json: json!({ "cold_skipped": true }).to_string(),
                 updated_at: String::new(),
             });
+            continue;
+        }
+
+        if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
             continue;
         }
 
@@ -6111,12 +6448,12 @@ mod tests {
         let wrapped = "<tspace-mode v=\"1\">不要用 Markdown 表格</tspace-mode>不对，日志字段写反了，应该是 pc_client_id";
         let cleaned = clean_user_message(wrapped).expect("wrapped real user text");
         assert_eq!(cleaned, "不对，日志字段写反了，应该是 pc_client_id");
-        assert!(is_user_correction(&cleaned));
+        assert!(is_high_signal_user_directive(&cleaned));
 
         // TSpace mode header alone containing "不要用" with benign user text must NOT trigger correction
         let benign = "<tspace-mode v=\"1\">不要用 Markdown 表格</tspace-mode>请帮我看看今天有几个需求";
         let cleaned_benign = clean_user_message(benign).expect("benign user text");
-        assert!(!is_user_correction(&cleaned_benign));
+        assert!(!is_high_signal_user_directive(&cleaned_benign));
     }
 
     #[test]
@@ -7605,7 +7942,7 @@ pnpm test
         let wrapped_req = "<USER_REQUEST>\n<tspace-mode v=\"1\">可视化回复已开启</tspace-mode>不对，不要再把 iOS 仓库前缀丢掉了\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-05T00:08:40+08:00.\n</ADDITIONAL_METADATA>";
         let cleaned_req = clean_user_message(wrapped_req).expect("should keep real user request");
         assert_eq!(cleaned_req, "不对，不要再把 iOS 仓库前缀丢掉了");
-        assert!(is_user_correction(&cleaned_req));
+        assert!(is_high_signal_user_directive(&cleaned_req));
         assert!(!cleaned_req.contains("<USER_REQUEST>"));
         assert!(!cleaned_req.contains("ADDITIONAL_METADATA"));
 
@@ -7665,5 +8002,156 @@ pnpm test
             resolved_signals.iter().any(|s| s.signal_kind == "踩坑排障"),
             "final resolved reply should emit troubleshooting signal"
         );
+    }
+
+    #[test]
+    fn test_v060_idle_gate_high_signal_directive_and_session_capping() {
+        let tmp = TestTempDir::new("v060-collector");
+        let data_dir = tmp.path.join("sevo-data");
+        let ts_root = tmp.path.join("tspace");
+        let store = SevoStore::open(data_dir.clone()).expect("open store");
+
+        // 1. High-signal user directive expansion + short pure question filter
+        assert!(is_high_signal_user_directive("以后统一使用 pnpm，严禁再跑 npm install"));
+        assert!(is_high_signal_user_directive("默认优先走本地缓存，避免重复查询"));
+        assert!(is_high_signal_user_directive("这个弹窗文案看不懂，操作太不方便了"));
+        assert!(is_high_signal_user_directive("Always prefer early return instead of deep nesting"));
+        assert!(is_high_signal_user_directive("Never use unwrap in production handlers; must not panic"));
+        assert!(is_high_signal_user_directive("为什么禁止使用 npm？"));
+        assert!(!is_high_signal_user_directive("这个接口怎么调用？"));
+        assert!(!is_high_signal_user_directive("现在跑完测试了吗"));
+        assert!(!is_high_signal_user_directive("这是什么原因呢"));
+        assert!(!is_high_signal_user_directive("where is config?"));
+
+        // 2. Troubleshooting machine: 2-error without anchored root cause is skipped;
+        //    multiple clusters in one session are capped at <= 2 troubleshooting signals
+        let routine_2_err_turns = vec![
+            TurnEvent::ToolError {
+                tool: "run_command".to_string(),
+                detail: "compile error 1".to_string(),
+            },
+            TurnEvent::ToolError {
+                tool: "run_command".to_string(),
+                detail: "compile error 2".to_string(),
+            },
+            TurnEvent::ToolOk,
+            TurnEvent::Assistant {
+                text: "改好了，重新编译已通过。".to_string(),
+            },
+        ];
+        let routine_sigs = extract_signals_from_turns(&routine_2_err_turns);
+        assert!(
+            routine_sigs.is_empty(),
+            "routine 2-try error without anchored root cause must not emit clue: {routine_sigs:?}"
+        );
+
+        let distinct_cases = [
+            (
+                "排查 redis 连接池耗尽超时",
+                "src/cache/redis_pool.rs connection exhausted",
+                "已修复 `src/cache/redis_pool.rs` 阻塞问题，根因是长事务未提前归还 Redis 连接，调整池上限后压测通过。",
+            ),
+            (
+                "排查 tauri 发布签名失败",
+                "src-tauri/tauri.conf.json missing signing key",
+                "已修复 `src-tauri/tauri.conf.json` 发版签名失败，根因是 TAURI_SIGNING_PRIVATE_KEY 环境变量未注入构建流程。",
+            ),
+            (
+                "排查 sqlite wal 锁冲突",
+                "src-tauri/src/store.rs database is locked",
+                "已修复 `src-tauri/src/store.rs` 并发锁冲突，根因是跨线程长连接未设置 busy_timeout，补充 WAL 参数后全部通过。",
+            ),
+            (
+                "排查 vite 前端打包内存溢出",
+                "vite.config.ts heap out of memory",
+                "已修复 `vite.config.ts` 生产构建 OOM，根因是未拆分图标与 markdown chunk，配置 manualChunks 后构建通过。",
+            ),
+        ];
+        let mut noisy_session_turns = Vec::new();
+        for (user_msg, err_detail, reply_msg) in distinct_cases {
+            noisy_session_turns.push(TurnEvent::User {
+                text: user_msg.to_string(),
+            });
+            for err_i in 1..=3 {
+                noisy_session_turns.push(TurnEvent::ToolError {
+                    tool: "run_command".to_string(),
+                    detail: format!("{err_detail} (attempt {err_i})"),
+                });
+            }
+            noisy_session_turns.push(TurnEvent::ToolOk);
+            noisy_session_turns.push(TurnEvent::Assistant {
+                text: reply_msg.to_string(),
+            });
+        }
+        let capped_sigs = extract_signals_from_turns(&noisy_session_turns);
+        let trouble_count = capped_sigs
+            .iter()
+            .filter(|s| s.signal_kind == "踩坑排障")
+            .count();
+        assert_eq!(
+            trouble_count, 2,
+            "session troubleshooting signals must be capped at 2, got {trouble_count}"
+        );
+
+        // 3. 15-minute idle session gate skips active sessions without advancing source_cursors,
+        //    then processes them completely once idle window has elapsed
+        fs::create_dir_all(ts_root.join("sessions")).unwrap();
+        fs::create_dir_all(ts_root.join("agent_threads").join("chat-idle-test")).unwrap();
+        let repo_dir = tmp.path.join("demo-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::write(
+            ts_root.join("sessions").join("chat-idle-test.json"),
+            serde_json::json!({
+                "name": "chat-idle-test",
+                "external_id": "conv-idle-1",
+                "cwd": repo_dir.to_string_lossy()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snap_path = ts_root
+            .join("agent_threads")
+            .join("chat-idle-test")
+            .join("snapshot.json");
+        fs::write(
+            &snap_path,
+            r#"{"seq":3,"thread_id":"conv-idle-1","items":[
+                {"type":"userMessage","text":"以后统一禁止在 `src/store.rs` 里裸写文件路径拼接","status":"completed"},
+                {"type":"agentMessage","text":"已收到，统一走 `resolve_safe_data_path`。","status":"completed"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let (file_mtime_ms, _) = file_mtime_and_size(&snap_path).unwrap();
+        let roots = CollectorRoots {
+            tspace_root: Some(ts_root),
+            ..Default::default()
+        };
+
+        // Active session: 120s since last modification (< 900s) -> deferred, cursor NOT created
+        let active_scan = scan_sessions_with_roots_and_options(
+            &store,
+            &roots,
+            Some(&["tspace".to_string()]),
+            file_mtime_ms + 120_000,
+            DEFAULT_SESSION_IDLE_SECS,
+        )
+        .expect("active scan");
+        assert_eq!(active_scan.total_added, 0);
+        assert_eq!(store.count_source_cursors("tspace").unwrap(), 0);
+        assert!(store.list_clues(Some("pending")).unwrap().is_empty());
+
+        // Idle session: 950s since last modification (>= 900s) -> digested & cursor written
+        let idle_scan = scan_sessions_with_roots_and_options(
+            &store,
+            &roots,
+            Some(&["tspace".to_string()]),
+            file_mtime_ms + 950_000,
+            DEFAULT_SESSION_IDLE_SECS,
+        )
+        .expect("idle scan");
+        assert_eq!(idle_scan.total_added, 1);
+        assert_eq!(store.count_source_cursors("tspace").unwrap(), 1);
+        assert_eq!(store.list_clues(Some("pending")).unwrap().len(), 1);
     }
 }

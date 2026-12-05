@@ -88,6 +88,8 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [sanitizingClues, setSanitizingClues] = useState(false)
   const [healingNoteKey, setHealingNoteKey] = useState<string | null>(null)
   const [healingSkillKey, setHealingSkillKey] = useState<string | null>(null)
+  const [synthesizingSkillKey, setSynthesizingSkillKey] = useState<string | null>(null)
+  const [noteVersions, setNoteVersions] = useState<Record<string, number>>({})
   const [automationSettings, setAutomationSettings] = useState<AutomationSettings | null>(null)
   const [automationRuntime, setAutomationRuntime] = useState<AutomationRuntimeState | null>(null)
   const [savingAutomation, setSavingAutomation] = useState(false)
@@ -153,6 +155,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
           nextP2p,
           nextProjects,
           nextMappings,
+          personalNotes,
         ] = await Promise.all([
           api.getOverview(),
           api.listProposals(),
@@ -164,9 +167,17 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
           api.getP2pState().catch(() => null),
           api.listProjects().catch(() => []),
           api.listProjectMappings().catch(() => []),
+          api.searchNotes('', 'personal', '全部').catch(() => []),
         ])
         setLoadError(null)
         applySnapshot(ov, props, habs, team, clueList)
+        const nextVersions: Record<string, number> = {}
+        for (const n of personalNotes) {
+          nextVersions[n.id] = n.version
+        }
+        setNoteVersions((prev) =>
+          JSON.stringify(prev) === JSON.stringify(nextVersions) ? prev : nextVersions
+        )
         setProjects((prev) =>
           JSON.stringify(prev) === JSON.stringify(nextProjects) ? prev : nextProjects
         )
@@ -312,7 +323,13 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     setBusyId(proposalId)
     try {
       const res = await api.approveProposal(proposalId)
-      showToast(`已采纳并写入《${res.updatedNote.title}》`, 'success')
+      const isDeleteCleanup = res.proposal.kind === '清理' && !res.proposal.afterText.trim()
+      showToast(
+        isDeleteCleanup
+          ? `已清理移除过时笔记《${res.updatedNote.title}》`
+          : `已采纳并写入《${res.updatedNote.title}》`,
+        'success'
+      )
       await refreshAll()
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -745,6 +762,30 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       await refreshAll()
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleSynthesizeSkill = async (options: {
+    key: string
+    project?: string
+    focusHint?: string
+  }) => {
+    if (synthesizingSkillKey !== null) return
+    setSynthesizingSkillKey(options.key)
+    try {
+      const res = await api.synthesizeWorkflowSkill({
+        project: options.project,
+        focusHint: options.focusHint,
+      })
+      showToast(
+        `已生成工作流 Skill 提案《${res.title}》（${res.engineUsed}），请前往「待处理 → 提案」审阅`,
+        'success'
+      )
+      await refreshAll()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSynthesizingSkillKey(null)
     }
   }
 
@@ -1232,6 +1273,8 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     sanitizingClues,
     healingNoteKey,
     healingSkillKey,
+    synthesizingSkillKey,
+    noteVersions,
     automationSettings,
     automationRuntime,
     savingAutomation,
@@ -1266,6 +1309,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handleDismissRsiRecurrence,
     handleSelfHealRsiNote,
     handleSelfHealRsiSkill,
+    handleSynthesizeSkill,
     handleSyncSkillDrift,
     handleUpdateAutomation,
     handleRunAutomationNow,

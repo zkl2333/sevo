@@ -1693,7 +1693,11 @@ pub fn run() {
                                 });
                                 let scan_dir = data_dir_auto.clone();
                                 match tauri::async_runtime::spawn_blocking(move || {
-                                    collector::scan_sessions(&scan_dir, None)
+                                    collector::scan_sessions_with_options(
+                                        &scan_dir,
+                                        None,
+                                        collector::DEFAULT_SESSION_IDLE_SECS,
+                                    )
                                 })
                                 .await
                                 {

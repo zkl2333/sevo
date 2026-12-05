@@ -1439,7 +1439,7 @@ fn normalize_fingerprint(text: &str) -> String {
         .collect()
 }
 
-fn text_highly_similar(a: &str, b: &str) -> bool {
+pub fn text_highly_similar(a: &str, b: &str) -> bool {
     let na = normalize_fingerprint(a);
     let nb = normalize_fingerprint(b);
     if na.is_empty() || nb.is_empty() {
@@ -1736,6 +1736,11 @@ impl SevoStore {
                 CREATE TABLE IF NOT EXISTS rsi_dismissed_pairs (
                     pair_key TEXT PRIMARY KEY,
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS clue_session_notes (
+                    clue_id TEXT PRIMARY KEY,
+                    note_ids_json TEXT NOT NULL DEFAULT '[]'
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_clues_status ON clues(status);
@@ -2352,22 +2357,31 @@ impl SevoStore {
 
         let checked_text = after_text.to_string();
 
-        // 1. 篇幅检查
+        let is_delete_cleanup = kind == "清理" && after_text.trim().is_empty();
+
+        // 1. 篇幅检查（整篇清理删除直接通过；修正/新增适配整篇归并字数上限）
         let char_count = checked_text.chars().count();
         let line_count = if checked_text.is_empty() {
             0
         } else {
             checked_text.lines().count()
         };
-        let length_ok = char_count <= 400 && line_count <= 12;
+        let (max_chars, max_lines) = if kind == "修正" && target_note.is_some() {
+            (600usize, 24usize)
+        } else {
+            (480usize, 18usize)
+        };
+        let length_ok = is_delete_cleanup || (char_count <= max_chars && line_count <= max_lines);
         let length_item = SelfCheckItem {
             key: "length".to_string(),
             label: "篇幅检查".to_string(),
             passed: length_ok,
-            detail: if length_ok {
+            detail: if is_delete_cleanup {
+                "整篇清理移除过时笔记（无需新增正文）".to_string()
+            } else if length_ok {
                 format!("共 {char_count} 字 / {line_count} 行，符合简洁标准")
             } else {
-                format!("共 {char_count} 字 / {line_count} 行，超出 400 字精简上限")
+                format!("共 {char_count} 字 / {line_count} 行，超出 {max_chars} 字精简上限")
             },
         };
 
@@ -2389,22 +2403,29 @@ impl SevoStore {
             }
         }
 
-        let has_source_habit = habits
-            .iter()
-            .any(|h| h.rule_text.contains("源码") || h.rule_text.contains("出处"));
-        if has_source_habit
-            && !checked_text.trim().is_empty()
-            && !["src/", "scripts/", ".ts", ".rs", ".py"]
+        if !is_delete_cleanup {
+            let has_source_habit = habits
                 .iter()
-                .any(|marker| checked_text.contains(marker))
-        {
-            reg_issues.push("当前习惯要求标明源码或脚本出处".to_string());
-        }
-        let has_concise_habit = habits
-            .iter()
-            .any(|h| h.rule_text.contains("精简") || h.rule_text.contains("铺垫"));
-        if has_concise_habit && char_count > 260 {
-            reg_issues.push("当前习惯要求正文不超过 260 字".to_string());
+                .any(|h| h.rule_text.contains("源码") || h.rule_text.contains("出处"));
+            if has_source_habit
+                && !checked_text.trim().is_empty()
+                && !["src/", "scripts/", ".ts", ".rs", ".py"]
+                    .iter()
+                    .any(|marker| checked_text.contains(marker))
+            {
+                reg_issues.push("当前习惯要求标明源码或脚本出处".to_string());
+            }
+            let has_concise_habit = habits
+                .iter()
+                .any(|h| h.rule_text.contains("精简") || h.rule_text.contains("铺垫"));
+            let concise_limit = if kind == "修正" && target_note.is_some() {
+                550
+            } else {
+                360
+            };
+            if has_concise_habit && char_count > concise_limit {
+                reg_issues.push(format!("当前习惯要求正文不超过 {concise_limit} 字"));
+            }
         }
         let regression_ok = reg_issues.is_empty();
         let regression_item = SelfCheckItem {
@@ -2412,7 +2433,9 @@ impl SevoStore {
             label: "回归检查".to_string(),
             passed: regression_ok,
             detail: if regression_ok {
-                if target_note.is_some() {
+                if is_delete_cleanup {
+                    "已关联个人笔记，确认执行整篇清理移除".to_string()
+                } else if target_note.is_some() {
                     format!("命中原文片段，且通过 {} 条整理习惯校验", habits.len())
                 } else {
                     format!("新增笔记校验通过，且符合 {} 条整理习惯", habits.len())
@@ -2627,6 +2650,27 @@ impl SevoStore {
         }
 
         if proposal.status == "approved" {
+            if proposal.kind == "清理" && proposal.after_text.trim().is_empty() {
+                let placeholder = NoteDetail {
+                    id: proposal.target_note_id.clone(),
+                    scope: "personal".to_string(),
+                    project: proposal.project.clone(),
+                    slug: target_slug,
+                    title: proposal.title.clone(),
+                    content: format!("已清理移除过时笔记《{}》", proposal.title),
+                    trigger_hint: proposal.trigger_hint.clone(),
+                    pinned: false,
+                    version: 1,
+                    updated_at: proposal.created_at.clone(),
+                    file_path: proposal.target_file_path.clone(),
+                    hit_count: 0,
+                    last_hit_at: String::new(),
+                };
+                return Ok(ApproveResult {
+                    proposal,
+                    updated_note: placeholder,
+                });
+            }
             let note = self.read_note(&proposal.target_note_id)?;
             return Ok(ApproveResult {
                 proposal,
@@ -2635,6 +2679,9 @@ impl SevoStore {
         }
 
         if proposal.target_note_id.trim().is_empty() {
+            if proposal.kind == "清理" {
+                return Err("清理型建议必须关联已有笔记".to_string());
+            }
             if proposal.after_text.trim().is_empty() {
                 return Err("新增笔记正文不能为空".to_string());
             }
@@ -2683,6 +2730,72 @@ impl SevoStore {
         if note.scope != "personal" {
             return Err("共享只读副本为只读文件，请先在个人笔记修改后推送".to_string());
         }
+
+        if proposal.kind == "清理" && proposal.after_text.trim().is_empty() {
+            let next_version = note.version + 1;
+            let now = now_str();
+            // 1. 记录整篇清理前的版本备份历史
+            self.conn
+                .execute(
+                    "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        note.id,
+                        next_version,
+                        note.content,
+                        format!("清理移除过时笔记：{}", proposal.title),
+                        now
+                    ],
+                )
+                .map_err(|e| format!("记录清理前版本备份失败: {e}"))?;
+
+            // 2. 删除个人笔记磁盘 Markdown 文件、notes_fts 索引、team_inbox 队列与 notes 记录
+            match fs::remove_file(Path::new(&note.file_path)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("删除过期笔记磁盘文件失败: {err}")),
+            }
+            self.conn
+                .execute("DELETE FROM notes_fts WHERE note_id = ?1", params![note.id])
+                .map_err(|e| format!("清理全文索引失败: {e}"))?;
+            self.conn
+                .execute("DELETE FROM team_inbox WHERE note_id = ?1", params![note.id])
+                .map_err(|e| format!("清理协作待发布队列失败: {e}"))?;
+            self.conn
+                .execute("DELETE FROM notes WHERE id = ?1", params![note.id])
+                .map_err(|e| format!("删除笔记记录失败: {e}"))?;
+
+            self.conn
+                .execute(
+                    "UPDATE proposals SET status = 'approved', needs_rewrite = 0 WHERE id = ?1",
+                    params![proposal.id],
+                )
+                .map_err(|e| format!("更新建议状态失败: {e}"))?;
+
+            self.maybe_auto_sync_skills();
+
+            let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
+            let placeholder_note = NoteDetail {
+                id: note.id,
+                scope: "personal".to_string(),
+                project: note.project,
+                slug: note.slug,
+                title: note.title.clone(),
+                content: format!("已清理移除过时笔记《{}》", note.title),
+                trigger_hint: note.trigger_hint,
+                pinned: false,
+                file_path: note.file_path,
+                version: next_version,
+                updated_at: now,
+                hit_count: note.hit_count,
+                last_hit_at: note.last_hit_at,
+            };
+            return Ok(ApproveResult {
+                proposal: updated_proposal,
+                updated_note: placeholder_note,
+            });
+        }
+
         let updated_content = if proposal.before_text.is_empty() {
             if proposal.after_text.trim().is_empty() {
                 return Err("待替换原文与新内容不能同时为空".to_string());
@@ -4796,6 +4909,15 @@ impl SevoStore {
             )
             .map_err(|e| format!("写入线索失败: {e}"))?;
 
+        let injected_note_ids = crate::agent_hub::lookup_injected_notes_for_session(
+            &self.data_dir,
+            None,
+            project_path.as_deref(),
+        );
+        if !injected_note_ids.is_empty() {
+            let _ = self.record_clue_injected_notes(&id, &injected_note_ids);
+        }
+
         self.get_clue(&id)
     }
 
@@ -5228,8 +5350,23 @@ impl SevoStore {
         title: &str,
         summary: &str,
     ) -> Result<(), String> {
+        let clean_project = project.trim();
+        let clean_kind = kind.trim();
         let clean_title = title.trim();
         if clean_title.is_empty() {
+            return Ok(());
+        }
+        let already_exists = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM dismissal_feedback WHERE project = ?1 AND kind = ?2 AND title = ?3 LIMIT 1",
+                params![clean_project, clean_kind, clean_title],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("查询忽略偏好失败: {e}"))?
+            .is_some();
+        if already_exists {
             return Ok(());
         }
         let short_summary: String = summary.trim().chars().take(160).collect();
@@ -5237,10 +5374,59 @@ impl SevoStore {
             .execute(
                 "INSERT INTO dismissal_feedback (project, kind, title, summary, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![project.trim(), kind.trim(), clean_title, short_summary, now_str()],
+                params![clean_project, clean_kind, clean_title, short_summary, now_str()],
             )
             .map_err(|e| format!("记录忽略偏好失败: {e}"))?;
         Ok(())
+    }
+
+    pub fn record_clue_injected_notes(&self, clue_id: &str, note_ids: &[String]) -> Result<(), String> {
+        let clean_cid = clue_id.trim();
+        if clean_cid.is_empty() || note_ids.is_empty() {
+            return Ok(());
+        }
+        let mut clean_ids: Vec<String> = Vec::new();
+        for nid in note_ids {
+            let t = nid.trim();
+            if !t.is_empty() && !clean_ids.iter().any(|x| x == t) {
+                clean_ids.push(t.to_string());
+            }
+        }
+        if clean_ids.is_empty() {
+            return Ok(());
+        }
+        let json_str = serde_json::to_string(&clean_ids)
+            .map_err(|e| format!("序列化会话注入笔记账本失败: {e}"))?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO clue_session_notes (clue_id, note_ids_json) VALUES (?1, ?2)",
+                params![clean_cid, json_str],
+            )
+            .map_err(|e| format!("写入线索因果账本失败: {e}"))?;
+        Ok(())
+    }
+
+    fn load_all_clue_injected_notes(&self) -> HashMap<String, Vec<String>> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT clue_id, note_ids_json FROM clue_session_notes")
+        else {
+            return HashMap::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) else {
+            return HashMap::new();
+        };
+        let mut map = HashMap::new();
+        for (cid, raw) in rows.flatten() {
+            if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+                if !ids.is_empty() {
+                    map.insert(cid, ids);
+                }
+            }
+        }
+        map
     }
 
     pub fn list_dismissal_feedback(&self, limit: usize) -> Result<Vec<DismissalFeedbackItem>, String> {
@@ -5511,6 +5697,24 @@ impl SevoStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    pub fn list_dismissed_rsi_pairs_pub(&self) -> HashSet<String> {
+        self.list_dismissed_rsi_pairs()
+    }
+
+    pub fn list_recent_dismissed_rsi_pairs(&self, limit: usize) -> Vec<String> {
+        let capped = limit.clamp(1, 100) as i64;
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT pair_key FROM rsi_dismissed_pairs ORDER BY rowid DESC LIMIT ?1")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![capped], |row| row.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
     /// 持久化标记复发对照对为「判定无关」，不再在健康体检中重复提醒
     pub fn dismiss_rsi_recurrence(&self, clue_id: &str, target_id: &str) -> Result<(), String> {
         let clue_trimmed = clue_id.trim();
@@ -5601,6 +5805,7 @@ impl SevoStore {
 
         // 2. 同类踩坑复发检测 + 命中后仍复发反向质检 + 存量脏线索计数
         let dismissed_pairs = self.list_dismissed_rsi_pairs();
+        let clue_injected_map = self.load_all_clue_injected_notes();
         let mut recurring_pitfalls: Vec<RsiRecurringItem> = Vec::new();
         let mut dirty_clue_count: usize = 0;
         let pending_clues = self.list_clues(Some("pending"))?;
@@ -5664,6 +5869,21 @@ impl SevoStore {
                     })
                     .unwrap_or_else(|| clue.project.clone());
 
+                // 汇总该线索所属会话曾实际注入过的笔记 ID 账本（优先持久化账本 + 实时会话账本兜底）
+                let mut session_injected_ids: Vec<String> = clue_injected_map
+                    .get(&clue.id)
+                    .cloned()
+                    .unwrap_or_default();
+                for live_id in crate::agent_hub::lookup_injected_notes_for_session(
+                    &self.data_dir,
+                    clue.canonical_thread_id.as_deref(),
+                    clue.project_path.as_deref(),
+                ) {
+                    if !session_injected_ids.iter().any(|x| x == &live_id) {
+                        session_injected_ids.push(live_id);
+                    }
+                }
+
                 let matched_note = if !clue.triage_status.trim().is_empty() {
                     let rel_id = clue.related_note_id.trim();
                     if rel_id.is_empty() {
@@ -5679,7 +5899,7 @@ impl SevoStore {
                     })
                 } else {
                     let notes = load_notes(&effective_project, &mut note_cache);
-                    if notes.is_empty() {
+                    let deterministic = if notes.is_empty() {
                         None
                     } else {
                         rsi::detect_clue_note_recurrence(
@@ -5688,10 +5908,59 @@ impl SevoStore {
                             &clue.anchors,
                             &notes,
                         )
+                    };
+                    if deterministic.is_some() {
+                        deterministic
+                    } else if !session_injected_ids.is_empty() {
+                        // 因果账本兜底：若本场会话已注入某篇笔记且新线索共享核心锚点，直接作为因果复发匹配
+                        let core_anchors = rsi::filter_display_clue_anchors(&clue.anchors);
+                        let mut causal_match = None;
+                        if !core_anchors.is_empty() {
+                            'inj_outer: for inj_id in &session_injected_ids {
+                                if dismissed_pairs
+                                    .contains(&format!("{}:{}", clue.id, inj_id.to_ascii_lowercase()))
+                                {
+                                    continue;
+                                }
+                                let Ok(detail) = self.read_note(inj_id) else {
+                                    continue;
+                                };
+                                if detail.scope != "personal" {
+                                    continue;
+                                }
+                                let note_anchors: Vec<String> = rsi::extract_code_anchors(&detail.content)
+                                    .into_iter()
+                                    .map(|a| a.to_ascii_lowercase())
+                                    .collect();
+                                let content_lower = detail.content.to_ascii_lowercase();
+                                for anchor in &core_anchors {
+                                    let a_lower = anchor.to_ascii_lowercase();
+                                    let anchor_hit = note_anchors.iter().any(|na| {
+                                        na == &a_lower
+                                            || na.ends_with(&format!("/{a_lower}"))
+                                            || a_lower.ends_with(&format!("/{na}"))
+                                    }) || content_lower.contains(&a_lower);
+                                    if anchor_hit {
+                                        causal_match = Some((
+                                            detail.id,
+                                            detail.title,
+                                            format!(
+                                                "本场会话已注入该笔记但仍发生同类纠偏/踩坑（共享核心锚点：{anchor}）"
+                                            ),
+                                            true,
+                                        ));
+                                        break 'inj_outer;
+                                    }
+                                }
+                            }
+                        }
+                        causal_match
+                    } else {
+                        None
                     }
                 };
 
-                if let Some((note_id, note_title, reason, high_confidence_match)) = matched_note {
+                if let Some((note_id, note_title, mut reason, high_confidence_match)) = matched_note {
                     if dismissed_pairs
                         .contains(&format!("{}:{}", clue.id, note_id.to_ascii_lowercase()))
                     {
@@ -5703,17 +5972,22 @@ impl SevoStore {
                     let meta = note_meta.get(&note_id).copied();
                     let note_hit_count = meta.map(|m| m.hit_count).unwrap_or(0);
                     let note_pinned = meta.map(|m| m.pinned).unwrap_or(false);
-                    let post_hit = meta
-                        .map(|m| {
-                            let hit_then_recurred = m.hit_count > 0
-                                && !m.last_hit_at.is_empty()
-                                && clue.created_at.as_str() >= m.last_hit_at.as_str();
-                            let pinned_anchor_recurred = m.pinned
-                                && high_confidence_match
-                                && clue.created_at.as_str() >= m.updated_at.as_str();
-                            hit_then_recurred || pinned_anchor_recurred
-                        })
-                        .unwrap_or(false);
+                    let causal_injected = session_injected_ids.iter().any(|id| id == &note_id);
+                    if causal_injected && !reason.contains("本场会话已注入该笔记") {
+                        reason = format!("本场会话已注入该笔记但仍发生同类纠偏/踩坑（{reason}）");
+                    }
+                    let post_hit = causal_injected
+                        || meta
+                            .map(|m| {
+                                let hit_then_recurred = m.hit_count > 0
+                                    && !m.last_hit_at.is_empty()
+                                    && clue.created_at.as_str() >= m.last_hit_at.as_str();
+                                let pinned_anchor_recurred = m.pinned
+                                    && high_confidence_match
+                                    && clue.created_at.as_str() >= m.updated_at.as_str();
+                                hit_then_recurred || pinned_anchor_recurred
+                            })
+                            .unwrap_or(false);
                     let note_excerpt = self
                         .read_note(&note_id)
                         .ok()
@@ -11520,5 +11794,133 @@ mod tests {
                 || db == Path::new("/Users/alice/.sevo/sevo.db")
         });
         assert_eq!(resolved_direct, agy_sandbox_home.join(".sevo"));
+    }
+
+    #[test]
+    fn test_v060_whole_note_delete_proposal_dismiss_feedback_and_causal_recurrence() {
+        let tmp = TempDirGuard::new("v060-store");
+        let data_dir = tmp.path.join("sevo-data");
+        let repo_dir = tmp.path.join("sevo-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let store = SevoStore::open(data_dir.clone()).expect("open store");
+        store
+            .add_project_path("sevo", &repo_dir.to_string_lossy())
+            .unwrap();
+
+        // 1. Whole-note DELETE proposal (`kind == "清理"`, empty `after_text`) passes self-check,
+        //    records revision backup, deletes disk file + notes + FTS, and returns placeholder
+        let obsolete = store
+            .create_note(
+                "sevo",
+                "已废弃旧同步方案",
+                "# 已废弃旧同步方案\n\n- 旧方案已由 v0.6.0 新机制取代\n",
+            )
+            .unwrap();
+        let obsolete_path = PathBuf::from(&obsolete.file_path);
+        assert!(obsolete_path.is_file());
+
+        let del_sub = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "清理".to_string(),
+                title: "清理已废弃旧同步方案".to_string(),
+                scene: "新机制已完全替代旧同步方案".to_string(),
+                note_id: Some(obsolete.id.clone()),
+                target_slug: None,
+                before_text: Some(obsolete.content.clone()),
+                after_text: String::new(),
+                trigger_hint: None,
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .expect("delete cleanup proposal should pass self-check");
+        assert!(del_sub.self_check.all_passed);
+
+        let approved_del = store
+            .approve_proposal(&del_sub.proposal.id)
+            .expect("approve delete cleanup");
+        assert_eq!(approved_del.proposal.status, "approved");
+        assert!(!obsolete_path.exists(), "disk markdown must be deleted");
+        assert!(store.read_note(&obsolete.id).is_err(), "notes row must be deleted");
+        assert!(store
+            .search_notes(Some("已废弃旧同步方案"), Some("personal"), Some("sevo"))
+            .unwrap()
+            .is_empty());
+        // Revision backup preserved
+        let rev_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM revisions WHERE note_id = ?1",
+                params![obsolete.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(rev_count >= 2, "backup revision must be recorded before deletion");
+        // Idempotent re-approve succeeds cleanly with placeholder
+        let re_approved = store.approve_proposal(&del_sub.proposal.id).unwrap();
+        assert!(re_approved.updated_note.content.contains("已清理移除过时笔记"));
+
+        // 2. dismiss_proposal persists into dismissal_feedback without duplicating identical entries
+        let noisy_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "单次测试日志噪音".to_string(),
+                scene: "临时单次调试日志".to_string(),
+                note_id: None,
+                target_slug: Some("temp-noise-note".to_string()),
+                before_text: None,
+                after_text: "- 临时调试日志输出".to_string(),
+                trigger_hint: None,
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .unwrap();
+        store.dismiss_proposal(&noisy_prop.proposal.id).unwrap();
+        let feedback = store.list_dismissal_feedback(10).unwrap();
+        assert!(feedback
+            .iter()
+            .any(|f| f.title == "单次测试日志噪音" && f.kind == "提案·新增"));
+
+        // 3. Causal ledger marks clue sharing core anchor with session-injected note as post_hit_recurrence
+        let live_note = store
+            .create_note(
+                "sevo",
+                "构建脚本路径规范",
+                "# 构建脚本路径规范\n\n- 严禁遗漏 `src-tauri/src/build_checks.rs` 的特性校验。\n",
+            )
+            .unwrap();
+        store
+            .update_note_trigger(&live_note.id, "修改 Rust 构建配置时查阅")
+            .unwrap();
+        // Also ensure pinned/hit_count alone isn't required when session ledger recorded injection
+        assert_eq!(store.read_note(&live_note.id).unwrap().hit_count, 0);
+
+        let clue = store
+            .insert_collected_clue(
+                "claude",
+                Some("conv-causal-99"),
+                Some(&repo_dir.to_string_lossy()),
+                "sevo",
+                "用户纠正",
+                "用户纠正：不要漏掉 src-tauri/src/build_checks.rs 特性检查",
+                "本场虽然提醒过构建规范但仍踩坑",
+                &["src-tauri/src/build_checks.rs".to_string()],
+                "用户：不要漏掉 src-tauri/src/build_checks.rs",
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .record_clue_injected_notes(&clue.id, &[live_note.id.clone()])
+            .unwrap();
+
+        let report = store.get_rsi_health_report().expect("rsi health report");
+        let rec = report
+            .recurring_pitfalls
+            .iter()
+            .find(|r| r.clue_id == clue.id && r.note_id == live_note.id)
+            .expect("causal recurrence must be detected");
+        assert_eq!(rec.recurrence_kind, "post_hit_recurrence");
+        assert!(rec.reason.contains("本场会话已注入该笔记"));
     }
 }

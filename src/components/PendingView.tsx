@@ -75,6 +75,13 @@ interface PendingViewProps {
   onRestoreClue?: (clueId: string) => Promise<void>
   onClearProcessedClues: () => Promise<void>
   onPromoteToTeam: (noteId: string, title: string, project?: string) => void
+  noteVersions?: Record<string, number>
+  synthesizingSkillKey?: string | null
+  onSynthesizeSkill?: (options: {
+    key: string
+    project?: string
+    focusHint?: string
+  }) => Promise<void>
   onAddHabit: (ruleText: string) => Promise<void>
   onUpdateHabit: (id: number, ruleText: string) => Promise<void>
   onDeleteHabit: (id: number) => Promise<void>
@@ -137,6 +144,26 @@ function countTextLines(text: string): number {
   return text.split('\n').length
 }
 
+function shouldOfferSkillEscalation(proposal: Proposal, noteVersion?: number): boolean {
+  if (proposal.targetType === 'skill') return false
+  if (proposal.kind === '清理' && !proposal.afterText.trim()) return false
+  if ((noteVersion ?? 0) >= 3 || proposal.revisionCount >= 2) {
+    return true
+  }
+  const text = `${proposal.afterText}\n${proposal.sourceContext}`
+  const hasCommandOrFence =
+    text.includes('```') ||
+    /(?:^|\s)(?:pnpm|npm|cargo|git|python3?|bash|sh|curl|sevo-mcp)\s+/m.test(text)
+  const numberedStepCount = (proposal.afterText.match(/^\s*\d+\.\s+/gm) ?? []).length
+  const checklistCount = (proposal.afterText.match(/^\s*-\s+\[[ xX]\]/gm) ?? []).length
+  const hasChecklistHint = /步骤|核查|清单|工作流|SOP/i.test(text)
+  return (
+    numberedStepCount >= 3 ||
+    checklistCount >= 2 ||
+    (hasCommandOrFence && (numberedStepCount >= 2 || hasChecklistHint))
+  )
+}
+
 export function PendingView({
   proposals,
   clues,
@@ -168,6 +195,9 @@ export function PendingView({
   onRestoreClue,
   onClearProcessedClues,
   onPromoteToTeam,
+  noteVersions,
+  synthesizingSkillKey = null,
+  onSynthesizeSkill,
   onAddHabit,
   onUpdateHabit,
   onDeleteHabit,
@@ -996,9 +1026,16 @@ export function PendingView({
             filteredProposals.map((proposal) => {
               const isBusy = busyId === proposal.id
               const isApproved = proposal.status === 'approved'
+              const isDeleteCleanup = proposal.kind === '清理' && !proposal.afterText.trim()
               const pushed = Boolean(pushedNoteIds[proposal.targetNoteId])
               const removedLines = countTextLines(proposal.beforeText)
               const addedLines = countTextLines(proposal.afterText)
+              const targetVersion = proposal.targetNoteId
+                ? noteVersions?.[proposal.targetNoteId]
+                : undefined
+              const showSkillEscalation =
+                Boolean(onSynthesizeSkill) && shouldOfferSkillEscalation(proposal, targetVersion)
+              const isSynthesizingSkill = synthesizingSkillKey === proposal.id
 
               return (
                 <section
@@ -1048,38 +1085,62 @@ export function PendingView({
                     {/* 2. 改动对比 — 轻描边 + 柔润色块 */}
                     <div className="overflow-hidden rounded-lg border border-zinc-200/60 dark:border-zinc-800/60 bg-white dark:bg-zinc-900">
                       <div className="flex items-center justify-between gap-3 border-b border-zinc-200/50 dark:border-zinc-800/50 bg-zinc-50/75 dark:bg-zinc-800/75 px-3.5 py-1.5 text-xs">
-                        <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">改动对比</span>
+                        <span className="text-[11.5px] font-medium text-zinc-500 dark:text-zinc-400">
+                          {isDeleteCleanup ? '整篇移除预览' : '改动对比'}
+                        </span>
                         <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
                           <span className="text-red-600/85 dark:text-red-400/85">-{removedLines} 行</span>
-                          <span className="text-zinc-300 dark:text-zinc-600">/</span>
-                          <span className="text-emerald-700/90 dark:text-emerald-400/90">+{addedLines} 行</span>
+                          {isDeleteCleanup ? (
+                            <span className="text-red-600/85 dark:text-red-400/85">· 整篇移除</span>
+                          ) : (
+                            <>
+                              <span className="text-zinc-300 dark:text-zinc-600">/</span>
+                              <span className="text-emerald-700/90 dark:text-emerald-400/90">+{addedLines} 行</span>
+                            </>
+                          )}
                         </span>
                       </div>
                       <div className="max-h-96 divide-y divide-zinc-200/50 dark:divide-zinc-800/50 overflow-y-auto font-mono text-xs/5">
-                        {proposal.beforeText.trim() ? (
-                          <div className="bg-red-500/10 px-3.5 py-2 text-red-900 dark:bg-red-500/15 dark:text-red-300">
-                            {proposal.beforeText.split('\n').map((line, idx) => (
-                              <div key={idx} className="whitespace-pre-wrap break-words">
-                                - {line}
-                              </div>
-                            ))}
+                        {isDeleteCleanup ? (
+                          <div className="bg-red-500/10 px-3.5 py-2.5 text-red-900 dark:bg-red-500/15 dark:text-red-300">
+                            {proposal.beforeText.trim() ? (
+                              proposal.beforeText.split('\n').map((line, idx) => (
+                                <div key={idx} className="whitespace-pre-wrap break-words">
+                                  - {line}
+                                </div>
+                              ))
+                            ) : (
+                              <div className="italic">将整篇移除该过期笔记并清理本地检索索引</div>
+                            )}
                           </div>
                         ) : (
-                          <div className="bg-muted px-3.5 py-2 text-muted-foreground italic">
-                            （新建个人笔记，无旧内容替换）
-                          </div>
-                        )}
-                        <div className="bg-emerald-500/10 px-3.5 py-2 text-emerald-900 dark:bg-emerald-500/15 dark:text-emerald-300">
-                          {proposal.afterText.trim() ? (
-                            proposal.afterText.split('\n').map((line, idx) => (
-                              <div key={idx} className="whitespace-pre-wrap break-words">
-                                + {line}
+                          <>
+                            {proposal.beforeText.trim() ? (
+                              <div className="bg-red-500/10 px-3.5 py-2 text-red-900 dark:bg-red-500/15 dark:text-red-300">
+                                {proposal.beforeText.split('\n').map((line, idx) => (
+                                  <div key={idx} className="whitespace-pre-wrap break-words">
+                                    - {line}
+                                  </div>
+                                ))}
                               </div>
-                            ))
-                          ) : (
-                            <div className="italic text-emerald-800 dark:text-emerald-400">+ （直接删除该条失效说明）</div>
-                          )}
-                        </div>
+                            ) : (
+                              <div className="bg-muted px-3.5 py-2 text-muted-foreground italic">
+                                （新建个人笔记，无旧内容替换）
+                              </div>
+                            )}
+                            <div className="bg-emerald-500/10 px-3.5 py-2 text-emerald-900 dark:bg-emerald-500/15 dark:text-emerald-300">
+                              {proposal.afterText.trim() ? (
+                                proposal.afterText.split('\n').map((line, idx) => (
+                                  <div key={idx} className="whitespace-pre-wrap break-words">
+                                    + {line}
+                                  </div>
+                                ))
+                              ) : (
+                                <div className="italic text-emerald-800 dark:text-emerald-400">+ （直接删除该条失效说明）</div>
+                              )}
+                            </div>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1087,21 +1148,45 @@ export function PendingView({
                   {/* 操作栏 */}
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/55 dark:border-zinc-800/55 pt-3.5">
                     <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                      采纳后立即改写本地 Markdown 文件并保存版本快照。
+                      {isDeleteCleanup
+                        ? '确认移除后将先备份版本快照，再删除本地笔记文件与检索索引。'
+                        : '采纳后立即改写本地 Markdown 文件并保存版本快照。'}
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      {isApproved ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {showSkillEscalation && onSynthesizeSkill && (
                         <Button
                           variant="outline"
-                          disabled={pushed}
+                          disabled={synthesizingSkillKey !== null}
                           onClick={() =>
-                            onPromoteToTeam(proposal.targetNoteId, proposal.title, proposal.project)
+                            void onSynthesizeSkill({
+                              key: proposal.id,
+                              project: proposal.project,
+                              focusHint: `将《${proposal.title}》的流程规范提炼为可执行工作流 Skill：${proposal.triggerHint || proposal.sourceContext}`,
+                            })
                           }
                         >
-                          <Share2 data-slot="icon" strokeWidth={1.75} />
-                          <span>{pushed ? '已分享到项目共享' : '分享到项目共享'}</span>
+                          {isSynthesizingSkill ? (
+                            <Loader2 data-slot="icon" className="animate-spin" strokeWidth={1.75} />
+                          ) : (
+                            <Sparkles data-slot="icon" strokeWidth={1.75} />
+                          )}
+                          <span>{isSynthesizingSkill ? '提炼 Skill 中…' : '提炼为工作流 Skill'}</span>
                         </Button>
+                      )}
+                      {isApproved ? (
+                        !isDeleteCleanup && (
+                          <Button
+                            variant="outline"
+                            disabled={pushed}
+                            onClick={() =>
+                              onPromoteToTeam(proposal.targetNoteId, proposal.title, proposal.project)
+                            }
+                          >
+                            <Share2 data-slot="icon" strokeWidth={1.75} />
+                            <span>{pushed ? '已分享到项目共享' : '分享到项目共享'}</span>
+                          </Button>
+                        )
                       ) : (
                         <>
                           <Button
@@ -1116,7 +1201,7 @@ export function PendingView({
                             disabled={isBusy}
                             onClick={() => onApprove(proposal.id)}
                           >
-                            采纳
+                            {isDeleteCleanup ? '确认移除笔记' : '采纳'}
                           </Button>
                         </>
                       )}
