@@ -130,7 +130,66 @@ impl AutomationController {
                 state.recent_runs = logs;
             }
         }
+        if !state.running {
+            if let Some(label) = curator::current_curator_task_label() {
+                state.running = true;
+                state.phase = if label.contains("初筛") {
+                    "triaging".to_string()
+                } else {
+                    "curating".to_string()
+                };
+                if state.detail.is_empty() {
+                    state.detail = format!("正在{label}…");
+                }
+            }
+        }
         state
+    }
+
+    fn begin_manual_task(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Arc<Mutex<SevoStore>>,
+        phase: &str,
+        detail: &str,
+    ) -> bool {
+        let claimed = if let Ok(mut rt) = self.runtime.lock() {
+            if rt.running {
+                false
+            } else {
+                rt.running = true;
+                rt.phase = phase.to_string();
+                rt.detail = detail.to_string();
+                true
+            }
+        } else {
+            false
+        };
+        if claimed {
+            if let Ok(guard) = store.lock() {
+                let snap = self.snapshot_with_store(&guard);
+                let _ = app.emit("sevo:automation-status", &snap);
+            }
+        }
+        claimed
+    }
+
+    fn finish_manual_task(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Arc<Mutex<SevoStore>>,
+        claimed: bool,
+    ) {
+        if !claimed {
+            return;
+        }
+        if curator::current_curator_task_label().is_none() {
+            self.update_and_emit(app, store, |rt| {
+                rt.running = false;
+                rt.phase = "idle".to_string();
+                rt.detail.clear();
+            });
+        }
     }
 
     fn update_and_emit(
@@ -478,8 +537,25 @@ fn run_automation_pipeline_now(state: State<AppState>) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn stop_automation_pipeline(state: State<AppState>) -> Result<bool, String> {
-    Ok(state.automation.request_stop())
+fn stop_automation_pipeline(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+) -> Result<bool, String> {
+    let mut stopped = state.automation.request_stop();
+    if let Ok(map) = state.curate_cancel.lock() {
+        for flag in map.values() {
+            flag.store(true, Ordering::SeqCst);
+            stopped = true;
+        }
+    }
+    if stopped {
+        state.automation.update_and_emit(&app, &state.store, |rt| {
+            if rt.running {
+                rt.detail = "正在停止当前任务…".to_string();
+            }
+        });
+    }
+    Ok(stopped)
 }
 
 #[tauri::command]
@@ -514,6 +590,7 @@ async fn sanitize_existing_clues(state: State<'_, AppState>) -> Result<SanitizeC
 
 #[tauri::command]
 async fn self_heal_rsi_note(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     kind: String,
     note_id: String,
@@ -521,7 +598,15 @@ async fn self_heal_rsi_note(
     engine: Option<String>,
 ) -> Result<SelfHealResult, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let detail = if kind.trim() == "stale_anchor" {
+        "正在核查笔记代码…"
+    } else {
+        "正在合并复发笔记…"
+    };
+    let claimed = state
+        .automation
+        .begin_manual_task(&app, &state.store, "curating", detail);
+    let res = tauri::async_runtime::spawn_blocking(move || {
         curator::self_heal_rsi_note(
             data_dir,
             &kind,
@@ -531,11 +616,16 @@ async fn self_heal_rsi_note(
         )
     })
     .await
-    .map_err(|e| format!("后台自愈修订任务异常: {e}"))?
+    .map_err(|e| format!("后台自愈修订任务异常: {e}"));
+    state
+        .automation
+        .finish_manual_task(&app, &state.store, claimed);
+    res?
 }
 
 #[tauri::command]
 async fn self_heal_rsi_skill(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     slug: String,
     issue_kind: String,
@@ -544,7 +634,13 @@ async fn self_heal_rsi_skill(
     engine: Option<String>,
 ) -> Result<SelfHealResult, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let claimed = state.automation.begin_manual_task(
+        &app,
+        &state.store,
+        "curating",
+        "正在升级工作流 Skill…",
+    );
+    let res = tauri::async_runtime::spawn_blocking(move || {
         curator::self_heal_rsi_skill(
             data_dir,
             &slug,
@@ -555,18 +651,29 @@ async fn self_heal_rsi_skill(
         )
     })
     .await
-    .map_err(|e| format!("后台 Skill 自愈修订任务异常: {e}"))?
+    .map_err(|e| format!("后台 Skill 自愈修订任务异常: {e}"));
+    state
+        .automation
+        .finish_manual_task(&app, &state.store, claimed);
+    res?
 }
 
 #[tauri::command]
 async fn synthesize_workflow_skill(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     project: Option<String>,
     focus_hint: Option<String>,
     engine: Option<String>,
 ) -> Result<SelfHealResult, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let claimed = state.automation.begin_manual_task(
+        &app,
+        &state.store,
+        "curating",
+        "正在总结工作流 Skill…",
+    );
+    let res = tauri::async_runtime::spawn_blocking(move || {
         curator::synthesize_workflow_skill(
             data_dir,
             project.as_deref(),
@@ -575,7 +682,11 @@ async fn synthesize_workflow_skill(
         )
     })
     .await
-    .map_err(|e| format!("后台提炼工作流 Skill 任务异常: {e}"))?
+    .map_err(|e| format!("后台提炼工作流 Skill 任务异常: {e}"));
+    state
+        .automation
+        .finish_manual_task(&app, &state.store, claimed);
+    res?
 }
 
 #[tauri::command]
@@ -868,6 +979,13 @@ async fn triage_clues(
     let run_key_for_task = run_key.clone();
     let cancel_for_task = cancel_flag.clone();
 
+    let claimed = state.automation.begin_manual_task(
+        &app,
+        &state.store,
+        "triaging",
+        "正在执行快模型初筛线索…",
+    );
+
     let res = tauri::async_runtime::spawn_blocking(move || {
         curator::triage_pending_clues_with_progress(
             data_dir,
@@ -887,6 +1005,9 @@ async fn triage_clues(
             map.remove(key);
         }
     }
+    state
+        .automation
+        .finish_manual_task(&app, &state.store, claimed);
 
     let final_res = res?;
     let finished_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -910,7 +1031,7 @@ async fn triage_clues(
             quality_engine_used: String::new(),
             error: String::new(),
         }),
-        Err(err) if !cancelled => Some(AutomationRunLog {
+        Err(err) if !cancelled && !curator::is_busy_conflict_error(err) => Some(AutomationRunLog {
             id: format!("run-{}", chrono::Local::now().timestamp_millis()),
             started_at,
             finished_at: finished_at.clone(),
@@ -973,6 +1094,13 @@ async fn curate_clues(
     let app_for_sink = app.clone();
     let cancel_for_task = cancel_flag.clone();
 
+    let claimed = state.automation.begin_manual_task(
+        &app,
+        &state.store,
+        "curating",
+        "正在执行总编提炼提案…",
+    );
+
     let result = tauri::async_runtime::spawn_blocking(move || {
         let sink: curator::CurateProgressSink = Arc::new(move |event: CurateProgressEvent| {
             let _ = app_for_sink.emit("sevo:curate-progress", &event);
@@ -987,12 +1115,16 @@ async fn curate_clues(
         )
     })
     .await
-    .map_err(|e| format!("后台总编提炼任务异常: {e}"))?;
+    .map_err(|e| format!("后台总编提炼任务异常: {e}"));
 
     if let Ok(mut map) = cancel_registry.lock() {
         map.remove(&run_id);
     }
+    state
+        .automation
+        .finish_manual_task(&app, &state.store, claimed);
 
+    let result = result?;
     let finished_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let cancelled = cancel_flag.load(Ordering::SeqCst);
     let log_entry = match &result {
@@ -1018,7 +1150,7 @@ async fn curate_clues(
             quality_engine_used: r.engine_used.clone(),
             error: String::new(),
         }),
-        Err(err) if !cancelled => Some(AutomationRunLog {
+        Err(err) if !cancelled && !curator::is_busy_conflict_error(err) => Some(AutomationRunLog {
             id: format!("run-{}", chrono::Local::now().timestamp_millis()),
             started_at,
             finished_at: finished_at.clone(),
@@ -1672,7 +1804,7 @@ pub fn run() {
                     });
 
                     if let Some(trigger) = run_trigger {
-                        if !curator::is_curator_busy() {
+                        if !curator::is_curator_busy() && !automation_bg.is_running() {
                             last_pipeline = std::time::Instant::now();
                             automation_bg.cancel_flag.store(false, Ordering::SeqCst);
                             let cancel_flag = automation_bg.cancel_flag.clone();
@@ -1686,6 +1818,7 @@ pub fn run() {
                             let mut quality_engine_used = String::new();
                             let mut pause_note = String::new();
                             let mut run_error = String::new();
+                            let mut busy_yielded = false;
 
                             // 阶段 1：扫描本机线索（scan_event 刚扫过则跳过重复扫描）
                             if trigger != "scan_event" {
@@ -1753,7 +1886,7 @@ pub fn run() {
                                         rt.running = true;
                                         rt.phase = "triaging".to_string();
                                         rt.detail = format!(
-                                            "快模型初筛第 {batch_idx}/{max_batches} 批（剩余 {remaining_untriaged} 条未初筛）"
+                                            "快模型初筛第 {batch_idx}/{max_batches} 批 · 剩余 {remaining_untriaged} 条"
                                         );
                                     });
                                     let triage_dir = data_dir_auto.clone();
@@ -1783,6 +1916,8 @@ pub fn run() {
                                         Ok(Err(e)) => {
                                             if cancel_flag.load(Ordering::SeqCst) {
                                                 pause_note = "已手动停止本轮流水线".to_string();
+                                            } else if curator::is_busy_conflict_error(&e) {
+                                                busy_yielded = true;
                                             } else {
                                                 run_error = format!("快模型初筛失败：{e}");
                                             }
@@ -1800,7 +1935,8 @@ pub fn run() {
                             }
 
                             // 阶段 3：高质量模型提炼成「待确认提案」（full_pipeline 或手动模式下手动跑一轮）
-                            let should_curate = run_error.is_empty()
+                            let should_curate = !busy_yielded
+                                && run_error.is_empty()
                                 && !cancel_flag.load(Ordering::SeqCst)
                                 && (settings.mode == "full_pipeline"
                                     || (settings.mode == "manual" && trigger == "manual"));
@@ -1841,7 +1977,7 @@ pub fn run() {
                                     };
                                     if pending_props >= settings.max_pending_proposals as usize {
                                         pause_note = format!(
-                                            "待确认提案已达上限 ({pending_props}/{})，已暂停自动提炼",
+                                            "待确认提案已达 {pending_props}/{} 上限，已暂停自动提炼",
                                             settings.max_pending_proposals
                                         );
                                         break;
@@ -1853,7 +1989,7 @@ pub fn run() {
                                         rt.running = true;
                                         rt.phase = "curating".to_string();
                                         rt.detail = format!(
-                                            "高质量模型提炼第 {batch_idx}/{max_curate_batches} 批（待提炼高价值 {kept_total} 条）"
+                                            "高质量提炼第 {batch_idx}/{max_curate_batches} 批 · 待提炼 {kept_total} 条"
                                         );
                                     });
                                     let curate_dir = data_dir_auto.clone();
@@ -1883,6 +2019,8 @@ pub fn run() {
                                         Ok(Err(e)) => {
                                             if cancel_flag.load(Ordering::SeqCst) {
                                                 pause_note = "已手动停止本轮流水线".to_string();
+                                            } else if curator::is_busy_conflict_error(&e) {
+                                                busy_yielded = true;
                                             } else {
                                                 run_error = format!("高质量提炼失败：{e}");
                                             }
@@ -1902,7 +2040,8 @@ pub fn run() {
                             }
 
                             let mut auto_healed_silent = 0usize;
-                            if settings.mode == "full_pipeline"
+                            if !busy_yielded
+                                && settings.mode == "full_pipeline"
                                 && run_error.is_empty()
                                 && !cancel_flag.load(Ordering::SeqCst)
                             {

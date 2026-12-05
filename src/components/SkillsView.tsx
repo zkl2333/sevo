@@ -57,6 +57,14 @@ interface SkillsViewProps {
   onOpenKnowledge: (project?: string) => void
   onProposalCreated?: () => void
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
+  aiBusy?: boolean
+  aiBusyLabel?: string
+  synthesizingSkillKey?: string | null
+  onSynthesizeSkill?: (options: {
+    key: string
+    project?: string
+    focusHint?: string
+  }) => Promise<boolean>
 }
 
 const NEW_SKILL_TEMPLATE = `---
@@ -94,6 +102,10 @@ export function SkillsView({
   onOpenKnowledge,
   onProposalCreated,
   onNotify,
+  aiBusy = false,
+  aiBusyLabel = '',
+  synthesizingSkillKey = null,
+  onSynthesizeSkill,
 }: SkillsViewProps) {
   const [hub, setHub] = useState<SkillHubState | null>(null)
   const [loading, setLoading] = useState(true)
@@ -129,7 +141,9 @@ export function SkillsView({
   const [synthOpen, setSynthOpen] = useState(false)
   const [synthProject, setSynthProject] = useState('')
   const [synthFocus, setSynthFocus] = useState('')
-  const [synthesizing, setSynthesizing] = useState(false)
+  const [localSynthesizing, setLocalSynthesizing] = useState(false)
+  const synthesizing = localSynthesizing || synthesizingSkillKey === 'skills-view'
+  const synthBlocked = synthesizing || aiBusy
 
   const refreshHub = useCallback(async () => {
     try {
@@ -442,7 +456,21 @@ export function SkillsView({
   }
 
   const handleSynthesizeSkill = async () => {
-    setSynthesizing(true)
+    if (synthBlocked) return
+    if (onSynthesizeSkill) {
+      const ok = await onSynthesizeSkill({
+        key: 'skills-view',
+        project: synthProject.trim() || undefined,
+        focusHint: synthFocus.trim() || undefined,
+      })
+      if (ok) {
+        setSynthOpen(false)
+        setSynthFocus('')
+        onProposalCreated?.()
+      }
+      return
+    }
+    setLocalSynthesizing(true)
     try {
       const res = await api.synthesizeWorkflowSkill({
         project: synthProject.trim() || undefined,
@@ -458,7 +486,7 @@ export function SkillsView({
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error')
     } finally {
-      setSynthesizing(false)
+      setLocalSynthesizing(false)
     }
   }
 
@@ -513,9 +541,25 @@ export function SkillsView({
         </div>
 
         <div className="flex flex-wrap shrink-0 items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setSynthOpen(true)}>
-            <Sparkles className="size-3.5 text-amber-500" strokeWidth={1.8} />
-            <span>从经验总结 Skill</span>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={synthBlocked}
+            title={aiBusy ? aiBusyLabel || '当前已有任务正在执行' : undefined}
+            onClick={() => setSynthOpen(true)}
+          >
+            {synthBlocked ? (
+              <Loader2 className="size-3.5 animate-spin text-amber-500" strokeWidth={1.8} />
+            ) : (
+              <Sparkles className="size-3.5 text-amber-500" strokeWidth={1.8} />
+            )}
+            <span>
+              {synthesizing
+                ? '总编总结中…'
+                : aiBusy
+                  ? '后台运行中…'
+                  : '从经验总结 Skill'}
+            </span>
           </Button>
 
           <Button variant="outline" size="sm" onClick={openNewSkillEditor}>
@@ -1409,15 +1453,22 @@ export function SkillsView({
           </Button>
           <Button
             variant="default"
-            disabled={synthesizing}
+            disabled={synthBlocked}
+            title={aiBusy ? aiBusyLabel || '当前已有任务正在执行' : undefined}
             onClick={() => void handleSynthesizeSkill()}
           >
-            {synthesizing ? (
+            {synthBlocked ? (
               <Loader2 className="size-3.5 animate-spin" />
             ) : (
               <Sparkles className="size-3.5" strokeWidth={1.8} />
             )}
-            <span>{synthesizing ? '总编总结中…' : '生成 Skill 提案'}</span>
+            <span>
+              {synthesizing
+                ? '总编总结中…'
+                : aiBusy
+                  ? '后台运行中…'
+                  : '生成 Skill 提案'}
+            </span>
           </Button>
         </DialogActions>
       </Dialog>

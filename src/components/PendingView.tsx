@@ -86,7 +86,12 @@ interface PendingViewProps {
     key: string
     project?: string
     focusHint?: string
-  }) => Promise<void>
+  }) => Promise<boolean | void>
+  aiBusy?: boolean
+  aiBusyPhase?: string
+  aiBusyLabel?: string
+  onStopAi?: () => void
+  onOpenRuns?: () => void
   onAddHabit: (ruleText: string) => Promise<void>
   onUpdateHabit: (id: number, ruleText: string) => Promise<void>
   onDeleteHabit: (id: number) => Promise<void>
@@ -210,6 +215,11 @@ export function PendingView({
   noteVersions,
   synthesizingSkillKey = null,
   onSynthesizeSkill,
+  aiBusy = false,
+  aiBusyPhase = 'idle',
+  aiBusyLabel = '',
+  onStopAi,
+  onOpenRuns,
   onAddHabit,
   onUpdateHabit,
   onDeleteHabit,
@@ -304,14 +314,29 @@ export function PendingView({
   const isCuratingBatch =
     curatingTarget === '__all__' ||
     (curatingTarget !== null && pendingClues.length > 0 && curatingTarget === pendingClues[0]?.id)
+  const curateBusy = isCuratingBatch || (aiBusy && aiBusyPhase === 'curating')
+  const triageBusy = triagingClues || (aiBusy && aiBusyPhase === 'triaging')
+  const curateButtonLabel = curateBusy
+    ? '总编提炼中…'
+    : aiBusy
+      ? '任务执行中…'
+      : effectiveProjectFilter
+        ? '提炼当前项目'
+        : '一键提炼提案'
   const canCurate =
-    availableEngines.length > 0 && pendingClueCount > 0 && !isAnyCurating && !triagingClues && !scanningSessions
+    availableEngines.length > 0 &&
+    pendingClueCount > 0 &&
+    !isAnyCurating &&
+    !triagingClues &&
+    !scanningSessions &&
+    !aiBusy
   const canTriage =
     availableEngines.length > 0 &&
     untriagedClueCount > 0 &&
     !isAnyCurating &&
     !triagingClues &&
     !scanningSessions &&
+    !aiBusy &&
     Boolean(onTriageClues)
 
   const visibleClues = clueSubFilter === 'pending' ? pendingClues : processedClues
@@ -573,19 +598,25 @@ export function PendingView({
                   className="h-8"
                   disabled={!canTriage}
                   onClick={() => void onTriageClues(effectiveProjectFilter || undefined)}
-                  title="使用快模型每批初筛最多 25 条未筛选线索，静音归档过程态噪音并按价值分级"
+                  title={
+                    aiBusy
+                      ? aiBusyLabel || '当前已有任务正在执行'
+                      : '使用快模型每批初筛最多 25 条未筛选线索，静音归档过程态噪音并按价值分级'
+                  }
                 >
-                  {triagingClues ? (
+                  {triageBusy ? (
                     <Loader2 className="size-3.5 shrink-0 animate-spin text-emerald-500" strokeWidth={1.85} />
                   ) : (
                     <Zap className="size-3.5 shrink-0 text-emerald-500" strokeWidth={1.85} />
                   )}
                   <span>
-                    {triagingClues
+                    {triageBusy
                       ? '快模型初筛中…'
-                      : untriagedClueCount > 0
-                        ? `快模型初筛 ${untriagedClueCount} 条`
-                        : '已全部初筛'}
+                      : aiBusy
+                        ? '任务执行中…'
+                        : untriagedClueCount > 0
+                          ? `快模型初筛 ${untriagedClueCount} 条`
+                          : '已全部初筛'}
                   </span>
                 </Button>
               )}
@@ -595,25 +626,50 @@ export function PendingView({
                 size="sm"
                 className="h-8"
                 disabled={!canCurate}
+                title={aiBusy ? aiBusyLabel || '当前已有任务正在执行' : undefined}
                 onClick={() => void handleCurateAction()}
               >
-                {isCuratingBatch ? (
+                {curateBusy ? (
                   <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
                 ) : (
                   <Sparkles className="size-3.5 shrink-0" strokeWidth={1.75} />
                 )}
-                <span>
-                  {isCuratingBatch
-                    ? '总编核实提炼中…'
-                    : effectiveProjectFilter
-                      ? '提炼当前项目'
-                      : '一键提炼提案'}
-                </span>
+                <span>{curateButtonLabel}</span>
               </Button>
             </>
           )}
         </div>
       </div>
+
+      {/* 跨视图 AI 任务进行中提示横幅 */}
+      {aiBusy && curatingTarget === null && !triagingClues && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/25 bg-sky-500/[0.06] px-3.5 py-2.5 text-xs">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Loader2
+              className="size-3.5 shrink-0 animate-spin text-sky-600 dark:text-sky-400"
+              strokeWidth={2}
+            />
+            <span className="font-medium text-foreground">
+              {aiBusyLabel || '后台流水线正在执行中…'}
+            </span>
+            <span className="text-muted-foreground">
+              待当前任务完成后即可手动发起初筛或提炼
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onOpenRuns && (
+              <Button variant="ghost" size="xs" onClick={onOpenRuns}>
+                查看运行记录
+              </Button>
+            )}
+            {onStopAi && (
+              <Button variant="outline" size="xs" onClick={onStopAi}>
+                停止
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* 总编流式进度横幅 */}
       <CurateStreamBanner
@@ -777,13 +833,16 @@ export function PendingView({
                               disabled={
                                 availableEngines.length === 0 ||
                                 isAnyCurating ||
+                                aiBusy ||
                                 isThisDismissing ||
                                 scanningSessions
                               }
                               title={
-                                availableEngines.length === 0
-                                  ? '未检测到本机 CLI，可在 TSpace / MCP 总编提炼'
-                                  : '核实源码并将此条线索提炼为提案'
+                                aiBusy
+                                  ? aiBusyLabel || '当前已有任务正在执行'
+                                  : availableEngines.length === 0
+                                    ? '未检测到本机 CLI，可在 TSpace / MCP 总编提炼'
+                                    : '核实源码并将此条线索提炼为提案'
                               }
                               onClick={() => void handleCurateAction([clue.id])}
                               className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none font-medium text-zinc-600 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
@@ -793,7 +852,9 @@ export function PendingView({
                               ) : (
                                 <Sparkles className="size-3.5 shrink-0 text-zinc-400 dark:text-zinc-500" strokeWidth={1.75} />
                               )}
-                              <span>{isThisCurating ? '提炼中…' : '提炼此条'}</span>
+                              <span>
+                                {isThisCurating ? '提炼中…' : aiBusy ? '运行中…' : '提炼此条'}
+                              </span>
                             </button>
 
                             <button
@@ -911,21 +972,16 @@ export function PendingView({
                       <button
                         type="button"
                         disabled={!canCurate}
+                        title={aiBusy ? aiBusyLabel || '当前已有任务正在执行' : undefined}
                         onClick={() => void handleCurateAction()}
                         className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-primary px-3 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
                       >
-                        {isCuratingBatch ? (
+                        {curateBusy ? (
                           <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
                         ) : (
                           <Sparkles className="size-3.5 shrink-0" strokeWidth={1.75} />
                         )}
-                        <span>
-                          {isCuratingBatch
-                            ? '总编核实提炼中…'
-                            : effectiveProjectFilter
-                              ? '提炼当前项目'
-                              : '一键提炼提案'}
-                        </span>
+                        <span>{curateButtonLabel}</span>
                       </button>
                     )}
                   </div>
@@ -971,21 +1027,16 @@ export function PendingView({
                       <button
                         type="button"
                         disabled={!canCurate}
+                        title={aiBusy ? aiBusyLabel || '当前已有任务正在执行' : undefined}
                         onClick={() => void handleCurateAction()}
                         className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-primary px-3 text-xs leading-none font-medium text-primary-foreground shadow-[0_1px_2px_rgba(15,23,42,0.08)] transition-[background-color,opacity] duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
                       >
-                        {isCuratingBatch ? (
+                        {curateBusy ? (
                           <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.85} />
                         ) : (
                           <Sparkles className="size-3.5 shrink-0" strokeWidth={1.75} />
                         )}
-                        <span>
-                          {isCuratingBatch
-                            ? '总编核实提炼中…'
-                            : effectiveProjectFilter
-                              ? '提炼当前项目'
-                              : '一键提炼提案'}
-                        </span>
+                        <span>{curateButtonLabel}</span>
                       </button>
                     )}
                     {approvedCount > 0 && (
@@ -1376,7 +1427,8 @@ export function PendingView({
                       {showSkillEscalation && onSynthesizeSkill && (
                         <Button
                           variant="outline"
-                          disabled={synthesizingSkillKey !== null}
+                          disabled={synthesizingSkillKey !== null || aiBusy}
+                          title={aiBusy ? aiBusyLabel || '当前已有任务正在执行' : undefined}
                           onClick={() =>
                             void onSynthesizeSkill({
                               key: proposal.id,
@@ -1385,12 +1437,18 @@ export function PendingView({
                             })
                           }
                         >
-                          {isSynthesizingSkill ? (
+                          {isSynthesizingSkill || aiBusy ? (
                             <Loader2 data-slot="icon" className="animate-spin" strokeWidth={1.75} />
                           ) : (
                             <Sparkles data-slot="icon" strokeWidth={1.75} />
                           )}
-                          <span>{isSynthesizingSkill ? '提炼 Skill 中…' : '提炼为工作流 Skill'}</span>
+                          <span>
+                            {isSynthesizingSkill
+                              ? '提炼 Skill 中…'
+                              : aiBusy
+                                ? '后台运行中…'
+                                : '提炼为工作流 Skill'}
+                          </span>
                         </Button>
                       )}
                       {isApproved ? (

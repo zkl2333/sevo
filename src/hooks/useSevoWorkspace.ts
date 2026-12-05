@@ -115,6 +115,46 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const activeCurateRunIdRef = useRef<string | null>(null)
   const activeTriageRunIdRef = useRef<string | null>(null)
 
+  const isBusyConflictError = (message: string) =>
+    message.includes('正在提炼线索中') || message.includes('当前正在执行')
+
+  const refreshAutomationRuntimeQuietly = () => {
+    void api.getAutomationRuntime().then((rt) => setAutomationRuntime(rt)).catch(() => {})
+  }
+
+  const aiBusy =
+    Boolean(automationRuntime?.running) ||
+    curatingTarget !== null ||
+    triagingClues ||
+    healingNoteKey !== null ||
+    healingSkillKey !== null ||
+    synthesizingSkillKey !== null
+
+  const aiBusyLabel =
+    curatingTarget !== null
+      ? curateProgress?.message || '正在执行总编提炼…'
+      : triagingClues
+        ? triageProgress?.message || '正在执行快模型初筛…'
+        : healingNoteKey !== null
+          ? '正在核查并修订笔记…'
+          : healingSkillKey !== null
+            ? '正在升级工作流 Skill…'
+            : synthesizingSkillKey !== null
+              ? '正在总结工作流 Skill…'
+              : automationRuntime?.running
+                ? automationRuntime.detail || '流水线正在后台执行…'
+                : ''
+
+  const aiCancellable =
+    curatingTarget !== null ||
+    triagingClues ||
+    Boolean(
+      automationRuntime?.running &&
+        healingNoteKey === null &&
+        healingSkillKey === null &&
+        synthesizingSkillKey === null
+    )
+
   const applySnapshot = useCallback(
     (ov: Overview, props: Proposal[], habs: Habit[], team: TeamState, clueList: Clue[]) => {
       setOverview((prev) => (JSON.stringify(prev) === JSON.stringify(ov) ? prev : ov))
@@ -441,7 +481,12 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       return res
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      showToast(message, message.includes('取消') ? 'info' : 'error')
+      if (isBusyConflictError(message)) {
+        showToast(message, 'info')
+        refreshAutomationRuntimeQuietly()
+      } else {
+        showToast(message, message.includes('取消') ? 'info' : 'error')
+      }
       return null
     } finally {
       setCuratingTarget(null)
@@ -585,7 +630,13 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       showToast(msg, 'success')
       await Promise.all([refreshAll(), refreshRsiReport(true)])
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
+      const message = err instanceof Error ? err.message : String(err)
+      if (isBusyConflictError(message)) {
+        showToast(message, 'info')
+        refreshAutomationRuntimeQuietly()
+      } else {
+        showToast(message, 'error')
+      }
     } finally {
       setHealingNoteKey(null)
     }
@@ -606,7 +657,13 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       )
       await Promise.all([refreshAll(), refreshRsiReport(true)])
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
+      const message = err instanceof Error ? err.message : String(err)
+      if (isBusyConflictError(message)) {
+        showToast(message, 'info')
+        refreshAutomationRuntimeQuietly()
+      } else {
+        showToast(message, 'error')
+      }
     } finally {
       setHealingSkillKey(null)
     }
@@ -624,7 +681,13 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       )
       await refreshRsiReport()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
+      const message = err instanceof Error ? err.message : String(err)
+      if (isBusyConflictError(message)) {
+        showToast(message, 'info')
+        refreshAutomationRuntimeQuietly()
+      } else {
+        showToast(message, 'error')
+      }
     } finally {
       setHealingSkillKey(null)
     }
@@ -694,7 +757,12 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       return res
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      showToast(message, message.includes('取消') ? 'info' : 'error')
+      if (isBusyConflictError(message)) {
+        showToast(message, 'info')
+        refreshAutomationRuntimeQuietly()
+      } else {
+        showToast(message, message.includes('取消') ? 'info' : 'error')
+      }
       return null
     } finally {
       window.clearInterval(smoothTimer)
@@ -764,8 +832,8 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     key: string
     project?: string
     focusHint?: string
-  }) => {
-    if (synthesizingSkillKey !== null) return
+  }): Promise<boolean> => {
+    if (synthesizingSkillKey !== null) return false
     setSynthesizingSkillKey(options.key)
     try {
       const res = await api.synthesizeWorkflowSkill({
@@ -777,8 +845,16 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
         'success'
       )
       await refreshAll()
+      return true
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
+      const message = err instanceof Error ? err.message : String(err)
+      if (isBusyConflictError(message)) {
+        showToast(message, 'info')
+        refreshAutomationRuntimeQuietly()
+      } else {
+        showToast(message, 'error')
+      }
+      return false
     } finally {
       setSynthesizingSkillKey(null)
     }
@@ -1272,6 +1348,9 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     noteVersions,
     automationSettings,
     automationRuntime,
+    aiBusy,
+    aiBusyLabel,
+    aiCancellable,
     savingAutomation,
     testingSlot,
     triagingClues,

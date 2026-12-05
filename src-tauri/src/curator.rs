@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,10 +52,30 @@ const ACP_HANDSHAKE_TIMEOUT_SECS: u64 = 12;
 const SILENT_DEADLOCK_WATCHDOG_SECS: u64 = 600;
 
 static CURATING: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CURATOR_LABEL: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
 static ORGANIZING_PROJECTS: AtomicBool = AtomicBool::new(false);
+
+fn active_curator_label_slot() -> &'static Mutex<String> {
+    ACTIVE_CURATOR_LABEL.get_or_init(|| Mutex::new(String::new()))
+}
 
 pub fn is_curator_busy() -> bool {
     CURATING.load(Ordering::SeqCst)
+}
+
+pub fn current_curator_task_label() -> Option<String> {
+    if !is_curator_busy() {
+        return None;
+    }
+    active_curator_label_slot()
+        .lock()
+        .ok()
+        .map(|g| g.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn is_busy_conflict_error(err: &str) -> bool {
+    err.contains("正在提炼线索中") || err.contains("当前正在执行")
 }
 
 struct OrganizeProjectsGuard;
@@ -81,12 +101,28 @@ impl Drop for OrganizeProjectsGuard {
 struct SingleFlightGuard;
 
 impl SingleFlightGuard {
+    #[cfg(test)]
     fn acquire() -> Result<Self, String> {
+        Self::acquire_labeled("提炼任务")
+    }
+
+    fn acquire_labeled(label: &str) -> Result<Self, String> {
         if CURATING
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            return Err("正在提炼线索中，请稍候".to_string());
+            let cur = active_curator_label_slot()
+                .lock()
+                .ok()
+                .map(|g| g.trim().to_string())
+                .filter(|s| !s.is_empty());
+            return match cur {
+                Some(active) => Err(format!("正在提炼线索中，当前正在执行{active}，请稍候")),
+                None => Err("正在提炼线索中，请稍候".to_string()),
+            };
+        }
+        if let Ok(mut slot) = active_curator_label_slot().lock() {
+            *slot = label.trim().to_string();
         }
         Ok(Self)
     }
@@ -94,6 +130,9 @@ impl SingleFlightGuard {
 
 impl Drop for SingleFlightGuard {
     fn drop(&mut self) {
+        if let Ok(mut slot) = active_curator_label_slot().lock() {
+            slot.clear();
+        }
         CURATING.store(false, Ordering::SeqCst);
     }
 }
@@ -2255,7 +2294,7 @@ pub fn curate_clues_with_cli(
     progress: Option<CurateProgressSink>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<CurateResult, String> {
-    let _guard = SingleFlightGuard::acquire()?;
+    let _guard = SingleFlightGuard::acquire_labeled("总编提炼提案")?;
     let run_id = run_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -3094,7 +3133,12 @@ pub fn self_heal_rsi_note(
     clue_id: Option<&str>,
     preferred_engine: Option<&str>,
 ) -> Result<SelfHealResult, String> {
-    let _guard = SingleFlightGuard::acquire()?;
+    let label = if kind.trim() == "stale_anchor" {
+        "核查笔记代码"
+    } else {
+        "合并复发笔记"
+    };
+    let _guard = SingleFlightGuard::acquire_labeled(label)?;
     let store = SevoStore::open(data_dir.clone())?;
     let note = store.read_note(note_id.trim())?;
     if note.scope != "personal" {
@@ -3949,7 +3993,7 @@ pub fn self_heal_rsi_skill(
     overlap_slug: Option<&str>,
     preferred_engine: Option<&str>,
 ) -> Result<SelfHealResult, String> {
-    let _guard = SingleFlightGuard::acquire()?;
+    let _guard = SingleFlightGuard::acquire_labeled("升级工作流 Skill")?;
     let store = SevoStore::open(data_dir.clone())?;
     let clean_slug = slug.trim().to_ascii_lowercase();
     let detail = skill_hub::read_workflow_skill(&data_dir, &clean_slug)?;
@@ -4161,7 +4205,7 @@ pub fn synthesize_workflow_skill(
     focus_hint: Option<&str>,
     preferred_engine: Option<&str>,
 ) -> Result<SelfHealResult, String> {
-    let _guard = SingleFlightGuard::acquire()?;
+    let _guard = SingleFlightGuard::acquire_labeled("总结工作流 Skill")?;
     let store = SevoStore::open(data_dir.clone())?;
     let chosen_engine = resolve_quality_engine(&store, preferred_engine)?;
     let habits = store.list_habits().unwrap_or_default();
@@ -4920,7 +4964,7 @@ pub fn triage_pending_clues_with_progress(
     progress: Option<TriageProgressSink>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<TriageResult, String> {
-    let _guard = SingleFlightGuard::acquire()?;
+    let _guard = SingleFlightGuard::acquire_labeled("快模型初筛线索")?;
     let run_id_owned = run_id.unwrap_or("").to_string();
     let emit = |phase: &str,
                 engine: &str,
@@ -5316,14 +5360,22 @@ mod tests {
     #[test]
     fn test_single_flight_guard_blocks_concurrent_and_releases() {
         {
-            let _g1 = SingleFlightGuard::acquire().expect("first acquire");
+            let _g1 = SingleFlightGuard::acquire_labeled("核查笔记代码").expect("first acquire");
+            assert_eq!(
+                current_curator_task_label().as_deref(),
+                Some("核查笔记代码")
+            );
             let err = SingleFlightGuard::acquire()
                 .err()
                 .expect("second acquire must fail");
             assert!(err.contains("正在提炼线索中"));
+            assert!(err.contains("核查笔记代码"));
+            assert!(is_busy_conflict_error(&err));
         }
         // Released after drop
+        assert_eq!(current_curator_task_label(), None);
         let _g2 = SingleFlightGuard::acquire().expect("re-acquire after drop");
+        assert_eq!(current_curator_task_label().as_deref(), Some("提炼任务"));
     }
 
     #[test]

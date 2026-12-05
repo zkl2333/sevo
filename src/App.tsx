@@ -12,6 +12,7 @@ import {
   Info,
   Layers,
   LayoutDashboard,
+  Loader2,
   Monitor,
   Moon,
   Plug,
@@ -141,6 +142,26 @@ export default function App() {
     [ws.curatorEngines]
   )
 
+  const sidebarLiveTitle =
+    ws.scanningTarget !== null && !ws.aiBusy
+      ? '扫描会话线索中'
+      : ws.curatingTarget !== null || ws.automationRuntime?.phase === 'curating'
+        ? '总编提炼中'
+        : ws.triagingClues || ws.automationRuntime?.phase === 'triaging'
+          ? '快模型初筛中'
+          : ws.healingNoteKey !== null || ws.healingSkillKey !== null
+            ? '健康核查中'
+            : ws.synthesizingSkillKey !== null
+              ? '总结 Skill 中'
+              : ws.automationRuntime?.phase === 'scanning'
+                ? '扫描会话线索中'
+                : '流水线运行中'
+
+  const sidebarLiveDetail =
+    ws.scanningTarget !== null && !ws.aiBusy
+      ? '正在扫描本机会话线索…'
+      : ws.aiBusyLabel || '正在后台执行任务…'
+
   return (
     <TooltipProvider>
       <div className="flex h-screen flex-col overflow-clip border border-border bg-background text-foreground">
@@ -255,8 +276,11 @@ export default function App() {
                     >
                       <History data-slot="icon" strokeWidth={1.75} />
                       <SidebarLabel className="text-[13px]">运行记录</SidebarLabel>
-                      {ws.automationRuntime?.running ? (
-                        <span className="ml-auto size-2 rounded-full bg-sky-500 animate-pulse" />
+                      {ws.aiBusy ? (
+                        <span className="ml-auto inline-flex items-center gap-1 rounded-md bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-sky-700 dark:bg-sky-400/15 dark:text-sky-300">
+                          <Loader2 className="size-2.5 animate-spin" strokeWidth={2.2} />
+                          <span>运行中</span>
+                        </span>
                       ) : (ws.automationRuntime?.recentRuns?.length ?? 0) > 0 ? (
                         <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
                           {ws.automationRuntime?.recentRuns.length}
@@ -313,6 +337,43 @@ export default function App() {
                   </SidebarSection>
                 </div>
               </SidebarBody>
+
+              {(ws.aiBusy || ws.scanningTarget !== null) && (
+                <div className="mx-2 mb-1.5 rounded-lg border border-sky-500/25 bg-sky-500/[0.07] p-2.5 dark:border-sky-400/25 dark:bg-sky-400/[0.10]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <Loader2
+                        className="size-3.5 shrink-0 animate-spin text-sky-600 dark:text-sky-400"
+                        strokeWidth={2.1}
+                      />
+                      <span className="truncate text-[11.5px] font-semibold text-foreground">
+                        {sidebarLiveTitle}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-[11px] leading-4 text-muted-foreground">
+                    {sidebarLiveDetail}
+                  </p>
+                  <div className="mt-2 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenRuns()}
+                      className="inline-flex h-6 cursor-pointer items-center rounded-md bg-background/80 px-2 text-[11px] font-medium text-foreground ring-1 ring-border/70 transition-colors hover:bg-accent"
+                    >
+                      查看
+                    </button>
+                    {ws.aiCancellable && (
+                      <button
+                        type="button"
+                        onClick={() => void ws.handleStopAutomation()}
+                        className="inline-flex h-6 cursor-pointer items-center rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      >
+                        停止
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <SidebarFooter className="space-y-1">
                 <div className="flex items-center justify-between gap-2 px-2 py-0.5">
@@ -428,6 +489,8 @@ export default function App() {
               cleaningNoteId={ws.cleaningRsiNoteId}
               automationSettings={ws.automationSettings}
               automationRuntime={ws.automationRuntime}
+              aiBusy={ws.aiBusy}
+              aiBusyLabel={ws.aiBusyLabel}
               savingAutomation={ws.savingAutomation}
               onRefreshRsi={() => void ws.refreshRsiReport()}
               onCleanupRsiNote={(noteId, title) => void ws.handleCleanupRsiNote(noteId, title)}
@@ -498,6 +561,11 @@ export default function App() {
               noteVersions={ws.noteVersions}
               synthesizingSkillKey={ws.synthesizingSkillKey}
               onSynthesizeSkill={ws.handleSynthesizeSkill}
+              aiBusy={ws.aiBusy}
+              aiBusyPhase={ws.automationRuntime?.phase ?? 'idle'}
+              aiBusyLabel={ws.aiBusyLabel}
+              onStopAi={ws.aiCancellable ? () => void ws.handleStopAutomation() : undefined}
+              onOpenRuns={() => handleOpenRuns()}
               onAddHabit={ws.handleAddHabit}
               onUpdateHabit={ws.handleUpdateHabit}
               onDeleteHabit={ws.handleDeleteHabit}
@@ -534,6 +602,10 @@ export default function App() {
               onOpenKnowledge={handleOpenKnowledge}
               onProposalCreated={() => void ws.refreshAll()}
               onNotify={showToast}
+              aiBusy={ws.aiBusy}
+              aiBusyLabel={ws.aiBusyLabel}
+              synthesizingSkillKey={ws.synthesizingSkillKey}
+              onSynthesizeSkill={ws.handleSynthesizeSkill}
             />
           )}
 
@@ -541,6 +613,9 @@ export default function App() {
             <RunHistoryView
               runtime={ws.automationRuntime}
               settings={ws.automationSettings}
+              aiBusy={ws.aiBusy}
+              aiBusyLabel={ws.aiBusyLabel}
+              canStop={ws.aiCancellable}
               canRunNow={ws.curatorEngines.some((e) => e.available)}
               initialSelectedRunId={selectedRunId}
               onInitialSelectedConsumed={() => setSelectedRunId(null)}

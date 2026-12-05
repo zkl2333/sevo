@@ -32,6 +32,8 @@ interface AutomationPipelineCardProps {
   settings: AutomationSettings | null
   runtime: AutomationRuntimeState | null
   engines: CuratorEngineInfo[]
+  aiBusy?: boolean
+  aiBusyLabel?: string
   saving: boolean
   onUpdateSettings: (next: AutomationSettings) => void
   onRunNow: () => void
@@ -72,6 +74,8 @@ export function AutomationPipelineCard({
   settings,
   runtime,
   engines,
+  aiBusy = false,
+  aiBusyLabel = '',
   saving,
   onUpdateSettings,
   onRunNow,
@@ -94,9 +98,10 @@ export function AutomationPipelineCard({
 
   if (!settings) return null
 
-  const running = Boolean(runtime?.running)
-  const phase = phaseLabel(runtime?.phase ?? 'idle', running)
+  const running = Boolean(runtime?.running || aiBusy)
+  const phase = phaseLabel(runtime?.phase ?? (aiBusy ? 'curating' : 'idle'), running)
   const recentRuns = runtime?.recentRuns ?? []
+  const liveDetail = runtime?.detail || aiBusyLabel
 
   const qualityText = formatSlotSummary(
     engines,
@@ -138,12 +143,12 @@ export function AutomationPipelineCard({
             )}
           </div>
           <p className="text-[12px] text-muted-foreground">
-            {running && runtime?.detail
-              ? runtime.detail
+            {running && liveDetail
+              ? liveDetail
               : runtime?.lastError
                 ? `上次运行异常：${cleanRunErrorText(runtime.lastError).clean}`
-                : runtime?.detail
-                  ? runtime.detail
+                : liveDetail
+                  ? liveDetail
                   : modeOptions.find((m) => m.value === settings.mode)?.hint}
           </p>
         </div>

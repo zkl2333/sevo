@@ -24,6 +24,8 @@ interface RsiHealthPanelProps {
   healingNoteKey?: string | null
   healingSkillKey?: string | null
   cleaningNoteId?: string | null
+  aiBusy?: boolean
+  aiBusyLabel?: string
   onRefresh: () => void
   onOpenNote?: (project: string, noteId?: string) => void
   onOpenPendingClues?: () => void
@@ -43,6 +45,8 @@ export function RsiHealthPanel({
   healingNoteKey = null,
   healingSkillKey = null,
   cleaningNoteId = null,
+  aiBusy = false,
+  aiBusyLabel = '',
   onRefresh,
   onOpenNote,
   onOpenPendingClues,
@@ -64,6 +68,8 @@ export function RsiHealthPanel({
   const postHitCount =
     report?.recurringPitfalls.filter((i) => i.recurrenceKind === 'post_hit_recurrence').length ?? 0
   const issueTotal = recurringCount + staleCount + skillIssueCount + dormantCount
+  const aiLocked = aiBusy || healingNoteKey !== null || healingSkillKey !== null
+  const aiLockedTitle = aiBusyLabel || '当前已有提炼任务正在执行'
 
   const defaultTab: HealthTab =
     recurringCount > 0
@@ -261,16 +267,23 @@ export function RsiHealthPanel({
                           {onSelfHealNote && (
                             <button
                               type="button"
-                              disabled={healingNoteKey !== null}
+                              disabled={aiLocked}
                               onClick={() => onSelfHealNote('recurrence', item.noteId, item.clueId)}
-                              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
+                              title={!isHealingThis && aiBusy ? aiLockedTitle : undefined}
+                              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
                             >
-                              {isHealingThis ? (
+                              {isHealingThis || aiBusy ? (
                                 <Loader2 className="size-3 animate-spin" strokeWidth={2} />
                               ) : (
                                 <Sparkles className="size-3" strokeWidth={1.8} />
                               )}
-                              <span>{isHealingThis ? '修订中…' : 'AI 合并修订'}</span>
+                              <span>
+                                {isHealingThis
+                                  ? '修订中…'
+                                  : aiBusy
+                                    ? '后台运行中…'
+                                    : 'AI 合并修订'}
+                              </span>
                             </button>
                           )}
                           {onDismissRecurrence && (
@@ -434,17 +447,27 @@ export function RsiHealthPanel({
                         {onSelfHealNote && (
                           <button
                             type="button"
-                            disabled={healingNoteKey !== null}
+                            disabled={aiLocked}
                             onClick={() => onSelfHealNote('stale_anchor', item.noteId)}
-                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
-                            title="对照当前仓库代码与 Git 重构历史，生成修订或清理建议"
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                            title={
+                              !isHealingThis && aiBusy
+                                ? aiLockedTitle
+                                : '对照当前仓库代码与 Git 重构历史，生成修订或清理建议'
+                            }
                           >
-                            {isHealingThis ? (
+                            {isHealingThis || aiBusy ? (
                               <Loader2 className="size-3 animate-spin" strokeWidth={2} />
                             ) : (
                               <Sparkles className="size-3" strokeWidth={1.8} />
                             )}
-                            <span>{isHealingThis ? '核查中…' : 'AI 核查代码'}</span>
+                            <span>
+                              {isHealingThis
+                                ? '核查中…'
+                                : aiBusy
+                                  ? '后台运行中…'
+                                  : 'AI 核查代码'}
+                            </span>
                           </button>
                         )}
                         {onDismissRecurrence && (
@@ -541,17 +564,27 @@ export function RsiHealthPanel({
                         ) : !isDrift && onSelfHealSkill ? (
                           <button
                             type="button"
-                            disabled={healingSkillKey !== null}
+                            disabled={aiLocked}
                             onClick={() => onSelfHealSkill(item)}
-                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
-                            title="调用总编生成新版 SKILL.md 修订提案"
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                            title={
+                              !isBusyThis && aiBusy
+                                ? aiLockedTitle
+                                : '调用总编生成新版 SKILL.md 修订提案'
+                            }
                           >
-                            {isBusyThis ? (
+                            {isBusyThis || aiBusy ? (
                               <Loader2 className="size-3 animate-spin" strokeWidth={2} />
                             ) : (
                               <Sparkles className="size-3" strokeWidth={1.8} />
                             )}
-                            <span>{isBusyThis ? '升级中…' : 'AI 升级 Skill'}</span>
+                            <span>
+                              {isBusyThis
+                                ? '升级中…'
+                                : aiBusy
+                                  ? '后台运行中…'
+                                  : 'AI 升级 Skill'}
+                            </span>
                           </button>
                         ) : null}
 

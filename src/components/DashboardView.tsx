@@ -61,6 +61,8 @@ interface DashboardViewProps {
   cleaningNoteId: string | null
   automationSettings: AutomationSettings | null
   automationRuntime: AutomationRuntimeState | null
+  aiBusy?: boolean
+  aiBusyLabel?: string
   savingAutomation: boolean
   onRefreshRsi: () => void
   onCleanupRsiNote: (noteId: string, title: string) => void
@@ -107,6 +109,8 @@ export function DashboardView({
   cleaningNoteId,
   automationSettings,
   automationRuntime,
+  aiBusy = false,
+  aiBusyLabel = '',
   savingAutomation,
   onRefreshRsi,
   onCleanupRsiNote,
@@ -412,6 +416,8 @@ export function DashboardView({
         settings={automationSettings}
         runtime={automationRuntime}
         engines={curatorEngines}
+        aiBusy={aiBusy}
+        aiBusyLabel={aiBusyLabel}
         saving={savingAutomation}
         onUpdateSettings={onUpdateAutomation}
         onRunNow={onRunAutomationNow}
@@ -428,6 +434,8 @@ export function DashboardView({
         healingNoteKey={healingNoteKey}
         healingSkillKey={healingSkillKey}
         cleaningNoteId={cleaningNoteId}
+        aiBusy={aiBusy}
+        aiBusyLabel={aiBusyLabel}
         onRefresh={onRefreshRsi}
         onOpenNote={(project, noteId) => onOpenKnowledge(project, noteId)}
         onOpenPendingClues={onOpenPending}

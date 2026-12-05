@@ -2647,6 +2647,25 @@ impl SevoStore {
             tx.commit()
                 .map_err(|e| format!("提交 v0.6.6 笔记标题对齐迁移事务失败: {e}"))?;
         }
+
+        if self.get_setting("migration_v068_clean_busy_conflict_run_logs_v1", "")? != "1" {
+            let logs = self.list_automation_run_logs()?;
+            let cleaned: Vec<AutomationRunLog> = logs
+                .iter()
+                .filter(|log| {
+                    !( !log.ok
+                        && (log.error.contains("正在提炼线索中")
+                            || log.summary.contains("正在提炼线索中")) )
+                })
+                .cloned()
+                .collect();
+            if cleaned.len() != logs.len() {
+                let raw = serde_json::to_string(&cleaned)
+                    .map_err(|e| format!("序列化清理后的运行日志失败: {e}"))?;
+                self.set_setting("automation_run_logs_json", &raw)?;
+            }
+            self.set_setting("migration_v068_clean_busy_conflict_run_logs_v1", "1")?;
+        }
         Ok(())
     }
 
@@ -14523,6 +14542,85 @@ mod tests {
                 .any(|s| s.contains("防错清单")),
             "fallback summary_points should mention new section: {:?}",
             fallback_hydrated.summary_points
+        );
+    }
+
+    #[test]
+    fn test_migration_v068_cleans_busy_conflict_false_error_logs() {
+        let tmp = TempDirGuard::new("migration-v068-clean-busy-logs");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        let seeded_logs = vec![
+            AutomationRunLog {
+                id: "run-busy-err".to_string(),
+                started_at: "2026-12-05 19:57:20".to_string(),
+                finished_at: "2026-12-05 19:57:22".to_string(),
+                trigger: "manual_curate".to_string(),
+                ok: false,
+                summary: "高质量提炼失败：正在提炼线索中，请稍候".to_string(),
+                scanned_added: 0,
+                triaged_kept: 0,
+                triaged_dismissed: 0,
+                proposals_created: 0,
+                fast_engine_used: String::new(),
+                quality_engine_used: String::new(),
+                error: "正在提炼线索中，请稍候".to_string(),
+            },
+            AutomationRunLog {
+                id: "run-real-err".to_string(),
+                started_at: "2026-12-05 19:50:00".to_string(),
+                finished_at: "2026-12-05 19:50:05".to_string(),
+                trigger: "auto".to_string(),
+                ok: false,
+                summary: "高质量提炼失败：模型调用超时".to_string(),
+                scanned_added: 0,
+                triaged_kept: 0,
+                triaged_dismissed: 0,
+                proposals_created: 0,
+                fast_engine_used: String::new(),
+                quality_engine_used: String::new(),
+                error: "模型调用超时".to_string(),
+            },
+            AutomationRunLog {
+                id: "run-ok".to_string(),
+                started_at: "2026-12-05 19:40:00".to_string(),
+                finished_at: "2026-12-05 19:40:10".to_string(),
+                trigger: "auto".to_string(),
+                ok: true,
+                summary: "初筛 3 条".to_string(),
+                scanned_added: 1,
+                triaged_kept: 2,
+                triaged_dismissed: 1,
+                proposals_created: 1,
+                fast_engine_used: "fast".to_string(),
+                quality_engine_used: "quality".to_string(),
+                error: String::new(),
+            },
+        ];
+        let raw = serde_json::to_string(&seeded_logs).expect("serialize logs");
+        store
+            .set_setting("automation_run_logs_json", &raw)
+            .expect("write seeded logs");
+        store
+            .set_setting("migration_v068_clean_busy_conflict_run_logs_v1", "")
+            .expect("reset migration flag");
+
+        store
+            .run_startup_data_migrations()
+            .expect("run migration v068");
+
+        let after = store
+            .list_automation_run_logs()
+            .expect("list logs after migration");
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().all(|l| l.id != "run-busy-err"));
+        assert!(after.iter().any(|l| l.id == "run-real-err"));
+        assert!(after.iter().any(|l| l.id == "run-ok"));
+        assert_eq!(
+            store
+                .get_setting("migration_v068_clean_busy_conflict_run_logs_v1", "")
+                .expect("read migration flag"),
+            "1"
         );
     }
 }

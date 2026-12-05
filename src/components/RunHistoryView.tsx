@@ -31,6 +31,9 @@ import { Heading } from './ui/heading'
 export interface RunHistoryViewProps {
   runtime: AutomationRuntimeState | null
   settings: AutomationSettings | null
+  aiBusy?: boolean
+  aiBusyLabel?: string
+  canStop?: boolean
   canRunNow: boolean
   initialSelectedRunId?: string | null
   onInitialSelectedConsumed?: () => void
@@ -131,6 +134,9 @@ function runVolume(log: AutomationRunLog): number {
 export function RunHistoryView({
   runtime,
   settings,
+  aiBusy = false,
+  aiBusyLabel = '',
+  canStop = true,
   canRunNow,
   initialSelectedRunId,
   onInitialSelectedConsumed,
@@ -140,7 +146,8 @@ export function RunHistoryView({
   onOpenModels,
 }: RunHistoryViewProps) {
   const runs = runtime?.recentRuns ?? []
-  const running = Boolean(runtime?.running)
+  const running = Boolean(runtime?.running || aiBusy)
+  const liveDetail = runtime?.detail || aiBusyLabel || '正在执行流水线任务…'
 
   const [filter, setFilter] = useState<RunFilter>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -246,10 +253,17 @@ export function RunHistoryView({
             </span>
           )}
           {running ? (
-            <Button variant="outline" size="sm" onClick={onStop}>
-              <Square className="size-3 fill-current" strokeWidth={2} />
-              <span>停止当前轮次</span>
-            </Button>
+            canStop ? (
+              <Button variant="outline" size="sm" onClick={onStop}>
+                <Square className="size-3 fill-current" strokeWidth={2} />
+                <span>停止当前轮次</span>
+              </Button>
+            ) : (
+              <Badge tone="sky">
+                <Loader2 className="mr-1 inline size-3 animate-spin" strokeWidth={2} />
+                任务执行中
+              </Badge>
+            )
           ) : (
             <Button
               variant="default"
@@ -410,16 +424,40 @@ export function RunHistoryView({
 
       {/* 主体：左时间线 + 右详情战报 */}
       {filteredRuns.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-border bg-card/50 px-6 py-14 text-center">
-          <History className="mx-auto size-7 text-muted-foreground/50" strokeWidth={1.6} />
-          <div className="mt-3 text-[13.5px] font-medium text-foreground">
-            {runs.length === 0 ? '还没有运行记录' : '当前筛选条件下暂无记录'}
+        <div className="space-y-4">
+          {running && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/25 bg-sky-500/[0.08] px-4 py-3">
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                <Loader2
+                  className="size-4 shrink-0 animate-spin text-sky-600 dark:text-sky-400"
+                  strokeWidth={2}
+                />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <Badge tone="sky">正在执行</Badge>
+                  </div>
+                  <p className="truncate text-xs text-foreground">{liveDetail}</p>
+                </div>
+              </div>
+              {canStop && (
+                <Button variant="outline" size="xs" onClick={onStop}>
+                  <Square className="size-3 fill-current" strokeWidth={2} />
+                  <span>停止</span>
+                </Button>
+              )}
+            </div>
+          )}
+          <div className="rounded-xl border border-dashed border-border bg-card/50 px-6 py-14 text-center">
+            <History className="mx-auto size-7 text-muted-foreground/50" strokeWidth={1.6} />
+            <div className="mt-3 text-[13.5px] font-medium text-foreground">
+              {runs.length === 0 ? '还没有运行记录' : '当前筛选条件下暂无记录'}
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {runs.length === 0
+                ? '点击右上角「立即跑一轮」，或在总览开启半自动/全自动流水线后，每次执行战报都会清晰记录在这里。'
+                : '切换筛选条件即可查看其他历史运行记录。'}
+            </p>
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {runs.length === 0
-              ? '点击右上角「立即跑一轮」，或在总览开启半自动/全自动流水线后，每次执行战报都会清晰记录在这里。'
-              : '切换筛选条件即可查看其他历史运行记录。'}
-          </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -432,6 +470,29 @@ export function RunHistoryView({
                   共 {filteredRuns.length} 条
                 </span>
               </div>
+
+              {running && (
+                <div className="flex items-center justify-between gap-3 border-b border-sky-500/25 bg-sky-500/[0.08] px-4 py-3">
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                    <Loader2
+                      className="mt-0.5 size-4 shrink-0 animate-spin text-sky-600 dark:text-sky-400"
+                      strokeWidth={2}
+                    />
+                    <div className="min-w-0 space-y-1">
+                      <Badge tone="sky">正在执行</Badge>
+                      <p className="line-clamp-2 text-xs leading-5 text-foreground">
+                        {liveDetail}
+                      </p>
+                    </div>
+                  </div>
+                  {canStop && (
+                    <Button variant="outline" size="xs" onClick={onStop}>
+                      <Square className="size-3 fill-current" strokeWidth={2} />
+                      <span>停止</span>
+                    </Button>
+                  )}
+                </div>
+              )}
 
               <ul className="max-h-[34rem] divide-y divide-border/60 overflow-y-auto">
                 {filteredRuns.map((log) => {
