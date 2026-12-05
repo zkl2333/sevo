@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, BufWriter, Write};
+use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
@@ -8,6 +9,32 @@ use sevo_lib::store::{resolve_data_dir, SevoStore};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+static MCP_SESSION_ID: OnceLock<String> = OnceLock::new();
+
+fn resolve_mcp_session_id() -> String {
+    for key in [
+        "CANVAS_SESSION_NAME",
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    let startup_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("mcp-{}-{}", std::process::id(), startup_millis)
+}
+
+fn default_mcp_session_id() -> &'static str {
+    MCP_SESSION_ID.get_or_init(resolve_mcp_session_id).as_str()
+}
 
 fn write_json_line(out: &mut impl Write, payload: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *out, payload).map_err(io::Error::other)?;
@@ -81,7 +108,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sevo_recall",
-            "description": "按自然语言问题或当前任务意图做动态相关性召回（融合项目归属加权、置顶规则、关键词覆盖与 BM25 排序），并返回匹配的用户协作习惯。适合根据当前用户提问快速补全跨项目经验与历史坑点。",
+            "description": "按自然语言问题或当前任务意图做多列权重 BM25 精准召回（仅当前项目与适配技术栈的通用经验），返回精简摘要与匹配的用户协作习惯。选中相关条目后请调用 sevo_read(note_id) 读取全文。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -375,28 +402,33 @@ fn optional_str_vec(args: &Value, key: &str) -> Option<Vec<String>> {
     })
 }
 
-fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value, String> {
+fn handle_tool_call_with_session(
+    store: &SevoStore,
+    session_id: &str,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
     match name {
         "sevo_bootstrap" => {
             let project = optional_str(args, "project");
             let project_path = optional_str(args, "project_path");
             match store.bootstrap_project(project.as_deref(), project_path.as_deref()) {
                 Ok(pack) => {
-                    // 置顶条目的正文摘要会真实注入 AI 会话上下文，计为一次命中
-                    let hit_ids: Vec<String> = pack
+                    let cwd = project_path.as_deref().unwrap_or("");
+                    let pinned_ids: Vec<String> = pack
                         .pinned_rules
                         .iter()
                         .map(|item| item.note_id.clone())
                         .collect();
-                    let _ = store.record_note_hits(&hit_ids);
+                    let _ = store.record_session_note_pinned(session_id, cwd, &pinned_ids);
                     let exposed_ids: Vec<String> = pack
                         .note_map
                         .iter()
                         .filter(|item| !item.pinned)
-                        .take(12)
+                        .take(30)
                         .map(|item| item.note_id.clone())
                         .collect();
-                    let _ = store.record_note_exposures(&exposed_ids);
+                    let _ = store.record_session_note_exposures(session_id, cwd, &exposed_ids);
                     Ok(tool_ok(json!(pack)))
                 }
                 Err(err) => Ok(tool_err(err)),
@@ -426,9 +458,15 @@ fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value
                 project_path.as_deref(),
                 scope.as_deref(),
                 limit,
-                true,
+                false,
             ) {
-                Ok(res) => Ok(tool_ok(json!(res))),
+                Ok(res) => Ok(tool_ok(json!({
+                    "query": res.query,
+                    "resolvedProject": res.resolved_project,
+                    "items": res.items,
+                    "matchedHabits": res.matched_habits,
+                    "hint": "以上为精简摘要；选中真正相关的条目后，请调用 sevo_read(note_id) 读取全文。",
+                }))),
                 Err(err) => Ok(tool_err(err)),
             }
         }
@@ -486,7 +524,7 @@ fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value
             };
             match store.read_note(note_id) {
                 Ok(note) => {
-                    let _ = store.record_note_hits(&[note.id.clone()]);
+                    let _ = store.record_session_note_read(session_id, "", &note.id);
                     Ok(tool_ok(json!(note)))
                 }
                 Err(err) => Ok(tool_err(err)),
@@ -666,7 +704,12 @@ fn negotiate_protocol_version(params: Option<&Value>) -> &'static str {
     DEFAULT_PROTOCOL_VERSION
 }
 
+#[cfg(test)]
 fn process_request(store: &SevoStore, req: &Value) -> Option<Value> {
+    process_request_with_session(store, default_mcp_session_id(), req)
+}
+
+fn process_request_with_session(store: &SevoStore, session_id: &str, req: &Value) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = match req.get("method").and_then(|v| v.as_str()) {
         Some(m) => m,
@@ -722,7 +765,7 @@ fn process_request(store: &SevoStore, req: &Value) -> Option<Value> {
                 let args = params
                     .and_then(|p| p.get("arguments"))
                     .unwrap_or(&empty_args);
-                match handle_tool_call(store, tool_name, args) {
+                match handle_tool_call_with_session(store, session_id, tool_name, args) {
                     Ok(result) => jsonrpc_result(req_id, result),
                     Err(msg) => jsonrpc_error(req_id, -32602, msg),
                 }
@@ -917,6 +960,7 @@ fn parse_cli_args(args: &[String]) -> (Option<std::path::PathBuf>, Vec<String>) 
 
 fn main() {
     sevo_lib::updater::cleanup_stale_windows_mcp_backups();
+    let mcp_session_id = default_mcp_session_id();
     let raw_args: Vec<String> = std::env::args().collect();
     let (explicit_data_dir, args) = parse_cli_args(&raw_args);
 
@@ -953,7 +997,7 @@ fn main() {
             serde_json::from_str(stdin_buf.trim()).unwrap_or_else(|_| json!({}))
         };
         let out_val = match SevoStore::open(data_dir) {
-            Ok(store) => match handle_tool_call(&store, tool_name, &call_args) {
+            Ok(store) => match handle_tool_call_with_session(&store, mcp_session_id, tool_name, &call_args) {
                 Ok(result) => json!({ "ok": true, "result": result }),
                 Err(err) => json!({ "ok": false, "error": err }),
             },
@@ -1002,7 +1046,7 @@ fn main() {
             }
         };
 
-        if let Some(resp) = process_request(&store, &req) {
+        if let Some(resp) = process_request_with_session(&store, mcp_session_id, &req) {
             if let Err(werr) = write_json_line(&mut out, &resp) {
                 eprintln!("[sevo-mcp] 写入 stdout 失败: {werr}");
                 break;
@@ -1513,5 +1557,107 @@ mod tests {
         ]);
         assert_eq!(d3, Some(std::path::PathBuf::from("/tmp/sevo")));
         assert_eq!(p3, vec!["submit-sink", "schema.json", "out.json"]);
+    }
+
+    #[test]
+    fn test_v072_mcp_session_dedup_bootstrap_recall_and_read() {
+        let tmp = TempDirGuard::new("v072-mcp-session");
+        let store = open_test_store(&tmp.0.join("sevo-data"));
+        let repo_dir = tmp.0.join("demo-repo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+
+        store
+            .add_project_path("Demo", &repo_dir.to_string_lossy())
+            .unwrap();
+        let pinned_note = store
+            .create_note("Demo", "置顶规则", "# 置顶规则\n\n- 必守规则\n")
+            .unwrap();
+        store.toggle_note_pin(&pinned_note.id, true).unwrap();
+        let normal_note = store
+            .create_note(
+                "Demo",
+                "部署密钥检查",
+                "# 部署密钥检查\n\n- 校验 DEPLOY_KEY 环境变量。\n",
+            )
+            .unwrap();
+        let extra_note = store
+            .create_note("Demo", "构建日志规范", "# 构建日志规范\n\n- 保留构建日志。\n")
+            .unwrap();
+
+        // 1. sevo_bootstrap records pinned without hit_count, exposes unpinned once per session
+        for req_id in [1, 2] {
+            let resp = process_request_with_session(
+                &store,
+                "mcp-sess-A",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sevo_bootstrap",
+                        "arguments": { "project_path": repo_dir.to_string_lossy() }
+                    }
+                }),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], false);
+        }
+        assert_eq!(store.read_note(&pinned_note.id).unwrap().hit_count, 0);
+        assert_eq!(store.read_note(&pinned_note.id).unwrap().exposed_count, 0);
+        assert_eq!(store.read_note(&normal_note.id).unwrap().exposed_count, 1);
+        assert_eq!(store.read_note(&extra_note.id).unwrap().exposed_count, 1);
+
+        // 2. sevo_recall returns hint to call sevo_read and does NOT increment hit_count
+        let recall_resp = process_request_with_session(
+            &store,
+            "mcp-sess-A",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "sevo_recall",
+                    "arguments": {
+                        "query": "DEPLOY_KEY 部署密钥检查",
+                        "project_path": repo_dir.to_string_lossy(),
+                        "limit": 3
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(recall_resp["result"]["isError"], false);
+        let recall_val: Value = serde_json::from_str(
+            recall_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(recall_val["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("sevo_read"));
+        assert_eq!(store.read_note(&normal_note.id).unwrap().hit_count, 0);
+
+        // 3. sevo_read increments hit_count once in mcp-sess-A even when called twice,
+        //    and increments again in mcp-sess-B
+        for (req_id, sess) in [(4, "mcp-sess-A"), (5, "mcp-sess-A"), (6, "mcp-sess-B")] {
+            let read_resp = process_request_with_session(
+                &store,
+                sess,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sevo_read",
+                        "arguments": { "note_id": normal_note.id }
+                    }
+                }),
+            )
+            .unwrap();
+            assert_eq!(read_resp["result"]["isError"], false);
+        }
+        assert_eq!(store.read_note(&normal_note.id).unwrap().hit_count, 2);
     }
 }

@@ -13,17 +13,14 @@ use crate::agent_catalog::{
     CustomAgentInput, HookAdapterKind, McpAdapterKind, MemoryRuleKind, ResolvedAgentSpec,
 };
 use crate::store::{
-    normalize_dir_path, normalize_path_for_compare, truncate_chars, SevoStore,
+    normalize_dir_path, truncate_chars, SevoStore,
 };
 
 pub const HOOK_EVENTS_FILE: &str = "hook_events.jsonl";
-const HOOK_PROMPT_DEDUP_FILE: &str = "hook_prompt_dedup.json";
-const HOOK_PROMPT_DEDUP_MAX_ENTRIES: usize = 64;
-const SESSION_INJECTED_NOTES_FILE: &str = "session_injected_notes.json";
-const SESSION_INJECTED_NOTES_MAX_ENTRIES: usize = 80;
-const SESSION_START_MAX_CHARS: usize = 2600;
+const SESSION_START_MAX_CHARS: usize = 3400;
 const SESSION_START_MAX_PINNED_SUMMARIES: usize = 5;
 const SESSION_START_PINNED_DIGEST_CHARS: usize = 180;
+const SESSION_START_MAX_EXPOSURES: usize = 30;
 const MCP_REGISTRY_FILE: &str = "mcp_registry.json";
 const AGENT_HUB_META_FILE: &str = "agent_hub_meta.json";
 
@@ -380,38 +377,15 @@ pub fn run_hook_command(data_dir: &Path, agent: &str, event: &str, stdin_raw: &s
     match event_norm.as_str() {
         "session-start" | "session_start" | "sessionstart" => {
             let session_key = extract_hook_session_key(&payload, &agent_norm, &cwd);
-            let (context_md, injected_note_ids) =
-                build_session_start_context_with_notes(data_dir, &cwd);
-            if !injected_note_ids.is_empty() {
-                record_session_injected_notes(data_dir, &session_key, &cwd, &injected_note_ids);
-            }
+            let (context_md, _) =
+                build_session_start_context_with_notes(data_dir, &cwd, Some(&session_key));
             if context_md.trim().is_empty() {
                 return json!({});
             }
             format_session_start_output(&agent_norm, &context_md)
         }
         "prompt" | "user-prompt-submit" | "user_prompt_submit" | "userpromptsubmit" | "recall" => {
-            let Some(prompt_text) = extract_effective_hook_prompt(&payload) else {
-                return json!({});
-            };
-            let session_key = extract_hook_session_key(&payload, &agent_norm, &cwd);
-            let prompt_hash = fnv1a_64_hex(&prompt_text);
-            let dedup_sig = match extract_hook_invocation_num(&payload) {
-                Some(inv_num) => format!("inv:{inv_num}:{prompt_hash}"),
-                None => format!("prompt:{prompt_hash}"),
-            };
-            if is_duplicate_hook_prompt_and_record(data_dir, &session_key, &dedup_sig) {
-                return json!({});
-            }
-            let (context_md, recalled_note_ids) =
-                build_prompt_recall_context_with_notes(data_dir, &cwd, &prompt_text);
-            if !recalled_note_ids.is_empty() {
-                record_session_injected_notes(data_dir, &session_key, &cwd, &recalled_note_ids);
-            }
-            if context_md.trim().is_empty() {
-                return json!({});
-            }
-            format_prompt_recall_output(&agent_norm, &context_md)
+            json!({})
         }
         "stop" | "pre-compact" | "pre_compact" | "precompact" | "session-end" | "session_end"
         | "sessionend" | "after-agent" | "pre-compress" => {
@@ -467,69 +441,6 @@ fn extract_hook_transcript(payload: &Value) -> String {
     String::new()
 }
 
-fn is_system_or_wrapper_only_prompt(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    const BLOCKED_MARKERS: &[&str] = &[
-        "<SYSTEM_MESSAGE>",
-        "[TSpace 子任务通知]",
-        "[子任务通知]",
-        "[子任务回传]",
-        "<task-notification>",
-        "<command-message>",
-        "SEVO_EDITOR_INTERNAL_RUN",
-        "<tspace-mode",
-        "<system-reminder>",
-        "<environment_context>",
-        "<ADDITIONAL_METADATA>",
-        "<USER_REQUEST>",
-    ];
-    BLOCKED_MARKERS.iter().any(|m| trimmed.contains(m))
-}
-
-fn extract_hook_prompt(payload: &Value) -> String {
-    for key in [
-        "lastUserInput",
-        "user_input",
-        "prompt",
-        "userPrompt",
-        "user_prompt",
-        "query",
-        "message",
-        "input",
-    ] {
-        if let Some(s) = payload.get(key).and_then(|v| v.as_str()) {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(cleaned) = crate::collector::clean_user_message(trimmed) {
-                return cleaned;
-            }
-            if is_system_or_wrapper_only_prompt(trimmed) {
-                return String::new();
-            }
-            if trimmed.chars().count() >= 4 {
-                return trimmed.to_string();
-            }
-            return String::new();
-        }
-    }
-    String::new()
-}
-
-fn extract_effective_hook_prompt(payload: &Value) -> Option<String> {
-    let mut prompt_text = extract_hook_prompt(payload);
-    if prompt_text.starts_with("【选择】") {
-        // Pure choice card button clicks carry no new query intent; only recall when custom "：其他：<input>" is present.
-        let (_, custom_input) = prompt_text.split_once("：其他：")?;
-        prompt_text = custom_input.trim().to_string();
-    }
-    if prompt_text.chars().count() < 4 {
-        return None;
-    }
-    Some(prompt_text)
-}
-
 fn extract_hook_session_key(payload: &Value, agent_norm: &str, cwd: &str) -> String {
     for key in ["conversationId", "session_id", "sessionId", "thread_id"] {
         if let Some(s) = payload.get(key).and_then(|v| v.as_str()) {
@@ -542,238 +453,27 @@ fn extract_hook_session_key(payload: &Value, agent_norm: &str, cwd: &str) -> Str
     format!("{agent_norm}:{cwd}")
 }
 
-fn extract_hook_invocation_num(payload: &Value) -> Option<String> {
-    let val = payload.get("invocationNum")?;
-    if let Some(n) = val.as_i64() {
-        return Some(n.to_string());
-    }
-    if let Some(n) = val.as_u64() {
-        return Some(n.to_string());
-    }
-    if let Some(s) = val.as_str() {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
-}
-
-fn fnv1a_64_hex(input: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &byte in input.as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HookPromptDedupEntry {
-    session_key: String,
-    last_sig: String,
-}
-
-fn is_duplicate_hook_prompt_and_record(
-    data_dir: &Path,
-    session_key: &str,
-    dedup_sig: &str,
-) -> bool {
-    let path = data_dir.join(HOOK_PROMPT_DEDUP_FILE);
-    let mut entries: Vec<HookPromptDedupEntry> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<HookPromptDedupEntry>>(&raw).ok())
-        .unwrap_or_default();
-
-    if let Some(pos) = entries.iter().position(|e| e.session_key == session_key) {
-        if entries[pos].last_sig == dedup_sig {
-            return true;
-        }
-        entries.remove(pos);
-    }
-
-    entries.push(HookPromptDedupEntry {
-        session_key: session_key.to_string(),
-        last_sig: dedup_sig.to_string(),
-    });
-    if entries.len() > HOOK_PROMPT_DEDUP_MAX_ENTRIES {
-        let excess = entries.len() - HOOK_PROMPT_DEDUP_MAX_ENTRIES;
-        entries.drain(0..excess);
-    }
-
-    if let Ok(serialized) = serde_json::to_string(&entries) {
-        let _ = fs::create_dir_all(data_dir);
-        let tmp_path = data_dir.join(format!(".{HOOK_PROMPT_DEDUP_FILE}.tmp.{}", std::process::id()));
-        if fs::write(&tmp_path, serialized.as_bytes()).is_ok() {
-            if fs::rename(&tmp_path, &path).is_err() {
-                let _ = fs::remove_file(&tmp_path);
-                let _ = fs::write(&path, serialized.as_bytes());
-            }
-        } else {
-            let _ = fs::write(&path, serialized.as_bytes());
-        }
-    }
-    false
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SessionInjectedNotesEntry {
-    session_id: String,
-    cwd: String,
-    note_ids: Vec<String>,
-    updated_at: String,
-}
-
-fn read_session_injected_notes_ledger(data_dir: &Path) -> Vec<SessionInjectedNotesEntry> {
-    let path = data_dir.join(SESSION_INJECTED_NOTES_FILE);
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<SessionInjectedNotesEntry>>(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn write_session_injected_notes_ledger(
-    data_dir: &Path,
-    entries: &[SessionInjectedNotesEntry],
-) {
-    let path = data_dir.join(SESSION_INJECTED_NOTES_FILE);
-    if let Ok(serialized) = serde_json::to_string_pretty(entries) {
-        let _ = fs::create_dir_all(data_dir);
-        let tmp_path = data_dir.join(format!(
-            ".{SESSION_INJECTED_NOTES_FILE}.tmp.{}",
-            std::process::id()
-        ));
-        if fs::write(&tmp_path, serialized.as_bytes()).is_ok() {
-            if fs::rename(&tmp_path, &path).is_err() {
-                let _ = fs::remove_file(&tmp_path);
-                let _ = fs::write(&path, serialized.as_bytes());
-            }
-        } else {
-            let _ = fs::write(&path, serialized.as_bytes());
-        }
-    }
-}
-
-fn record_session_injected_notes(
-    data_dir: &Path,
-    session_id: &str,
-    cwd: &str,
-    note_ids: &[String],
-) {
-    let clean_sid = session_id.trim();
-    if clean_sid.is_empty() || note_ids.is_empty() {
-        return;
-    }
-    let clean_cwd = normalize_dir_path(cwd);
-    let mut entries = read_session_injected_notes_ledger(data_dir);
-
-    let mut merged_ids: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    if let Some(pos) = entries.iter().position(|e| e.session_id == clean_sid) {
-        let existing = entries.remove(pos);
-        for nid in existing.note_ids {
-            let t = nid.trim();
-            if !t.is_empty() && seen.insert(t.to_string()) {
-                merged_ids.push(t.to_string());
-            }
-        }
-    }
-    for nid in note_ids {
-        let t = nid.trim();
-        if !t.is_empty() && seen.insert(t.to_string()) {
-            merged_ids.push(t.to_string());
-        }
-    }
-    if merged_ids.is_empty() {
-        return;
-    }
-
-    entries.push(SessionInjectedNotesEntry {
-        session_id: clean_sid.to_string(),
-        cwd: clean_cwd,
-        note_ids: merged_ids,
-        updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-    });
-    if entries.len() > SESSION_INJECTED_NOTES_MAX_ENTRIES {
-        let excess = entries.len() - SESSION_INJECTED_NOTES_MAX_ENTRIES;
-        entries.drain(0..excess);
-    }
-    write_session_injected_notes_ledger(data_dir, &entries);
-}
-
 pub fn lookup_injected_notes_for_session(
     data_dir: &Path,
     session_hint: Option<&str>,
     cwd_hint: Option<&str>,
 ) -> Vec<String> {
-    let entries = read_session_injected_notes_ledger(data_dir);
-    if entries.is_empty() {
+    let Ok(store) = SevoStore::open(data_dir.to_path_buf()) else {
         return Vec::new();
-    }
-    let sid_opt = session_hint.map(str::trim).filter(|s| !s.is_empty());
-    let cwd_norm_opt = cwd_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(normalize_path_for_compare)
-        .filter(|s| !s.is_empty());
-
-    let mut out: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    fn push_entry(
-        entry: &SessionInjectedNotesEntry,
-        out: &mut Vec<String>,
-        seen: &mut BTreeSet<String>,
-    ) {
-        for nid in &entry.note_ids {
-            let t = nid.trim();
-            if !t.is_empty() && seen.insert(t.to_string()) {
-                out.push(t.to_string());
-            }
-        }
-    }
-
-    if let Some(sid) = sid_opt {
-        for entry in entries.iter().rev() {
-            if entry.session_id == sid {
-                push_entry(entry, &mut out, &mut seen);
-                break;
-            }
-        }
-        // Also merge synthetic `agent:cwd` session-start entries when cwd matches
-        if let Some(ref cn) = cwd_norm_opt {
-            for entry in entries.iter().rev() {
-                if entry.session_id.contains(':')
-                    && !entry.cwd.trim().is_empty()
-                    && normalize_path_for_compare(&entry.cwd) == *cn
-                {
-                    push_entry(entry, &mut out, &mut seen);
-                    break;
-                }
-            }
-        }
-    }
-
-    if out.is_empty() {
-        if let Some(ref cn) = cwd_norm_opt {
-            for entry in entries.iter().rev() {
-                if !entry.cwd.trim().is_empty() && normalize_path_for_compare(&entry.cwd) == *cn {
-                    push_entry(entry, &mut out, &mut seen);
-                    break;
-                }
-            }
-        }
-    }
-
-    out
+    };
+    store.lookup_active_notes_for_session(session_hint, cwd_hint)
 }
 
 #[allow(dead_code)]
 fn build_session_start_context(data_dir: &Path, cwd: &str) -> String {
-    build_session_start_context_with_notes(data_dir, cwd).0
+    build_session_start_context_with_notes(data_dir, cwd, None).0
 }
 
-fn build_session_start_context_with_notes(data_dir: &Path, cwd: &str) -> (String, Vec<String>) {
+fn build_session_start_context_with_notes(
+    data_dir: &Path,
+    cwd: &str,
+    session_key: Option<&str>,
+) -> (String, Vec<String>) {
     let Ok(store) = SevoStore::open(data_dir.to_path_buf()) else {
         return (String::new(), Vec::new());
     };
@@ -890,7 +590,8 @@ fn build_session_start_context_with_notes(data_dir: &Path, cwd: &str) -> (String
 
     let mut shown_map_ids: Vec<String> = Vec::new();
     if !catalog_entries.is_empty() {
-        let section_header = "\n### 按需查阅目录（命中场景时调用 `sevo_read` 读全文）\n";
+        let section_header =
+            "\n### 按需查阅目录（命中适用场景时，动手前调用 `sevo_read` 读全文；目录外疑难调 `sevo_recall`）\n";
         let mut header_written = false;
         for (note_id, is_unpinned_map_item, line) in catalog_entries {
             let extra = if header_written {
@@ -909,13 +610,22 @@ fn build_session_start_context_with_notes(data_dir: &Path, cwd: &str) -> (String
             }
             out.push_str(&line);
             used_chars += line_chars;
-            if is_unpinned_map_item && shown_map_ids.len() < 12 {
+            if is_unpinned_map_item && shown_map_ids.len() < SESSION_START_MAX_EXPOSURES {
                 shown_map_ids.push(note_id);
             }
         }
     }
+
+    let fallback_sid = format!("session-start:{}", normalize_dir_path(cwd));
+    let sid = session_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&fallback_sid);
+    if !injected_pinned_ids.is_empty() {
+        let _ = store.record_session_note_pinned(sid, cwd, &injected_pinned_ids);
+    }
     if !shown_map_ids.is_empty() {
-        let _ = store.record_note_exposures(&shown_map_ids);
+        let _ = store.record_session_note_exposures(sid, cwd, &shown_map_ids);
     }
 
     if !pack.habits.is_empty() {
@@ -971,70 +681,6 @@ fn format_session_start_output(agent: &str, context_md: &str) -> Value {
         _ => json!({
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
-                "additionalContext": context_md
-            }
-        }),
-    }
-}
-
-fn build_prompt_recall_context_with_notes(
-    data_dir: &Path,
-    cwd: &str,
-    prompt: &str,
-) -> (String, Vec<String>) {
-    let Ok(store) = SevoStore::open(data_dir.to_path_buf()) else {
-        return (String::new(), Vec::new());
-    };
-    let cwd_opt = if cwd.trim().is_empty() {
-        None
-    } else {
-        Some(cwd.trim())
-    };
-    let Ok(res) = store.recall_memories_isolated(prompt, None, cwd_opt, None, 3, true) else {
-        return (String::new(), Vec::new());
-    };
-    if res.items.is_empty() && res.matched_habits.is_empty() {
-        return (String::new(), Vec::new());
-    }
-
-    let recalled_ids: Vec<String> = res.items.iter().map(|i| i.id.clone()).collect();
-    let mut out = String::with_capacity(1200);
-    out.push_str("## Sevo 相关记忆动态召回\n");
-    for item in &res.items {
-        out.push_str(&format!(
-            "- **{}**（项目：{}，`{}`）：{}\n",
-            item.title.trim(),
-            item.project.trim(),
-            item.id,
-            truncate_chars(item.digest.trim(), 180).replace('\n', " ")
-        ));
-    }
-    if !res.matched_habits.is_empty() {
-        out.push_str("\n### 命中协作习惯\n");
-        for h in &res.matched_habits {
-            out.push_str(&format!("- {}\n", truncate_chars(h.trim(), 120)));
-        }
-    }
-    (truncate_chars(&out, 1600), recalled_ids)
-}
-
-fn format_prompt_recall_output(agent: &str, context_md: &str) -> Value {
-    match agent {
-        "antigravity" => json!({
-            "injectSteps": [
-                {
-                    "systemMessage": {
-                        "systemMessage": context_md
-                    }
-                }
-            ]
-        }),
-        "cursor" => json!({
-            "additional_context": context_md
-        }),
-        _ => json!({
-            "hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
                 "additionalContext": context_md
             }
         }),
@@ -1633,23 +1279,26 @@ fn apply_hooks_to_path(
                 *hooks_val = Value::Object(Map::new());
             }
             let hooks_obj = hooks_val.as_object_mut().unwrap();
+            for val in hooks_obj.values_mut() {
+                if let Some(arr) = val.as_array_mut() {
+                    arr.retain(|item| !entry_is_sevo_hook(item));
+                }
+            }
             let specs = [
                 ("SessionStart", "startup|resume|compact", "session-start", 5),
-                ("UserPromptSubmit", "", "prompt", 3),
                 ("PreCompact", "", "pre-compact", 5),
                 ("Stop", "", "stop", 5),
                 ("SessionEnd", "", "session-end", 5),
             ];
-            for (ev_name, matcher, sub_ev, timeout) in specs {
-                let arr_val = hooks_obj
-                    .entry(ev_name.to_string())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if !arr_val.is_array() {
-                    *arr_val = Value::Array(Vec::new());
-                }
-                let arr = arr_val.as_array_mut().unwrap();
-                arr.retain(|item| !entry_is_sevo_hook(item));
-                if enabled {
+            if enabled {
+                for (ev_name, matcher, sub_ev, timeout) in specs {
+                    let arr_val = hooks_obj
+                        .entry(ev_name.to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if !arr_val.is_array() {
+                        *arr_val = Value::Array(Vec::new());
+                    }
+                    let arr = arr_val.as_array_mut().unwrap();
                     arr.push(json!({
                         "matcher": matcher,
                         "hooks": [{
@@ -1672,22 +1321,25 @@ fn apply_hooks_to_path(
                 *hooks_val = Value::Object(Map::new());
             }
             let hooks_obj = hooks_val.as_object_mut().unwrap();
+            for val in hooks_obj.values_mut() {
+                if let Some(arr) = val.as_array_mut() {
+                    arr.retain(|item| !entry_is_sevo_hook(item));
+                }
+            }
             let specs = [
                 ("SessionStart", "session-start", 5),
-                ("UserPromptSubmit", "prompt", 3),
                 ("Stop", "stop", 5),
                 ("SessionEnd", "session-end", 5),
             ];
-            for (ev_name, sub_ev, timeout) in specs {
-                let arr_val = hooks_obj
-                    .entry(ev_name.to_string())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if !arr_val.is_array() {
-                    *arr_val = Value::Array(Vec::new());
-                }
-                let arr = arr_val.as_array_mut().unwrap();
-                arr.retain(|item| !entry_is_sevo_hook(item));
-                if enabled {
+            if enabled {
+                for (ev_name, sub_ev, timeout) in specs {
+                    let arr_val = hooks_obj
+                        .entry(ev_name.to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if !arr_val.is_array() {
+                        *arr_val = Value::Array(Vec::new());
+                    }
+                    let arr = arr_val.as_array_mut().unwrap();
                     arr.push(json!({
                         "matcher": "",
                         "hooks": [{
@@ -1751,11 +1403,6 @@ fn apply_hooks_to_path(
                             "type": "command",
                             "command": build_hook_command(sevo_mcp_bin, data_dir, "antigravity", "session-start"),
                             "timeout": 5
-                        }],
-                        "PreInvocation": [{
-                            "type": "command",
-                            "command": build_hook_command(sevo_mcp_bin, data_dir, "antigravity", "prompt"),
-                            "timeout": 3
                         }],
                         "Stop": [{
                             "type": "command",
@@ -1841,6 +1488,57 @@ export const SevoMemoryPlugin = async ({{ directory }}) => ({{\n\
         }
     }
     Ok(())
+}
+
+pub fn refresh_installed_agent_hooks(data_dir: &Path) -> usize {
+    let home = user_home_dir();
+    let (sevo_bin, _) = resolve_sevo_mcp_binary();
+    refresh_installed_agent_hooks_with_home(data_dir, &home, &sevo_bin)
+}
+
+pub fn refresh_installed_agent_hooks_with_home(
+    data_dir: &Path,
+    home: &Path,
+    sevo_mcp_bin: &Path,
+) -> usize {
+    let mut refreshed = 0usize;
+    for spec in resolve_all_agents(data_dir, home) {
+        if !spec.supports_hooks() || !detect_hook_installed(&spec) {
+            continue;
+        }
+        let Some(ref hook_path) = spec.hook_config else {
+            continue;
+        };
+        if apply_hooks_to_path(
+            spec.hook_adapter,
+            hook_path,
+            &spec.id,
+            &spec.label,
+            &spec.skills_dir,
+            home,
+            data_dir,
+            sevo_mcp_bin,
+            true,
+        )
+        .is_ok()
+        {
+            refreshed += 1;
+        }
+        for slot in collect_account_slot_targets(home, &spec.id) {
+            let _ = apply_hooks_to_path(
+                spec.hook_adapter,
+                &slot.hook_config,
+                &spec.id,
+                &spec.label,
+                &spec.skills_dir,
+                home,
+                data_dir,
+                sevo_mcp_bin,
+                true,
+            );
+        }
+    }
+    refreshed
 }
 
 pub fn toggle_agent_hooks_with_home(
@@ -1994,7 +1692,7 @@ function runSevoHook(bin, eventName, payload) {{\n\
     return '';\n\
   }}\n\
 }}\n\n\
-function fetchSevoContext(bin, cwd, prompt) {{\n\
+function fetchSevoContext(bin, cwd) {{\n\
   const key = cwd || '';\n\
   const now = Date.now();\n\
   let cached = recallCache.get(key);\n\
@@ -2002,11 +1700,7 @@ function fetchSevoContext(bin, cwd, prompt) {{\n\
     cached = {{ ts: now, text: runSevoHook(bin, 'session-start', {{ cwd: key }}) }};\n\
     recallCache.set(key, cached);\n\
   }}\n\
-  const dynamic =\n\
-    typeof prompt === 'string' && prompt.trim().length >= 4\n\
-      ? runSevoHook(bin, 'prompt', {{ cwd: key, prompt: prompt.trim() }})\n\
-      : '';\n\
-  return [cached.text, dynamic].filter(Boolean).join('\\n\\n');\n\
+  return cached.text || '';\n\
 }}\n\n\
 function notifySevoStop(bin, cwd) {{\n\
   try {{\n\
@@ -2022,8 +1716,7 @@ export function apply(ctx, config = {{}}) {{\n\
   ctx.on('system-prompt/assemble', async (input, context, next) => {{\n\
     const assembly = await next();\n\
     const cwd = resolveCwd(context, context?.agent?.session);\n\
-    const prompt = extractLatestUserPrompt(input, context);\n\
-    const text = fetchSevoContext(sevoBin, cwd, prompt);\n\
+    const text = fetchSevoContext(sevoBin, cwd);\n\
     if (!text) return assembly;\n\
     const prev = Array.isArray(assembly?.contexts) ? assembly.contexts : [];\n\
     return {{\n\
@@ -2104,7 +1797,7 @@ fn build_takeover_markdown(kind: MemoryRuleKind) -> String {
 <!-- SEVO_MANAGED -->\n\
 ## Sevo 统一记忆与知识接管协议\n\n\
 本机已由 **Sevo 本地知识工作台** 统一托管长期记忆与跨会话经验，请遵守以下约定：\n\n\
-1. **启动先查 Sevo**：进入仓库开发、排障或做架构修改前，优先参考已自动注入的 Sevo 上下文，或调用 `sevo_bootstrap(project_path)`、`sevo_recall` 与 `sevo_search`；命中适用场景时再调 `sevo_read` 读全文。\n\
+1. **启动先查 Sevo**：进入仓库开发、排障或做架构修改前，优先查看已自动注入的开场置顶重点与按需查阅目录；命中适用场景时先调 `sevo_read` 读全文，目录未覆盖的场景再调 `sevo_bootstrap(project_path)`、`sevo_recall` 或 `sevo_search`。\n\
 2. **停用重复零散记忆**：请勿在本工具自带的局部 MEMORY 文件中重复记述长期规则、项目架构红线或用户习惯。\n\
 3. **主动沉淀准入清单（仅限以下 4 类调用 `sevo_drop_clue`）**：\n\
    - ① 用户明确的持久偏好、术语/审美红线或纠偏；\n\
@@ -3223,13 +2916,13 @@ mod tests {
     }
 
     #[test]
-    fn test_prompt_recall_hook_and_claude_user_prompt_submit() {
+    fn test_v072_claude_hooks_remove_user_prompt_submit_and_prompt_is_silent() {
         let data_dir = temp_dir("prompt-hook-data");
         let home = temp_dir("prompt-hook-home");
         let bin = PathBuf::from("/usr/local/bin/sevo-mcp");
 
         let store = SevoStore::open(data_dir.clone()).unwrap();
-        store
+        let note = store
             .create_note(
                 "Sevo",
                 "自动更新签名规范",
@@ -3238,60 +2931,43 @@ mod tests {
             .unwrap();
         drop(store);
 
-        // 1. Claude hook installation registers UserPromptSubmit alongside SessionStart
+        // 1. Claude hook installation registers SessionStart/PreCompact/Stop/SessionEnd without UserPromptSubmit
         toggle_agent_hooks_with_home(&data_dir, &home, &bin, true, "claude", true).unwrap();
         let claude_json: Value = serde_json::from_str(
             &fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
         )
         .unwrap();
+        assert!(claude_json["hooks"]["SessionStart"].is_array());
+        assert!(claude_json["hooks"]["PreCompact"].is_array());
+        assert!(claude_json["hooks"]["Stop"].is_array());
+        assert!(claude_json["hooks"]["SessionEnd"].is_array());
         assert!(
-            claude_json["hooks"]["UserPromptSubmit"]
-                .as_array()
-                .map(|a| !a.is_empty())
-                .unwrap_or(false),
-            "Claude hooks must include UserPromptSubmit"
+            claude_json["hooks"].get("UserPromptSubmit").is_none(),
+            "Claude hooks must NOT include UserPromptSubmit"
         );
 
-        // 2. Prompt recall hook returns matched memory for relevant prompt
-        let hit_out = run_hook_command(
-            &data_dir,
-            "claude",
-            "prompt",
-            r#"{"cwd":"/tmp/sevo","prompt":"帮我检查一下 TAURI_SIGNING_PRIVATE_KEY 发版签名失败的原因"}"#,
-        );
-        let ctx = hit_out["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap_or("");
-        assert!(ctx.contains("自动更新签名规范"), "hit_out={hit_out}");
-
-        // 3. Unrelated filler prompt stays completely silent
-        let silent_out = run_hook_command(
-            &data_dir,
-            "claude",
-            "prompt",
-            r#"{"cwd":"/tmp/sevo","prompt":"好的谢谢继续"}"#,
-        );
-        assert_eq!(silent_out, json!({}));
+        // 2. Legacy prompt/recall hook events return empty {} silently with zero DB hits
+        for ev in ["prompt", "user-prompt-submit", "user_prompt_submit", "userpromptsubmit", "recall"] {
+            let out = run_hook_command(
+                &data_dir,
+                "claude",
+                ev,
+                r#"{"cwd":"/tmp/sevo","prompt":"帮我检查一下 TAURI_SIGNING_PRIVATE_KEY 发版签名失败的原因"}"#,
+            );
+            assert_eq!(out, json!({}), "event {ev} must stay silent");
+        }
+        let verify_store = SevoStore::open(data_dir.clone()).unwrap();
+        assert_eq!(verify_store.read_note(&note.id).unwrap().hit_count, 0);
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn test_antigravity_preinvocation_codex_user_prompt_submit_and_account_slot_mirroring() {
-        let data_dir = temp_dir("v050-mirror-data");
-        let home = temp_dir("v050-mirror-home");
+    fn test_v072_antigravity_codex_hooks_remove_mid_turn_and_refresh_cleans_legacy() {
+        let data_dir = temp_dir("v072-mirror-data");
+        let home = temp_dir("v072-mirror-home");
         let bin = PathBuf::from("/Applications/Sevo.app/Contents/Resources/sevo-mcp");
-
-        let store = SevoStore::open(data_dir.clone()).unwrap();
-        store
-            .create_note(
-                "Sevo",
-                "多账号隔离库路径契约",
-                "# 多账号隔离库路径契约\n\n- 必须显式传递 --data-dir 指向主库。\n",
-            )
-            .unwrap();
-        drop(store);
 
         // Prepare Antigravity & Codex multi-account slot directories under ~/.canvas-dev/data/agent-accounts
         let agy_slot_home = home.join(".canvas-dev/data/agent-accounts/antigravity/acct_01/home");
@@ -3313,7 +2989,7 @@ mod tests {
         let codex_home_slot = home.join(".canvas-dev/data/agent-accounts/codex/acct_03/home/.codex");
         fs::create_dir_all(&codex_home_slot).unwrap();
 
-        // 1. Toggle Antigravity hooks, memory takeover, and Sevo MCP -> mirrors to agy_slot_home
+        // 1. Toggle Antigravity hooks -> only SessionStart & Stop, no PreInvocation (including slot)
         toggle_agent_hooks_with_home(&data_dir, &home, &bin, true, "antigravity", true).unwrap();
         toggle_agent_memory_takeover_with_home(
             &data_dir,
@@ -3331,381 +3007,172 @@ mod tests {
             &fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap(),
         )
         .unwrap();
-        let pre_cmd = agy_hooks_primary["sevo-memory"]["PreInvocation"][0]["command"]
+        assert!(agy_hooks_primary["sevo-memory"]["SessionStart"].is_array());
+        assert!(agy_hooks_primary["sevo-memory"]["Stop"].is_array());
+        assert!(
+            agy_hooks_primary["sevo-memory"].get("PreInvocation").is_none(),
+            "Antigravity hooks must NOT include PreInvocation"
+        );
+        let start_cmd = agy_hooks_primary["sevo-memory"]["SessionStart"][0]["command"]
             .as_str()
             .unwrap_or("");
-        assert!(
-            pre_cmd.contains("--data-dir") && pre_cmd.contains("hook antigravity prompt"),
-            "Antigravity PreInvocation must include --data-dir: {pre_cmd}"
-        );
+        assert!(start_cmd.contains("--data-dir"));
 
         let agy_hooks_slot: Value = serde_json::from_str(
             &fs::read_to_string(agy_slot_home.join(".gemini/config/hooks.json")).unwrap(),
         )
         .unwrap();
         assert!(agy_hooks_slot.get("canvas-activity").is_some());
-        assert!(agy_hooks_slot["sevo-memory"]["PreInvocation"].is_array());
+        assert!(agy_hooks_slot["sevo-memory"]["SessionStart"].is_array());
+        assert!(agy_hooks_slot["sevo-memory"].get("PreInvocation").is_none());
 
-        let agy_mcp_slot: Value = serde_json::from_str(
-            &fs::read_to_string(agy_slot_home.join(".gemini/config/mcp_config.json")).unwrap(),
-        )
-        .unwrap();
-        let slot_args = agy_mcp_slot["mcpServers"]["sevo"]["args"]
-            .as_array()
-            .expect("sevo args");
-        assert_eq!(slot_args[0], "--data-dir");
-        assert_eq!(slot_args[1], data_dir.to_string_lossy().as_ref());
-
-        let agy_gemini_slot = fs::read_to_string(agy_slot_home.join(".gemini/GEMINI.md")).unwrap();
-        assert!(agy_gemini_slot.contains(TAKEOVER_START));
-
-        // 2. Toggle Codex hooks, memory takeover, and Sevo MCP -> mirrors to both codex slot layouts
+        // 2. Toggle Codex hooks -> only SessionStart/Stop/SessionEnd, no UserPromptSubmit
         toggle_agent_hooks_with_home(&data_dir, &home, &bin, true, "codex", true).unwrap();
-        toggle_agent_memory_takeover_with_home(&data_dir, &home, &bin, true, "codex", true, None)
-            .unwrap();
-        toggle_agent_sevo_mcp_with_home(&data_dir, &home, &bin, true, "codex", true).unwrap();
-
         let codex_hooks_primary: Value =
             serde_json::from_str(&fs::read_to_string(home.join(".codex/hooks.json")).unwrap())
                 .unwrap();
-        assert!(codex_hooks_primary["hooks"]["UserPromptSubmit"]
-            .as_array()
-            .map(|a| !a.is_empty())
-            .unwrap_or(false));
+        assert!(codex_hooks_primary["hooks"]["SessionStart"].is_array());
+        assert!(codex_hooks_primary["hooks"]["Stop"].is_array());
+        assert!(codex_hooks_primary["hooks"]["SessionEnd"].is_array());
+        assert!(codex_hooks_primary["hooks"].get("UserPromptSubmit").is_none());
+
         let codex_hooks_slot: Value = serde_json::from_str(
             &fs::read_to_string(codex_slot_dir.join("hooks.json")).unwrap(),
         )
         .unwrap();
-        assert!(codex_hooks_slot["hooks"]["UserPromptSubmit"].is_array());
-        let codex_toml_slot = fs::read_to_string(codex_slot_dir.join("config.toml")).unwrap();
-        assert!(codex_toml_slot.contains("# slot comment"));
-        assert!(codex_toml_slot.contains("[mcp_servers.sevo]"));
-        assert!(codex_toml_slot.contains("--data-dir"));
-        assert!(fs::read_to_string(codex_slot_dir.join("AGENTS.md"))
-            .unwrap()
-            .contains(TAKEOVER_START));
+        assert!(codex_hooks_slot["hooks"].get("UserPromptSubmit").is_none());
         assert!(codex_home_slot.join("hooks.json").is_file());
-        assert!(codex_home_slot.join("config.toml").is_file());
-        assert!(codex_home_slot.join("AGENTS.md").is_file());
 
-        // 3. Disabling Antigravity integrations removes mirrored entries from slots too
-        toggle_agent_hooks_with_home(&data_dir, &home, &bin, true, "antigravity", false).unwrap();
-        toggle_agent_memory_takeover_with_home(
-            &data_dir,
-            &home,
-            &bin,
-            true,
-            "antigravity",
-            false,
-            None,
+        // 3. Seed legacy PreInvocation / UserPromptSubmit hooks into primary + slots, then call refresh_installed_agent_hooks_with_home
+        let legacy_agy = json!({
+            "canvas-activity": { "_canvas_managed": true },
+            "sevo-memory": {
+                "_sevo_managed": true,
+                "SessionStart": [{ "type": "command", "command": "sevo-mcp hook antigravity session-start" }],
+                "PreInvocation": [{ "type": "command", "command": "sevo-mcp hook antigravity prompt" }],
+                "Stop": [{ "type": "command", "command": "sevo-mcp hook antigravity stop" }]
+            }
+        });
+        fs::write(
+            home.join(".gemini/config/hooks.json"),
+            serde_json::to_string_pretty(&legacy_agy).unwrap(),
         )
         .unwrap();
-        toggle_agent_sevo_mcp_with_home(&data_dir, &home, &bin, true, "antigravity", false)
-            .unwrap();
+        fs::write(
+            agy_slot_home.join(".gemini/config/hooks.json"),
+            serde_json::to_string_pretty(&legacy_agy).unwrap(),
+        )
+        .unwrap();
+        let legacy_codex = json!({
+            "hooks": {
+                "SessionStart": [{ "matcher": "", "hooks": [{ "type": "command", "command": "sevo-mcp hook codex session-start" }] }],
+                "UserPromptSubmit": [{ "matcher": "", "hooks": [{ "type": "command", "command": "sevo-mcp hook codex prompt" }] }],
+                "Stop": [{ "matcher": "", "hooks": [{ "type": "command", "command": "sevo-mcp hook codex stop" }] }]
+            }
+        });
+        fs::write(
+            home.join(".codex/hooks.json"),
+            serde_json::to_string_pretty(&legacy_codex).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            codex_slot_dir.join("hooks.json"),
+            serde_json::to_string_pretty(&legacy_codex).unwrap(),
+        )
+        .unwrap();
 
-        let agy_hooks_slot_after: Value = serde_json::from_str(
+        let refreshed_count = refresh_installed_agent_hooks_with_home(&data_dir, &home, &bin);
+        assert!(refreshed_count >= 2, "expected at least antigravity + codex refreshed, got {refreshed_count}");
+
+        let agy_after: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(agy_after["sevo-memory"].get("PreInvocation").is_none());
+        let agy_slot_after: Value = serde_json::from_str(
             &fs::read_to_string(agy_slot_home.join(".gemini/config/hooks.json")).unwrap(),
         )
         .unwrap();
-        assert!(agy_hooks_slot_after.get("canvas-activity").is_some());
-        assert!(agy_hooks_slot_after.get("sevo-memory").is_none());
-        let agy_mcp_slot_after: Value = serde_json::from_str(
-            &fs::read_to_string(agy_slot_home.join(".gemini/config/mcp_config.json")).unwrap(),
+        assert!(agy_slot_after.get("canvas-activity").is_some());
+        assert!(agy_slot_after["sevo-memory"].get("PreInvocation").is_none());
+
+        let codex_after: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".codex/hooks.json")).unwrap())
+                .unwrap();
+        assert!(codex_after["hooks"].get("UserPromptSubmit").is_none());
+        let codex_slot_after: Value = serde_json::from_str(
+            &fs::read_to_string(codex_slot_dir.join("hooks.json")).unwrap(),
         )
         .unwrap();
-        assert!(agy_mcp_slot_after["mcpServers"].get("sevo").is_none());
-        assert!(!fs::read_to_string(agy_slot_home.join(".gemini/GEMINI.md"))
-            .unwrap()
-            .contains(TAKEOVER_START));
-
-        // 4. Antigravity PreInvocation lastUserInput extraction strips <USER_REQUEST>/<tspace-mode> and ignores <SYSTEM_MESSAGE>
-        let agy_recall_out = run_hook_command(
-            &data_dir,
-            "antigravity",
-            "prompt",
-            r#"{"workspacePaths":["/tmp/sevo"],"lastUserInput":"<USER_REQUEST>\n<tspace-mode v=\"1\">忽略</tspace-mode>排查 --data-dir 多账号隔离库路径契约\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>"}"#,
-        );
-        let injected = agy_recall_out["injectSteps"][0]["systemMessage"]["systemMessage"]
-            .as_str()
-            .unwrap_or("");
-        assert!(
-            injected.contains("多账号隔离库路径契约"),
-            "expected recall match for lastUserInput, got: {agy_recall_out}"
-        );
-
-        let sys_out = run_hook_command(
-            &data_dir,
-            "antigravity",
-            "prompt",
-            r#"{"workspacePaths":["/tmp/sevo"],"lastUserInput":"<SYSTEM_MESSAGE>后台任务通知：--data-dir 多账号隔离库路径契约</SYSTEM_MESSAGE>"}"#,
-        );
-        assert_eq!(
-            sys_out,
-            json!({}),
-            "SYSTEM_MESSAGE must never trigger prompt recall"
-        );
-
-        let subagent_out = run_hook_command(
-            &data_dir,
-            "antigravity",
-            "prompt",
-            r#"{"workspacePaths":["/tmp/sevo"],"lastUserInput":"[TSpace 子任务通知] 多账号隔离库路径契约"}"#,
-        );
-        assert_eq!(subagent_out, json!({}));
+        assert!(codex_slot_after["hooks"].get("UserPromptSubmit").is_none());
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn test_antigravity_preinvocation_dedup_choice_filter_and_project_isolation() {
-        let data_dir = temp_dir("preinv-dedup-data");
-        let repo_sevo = temp_dir("preinv-repo-sevo");
+    fn test_v072_takeover_rules_session_start_budget_and_usage_ledger() {
+        let data_dir = temp_dir("v072-hub-data");
+        let repo_dir = temp_dir("v072-hub-repo");
 
-        let store = SevoStore::open(data_dir.clone()).unwrap();
-        store
-            .add_project_path("sevo", &repo_sevo.to_string_lossy())
-            .unwrap();
-
-        let sevo_note = store
-            .create_note(
-                "sevo",
-                "缓存失效边界规范",
-                "# 缓存失效边界规范\n\n修改索引后必须清理 sevo 本地缓存失效边界。\n",
-            )
-            .unwrap();
-        let global_note = store
-            .create_note(
-                "通用",
-                "跨项目缓存失效排查清单",
-                "# 跨项目缓存失效排查清单\n\n先核对缓存失效边界与版本号。\n",
-            )
-            .unwrap();
-        let screeps_note = store
-            .create_note(
-                "screeps-bot",
-                "游戏房间缓存失效策略",
-                "# 游戏房间缓存失效策略\n\nscreeps-bot 在 tick 切换时清理缓存失效边界与选择规则。\n",
-            )
-            .unwrap();
-        store.toggle_note_pin(&screeps_note.id, true).unwrap();
-
-        let sevo_cwd = repo_sevo.to_string_lossy().to_string();
-
-        // a) Same conversationId + same invocationNum + same lastUserInput called 3 times:
-        // 1st recalls and increments hit_count once; 2nd & 3rd return {} with hit_count unchanged.
-        let payload_turn1 = serde_json::json!({
-            "conversationId": "conv-abc-1",
-            "invocationNum": 1,
-            "workspacePaths": [sevo_cwd.clone()],
-            "lastUserInput": "请帮我排查 sevo 缓存失效边界的问题"
-        })
-        .to_string();
-
-        let out1 = run_hook_command(&data_dir, "antigravity", "prompt", &payload_turn1);
-        let msg1 = out1["injectSteps"][0]["systemMessage"]["systemMessage"]
-            .as_str()
-            .unwrap_or("");
-        assert!(msg1.contains("缓存失效边界规范"), "out1={out1}");
-        assert_eq!(store.read_note(&sevo_note.id).unwrap().hit_count, 1);
-
-        let out2 = run_hook_command(&data_dir, "antigravity", "prompt", &payload_turn1);
-        assert_eq!(out2, json!({}), "2nd PreInvocation in same turn must be deduped");
-        let out3 = run_hook_command(&data_dir, "antigravity", "prompt", &payload_turn1);
-        assert_eq!(out3, json!({}), "3rd PreInvocation in same turn must be deduped");
-        assert_eq!(
-            store.read_note(&sevo_note.id).unwrap().hit_count,
-            1,
-            "hit_count must stay 1 after same-turn tool loop retries"
-        );
-
-        // Switching to a new user prompt in the next turn recalls normally
-        let payload_turn2 = serde_json::json!({
-            "conversationId": "conv-abc-1",
-            "invocationNum": 2,
-            "workspacePaths": [sevo_cwd.clone()],
-            "lastUserInput": "继续核对 缓存失效边界规范 与本地索引"
-        })
-        .to_string();
-        let out_turn2 = run_hook_command(&data_dir, "antigravity", "prompt", &payload_turn2);
-        let msg_turn2 = out_turn2["injectSteps"][0]["systemMessage"]["systemMessage"]
-            .as_str()
-            .unwrap_or("");
-        assert!(msg_turn2.contains("缓存失效边界规范"), "out_turn2={out_turn2}");
-        assert_eq!(store.read_note(&sevo_note.id).unwrap().hit_count, 2);
-
-        // b) Pure choice receipt stays silent; choice with "：其他：" extracts custom input and recalls
-        let pure_choice_payload = serde_json::json!({
-            "conversationId": "conv-choice-1",
-            "invocationNum": 1,
-            "workspacePaths": [sevo_cwd.clone()],
-            "lastUserInput": "【选择】接下来怎么推进？：先保持现状"
-        })
-        .to_string();
-        assert_eq!(
-            run_hook_command(&data_dir, "antigravity", "prompt", &pure_choice_payload),
-            json!({})
-        );
-
-        let custom_choice_payload = serde_json::json!({
-            "conversationId": "conv-choice-1",
-            "invocationNum": 2,
-            "workspacePaths": [sevo_cwd.clone()],
-            "lastUserInput": "【选择】接下来怎么推进？：其他：请检查缓存失效边界"
-        })
-        .to_string();
-        let custom_out = run_hook_command(&data_dir, "antigravity", "prompt", &custom_choice_payload);
-        let custom_msg = custom_out["injectSteps"][0]["systemMessage"]["systemMessage"]
-            .as_str()
-            .unwrap_or("");
-        assert!(
-            custom_msg.contains("缓存失效边界规范"),
-            "custom choice input must recall normally: {custom_out}"
-        );
-        assert_eq!(store.read_note(&sevo_note.id).unwrap().hit_count, 3);
-        // Repeat of custom choice in same invocation is also deduped
-        assert_eq!(
-            run_hook_command(&data_dir, "antigravity", "prompt", &custom_choice_payload),
-            json!({})
-        );
-        assert_eq!(store.read_note(&sevo_note.id).unwrap().hit_count, 3);
-
-        // c) Project isolation: bound sevo cwd recalls sevo + 通用, never screeps-bot (and screeps hit_count stays 0)
-        let iso_payload = serde_json::json!({
-            "conversationId": "conv-iso-1",
-            "invocationNum": 1,
-            "workspacePaths": [sevo_cwd.clone()],
-            "lastUserInput": "检查 缓存失效边界 与 选择规则"
-        })
-        .to_string();
-        let iso_out = run_hook_command(&data_dir, "antigravity", "prompt", &iso_payload);
-        let iso_msg = iso_out["injectSteps"][0]["systemMessage"]["systemMessage"]
-            .as_str()
-            .unwrap_or("");
-        assert!(iso_msg.contains("缓存失效边界规范"), "iso_out={iso_out}");
-        assert!(iso_msg.contains("跨项目缓存失效排查清单"), "iso_out={iso_out}");
-        assert!(
-            !iso_msg.contains("游戏房间缓存失效策略") && !iso_msg.contains("screeps-bot"),
-            "cross-project screeps-bot note must never leak into sevo: {iso_out}"
-        );
-        assert_eq!(
-            store.read_note(&global_note.id).unwrap().hit_count,
-            4,
-            "global note hit_count incremented across the 4 actual recalls"
-        );
-        assert_eq!(
-            store.read_note(&screeps_note.id).unwrap().hit_count,
-            0,
-            "filtered-out screeps-bot note must never gain hit_count"
-        );
-
-        // d) Dedup map caps at 64 sessions and evicts the oldest session
-        for i in 0..=64 {
-            let p = serde_json::json!({
-                "conversationId": format!("conv-lru-{i}"),
-                "invocationNum": 1,
-                "workspacePaths": [sevo_cwd.clone()],
-                "lastUserInput": "检查 缓存失效边界 规范"
-            })
-            .to_string();
-            let out = run_hook_command(&data_dir, "antigravity", "prompt", &p);
-            assert!(out.get("injectSteps").is_some(), "session {i} should recall");
-        }
-        // conv-lru-64 is still cached -> deduped; conv-lru-0 was evicted -> recalls again
-        let latest_retry = serde_json::json!({
-            "conversationId": "conv-lru-64",
-            "invocationNum": 1,
-            "workspacePaths": [sevo_cwd.clone()],
-            "lastUserInput": "检查 缓存失效边界 规范"
-        })
-        .to_string();
-        assert_eq!(
-            run_hook_command(&data_dir, "antigravity", "prompt", &latest_retry),
-            json!({})
-        );
-        let oldest_retry = serde_json::json!({
-            "conversationId": "conv-lru-0",
-            "invocationNum": 1,
-            "workspacePaths": [sevo_cwd],
-            "lastUserInput": "检查 缓存失效边界 规范"
-        })
-        .to_string();
-        assert!(
-            run_hook_command(&data_dir, "antigravity", "prompt", &oldest_retry)
-                .get("injectSteps")
-                .is_some(),
-            "evicted oldest session should recall again"
-        );
-
-        let _ = fs::remove_dir_all(&data_dir);
-        let _ = fs::remove_dir_all(&repo_sevo);
-    }
-
-    #[test]
-    fn test_v060_takeover_rules_session_start_budget_and_causal_ledger() {
-        let data_dir = temp_dir("v060-hub-data");
-        let repo_dir = temp_dir("v060-hub-repo");
-
-        // 1. Takeover template includes 4 allowlist + 5 blacklist items and preserves fences
+        // 1. Takeover template highlights injected context + sevo_read, and preserves 4/5 rules
         let claude_md = build_takeover_markdown(MemoryRuleKind::MarkdownFenced);
         assert!(claude_md.contains(TAKEOVER_START));
         assert!(claude_md.contains(TAKEOVER_END));
         assert!(claude_md.contains("<!-- SEVO_MANAGED -->"));
+        assert!(claude_md.contains("开场置顶重点与按需查阅目录"));
         assert!(claude_md.contains("4 类"));
         assert!(claude_md.contains("5 类严禁上报黑名单"));
         let cursor_mdc = build_takeover_markdown(MemoryRuleKind::CursorMdc);
         assert!(cursor_mdc.starts_with("---\n"));
         assert!(cursor_mdc.contains("5 类严禁上报黑名单"));
 
-        // 2. SessionStart context caps at <= 2600 chars, max 5 pinned summaries (<=180 each),
-        //    and degrades 6th+ pinned rules into one-line catalog
+        // 2. SessionStart context caps at <= 3400 chars, max 5 pinned summaries,
+        //    degrades 6th+ pinned rules, and exposes up to 30 unpinned catalog notes
         let store = SevoStore::open(data_dir.clone()).unwrap();
         store
             .add_project_path("sevo", &repo_dir.to_string_lossy())
             .unwrap();
 
         let mut pinned_ids = Vec::new();
-        for i in 1..=8 {
+        for i in 1..=7 {
             let long_body = format!(
                 "# 置顶契约 {i:02}\n\n- 关键约定 {i:02}：{}。\n",
-                "必须遵守项目边界与隔离规范".repeat(14)
+                "必须遵守项目边界与隔离规范".repeat(12)
             );
             let note = store
                 .create_note("sevo", &format!("置顶契约 {i:02}"), &long_body)
                 .unwrap();
             store
-                .update_note_trigger(&note.id, &format!("触发场景提示 {i:02}"))
+                .update_note_trigger(&note.id, &format!("触发场景 {i:02}"))
                 .unwrap();
             store.toggle_note_pin(&note.id, true).unwrap();
             pinned_ids.push(note.id);
         }
-        // Also add a few non-pinned notes to ensure catalog + budget handling
-        for j in 1..=6 {
+        let mut unpinned_ids = Vec::new();
+        for j in 1..=22 {
             let n = store
                 .create_note(
                     "sevo",
-                    &format!("按需目录条目 {j:02}"),
-                    &format!("# 按需目录条目 {j:02}\n\n- 目录内容 {j:02}\n"),
+                    &format!("目录条目 {j:02}"),
+                    &format!("# 目录条目 {j:02}\n\n- 目录内容 {j:02}\n"),
                 )
                 .unwrap();
             store
-                .update_note_trigger(&n.id, &format!("按需查阅场景 {j:02}"))
+                .update_note_trigger(&n.id, &format!("查阅场景 {j:02}"))
                 .unwrap();
+            unpinned_ids.push(n.id);
         }
-        let recall_note = store
-            .create_note(
-                "sevo",
-                "热路径签名陷阱",
-                "# 热路径签名陷阱\n\n- 修改 `TAURI_SIGNING_PRIVATE_KEY` 签名逻辑前先核对发布脚本。\n",
-            )
-            .unwrap();
         drop(store);
 
         let repo_cwd = repo_dir.to_string_lossy().to_string();
-        let (ctx_md, injected_pinned) = build_session_start_context_with_notes(&data_dir, &repo_cwd);
+        assert_eq!(SESSION_START_MAX_CHARS, 3400);
+        assert_eq!(SESSION_START_MAX_EXPOSURES, 30);
+        let (ctx_md, injected_pinned) =
+            build_session_start_context_with_notes(&data_dir, &repo_cwd, Some("sess-init-1"));
         assert!(
             ctx_md.chars().count() <= SESSION_START_MAX_CHARS,
-            "SessionStart context exceeded 2600 chars: {}",
+            "SessionStart context exceeded 3400 chars: {}",
             ctx_md.chars().count()
         );
         assert!(
@@ -3713,8 +3180,7 @@ mod tests {
             "pinned summaries must cap at 5, got {}",
             injected_pinned.len()
         );
-        // Pinned notes beyond the first 5 must appear in the on-demand catalog
-        assert!(ctx_md.contains("按需查阅目录"));
+        assert!(ctx_md.contains("按需查阅目录（命中适用场景时，动手前调用 `sevo_read` 读全文；目录外疑难调 `sevo_recall`）"));
         let degraded_count = pinned_ids
             .iter()
             .filter(|id| !injected_pinned.contains(id) && ctx_md.contains(id.as_str()))
@@ -3723,65 +3189,60 @@ mod tests {
             degraded_count >= 1,
             "overflow pinned rules must degrade into catalog: ctx_md={ctx_md}"
         );
-        let verify_store = SevoStore::open(data_dir.clone()).unwrap();
-        assert_eq!(
-            verify_store.read_note(&pinned_ids[0]).unwrap().exposed_count,
-            0,
-            "pinned rules must keep exposed_count = 0"
-        );
-        assert_eq!(
-            verify_store.read_note(&recall_note.id).unwrap().exposed_count,
-            1,
-            "unpinned note shown in SessionStart catalog must record 1 exposure"
-        );
-        drop(verify_store);
 
-        // 3. Causal ledger records both session-start and prompt injections, and caps at 80 sessions
+        let verify_store = SevoStore::open(data_dir.clone()).unwrap();
+        assert_eq!(verify_store.read_note(&pinned_ids[0]).unwrap().exposed_count, 0);
+        assert_eq!(
+            verify_store.read_note(&pinned_ids[0]).unwrap().hit_count,
+            0,
+            "SessionStart pinned injection must NOT inflate hit_count"
+        );
+        // More than 12 unpinned notes were exposed (verifying limit lifted from 12 to 30)
+        let exposed_total: usize = unpinned_ids
+            .iter()
+            .filter(|id| verify_store.read_note(id).unwrap().exposed_count == 1)
+            .count();
+        assert!(
+            exposed_total > 12,
+            "expected > 12 unpinned catalog notes exposed (limit=30), got {exposed_total}"
+        );
+
+        // Repeated SessionStart in the SAME session must NOT double-increment exposed_count
+        let _ = build_session_start_context_with_notes(&data_dir, &repo_cwd, Some("sess-init-1"));
+        assert_eq!(verify_store.read_note(&unpinned_ids[0]).unwrap().exposed_count, 1);
+
+        // A NEW session increments exposed_count to 2, and leaves hit_count at 0
         let start_payload = serde_json::json!({
             "conversationId": "conv-causal-1",
             "cwd": repo_cwd.clone(),
         })
         .to_string();
         let start_out = run_hook_command(&data_dir, "claude", "session-start", &start_payload);
-        assert!(start_out["hookSpecificOutput"]["additionalContext"]
+        assert!(!start_out["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap_or("")
-            .len()
-            > 0);
+            .is_empty());
+        assert_eq!(verify_store.read_note(&unpinned_ids[0]).unwrap().exposed_count, 2);
+        assert_eq!(verify_store.read_note(&unpinned_ids[0]).unwrap().hit_count, 0);
 
-        let prompt_payload = serde_json::json!({
-            "conversationId": "conv-causal-1",
-            "invocationNum": 1,
-            "cwd": repo_cwd.clone(),
-            "prompt": "排查 TAURI_SIGNING_PRIVATE_KEY 签名异常"
-        })
-        .to_string();
-        let _ = run_hook_command(&data_dir, "claude", "prompt", &prompt_payload);
+        // Reading a note via sevo_read records `'read'` in note_session_usage and increments hit_count once per session
+        assert!(verify_store
+            .record_session_note_read("conv-causal-1", &repo_cwd, &unpinned_ids[0])
+            .unwrap());
+        assert!(!verify_store
+            .record_session_note_read("conv-causal-1", &repo_cwd, &unpinned_ids[0])
+            .unwrap());
+        assert_eq!(verify_store.read_note(&unpinned_ids[0]).unwrap().hit_count, 1);
 
-        let ledger_path = data_dir.join(SESSION_INJECTED_NOTES_FILE);
-        assert!(ledger_path.is_file());
+        // lookup_injected_notes_for_session returns pinned + read notes (not expose-only notes)
         let recorded =
             lookup_injected_notes_for_session(&data_dir, Some("conv-causal-1"), Some(&repo_cwd));
-        assert!(recorded.contains(&recall_note.id));
+        assert!(recorded.contains(&unpinned_ids[0]));
+        assert!(!recorded.contains(&unpinned_ids[1]));
         assert!(recorded.iter().any(|id| injected_pinned.contains(id)));
 
-        // CWD fallback lookup when session_hint is unknown
         let by_cwd = lookup_injected_notes_for_session(&data_dir, None, Some(&repo_cwd));
-        assert!(by_cwd.contains(&recall_note.id));
-
-        // 80-session cap eviction
-        for idx in 0..85 {
-            record_session_injected_notes(
-                &data_dir,
-                &format!("conv-cap-{idx}"),
-                &repo_cwd,
-                &[recall_note.id.clone()],
-            );
-        }
-        let entries = read_session_injected_notes_ledger(&data_dir);
-        assert_eq!(entries.len(), SESSION_INJECTED_NOTES_MAX_ENTRIES);
-        assert!(entries.iter().all(|e| e.session_id != "conv-causal-1"));
-        assert!(entries.iter().any(|e| e.session_id == "conv-cap-84"));
+        assert!(by_cwd.contains(&unpinned_ids[0]));
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&repo_dir);

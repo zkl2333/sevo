@@ -400,7 +400,7 @@ export function DashboardView({
         <div className="min-w-0 space-y-0.5">
           <Heading>总览</Heading>
           <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
-            后台自动整理维护中 · {totalNotes} 篇笔记与 {workflowSkills} 项 Skill 已在编程会话中调用{' '}
+            后台自动整理维护中 · {totalNotes} 篇笔记与 {workflowSkills} 项 Skill 已在编程会话中点阅{' '}
             {totalHits.toLocaleString()} 次。
           </p>
         </div>
@@ -576,7 +576,7 @@ export function DashboardView({
             </div>
 
             <div className="flex flex-col justify-between rounded-lg border border-border/70 bg-muted/25 p-3">
-              <div className="text-[11.5px] font-medium text-muted-foreground">4 · 实战调用</div>
+              <div className="text-[11.5px] font-medium text-muted-foreground">4 · 实战点阅</div>
               <div className="mt-1.5 flex items-baseline gap-1.5">
                 <span className="text-xl font-semibold tracking-tight tabular-nums text-foreground">
                   {totalHits.toLocaleString()}
@@ -805,7 +805,7 @@ export function DashboardView({
                               )}
                             </div>
                             <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                              {row.noteCount} 篇 · 调用 {row.hitCount.toLocaleString()} 次
+                              {row.noteCount} 篇 · 点阅 {row.hitCount.toLocaleString()} 次
                             </span>
                           </div>
                           <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted">

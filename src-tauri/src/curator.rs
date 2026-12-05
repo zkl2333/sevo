@@ -2284,6 +2284,38 @@ fn score_curation_clue(c: &Clue) -> i64 {
     score
 }
 
+pub const KEPT_CLUES_TAIL_FLUSH_SECS: i64 = 1800;
+
+/// 判断已初筛保留的待提炼线索是否应当触发提炼：
+/// 1. 为空时不触发；
+/// 2. 手动扫描（trigger == "manual"）时立即收尾；
+/// 3. 达到 min_clues_to_curate 攒批阈值时触发；
+/// 4. 尾数线索最新一条距今已满 30 分钟（1800s）时自动兜底收尾。
+pub fn should_flush_kept_clues(
+    kept_clues: &[Clue],
+    min_clues_to_curate: u32,
+    trigger: &str,
+    now: chrono::DateTime<Local>,
+) -> bool {
+    if kept_clues.is_empty() {
+        return false;
+    }
+    if trigger.trim() == "manual" {
+        return true;
+    }
+    if kept_clues.len() >= min_clues_to_curate.max(1) as usize {
+        return true;
+    }
+    let latest = kept_clues
+        .iter()
+        .filter_map(|c| parse_local_datetime(&c.created_at))
+        .max();
+    match latest {
+        Some(ts) => now.signed_duration_since(ts).num_seconds() >= KEPT_CLUES_TAIL_FLUSH_SECS,
+        None => false,
+    }
+}
+
 /// 高价值与同项目聚批优先出队：
 /// 按 `(score DESC, created_at DESC, id ASC)` 排序，优先挑选与榜首线索同项目的线索，不足 `limit` 再按全局得分序补齐。
 pub fn select_priority_curation_batch(clues: &[Clue], limit: usize) -> Vec<String> {
@@ -6268,5 +6300,63 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn test_should_flush_kept_clues() {
+        let now = Local::now();
+        let recent_ts = (now - chrono::Duration::minutes(10))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let old_ts = (now - chrono::Duration::minutes(35))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+
+        let mk_clue = |id: &str, created_at: &str| Clue {
+            id: id.to_string(),
+            source: "tspace".to_string(),
+            canonical_thread_id: None,
+            project_path: None,
+            project: "sevo".to_string(),
+            signal_kind: "踩坑排障".to_string(),
+            title: format!("clue-{id}"),
+            summary: "summary".to_string(),
+            anchors: Vec::new(),
+            snippet: String::new(),
+            status: "pending".to_string(),
+            proposal_id: None,
+            created_at: created_at.to_string(),
+            triage_status: "keep".to_string(),
+            triage_priority: 4,
+            triage_reason: String::new(),
+            related_note_id: String::new(),
+            related_skill_slug: String::new(),
+        };
+
+        // 1. Empty -> false even on manual
+        assert!(!should_flush_kept_clues(&[], 3, "manual", now));
+
+        // 2. Manual trigger with 1 tail clue -> immediately true
+        let one_recent = vec![mk_clue("c1", &recent_ts)];
+        assert!(should_flush_kept_clues(&one_recent, 3, "manual", now));
+
+        // 3. Auto trigger with 1 recent clue (< 3 and < 30 min) -> false (wait for batch)
+        assert!(!should_flush_kept_clues(&one_recent, 3, "auto", now));
+
+        // 4. Auto trigger reaching min_clues_to_curate -> true
+        let three_recent = vec![
+            mk_clue("c1", &recent_ts),
+            mk_clue("c2", &recent_ts),
+            mk_clue("c3", &recent_ts),
+        ];
+        assert!(should_flush_kept_clues(&three_recent, 3, "auto", now));
+
+        // 5. Auto trigger with 2 tail clues idle >= 30 min -> true (tail flush)
+        let two_old = vec![mk_clue("c1", &old_ts), mk_clue("c2", &old_ts)];
+        assert!(should_flush_kept_clues(&two_old, 3, "auto", now));
+
+        // 6. Auto trigger with 1 old + 1 recent (< 30 min since latest) -> false
+        let mixed = vec![mk_clue("c1", &old_ts), mk_clue("c2", &recent_ts)];
+        assert!(!should_flush_kept_clues(&mixed, 3, "auto", now));
     }
 }

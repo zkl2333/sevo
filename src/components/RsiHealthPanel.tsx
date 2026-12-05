@@ -104,7 +104,7 @@ export function RsiHealthPanel({
           </div>
           {report ? (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
-              <span>累计召回 {report.totalHits} 次</span>
+              <span>累计点阅 {report.totalHits} 次</span>
               <span className="text-border">·</span>
               <span>通用跨项目经验 {report.globalNoteCount} 篇</span>
               <span className="text-border">·</span>
@@ -201,7 +201,7 @@ export function RsiHealthPanel({
                 ? '笔记提到的代码文件已移动或删除；主分支干净稳定时会自动核查源码，也可点「AI 核查代码」立即生成修订或清理建议。'
                 : effectiveTab === 'skills'
                   ? '近期实战发现了关联全局工作流 Skill 的新经验或副本漂移；点升级将在待处理生成新版说明供你确认。'
-                  : '在同项目开局目录累计曝光满 25 场仍从未命中；点「一键清理」将移除条目并自动在本地留存原稿备份。'}
+                  : '在同项目开局目录累计曝光满 25 场仍 0 次点阅；点「一键清理」将移除条目并自动在本地留存原稿备份。'}
           </p>
 
           {effectiveTab === 'recurring' && (
@@ -370,7 +370,7 @@ export function RsiHealthPanel({
                               <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                                 <span className="truncate tabular-nums">
                                   库内已有笔记 ·{' '}
-                                  {item.notePinned ? '已置顶' : `命中 ${item.noteHitCount ?? 0} 次`}
+                                  {item.notePinned ? '已置顶' : `点阅 ${item.noteHitCount ?? 0} 次`}
                                 </span>
                                 {onOpenNote && (
                                   <button
@@ -642,7 +642,7 @@ export function RsiHealthPanel({
                           {item.title}
                         </button>
                         <span className="text-[11px] tabular-nums text-muted-foreground">
-                          目录曝光 {item.exposedCount ?? 25} 场 · 0 次命中
+                          目录曝光 {item.exposedCount ?? 25} 场 · 0 次点阅
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-1">

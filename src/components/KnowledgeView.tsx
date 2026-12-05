@@ -884,10 +884,22 @@ export function KnowledgeView({
                     <div className="mt-2 flex items-center gap-1.5 text-[11px] leading-none tabular-nums text-zinc-400 dark:text-zinc-500">
                       <Clock className="size-3 shrink-0 text-zinc-400/75 dark:text-zinc-500/75" strokeWidth={1.75} />
                       <span>{item.updatedAt}</span>
-                      {item.hitCount > 0 && (
-                        <span className="ml-1 rounded bg-emerald-50 dark:bg-emerald-950/50 px-1 py-0.5 text-[10px] leading-none text-emerald-700 dark:text-emerald-400">
-                          命中 {item.hitCount}
+                      {item.pinned && (
+                        <span className="ml-1 rounded bg-amber-50 dark:bg-amber-950/50 px-1 py-0.5 text-[10px] leading-none text-amber-700 dark:text-amber-400">
+                          常驻
                         </span>
+                      )}
+                      {item.hitCount > 0 ? (
+                        <span className="ml-1 rounded bg-emerald-50 dark:bg-emerald-950/50 px-1 py-0.5 text-[10px] leading-none text-emerald-700 dark:text-emerald-400">
+                          点阅 {item.hitCount}
+                        </span>
+                      ) : (
+                        !item.pinned &&
+                        (item.exposedCount ?? 0) > 0 && (
+                          <span className="ml-1 rounded bg-zinc-100 dark:bg-zinc-800/80 px-1 py-0.5 text-[10px] leading-none text-zinc-500 dark:text-zinc-400">
+                            曝光 {item.exposedCount}
+                          </span>
+                        )
                       )}
                     </div>
                   </button>
@@ -1004,9 +1016,19 @@ export function KnowledgeView({
                   </Subheading>
                   <span className="shrink-0 text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
                     更新于 {detail.updatedAt}
+                    {detail.pinned && (
+                      <span className="ml-1.5 rounded bg-amber-50 dark:bg-amber-950/50 px-1 py-0.5 text-[10.5px] leading-none text-amber-700 dark:text-amber-400">
+                        常驻注入
+                      </span>
+                    )}
                     {detail.hitCount > 0 && (
                       <span className="ml-1.5 rounded bg-emerald-50 dark:bg-emerald-950/50 px-1 py-0.5 text-[10.5px] leading-none text-emerald-700 dark:text-emerald-400">
-                        AI 命中 {detail.hitCount} 次
+                        点阅 {detail.hitCount} 次
+                      </span>
+                    )}
+                    {!detail.pinned && (detail.exposedCount ?? 0) > 0 && (
+                      <span className="ml-1.5 rounded bg-zinc-100 dark:bg-zinc-800/80 px-1 py-0.5 text-[10.5px] leading-none text-zinc-500 dark:text-zinc-400">
+                        目录曝光 {detail.exposedCount} 场
                       </span>
                     )}
                   </span>

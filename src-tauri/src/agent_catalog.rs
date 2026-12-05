@@ -210,7 +210,7 @@ const BUILTIN_AGENTS: &[BuiltinAgentDef] = &[
         supports_native_auto_memory_toggle: true,
         mcp_adapter: McpAdapterKind::StandardJson,
         mcp_rel: Some(".claude.json"),
-        notes: "支持 SessionStart/UserPromptSubmit/PreCompact/Stop/SessionEnd 钩子与关闭原生 Auto Memory",
+        notes: "支持 SessionStart/PreCompact/Stop/SessionEnd 钩子与关闭原生 Auto Memory",
     },
     BuiltinAgentDef {
         id: "codex",

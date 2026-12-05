@@ -1685,6 +1685,15 @@ pub fn run() {
                 let _ = p2p_start.start_if_enabled().await;
             });
 
+            // 升级或冷启动时原地重刷已接入 Harness 的 Hook 配置，清理旧版盘中盲塞钩子
+            let hook_refresh_dir = data_dir_auto.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    agent_hub::refresh_installed_agent_hooks(&hook_refresh_dir)
+                })
+                .await;
+            });
+
             // 监听外部 Agent Hook（Stop / PreCompact / SessionEnd）写入的事件队列，5 秒内实时唤醒采集与清仓流
             let hook_watch_dir = data_dir_auto.clone();
             let hook_watch_auto = automation_bg.clone();
@@ -2005,7 +2014,7 @@ pub fn run() {
                                         pause_note = "已手动停止本轮流水线".to_string();
                                         break;
                                     }
-                                    let batch_check: Option<(usize, usize, Vec<String>)> =
+                                    let batch_check: Option<(usize, usize, bool, Vec<String>)> =
                                         store_auto.lock().ok().and_then(|g| {
                                             let pending_props = g
                                                 .list_proposals()
@@ -2039,14 +2048,25 @@ pub fn run() {
                                                 })
                                                 .collect();
                                             let kept_total = kept_clues.len();
+                                            let should_flush = curator::should_flush_kept_clues(
+                                                &kept_clues,
+                                                settings.min_clues_to_curate,
+                                                &trigger,
+                                                now_local,
+                                            );
                                             let prioritized_ids =
                                                 curator::select_priority_curation_batch(
                                                     &kept_clues,
                                                     8,
                                                 );
-                                            Some((pending_props, kept_total, prioritized_ids))
+                                            Some((
+                                                pending_props,
+                                                kept_total,
+                                                should_flush,
+                                                prioritized_ids,
+                                            ))
                                         });
-                                    let Some((pending_props, kept_total, ids_for_batch)) =
+                                    let Some((pending_props, kept_total, should_flush, ids_for_batch)) =
                                         batch_check
                                     else {
                                         break;
@@ -2059,7 +2079,7 @@ pub fn run() {
                                         break;
                                     }
                                     if kept_total == 0
-                                        || kept_total < settings.min_clues_to_curate as usize
+                                        || !should_flush
                                         || ids_for_batch.is_empty()
                                     {
                                         break;

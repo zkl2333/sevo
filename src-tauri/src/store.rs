@@ -33,6 +33,7 @@ use crate::skill_sync::{
 
 static PROPOSAL_SEQ: AtomicU64 = AtomicU64::new(1);
 static CLUE_SEQ: AtomicU64 = AtomicU64::new(1);
+static SESSION_USAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DORMANT_EXPOSURE_THRESHOLD: u32 = 25;
 
@@ -2084,9 +2085,9 @@ impl SevoStore {
                     note_id UNINDEXED,
                     scope UNINDEXED,
                     project,
-                    title,
-                    content,
-                    tokens,
+                    title_tokens,
+                    hint_tokens,
+                    body_tokens,
                     tokenize='unicode61'
                 );
 
@@ -2241,11 +2242,22 @@ impl SevoStore {
                     PRIMARY KEY (project, slug)
                 );
 
+                CREATE TABLE IF NOT EXISTS note_session_usage (
+                    session_id TEXT NOT NULL,
+                    note_id TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    cwd TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (session_id, note_id, event_kind)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_clues_status ON clues(status);
                 CREATE INDEX IF NOT EXISTS idx_dismissal_feedback_created ON dismissal_feedback(created_at);
                 CREATE INDEX IF NOT EXISTS idx_clues_thread ON clues(canonical_thread_id);
                 CREATE INDEX IF NOT EXISTS idx_project_mappings_project ON project_mappings(project);
                 CREATE INDEX IF NOT EXISTS idx_project_identities_project ON project_identities(project);
+                CREATE INDEX IF NOT EXISTS idx_note_session_usage_cwd ON note_session_usage(cwd, created_at);
+                CREATE INDEX IF NOT EXISTS idx_note_session_usage_created ON note_session_usage(created_at);
                 ",
             )
             .map_err(|e| format!("初始化表结构失败: {e}"))?;
@@ -2253,7 +2265,39 @@ impl SevoStore {
         self.ensure_proposal_columns()?;
         self.ensure_clue_columns()?;
         self.ensure_trusted_peer_columns()?;
+        self.ensure_notes_fts_columns()?;
         self.backfill_project_identities_from_mappings();
+        Ok(())
+    }
+
+    fn ensure_notes_fts_columns(&self) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(notes_fts)")
+            .map_err(|e| format!("检查 notes_fts 表结构失败: {e}"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("读取 notes_fts 字段失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析 notes_fts 字段失败: {e}"))?;
+
+        if !cols.iter().any(|c| c == "title_tokens") {
+            self.conn
+                .execute_batch(
+                    "DROP TABLE IF EXISTS notes_fts;
+                     CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+                         note_id UNINDEXED,
+                         scope UNINDEXED,
+                         project,
+                         title_tokens,
+                         hint_tokens,
+                         body_tokens,
+                         tokenize='unicode61'
+                     );",
+                )
+                .map_err(|e| format!("升级 notes_fts 多列全文索引结构失败: {e}"))?;
+            self.rebuild_all_notes_fts()?;
+        }
         Ok(())
     }
 
@@ -2492,7 +2536,7 @@ impl SevoStore {
     }
 
     fn upsert_fts(&self, id: &str, scope: &str, project: &str, title: &str, content: &str) -> Result<(), String> {
-        let trigger_hint: String = self
+        let raw_hint: String = self
             .conn
             .query_row(
                 "SELECT trigger_hint FROM notes WHERE id = ?1",
@@ -2506,15 +2550,46 @@ impl SevoStore {
             .execute("DELETE FROM notes_fts WHERE note_id = ?1", params![id])
             .map_err(|e| format!("清理旧全文索引失败: {e}"))?;
 
-        let combined = format!("{project} {title} {trigger_hint} {content}");
-        let tokens = build_search_tokens(&combined);
+        let project_tokens = build_search_tokens(project);
+        let title_tokens = build_search_tokens(title);
+        let hint_text = effective_trigger_hint(&raw_hint, title, content);
+        let hint_tokens = build_search_tokens(&hint_text);
+        let body_tokens = build_search_tokens(content);
         self.conn
             .execute(
-                "INSERT INTO notes_fts (note_id, scope, project, title, content, tokens)
+                "INSERT INTO notes_fts (note_id, scope, project, title_tokens, hint_tokens, body_tokens)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, scope, project, title, content, tokens],
+                params![id, scope, project_tokens, title_tokens, hint_tokens, body_tokens],
             )
             .map_err(|e| format!("更新全文索引失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn rebuild_all_notes_fts(&self) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM notes_fts", [])
+            .map_err(|e| format!("清空全文索引失败: {e}"))?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, scope, project, title, content FROM notes")
+            .map_err(|e| format!("查询待重建索引笔记失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| format!("读取待重建索引笔记失败: {e}"))?;
+        let notes: Vec<(String, String, String, String, String)> = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("收集待重建索引笔记失败: {e}"))?;
+        for (id, scope, project, title, content) in notes {
+            self.upsert_fts(&id, &scope, &project, &title, &content)?;
+        }
         Ok(())
     }
 
@@ -2916,6 +2991,41 @@ impl SevoStore {
                 }
             }
             self.set_setting("migration_v070_enable_autonomous_mode_v1", "1")?;
+        }
+
+        if self.get_setting("migration_v072_progressive_recall_clean_slate_v1", "")? != "1" {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启 v0.7.2 渐进召回清理迁移事务失败: {e}"))?;
+
+            tx.execute(
+                "UPDATE notes SET hit_count = 0, exposed_count = 0, last_hit_at = ''",
+                [],
+            )
+            .map_err(|e| format!("重置历史笔记命中与曝光计数失败: {e}"))?;
+
+            tx.execute("DELETE FROM note_session_usage", [])
+                .map_err(|e| format!("清理历史会话使用记录失败: {e}"))?;
+
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('migration_v072_progressive_recall_clean_slate_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|e| format!("写入 v0.7.2 迁移标记失败: {e}"))?;
+
+            tx.commit()
+                .map_err(|e| format!("提交 v0.7.2 清理迁移事务失败: {e}"))?;
+
+            for legacy_file in ["hook_prompt_dedup.json", "session_injected_notes.json"] {
+                let path = self.data_dir.join(legacy_file);
+                if path.exists() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+
+            self.rebuild_all_notes_fts()?;
         }
         Ok(())
     }
@@ -4957,7 +5067,9 @@ impl SevoStore {
                 sql.push_str(&format!(" AND n.project = ?{idx}"));
                 param_values.push(p.to_string());
             }
-            sql.push_str(" ORDER BY n.pinned DESC, bm25(notes_fts), n.updated_at DESC");
+            sql.push_str(
+                " ORDER BY n.pinned DESC, bm25(notes_fts, 0.0, 0.0, 1.5, 6.0, 4.0, 1.0), n.updated_at DESC",
+            );
 
             let mut stmt = self
                 .conn
@@ -7780,30 +7892,46 @@ impl SevoStore {
         Ok(out)
     }
 
-    /// 记录笔记被 AI 实际召回（MCP bootstrap / read），用于命中统计与沉睡检测
-    pub fn record_note_hits(&self, note_ids: &[String]) -> Result<u32, String> {
-        let now = now_str();
-        let mut updated = 0u32;
-        for raw in note_ids {
-            let id = raw.trim();
-            if id.is_empty() {
-                continue;
-            }
-            let affected = self
-                .conn
+    fn trim_note_session_usage_if_needed(&self) -> Result<(), String> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM note_session_usage", [], |r| r.get(0))
+            .unwrap_or(0);
+        if total > 6000 {
+            let excess = total - 6000;
+            self.conn
                 .execute(
-                    "UPDATE notes SET hit_count = hit_count + 1, last_hit_at = ?1 WHERE id = ?2",
-                    params![now, id],
+                    "DELETE FROM note_session_usage
+                     WHERE rowid IN (
+                         SELECT rowid FROM note_session_usage ORDER BY rowid ASC LIMIT ?1
+                     )",
+                    params![excess],
                 )
-                .map_err(|e| format!("记录笔记命中失败: {e}"))?;
-            updated += affected as u32;
+                .map_err(|e| format!("清理历史会话使用记录失败: {e}"))?;
         }
-        Ok(updated)
+        Ok(())
     }
 
-    /// 记录笔记在真实开局「按需查阅目录」中的曝光次数（仅未置顶笔记累计）
-    pub fn record_note_exposures(&self, note_ids: &[String]) -> Result<u32, String> {
-        let mut updated = 0u32;
+    fn next_synthetic_session_id(prefix: &str) -> String {
+        let seq = SESSION_USAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = Local::now().timestamp_nanos_opt().unwrap_or(0);
+        format!("{prefix}-{}-{nanos}-{seq}", std::process::id())
+    }
+
+    /// 记录会话开场置顶常驻笔记（不累加 hit_count / exposed_count，仅用于会话关联上下文）
+    pub fn record_session_note_pinned(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        note_ids: &[String],
+    ) -> Result<u32, String> {
+        let clean_sid = session_id.trim();
+        if clean_sid.is_empty() || note_ids.is_empty() {
+            return Ok(0);
+        }
+        let clean_cwd = normalize_dir_path(cwd);
+        let now = now_str();
+        let mut inserted = 0u32;
         let mut seen = HashSet::new();
         for raw in note_ids {
             let id = raw.trim();
@@ -7813,13 +7941,215 @@ impl SevoStore {
             let affected = self
                 .conn
                 .execute(
-                    "UPDATE notes SET exposed_count = exposed_count + 1 WHERE id = ?1 AND pinned = 0",
-                    params![id],
+                    "INSERT OR IGNORE INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                     VALUES (?1, ?2, 'pinned', ?3, ?4)",
+                    params![clean_sid, id, clean_cwd, now],
                 )
-                .map_err(|e| format!("记录笔记曝光失败: {e}"))?;
-            updated += affected as u32;
+                .map_err(|e| format!("记录置顶常驻会话关联失败: {e}"))?;
+            inserted += affected as u32;
+        }
+        if inserted > 0 {
+            self.trim_note_session_usage_if_needed()?;
+        }
+        Ok(inserted)
+    }
+
+    /// 按会话去重记录笔记在开局「按需查阅目录」中的曝光次数（仅未置顶笔记累计）
+    pub fn record_session_note_exposures(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        note_ids: &[String],
+    ) -> Result<u32, String> {
+        let clean_sid = session_id.trim();
+        if clean_sid.is_empty() || note_ids.is_empty() {
+            return Ok(0);
+        }
+        let clean_cwd = normalize_dir_path(cwd);
+        let now = now_str();
+        let mut updated = 0u32;
+        let mut inserted_any = false;
+        let mut seen = HashSet::new();
+        for raw in note_ids {
+            let id = raw.trim();
+            if id.is_empty() || !seen.insert(id) {
+                continue;
+            }
+            let is_unpinned = self
+                .conn
+                .query_row(
+                    "SELECT pinned FROM notes WHERE id = ?1",
+                    params![id],
+                    |r| Ok(r.get::<_, i64>(0)? == 0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false);
+            if !is_unpinned {
+                continue;
+            }
+            let inserted = self
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                     VALUES (?1, ?2, 'expose', ?3, ?4)",
+                    params![clean_sid, id, clean_cwd, now],
+                )
+                .map_err(|e| format!("记录会话目录曝光失败: {e}"))?;
+            if inserted == 1 {
+                inserted_any = true;
+                let affected = self
+                    .conn
+                    .execute(
+                        "UPDATE notes SET exposed_count = exposed_count + 1 WHERE id = ?1 AND pinned = 0",
+                        params![id],
+                    )
+                    .map_err(|e| format!("记录笔记曝光失败: {e}"))?;
+                updated += affected as u32;
+            }
+        }
+        if inserted_any {
+            self.trim_note_session_usage_if_needed()?;
         }
         Ok(updated)
+    }
+
+    /// 按会话去重记录模型实际点阅全文（sevo_read）：同一会话多次读取只记 1 次 hit_count
+    pub fn record_session_note_read(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        note_id: &str,
+    ) -> Result<bool, String> {
+        let clean_sid = session_id.trim();
+        let clean_id = note_id.trim();
+        if clean_sid.is_empty() || clean_id.is_empty() {
+            return Ok(false);
+        }
+        let exists = self
+            .conn
+            .query_row("SELECT 1 FROM notes WHERE id = ?1", params![clean_id], |_| Ok(true))
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(false);
+        if !exists {
+            return Ok(false);
+        }
+        let clean_cwd = normalize_dir_path(cwd);
+        let now = now_str();
+        let inserted = self
+            .conn
+            .execute(
+                "INSERT OR IGNORE INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                 VALUES (?1, ?2, 'read', ?3, ?4)",
+                params![clean_sid, clean_id, clean_cwd, now],
+            )
+            .map_err(|e| format!("记录会话点阅失败: {e}"))?;
+        if inserted == 1 {
+            let affected = self
+                .conn
+                .execute(
+                    "UPDATE notes SET hit_count = hit_count + 1, last_hit_at = ?2 WHERE id = ?1",
+                    params![clean_id, now],
+                )
+                .map_err(|e| format!("记录笔记命中失败: {e}"))?;
+            self.trim_note_session_usage_if_needed()?;
+            return Ok(affected > 0);
+        }
+        Ok(false)
+    }
+
+    /// 查询某会话活跃使用的笔记 ID（event_kind IN ('pinned', 'read')），供线索采集关联上下文
+    pub fn lookup_active_notes_for_session(
+        &self,
+        session_hint: Option<&str>,
+        cwd_hint: Option<&str>,
+    ) -> Vec<String> {
+        let sid_opt = session_hint.map(str::trim).filter(|s| !s.is_empty());
+        let cwd_norm_opt = cwd_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_path_for_compare)
+            .filter(|s| !s.is_empty());
+
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        let push_for_session = |target_sid: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT note_id FROM note_session_usage
+                 WHERE session_id = ?1 AND event_kind IN ('pinned', 'read')
+                 ORDER BY rowid ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![target_sid], |row| row.get::<_, String>(0)) {
+                    for row in rows.flatten() {
+                        let t = row.trim();
+                        if !t.is_empty() && seen.insert(t.to_string()) {
+                            out.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        };
+
+        let find_latest_session_for_cwd = |target_cwd_norm: &str, require_colon: bool| -> Option<String> {
+            let sql = if require_colon {
+                "SELECT session_id, cwd FROM note_session_usage
+                 WHERE session_id LIKE '%:%' AND event_kind IN ('pinned', 'read') AND TRIM(cwd) != ''
+                 ORDER BY rowid DESC"
+            } else {
+                "SELECT session_id, cwd FROM note_session_usage
+                 WHERE event_kind IN ('pinned', 'read') AND TRIM(cwd) != ''
+                 ORDER BY rowid DESC"
+            };
+            let mut stmt = self.conn.prepare(sql).ok()?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .ok()?;
+            for row in rows.flatten() {
+                if normalize_path_for_compare(&row.1) == target_cwd_norm {
+                    return Some(row.0);
+                }
+            }
+            None
+        };
+
+        if let Some(sid) = sid_opt {
+            push_for_session(sid, &mut out, &mut seen);
+            if let Some(ref cn) = cwd_norm_opt {
+                if let Some(agent_cwd_sid) = find_latest_session_for_cwd(cn, true) {
+                    push_for_session(&agent_cwd_sid, &mut out, &mut seen);
+                }
+            }
+        }
+
+        if out.is_empty() {
+            if let Some(ref cn) = cwd_norm_opt {
+                if let Some(latest_sid) = find_latest_session_for_cwd(cn, false) {
+                    push_for_session(&latest_sid, &mut out, &mut seen);
+                }
+            }
+        }
+
+        out
+    }
+
+    /// 记录笔记被 AI 实际点阅（sevo_read），每次调用生成唯一合成会话 ID（供单测及独立调用使用）
+    pub fn record_note_hits(&self, note_ids: &[String]) -> Result<u32, String> {
+        let sid = Self::next_synthetic_session_id("synthetic-hit");
+        let mut updated = 0u32;
+        for raw in note_ids {
+            if self.record_session_note_read(&sid, "", raw)? {
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    /// 记录笔记在真实开局「按需查阅目录」中的曝光次数（仅未置顶笔记累计，每次生成唯一合成会话 ID）
+    pub fn record_note_exposures(&self, note_ids: &[String]) -> Result<u32, String> {
+        let sid = Self::next_synthetic_session_id("synthetic-expose");
+        self.record_session_note_exposures(&sid, "", note_ids)
     }
 
     pub fn get_automation_settings(&self) -> Result<AutomationSettings, String> {
@@ -9714,26 +10044,7 @@ impl SevoStore {
         let mut seen_note_ids: HashSet<String> = HashSet::new();
 
         // 收集当前仓库目录用于探测技术栈（兼顾显式传入的 project_path 与已绑定的项目目录）
-        let mut probe_dirs: Vec<String> = Vec::new();
-        if let Some(pp) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
-            let p = Path::new(pp);
-            if p.is_dir() {
-                probe_dirs.push(pp.to_string());
-            } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
-                probe_dirs.push(parent.to_string_lossy().to_string());
-            }
-        }
-        if !resolved_project.is_empty() {
-            if let Ok(mappings) = self.list_project_mapping_records() {
-                for m in mappings {
-                    if m.project == resolved_project && Path::new(&m.dir_path).is_dir() {
-                        if !probe_dirs.iter().any(|d| d == &m.dir_path) {
-                            probe_dirs.push(m.dir_path);
-                        }
-                    }
-                }
-            }
-        }
+        let probe_dirs = self.collect_probe_dirs(&resolved_project, project_path);
         let detected_tech_tags = rsi::detect_repo_tech_tags(&probe_dirs);
 
         if !resolved_project.is_empty() {
@@ -9885,6 +10196,30 @@ impl SevoStore {
         })
     }
 
+    fn collect_probe_dirs(&self, resolved_project: &str, project_path: Option<&str>) -> Vec<String> {
+        let mut probe_dirs: Vec<String> = Vec::new();
+        if let Some(pp) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = Path::new(pp);
+            if p.is_dir() {
+                probe_dirs.push(pp.to_string());
+            } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                probe_dirs.push(parent.to_string_lossy().to_string());
+            }
+        }
+        if !resolved_project.is_empty() {
+            if let Ok(mappings) = self.list_project_mapping_records() {
+                for m in mappings {
+                    if m.project == resolved_project && Path::new(&m.dir_path).is_dir() {
+                        if !probe_dirs.iter().any(|d| d == &m.dir_path) {
+                            probe_dirs.push(m.dir_path);
+                        }
+                    }
+                }
+            }
+        }
+        probe_dirs
+    }
+
     pub fn resolve_project_for_cwd(&self, project_path: Option<&str>) -> String {
         let all_projects = self.list_projects().unwrap_or_default();
         let (resolved_project, _) =
@@ -9960,11 +10295,28 @@ impl SevoStore {
             });
         };
 
+        let has_project_scope = isolate_project
+            || project.map(str::trim).filter(|s| !s.is_empty()).is_some()
+            || project_path.map(str::trim).filter(|s| !s.is_empty()).is_some();
+        let filter_project =
+            has_project_scope && !resolved_project.is_empty() && resolved_project != "通用";
+        let detected_tech_tags = if filter_project {
+            let probe_dirs = self.collect_probe_dirs(&resolved_project, project_path);
+            rsi::detect_repo_tech_tags(&probe_dirs)
+        } else {
+            Vec::new()
+        };
+        let total_notes: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+            .unwrap_or(0);
+
         let scope_filter = scope.filter(|s| !s.is_empty() && *s != "all");
-        let fetch_limit = (limit * 5).clamp(15, 40) as i64;
+        let fetch_limit = (limit * 8).clamp(24, 60) as i64;
 
         let mut sql = String::from(
-            "SELECT n.id, n.scope, n.project, n.title, n.content, n.file_path, n.updated_at, n.trigger_hint, n.pinned, bm25(notes_fts) AS rank
+            "SELECT n.id, n.scope, n.project, n.title, n.content, n.file_path, n.updated_at, n.trigger_hint, n.pinned,
+                    bm25(notes_fts, 0.0, 0.0, 1.5, 6.0, 4.0, 1.0) AS rank
              FROM notes_fts f
              JOIN notes n ON n.id = f.note_id
              WHERE notes_fts MATCH ?1",
@@ -9976,14 +10328,16 @@ impl SevoStore {
             param_values.push(s.to_string());
             idx += 1;
         }
-        if isolate_project && !resolved_project.is_empty() && resolved_project != "通用" {
+        if filter_project {
             sql.push_str(&format!(
                 " AND (LOWER(n.project) = LOWER(?{idx}) OR n.project = '通用')"
             ));
             param_values.push(resolved_project.clone());
             idx += 1;
         }
-        sql.push_str(&format!(" ORDER BY rank ASC, n.pinned DESC, n.updated_at DESC LIMIT ?{idx}"));
+        sql.push_str(&format!(
+            " ORDER BY rank ASC, n.pinned DESC, n.updated_at DESC LIMIT ?{idx}"
+        ));
 
         let mut stmt = self
             .conn
@@ -10020,8 +10374,20 @@ impl SevoStore {
             let content = fs::read_to_string(&file_path).unwrap_or(db_content);
             let trigger_hint = effective_trigger_hint(&raw_hint, &title, &content);
 
+            if filter_project
+                && item_project == "通用"
+                && !rsi::note_matches_tech_tags(&title, &trigger_hint, &content, &detected_tech_tags)
+            {
+                continue;
+            }
+
             let title_hay = format!("{} {}", title, trigger_hint).to_ascii_lowercase();
-            let full_hay = format!("{} {} {}", title_hay, item_project.to_ascii_lowercase(), content.to_ascii_lowercase());
+            let full_hay = format!(
+                "{} {} {}",
+                title_hay,
+                item_project.to_ascii_lowercase(),
+                content.to_ascii_lowercase()
+            );
 
             let mut matched_tokens = 0usize;
             let mut title_hits = 0usize;
@@ -10042,28 +10408,21 @@ impl SevoStore {
             }
 
             let bm25_pos = (-bm25_raw).max(0.0);
-            let bm25_norm = bm25_pos / (bm25_pos + 5.0);
-            let denom = (tokens.len().min(6) as f64).max(1.0);
-            let coverage = ((matched_tokens as f64) / denom).min(1.0);
-
-            let project_boost = if !resolved_project.is_empty() && item_project == resolved_project {
-                0.22
-            } else if item_project == "通用" {
-                0.08
-            } else {
-                0.0
-            };
-            let pinned_boost = if pinned { 0.08 } else { 0.0 };
-            let title_boost = (title_hits.min(3) as f64) * 0.07;
-
-            // Noise floor for multi-token conversational queries
-            if tokens.len() >= 3 && matched_tokens < 2 && title_hits == 0 && matched_ascii == 0 {
+            if title_hits == 0 && matched_ascii == 0 && !(matched_tokens >= 3 && bm25_pos >= 5.0) {
                 continue;
             }
 
-            let score = (0.42 * bm25_norm + 0.36 * coverage + project_boost + pinned_boost + title_boost)
-                .clamp(0.0, 1.0);
-            if score < 0.24 {
+            let effective_bm25_pos = if total_notes <= 2 && bm25_pos < 0.05 {
+                // SQLite FTS5 IDF degenerates to 1e-6 when corpus size N <= 2
+                (title_hits as f64) * 3.0 + (matched_ascii as f64) * 2.5 + (matched_tokens as f64)
+            } else {
+                bm25_pos
+            };
+            let bm25_norm = effective_bm25_pos / (effective_bm25_pos + 5.0);
+            let denom = (tokens.len().min(6) as f64).max(1.0);
+            let coverage = ((matched_tokens as f64) / denom).min(1.0);
+            let score = (0.75 * bm25_norm + 0.25 * coverage).clamp(0.0, 1.0);
+            if score < 0.28 {
                 continue;
             }
 
@@ -16700,5 +17059,187 @@ mod tests {
         assert_eq!(ov.maintenance_count, 1);
         assert_eq!(ov.project_hit_counts.get("alpha").copied(), Some(7));
         assert_eq!(ov.project_hit_counts.get("beta").copied(), Some(0));
+    }
+
+    #[test]
+    fn test_v072_fts5_weighted_bm25_tech_tag_hard_filter_and_noise_gate() {
+        let tmp = TempDirGuard::new("v072-bm25-filter");
+        let repo_rust_ts = tmp.path.join("sevo-repo");
+        fs::create_dir_all(repo_rust_ts.join("src-tauri")).unwrap();
+        fs::write(repo_rust_ts.join("src-tauri/Cargo.toml"), "[package]\nname = \"sevo\"\n").unwrap();
+        fs::write(repo_rust_ts.join("tsconfig.json"), "{}").unwrap();
+        fs::write(
+            repo_rust_ts.join("package.json"),
+            r#"{"dependencies":{"react":"^19.0.0","@tauri-apps/api":"2.0.0"}}"#,
+        )
+        .unwrap();
+
+        let store = SevoStore::open(tmp.path.join("data")).expect("open store");
+        store
+            .add_project_path("sevo", &repo_rust_ts.to_string_lossy())
+            .expect("bind rust/ts repo");
+
+        // 1. iOS JSContext note in 通用 containing common words "日志" and "运行" in body
+        let ios_note = store
+            .create_note(
+                "通用",
+                "JSContext 跨异步 Timer 回调须保持强引用",
+                "# JSContext 跨异步 Timer 回调须保持强引用\n\n在 iOS Swift Xcode 运行测试时，注意查看运行日志避免回调提前释放。\n",
+            )
+            .unwrap();
+        store
+            .update_note_trigger(&ios_note.id, "排查 iOS JSContext 异步回调未执行时查阅")
+            .unwrap();
+
+        // 2. Two notes containing "校验" to test title weight > body weight
+        let body_only = store
+            .create_note(
+                "sevo",
+                "构建产物目录说明",
+                "# 构建产物目录说明\n\n- 输出前进行 签名密钥 校验 与归档。\n",
+            )
+            .unwrap();
+        let title_hit = store
+            .create_note(
+                "sevo",
+                "签名密钥校验规范",
+                "# 签名密钥校验规范\n\n- 严格校验发版密钥。\n",
+            )
+            .unwrap();
+        // Extra unrelated notes so corpus N >= 3 for real FTS5 IDF calculation
+        store
+            .create_note("sevo", "数据库备份指引", "# 数据库备份指引\n\n- 每日定时导出 sqlite 备份。\n")
+            .unwrap();
+        store
+            .create_note("other-proj", "跨项目无关条目", "# 跨项目无关条目\n\n- 运行日志与签名密钥说明。\n")
+            .unwrap();
+
+        // Conversational noise query "看日志 运行合理吗" must NOT recall iOS JSContext note
+        let noise_res = store
+            .recall_memories(
+                "看日志 运行合理吗",
+                None,
+                Some(&repo_rust_ts.to_string_lossy()),
+                None,
+                5,
+                false,
+            )
+            .unwrap();
+        assert!(
+            noise_res.items.is_empty(),
+            "conversational noise must not recall iOS/unrelated notes, got: {:?}",
+            noise_res.items
+        );
+
+        // Multi-column weighted BM25: title_tokens weight (6.0) ranks title_hit ahead of body_only,
+        // and project isolation excludes other-proj
+        let ranked = store
+            .recall_memories(
+                "签名密钥校验",
+                None,
+                Some(&repo_rust_ts.to_string_lossy()),
+                None,
+                5,
+                false,
+            )
+            .unwrap();
+        assert!(!ranked.items.is_empty());
+        assert_eq!(ranked.items[0].id, title_hit.id);
+        assert!(ranked.items.iter().all(|i| i.project != "other-proj"));
+        if let Some(body_pos) = ranked.items.iter().position(|i| i.id == body_only.id) {
+            assert!(body_pos > 0);
+        }
+    }
+
+    #[test]
+    fn test_v072_session_usage_dedup_and_clean_slate_migration() {
+        let tmp = TempDirGuard::new("v072-migration");
+        let data_dir = tmp.path.join("data");
+        let store = SevoStore::open(data_dir.clone()).expect("open store");
+
+        let pinned = store
+            .create_note("sevo", "置顶规范", "# 置顶规范\n\n- 始终生效\n")
+            .unwrap();
+        store.toggle_note_pin(&pinned.id, true).unwrap();
+        let normal = store
+            .create_note("sevo", "普通条目", "# 普通条目\n\n- 按需点阅\n")
+            .unwrap();
+
+        // 1. Session usage accounting: pinned never bumps hit/exposed; read bumps hit once per session
+        store
+            .record_session_note_pinned("s1", "/tmp/sevo", &[pinned.id.clone()])
+            .unwrap();
+        store
+            .record_session_note_exposures("s1", "/tmp/sevo", &[normal.id.clone(), pinned.id.clone()])
+            .unwrap();
+        store
+            .record_session_note_exposures("s1", "/tmp/sevo", &[normal.id.clone()])
+            .unwrap();
+        assert_eq!(store.read_note(&pinned.id).unwrap().hit_count, 0);
+        assert_eq!(store.read_note(&pinned.id).unwrap().exposed_count, 0);
+        assert_eq!(store.read_note(&normal.id).unwrap().exposed_count, 1);
+
+        assert!(store.record_session_note_read("s1", "/tmp/sevo", &normal.id).unwrap());
+        assert!(!store.record_session_note_read("s1", "/tmp/sevo", &normal.id).unwrap());
+        assert!(store.record_session_note_read("s2", "/tmp/sevo", &normal.id).unwrap());
+        assert_eq!(store.read_note(&normal.id).unwrap().hit_count, 2);
+
+        let active = store.lookup_active_notes_for_session(Some("s1"), Some("/tmp/sevo"));
+        assert!(active.contains(&pinned.id));
+        assert!(active.contains(&normal.id));
+
+        // 2. Simulate legacy polluted state + legacy JSON files + legacy single-column notes_fts
+        fs::write(data_dir.join("hook_prompt_dedup.json"), "[]").unwrap();
+        fs::write(data_dir.join("session_injected_notes.json"), "[]").unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET hit_count = 13500, exposed_count = 42, last_hit_at = '2026-12-05 00:00:00'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE IF EXISTS notes_fts;
+                 CREATE VIRTUAL TABLE notes_fts USING fts5(
+                     note_id UNINDEXED,
+                     scope UNINDEXED,
+                     project,
+                     title,
+                     content,
+                     tokens,
+                     tokenize='unicode61'
+                 );",
+            )
+            .unwrap();
+        store
+            .set_setting("migration_v072_progressive_recall_clean_slate_v1", "")
+            .unwrap();
+        drop(store);
+
+        // Re-opening upgrades notes_fts schema, runs clean-slate migration, deletes legacy JSONs, and rebuilds FTS5
+        let reopened = SevoStore::open(data_dir.clone()).expect("reopen store");
+        let n_after = reopened.read_note(&normal.id).unwrap();
+        assert_eq!(n_after.hit_count, 0);
+        assert_eq!(n_after.exposed_count, 0);
+        assert_eq!(n_after.last_hit_at, "");
+        assert!(!data_dir.join("hook_prompt_dedup.json").exists());
+        assert!(!data_dir.join("session_injected_notes.json").exists());
+        let usage_count: i64 = reopened
+            .conn
+            .query_row("SELECT COUNT(*) FROM note_session_usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(usage_count, 0);
+        assert_eq!(
+            reopened
+                .get_setting("migration_v072_progressive_recall_clean_slate_v1", "")
+                .unwrap(),
+            "1"
+        );
+        // Upgraded multi-column FTS5 works immediately
+        let search_res = reopened.search_notes(Some("按需点阅"), Some("personal"), None).unwrap();
+        assert_eq!(search_res.len(), 1);
+        assert_eq!(search_res[0].id, normal.id);
     }
 }
