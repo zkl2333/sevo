@@ -283,7 +283,7 @@ export function UpdateModal({
               className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
               strokeWidth={1.9}
             />
-            <span>当前已是最新版本，后台每 4 小时自动静默检查一次。</span>
+            <span>当前已是最新版本，启动时及后台每 45 分钟自动静默检查一次。</span>
           </div>
         )}
 
