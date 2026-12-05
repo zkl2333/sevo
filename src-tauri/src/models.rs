@@ -33,6 +33,8 @@ pub struct Overview {
     pub maintenance_count: usize,
     #[serde(default)]
     pub project_hit_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub project_note_counts: BTreeMap<String, usize>,
 }
 
 fn default_proposal_target_type() -> String {

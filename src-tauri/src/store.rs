@@ -3139,21 +3139,26 @@ impl SevoStore {
             )
             .map_err(|e| format!("统计维护更新次数失败: {e}"))?;
         let mut project_hit_counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut project_note_counts: BTreeMap<String, usize> = BTreeMap::new();
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT project, COALESCE(SUM(hit_count), 0) FROM notes GROUP BY project")
-                .map_err(|e| format!("查询各项目命中次数失败: {e}"))?;
+                .prepare(
+                    "SELECT project, COUNT(*), COALESCE(SUM(hit_count), 0) FROM notes GROUP BY project",
+                )
+                .map_err(|e| format!("查询各项目统计失败: {e}"))?;
             let rows = stmt
                 .query_map([], |row| {
                     let project: String = row.get(0)?;
-                    let hits: i64 = row.get(1)?;
-                    Ok((project, hits.max(0) as u64))
+                    let cnt: i64 = row.get(1)?;
+                    let hits: i64 = row.get(2)?;
+                    Ok((project, cnt.max(0) as usize, hits.max(0) as u64))
                 })
-                .map_err(|e| format!("读取各项目命中次数失败: {e}"))?;
+                .map_err(|e| format!("读取各项目统计失败: {e}"))?;
             for row in rows.flatten() {
                 if !row.0.trim().is_empty() {
-                    project_hit_counts.insert(row.0, row.1);
+                    project_note_counts.insert(row.0.clone(), row.1);
+                    project_hit_counts.insert(row.0, row.2);
                 }
             }
         }
@@ -3178,6 +3183,7 @@ impl SevoStore {
             approved_proposal_count: approved_proposal_count.max(0) as usize,
             maintenance_count: maintenance_count.max(0) as usize,
             project_hit_counts,
+            project_note_counts,
         })
     }
 

@@ -18,6 +18,7 @@ export interface Overview {
   approvedProposalCount: number
   maintenanceCount: number
   projectHitCounts: Record<string, number>
+  projectNoteCounts?: Record<string, number>
 }
 
 export interface ProposalSourceClue {

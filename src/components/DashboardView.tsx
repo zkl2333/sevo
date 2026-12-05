@@ -296,6 +296,7 @@ export function DashboardView({
   const spaces = teamState?.spaces ?? []
   const projectRows = useMemo(() => {
     const hitMap = overview?.projectHitCounts ?? {}
+    const noteCountMap = overview?.projectNoteCounts ?? {}
     const map = new Map<
       string,
       {
@@ -309,7 +310,7 @@ export function DashboardView({
     for (const group of projectMappings) {
       map.set(group.project, {
         project: group.project,
-        noteCount: group.noteCount,
+        noteCount: noteCountMap[group.project] ?? group.noteCount,
         hitCount: hitMap[group.project] ?? 0,
         sharedMode: null,
       })
@@ -322,9 +323,20 @@ export function DashboardView({
       } else {
         map.set(sp.project, {
           project: sp.project,
-          noteCount: sp.sharedNoteCount,
+          noteCount: noteCountMap[sp.project] ?? sp.sharedNoteCount,
           hitCount: hitMap[sp.project] ?? 0,
           sharedMode: sp.mode,
+        })
+      }
+    }
+
+    for (const [project, cnt] of Object.entries(noteCountMap)) {
+      if (!map.has(project)) {
+        map.set(project, {
+          project,
+          noteCount: cnt,
+          hitCount: hitMap[project] ?? 0,
+          sharedMode: null,
         })
       }
     }
@@ -333,7 +345,7 @@ export function DashboardView({
       if (!map.has(project)) {
         map.set(project, {
           project,
-          noteCount: 0,
+          noteCount: noteCountMap[project] ?? 0,
           hitCount: hits,
           sharedMode: null,
         })
@@ -348,7 +360,7 @@ export function DashboardView({
         return a.project.localeCompare(b.project, 'zh-CN')
       })
       .slice(0, 8)
-  }, [overview?.projectHitCounts, projectMappings, spaces])
+  }, [overview?.projectHitCounts, overview?.projectNoteCounts, projectMappings, spaces])
 
   const maxProjectScore = useMemo(
     () => Math.max(1, ...projectRows.map((r) => Math.max(r.noteCount, r.hitCount))),
