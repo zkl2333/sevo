@@ -59,12 +59,13 @@ interface DashboardViewProps {
   sanitizingClues: boolean
   healingNoteKey: string | null
   healingSkillKey: string | null
+  cleaningNoteId: string | null
   automationSettings: AutomationSettings | null
   automationRuntime: AutomationRuntimeState | null
   savingAutomation: boolean
   onRefreshRsi: () => void
   onSanitizeClues: () => void
-  onPinRsiNote: (noteId: string, pinned: boolean) => void
+  onCleanupRsiNote: (noteId: string, title: string) => void
   onDismissRsiRecurrence: (clueId: string, targetId: string) => void
   onSelfHealNote: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
   onSelfHealSkill: (item: RsiSkillIssueItem) => void
@@ -106,12 +107,13 @@ export function DashboardView({
   sanitizingClues,
   healingNoteKey,
   healingSkillKey,
+  cleaningNoteId,
   automationSettings,
   automationRuntime,
   savingAutomation,
   onRefreshRsi,
   onSanitizeClues,
-  onPinRsiNote,
+  onCleanupRsiNote,
   onDismissRsiRecurrence,
   onSelfHealNote,
   onSelfHealSkill,
@@ -415,12 +417,13 @@ export function DashboardView({
         sanitizingClues={sanitizingClues}
         healingNoteKey={healingNoteKey}
         healingSkillKey={healingSkillKey}
+        cleaningNoteId={cleaningNoteId}
         onRefresh={onRefreshRsi}
         onOpenNote={(project, noteId) => onOpenKnowledge(project, noteId)}
         onOpenPendingClues={onOpenPending}
         onOpenSkills={onOpenSkills}
         onSanitizeClues={onSanitizeClues}
-        onPinNote={onPinRsiNote}
+        onCleanupNote={onCleanupRsiNote}
         onDismissRecurrence={onDismissRsiRecurrence}
         onSelfHealNote={onSelfHealNote}
         onSelfHealSkill={onSelfHealSkill}

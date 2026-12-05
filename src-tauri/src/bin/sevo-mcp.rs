@@ -384,6 +384,14 @@ fn handle_tool_call(store: &SevoStore, name: &str, args: &Value) -> Result<Value
                         .map(|item| item.note_id.clone())
                         .collect();
                     let _ = store.record_note_hits(&hit_ids);
+                    let exposed_ids: Vec<String> = pack
+                        .note_map
+                        .iter()
+                        .filter(|item| !item.pinned)
+                        .take(12)
+                        .map(|item| item.note_id.clone())
+                        .collect();
+                    let _ = store.record_note_exposures(&exposed_ids);
                     Ok(tool_ok(json!(pack)))
                 }
                 Err(err) => Ok(tool_err(err)),
@@ -1332,6 +1340,17 @@ mod tests {
         assert_eq!(pack["noteMap"][0]["pinned"], true);
         assert_eq!(pack["noteMap"][1]["pinned"], false);
         assert!(!pack["noteMap"][1]["triggerHint"].as_str().unwrap().is_empty());
+        assert_eq!(
+            store.read_note(&approved.updated_note.id).unwrap().exposed_count,
+            0,
+            "pinned rule must not accumulate exposed_count on sevo_bootstrap"
+        );
+        let unpinned_id = pack["noteMap"][1]["noteId"].as_str().unwrap();
+        assert_eq!(
+            store.read_note(unpinned_id).unwrap().exposed_count,
+            1,
+            "unpinned note in noteMap must record 1 exposure on sevo_bootstrap"
+        );
         assert_eq!(pack["habits"][0], "结论先行，给出具体字段名");
         assert!(pack["allProjects"]
             .as_array()

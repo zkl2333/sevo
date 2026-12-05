@@ -90,6 +90,8 @@ pub struct NoteSummary {
     #[serde(default)]
     pub hit_count: u32,
     #[serde(default)]
+    pub exposed_count: u32,
+    #[serde(default)]
     pub last_hit_at: String,
 }
 
@@ -109,6 +111,8 @@ pub struct NoteDetail {
     pub updated_at: String,
     #[serde(default)]
     pub hit_count: u32,
+    #[serde(default)]
+    pub exposed_count: u32,
     #[serde(default)]
     pub last_hit_at: String,
 }
@@ -907,6 +911,8 @@ pub struct RsiDormantNoteItem {
     pub project: String,
     pub title: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub exposed_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

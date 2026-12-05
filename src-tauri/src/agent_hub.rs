@@ -837,7 +837,7 @@ fn build_session_start_context_with_notes(data_dir: &Path, cwd: &str) -> (String
     }
 
     // Build one-line on-demand catalog: overflow pinned rules (>5 or budget-trimmed) degrade here first, then note_map
-    let mut catalog_lines: Vec<String> = Vec::new();
+    let mut catalog_entries: Vec<(String, bool, String)> = Vec::new();
     let mut catalog_seen: BTreeSet<String> = BTreeSet::new();
     for note in &pack.pinned_rules {
         if injected_pinned_set.contains(&note.note_id) || !catalog_seen.insert(note.note_id.clone()) {
@@ -849,11 +849,15 @@ fn build_session_start_context_with_notes(data_dir: &Path, cwd: &str) -> (String
         } else {
             truncate_chars(&note.trigger_hint, 80)
         };
-        catalog_lines.push(format!(
-            "- {scope_tag}**{}** (`{}`) — {}\n",
-            note.title.trim(),
-            note.note_id,
-            hint.replace('\n', " ")
+        catalog_entries.push((
+            note.note_id.clone(),
+            false,
+            format!(
+                "- {scope_tag}**{}** (`{}`) — {}\n",
+                note.title.trim(),
+                note.note_id,
+                hint.replace('\n', " ")
+            ),
         ));
     }
     for item in &pack.note_map {
@@ -866,18 +870,23 @@ fn build_session_start_context_with_notes(data_dir: &Path, cwd: &str) -> (String
         } else {
             truncate_chars(&item.trigger_hint, 80)
         };
-        catalog_lines.push(format!(
-            "- {scope_tag}**{}** (`{}`) — {}\n",
-            item.title.trim(),
-            item.note_id,
-            hint.replace('\n', " ")
+        catalog_entries.push((
+            item.note_id.clone(),
+            !item.pinned,
+            format!(
+                "- {scope_tag}**{}** (`{}`) — {}\n",
+                item.title.trim(),
+                item.note_id,
+                hint.replace('\n', " ")
+            ),
         ));
     }
 
-    if !catalog_lines.is_empty() {
+    let mut shown_map_ids: Vec<String> = Vec::new();
+    if !catalog_entries.is_empty() {
         let section_header = "\n### 按需查阅目录（命中场景时调用 `sevo_read` 读全文）\n";
         let mut header_written = false;
-        for line in catalog_lines {
+        for (note_id, is_unpinned_map_item, line) in catalog_entries {
             let extra = if header_written {
                 0
             } else {
@@ -894,7 +903,13 @@ fn build_session_start_context_with_notes(data_dir: &Path, cwd: &str) -> (String
             }
             out.push_str(&line);
             used_chars += line_chars;
+            if is_unpinned_map_item && shown_map_ids.len() < 12 {
+                shown_map_ids.push(note_id);
+            }
         }
+    }
+    if !shown_map_ids.is_empty() {
+        let _ = store.record_note_exposures(&shown_map_ids);
     }
 
     if !pack.habits.is_empty() {
@@ -3702,6 +3717,18 @@ mod tests {
             degraded_count >= 1,
             "overflow pinned rules must degrade into catalog: ctx_md={ctx_md}"
         );
+        let verify_store = SevoStore::open(data_dir.clone()).unwrap();
+        assert_eq!(
+            verify_store.read_note(&pinned_ids[0]).unwrap().exposed_count,
+            0,
+            "pinned rules must keep exposed_count = 0"
+        );
+        assert_eq!(
+            verify_store.read_note(&recall_note.id).unwrap().exposed_count,
+            1,
+            "unpinned note shown in SessionStart catalog must record 1 exposure"
+        );
+        drop(verify_store);
 
         // 3. Causal ledger records both session-start and prompt injections, and caps at 80 sessions
         let start_payload = serde_json::json!({

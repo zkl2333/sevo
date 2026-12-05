@@ -33,6 +33,8 @@ use crate::skill_sync::{
 static PROPOSAL_SEQ: AtomicU64 = AtomicU64::new(1);
 static CLUE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub const DORMANT_EXPOSURE_THRESHOLD: u32 = 25;
+
 pub fn resolve_mcp_binary_path() -> String {
     let bin_name = if cfg!(windows) {
         "sevo-mcp.exe"
@@ -1593,6 +1595,9 @@ impl SevoStore {
                     updated_at TEXT NOT NULL,
                     trigger_hint TEXT NOT NULL DEFAULT '',
                     pinned INTEGER NOT NULL DEFAULT 0,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    exposed_count INTEGER NOT NULL DEFAULT 0,
+                    last_hit_at TEXT NOT NULL DEFAULT '',
                     UNIQUE(scope, project, slug)
                 );
 
@@ -1865,6 +1870,14 @@ impl SevoStore {
                     [],
                 )
                 .map_err(|e| format!("迁移 notes.last_hit_at 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "exposed_count") {
+            self.conn
+                .execute(
+                    "ALTER TABLE notes ADD COLUMN exposed_count INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("迁移 notes.exposed_count 失败: {e}"))?;
         }
         Ok(())
     }
@@ -2641,6 +2654,7 @@ impl SevoStore {
                 version: 1,
                 updated_at: now,
                 hit_count: 0,
+                exposed_count: 0,
                 last_hit_at: String::new(),
             };
             return Ok(ApproveResult {
@@ -2664,6 +2678,7 @@ impl SevoStore {
                     updated_at: proposal.created_at.clone(),
                     file_path: proposal.target_file_path.clone(),
                     hit_count: 0,
+                    exposed_count: 0,
                     last_hit_at: String::new(),
                 };
                 return Ok(ApproveResult {
@@ -2788,6 +2803,7 @@ impl SevoStore {
                 version: next_version,
                 updated_at: now,
                 hit_count: note.hit_count,
+                exposed_count: note.exposed_count,
                 last_hit_at: note.last_hit_at,
             };
             return Ok(ApproveResult {
@@ -2833,14 +2849,14 @@ impl SevoStore {
         if should_update_trigger {
             self.conn
                 .execute(
-                    "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3, trigger_hint = ?4 WHERE id = ?5",
+                    "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3, trigger_hint = ?4, exposed_count = 0 WHERE id = ?5",
                     params![updated_content, next_version, now, clean_proposal_hint, note.id],
                 )
                 .map_err(|e| format!("更新笔记失败: {e}"))?;
         } else {
             self.conn
                 .execute(
-                    "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3 WHERE id = ?4",
+                    "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3, exposed_count = 0 WHERE id = ?4",
                     params![updated_content, next_version, now, note.id],
                 )
                 .map_err(|e| format!("更新笔记失败: {e}"))?;
@@ -2960,7 +2976,7 @@ impl SevoStore {
 
         if let Some(fts_expr) = build_fts_query(q_trimmed) {
             let mut sql = String::from(
-                "SELECT n.id, n.scope, n.project, n.slug, n.title, n.content, n.file_path, n.version, n.updated_at, n.trigger_hint, n.pinned, n.hit_count, n.last_hit_at
+                "SELECT n.id, n.scope, n.project, n.slug, n.title, n.content, n.file_path, n.version, n.updated_at, n.trigger_hint, n.pinned, n.hit_count, n.last_hit_at, n.exposed_count
                  FROM notes_fts f
                  JOIN notes n ON n.id = f.note_id
                  WHERE notes_fts MATCH ?1",
@@ -3005,6 +3021,7 @@ impl SevoStore {
                         version: row.get(7)?,
                         updated_at: row.get(8)?,
                         hit_count: row.get::<_, u32>(11).unwrap_or(0),
+                        exposed_count: row.get::<_, u32>(13).unwrap_or(0),
                         last_hit_at: row.get(12).unwrap_or_default(),
                     })
                 })
@@ -3017,7 +3034,7 @@ impl SevoStore {
         }
 
         let mut sql = String::from(
-            "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, hit_count, last_hit_at
+            "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, hit_count, last_hit_at, exposed_count
              FROM notes WHERE 1=1",
         );
         let mut param_values: Vec<String> = Vec::new();
@@ -3060,6 +3077,7 @@ impl SevoStore {
                     version: row.get(7)?,
                     updated_at: row.get(8)?,
                     hit_count: row.get::<_, u32>(11).unwrap_or(0),
+                    exposed_count: row.get::<_, u32>(13).unwrap_or(0),
                     last_hit_at: row.get(12).unwrap_or_default(),
                 })
             })
@@ -3075,7 +3093,7 @@ impl SevoStore {
         let (mut detail, raw_hint): (NoteDetail, String) = self
             .conn
             .query_row(
-                "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, hit_count, last_hit_at
+                "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, hit_count, last_hit_at, exposed_count
                  FROM notes WHERE id = ?1",
                 params![note_id],
                 |row| {
@@ -3095,6 +3113,7 @@ impl SevoStore {
                             version: row.get(7)?,
                             updated_at: row.get(8)?,
                             hit_count: row.get::<_, u32>(11).unwrap_or(0),
+                            exposed_count: row.get::<_, u32>(13).unwrap_or(0),
                             last_hit_at: row.get(12).unwrap_or_default(),
                         },
                         raw_hint,
@@ -3130,7 +3149,7 @@ impl SevoStore {
         let clean_hint = clean_inline_trigger_text(trigger_hint);
         self.conn
             .execute(
-                "UPDATE notes SET trigger_hint = ?1 WHERE id = ?2",
+                "UPDATE notes SET trigger_hint = ?1, exposed_count = 0 WHERE id = ?2",
                 params![clean_hint, existing.id],
             )
             .map_err(|e| format!("更新笔记适用场景失败: {e}"))?;
@@ -3167,7 +3186,7 @@ impl SevoStore {
 
         self.conn
             .execute(
-                "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4 WHERE id = ?5",
+                "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, exposed_count = 0 WHERE id = ?5",
                 params![clean_title, content, next_version, now, existing.id],
             )
             .map_err(|e| format!("保存笔记失败: {e}"))?;
@@ -4358,6 +4377,21 @@ impl SevoStore {
             if active_space > 0 {
                 return Err("该项目仍在共享中，请先在「分发与同步 → 项目共享」退出共享，再删除本地副本".to_string());
             }
+        } else {
+            let backup_slug = if note.slug.trim().is_empty() {
+                slugify(&note.title)
+            } else {
+                note.slug.clone()
+            };
+            let backup_dir = self.data_dir.join("backups").join("deleted-notes");
+            if fs::create_dir_all(&backup_dir).is_ok() {
+                let backup_path = backup_dir.join(format!(
+                    "{}-{}.md",
+                    backup_slug,
+                    Local::now().format("%Y%m%d-%H%M%S")
+                ));
+                let _ = fs::write(&backup_path, &note.content);
+            }
         }
 
         let disk_path = Path::new(&note.file_path);
@@ -5478,6 +5512,27 @@ impl SevoStore {
         Ok(updated)
     }
 
+    /// 记录笔记在真实开局「按需查阅目录」中的曝光次数（仅未置顶笔记累计）
+    pub fn record_note_exposures(&self, note_ids: &[String]) -> Result<u32, String> {
+        let mut updated = 0u32;
+        let mut seen = HashSet::new();
+        for raw in note_ids {
+            let id = raw.trim();
+            if id.is_empty() || !seen.insert(id) {
+                continue;
+            }
+            let affected = self
+                .conn
+                .execute(
+                    "UPDATE notes SET exposed_count = exposed_count + 1 WHERE id = ?1 AND pinned = 0",
+                    params![id],
+                )
+                .map_err(|e| format!("记录笔记曝光失败: {e}"))?;
+            updated += affected as u32;
+        }
+        Ok(updated)
+    }
+
     pub fn get_automation_settings(&self) -> Result<AutomationSettings, String> {
         let raw = self.get_setting("automation_settings", "")?;
         if raw.trim().is_empty() {
@@ -6034,21 +6089,28 @@ impl SevoStore {
             });
         }
 
-        // 3. 沉睡条目（创建超过 14 天且从未被 AI 召回）
-        let dormant_cutoff = (Local::now() - chrono::Duration::days(14))
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string();
+        // 3. 沉睡条目（同项目会话目录曝光 >= DORMANT_EXPOSURE_THRESHOLD 场仍从未被 AI 命中）
         let mut dormant_notes: Vec<RsiDormantNoteItem> = summaries
             .iter()
-            .filter(|n| n.hit_count == 0 && n.updated_at.as_str() < dormant_cutoff.as_str())
+            .filter(|n| {
+                n.scope == "personal"
+                    && !n.pinned
+                    && n.hit_count == 0
+                    && n.exposed_count >= DORMANT_EXPOSURE_THRESHOLD
+            })
             .map(|n| RsiDormantNoteItem {
                 note_id: n.id.clone(),
                 project: n.project.clone(),
                 title: n.title.clone(),
                 updated_at: n.updated_at.clone(),
+                exposed_count: n.exposed_count,
             })
             .collect();
-        dormant_notes.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+        dormant_notes.sort_by(|a, b| {
+            b.exposed_count
+                .cmp(&a.exposed_count)
+                .then_with(|| a.updated_at.cmp(&b.updated_at))
+        });
         dormant_notes.truncate(30);
 
         // 4. 工作流 Skill 客观健康体检（锚点失效 / 踩坑复发 / 镜像漂移 / 触发重叠，不依赖虚幻命中率）
@@ -9600,7 +9662,11 @@ mod tests {
         assert_eq!(feedback[0].kind, "提案·修正");
         assert_eq!(feedback[0].title, "桌面客户端与移动端上报标识分开写");
 
-        // 4. 体检报告：命中统计 + 沉睡条目（手动把某笔记时间改老且不命中）
+        // 4. 体检报告：基于目录曝光阈值的沉睡条目判定（替代 14 天自然日历）
+        // ① 即使 updated_at 是 30+ 天前，只要 exposed_count < 25（冷门未活跃项目）绝不误报进 dormant_notes
+        store
+            .toggle_note_pin("personal-desktop-client-client-identity", true)
+            .expect("pin note for exposure guard test");
         store
             .conn
             .execute(
@@ -9608,18 +9674,61 @@ mod tests {
                 [],
             )
             .expect("backdate note");
+        for _ in 0..3 {
+            store
+                .record_note_exposures(&[
+                    "personal-desktop-client-reconnect-guide".to_string(),
+                    "personal-desktop-client-client-identity".to_string(),
+                ])
+                .expect("record partial exposures");
+        }
+        let unpinned_partial = store
+            .read_note("personal-desktop-client-reconnect-guide")
+            .expect("read partial exposed note");
+        assert_eq!(unpinned_partial.exposed_count, 3);
+        let pinned_after_exposure = store
+            .read_note("personal-desktop-client-client-identity")
+            .expect("read pinned note");
+        assert_eq!(
+            pinned_after_exposure.exposed_count, 0,
+            "pinned notes must never accumulate exposed_count"
+        );
+
         let report = store.get_rsi_health_report().expect("rsi report");
         assert_eq!(report.total_hits, 1);
         assert_eq!(report.dismissal_feedback_count, 1);
         assert!(
-            report
+            !report
                 .dormant_notes
                 .iter()
                 .any(|n| n.note_id == "personal-desktop-client-reconnect-guide"),
-            "backdated never-hit note should be dormant: {:?}",
+            "old note with <25 exposures must NOT be flagged dormant: {:?}",
             report.dormant_notes
         );
-        // 被命中过的笔记即使时间很老也不应列为沉睡
+
+        // ② 当目录曝光累计达到 >= 25 次且 hit_count == 0 时精准进入 dormant_notes
+        for _ in 3..DORMANT_EXPOSURE_THRESHOLD {
+            store
+                .record_note_exposures(&["personal-desktop-client-reconnect-guide".to_string()])
+                .expect("accumulate exposures to threshold");
+        }
+        let report_dormant = store.get_rsi_health_report().expect("rsi dormant report");
+        let dormant_item = report_dormant
+            .dormant_notes
+            .iter()
+            .find(|n| n.note_id == "personal-desktop-client-reconnect-guide")
+            .expect("0-hit note with >=25 exposures should enter dormant_notes");
+        assert_eq!(dormant_item.exposed_count, DORMANT_EXPOSURE_THRESHOLD);
+
+        // 被命中过的笔记即使曝光 >= 25 且时间很老也不应列为沉睡
+        store
+            .toggle_note_pin("personal-desktop-client-client-identity", false)
+            .expect("unpin for hit exclusion test");
+        for _ in 0..DORMANT_EXPOSURE_THRESHOLD {
+            store
+                .record_note_exposures(&["personal-desktop-client-client-identity".to_string()])
+                .expect("expose hit note");
+        }
         store
             .conn
             .execute(
@@ -9632,6 +9741,69 @@ mod tests {
             .dormant_notes
             .iter()
             .any(|n| n.note_id == "personal-desktop-client-client-identity"));
+
+        // ③ 修改 trigger_hint 后 exposed_count 归零并移出 dormant_notes
+        let after_trigger = store
+            .update_note_trigger(
+                "personal-desktop-client-reconnect-guide",
+                "排查 ws_heartbeat_timeout 与重连策略时查阅",
+            )
+            .expect("update trigger resets exposure");
+        assert_eq!(after_trigger.exposed_count, 0);
+        let report_after_trigger = store.get_rsi_health_report().expect("rsi report after trigger");
+        assert!(!report_after_trigger
+            .dormant_notes
+            .iter()
+            .any(|n| n.note_id == "personal-desktop-client-reconnect-guide"));
+
+        // save_note 同样重置 exposed_count 为 0
+        for _ in 0..DORMANT_EXPOSURE_THRESHOLD {
+            store
+                .record_note_exposures(&["personal-desktop-client-reconnect-guide".to_string()])
+                .expect("re-expose note");
+        }
+        assert_eq!(
+            store
+                .read_note("personal-desktop-client-reconnect-guide")
+                .unwrap()
+                .exposed_count,
+            DORMANT_EXPOSURE_THRESHOLD
+        );
+        let after_save = store
+            .save_note(
+                "personal-desktop-client-reconnect-guide",
+                &after_trigger.title,
+                &format!("{}\n- 补充：检查代理心跳保持\n", after_trigger.content.trim_end()),
+                Some("测试保存重置曝光"),
+            )
+            .expect("save_note resets exposure");
+        assert_eq!(after_save.exposed_count, 0);
+
+        // approve_proposal（修正）同样重置 exposed_count 为 0
+        for _ in 0..DORMANT_EXPOSURE_THRESHOLD {
+            store
+                .record_note_exposures(&["personal-desktop-client-reconnect-guide".to_string()])
+                .expect("expose before approve_proposal");
+        }
+        let fix_sub = store
+            .submit_change(SubmitChangeInput {
+                project: "桌面客户端".to_string(),
+                kind: "修正".to_string(),
+                title: "补充重连代理心跳检查细节".to_string(),
+                scene: "重连异常排查".to_string(),
+                note_id: Some("personal-desktop-client-reconnect-guide".to_string()),
+                target_slug: None,
+                before_text: Some("- 补充：检查代理心跳保持".to_string()),
+                after_text: "- 补充：检查代理心跳保持与超时重试上限".to_string(),
+                trigger_hint: None,
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .expect("submit fix proposal");
+        let approved_fix = store
+            .approve_proposal(&fix_sub.proposal.id)
+            .expect("approve fix proposal");
+        assert_eq!(approved_fix.updated_note.exposed_count, 0);
     }
 
     #[test]
@@ -9858,6 +10030,20 @@ mod tests {
             .search_notes(Some("ws_heartbeat_timeout"), Some("personal"), None)
             .unwrap()
             .is_empty());
+        let backup_dir = tmp.path.join("backups").join("deleted-notes");
+        let backup_entries: Vec<_> = fs::read_dir(&backup_dir)
+            .expect("read deleted-notes backup dir")
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            backup_entries.iter().any(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("reconnect-guide-")
+                    && name.ends_with(".md")
+                    && fs::read_to_string(e.path()).unwrap_or_default() == note.content
+            }),
+            "delete_note must archive personal note markdown into backups/deleted-notes"
+        );
 
         // 3. 磁盘文件预先缺失时删除个人笔记不应报错
         let created = store

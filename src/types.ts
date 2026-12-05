@@ -65,6 +65,7 @@ export interface NoteSummary {
   version: number
   updatedAt: string
   hitCount: number
+  exposedCount?: number
   lastHitAt: string
 }
 
@@ -81,6 +82,7 @@ export interface NoteDetail {
   version: number
   updatedAt: string
   hitCount: number
+  exposedCount?: number
   lastHitAt: string
 }
 
@@ -390,6 +392,7 @@ export interface RsiDormantNoteItem {
   project: string
   title: string
   updatedAt: string
+  exposedCount?: number
 }
 
 export interface RsiHealthReport {

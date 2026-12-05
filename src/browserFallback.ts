@@ -1493,6 +1493,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           version: n.version,
           updatedAt: n.updatedAt,
           hitCount: n.hitCount ?? 0,
+          exposedCount: n.exposedCount ?? 0,
           lastHitAt: n.lastHitAt ?? '',
         }))
     }
@@ -1511,6 +1512,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       if (!n) throw new Error(`未找到笔记: ${noteId}`)
       const hint = String(args.triggerHint ?? '').trim()
       n.triggerHint = hint || deriveMockTriggerHint(n.title, n.content)
+      n.exposedCount = 0
       return { ...n }
     }
     case 'bootstrap_project': {
@@ -1597,6 +1599,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       n.title = String(args.title)
       n.content = String(args.content)
       n.version += 1
+      n.exposedCount = 0
       revisionsDb.unshift({
         id: revisionsDb.length + 1,
         noteId: n.id,
@@ -1624,6 +1627,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         version: 1,
         updatedAt: '刚刚',
         hitCount: 0,
+        exposedCount: 0,
         lastHitAt: '',
       }
       notesDb.unshift(n)

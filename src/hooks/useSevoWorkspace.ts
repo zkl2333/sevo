@@ -88,6 +88,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [sanitizingClues, setSanitizingClues] = useState(false)
   const [healingNoteKey, setHealingNoteKey] = useState<string | null>(null)
   const [healingSkillKey, setHealingSkillKey] = useState<string | null>(null)
+  const [cleaningRsiNoteId, setCleaningRsiNoteId] = useState<string | null>(null)
   const [synthesizingSkillKey, setSynthesizingSkillKey] = useState<string | null>(null)
   const [noteVersions, setNoteVersions] = useState<Record<string, number>>({})
   const [automationSettings, setAutomationSettings] = useState<AutomationSettings | null>(null)
@@ -556,14 +557,18 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     }
   }
 
-  const handlePinRsiNote = async (noteId: string, pinned: boolean) => {
+  const handleCleanupRsiNote = async (noteId: string, title: string) => {
+    if (cleaningRsiNoteId !== null) return
+    setCleaningRsiNoteId(noteId)
     try {
-      await api.toggleNotePin(noteId, pinned)
-      showToast(pinned ? '已置顶该笔记，下次进入仓库将优先召回' : '已取消置顶', 'success')
-      await refreshRsiReport(true)
+      await api.deleteNote(noteId)
+      showToast(`已清理移除笔记《${title}》，原稿已留存本地备份`, 'success')
+      await Promise.all([refreshAll(), refreshRsiReport(true)])
       setProjectVersion((v) => v + 1)
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setCleaningRsiNoteId(null)
     }
   }
 
@@ -1273,6 +1278,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     sanitizingClues,
     healingNoteKey,
     healingSkillKey,
+    cleaningRsiNoteId,
     synthesizingSkillKey,
     noteVersions,
     automationSettings,
@@ -1305,7 +1311,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handleCancelCurate,
     refreshRsiReport,
     handleSanitizeClues,
-    handlePinRsiNote,
+    handleCleanupRsiNote,
     handleDismissRsiRecurrence,
     handleSelfHealRsiNote,
     handleSelfHealRsiSkill,

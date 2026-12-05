@@ -412,12 +412,13 @@ export default function App() {
               sanitizingClues={ws.sanitizingClues}
               healingNoteKey={ws.healingNoteKey}
               healingSkillKey={ws.healingSkillKey}
+              cleaningNoteId={ws.cleaningRsiNoteId}
               automationSettings={ws.automationSettings}
               automationRuntime={ws.automationRuntime}
               savingAutomation={ws.savingAutomation}
               onRefreshRsi={() => void ws.refreshRsiReport()}
               onSanitizeClues={() => void ws.handleSanitizeClues()}
-              onPinRsiNote={(noteId, pinned) => void ws.handlePinRsiNote(noteId, pinned)}
+              onCleanupRsiNote={(noteId, title) => void ws.handleCleanupRsiNote(noteId, title)}
               onDismissRsiRecurrence={(clueId, targetId) =>
                 void ws.handleDismissRsiRecurrence(clueId, targetId)
               }

@@ -10,9 +10,9 @@ import {
   HelpCircle,
   Layers,
   Loader2,
-  Pin,
   RefreshCw,
   Sparkles,
+  Trash2,
   Wrench,
   X,
 } from 'lucide-react'
@@ -25,12 +25,13 @@ interface RsiHealthPanelProps {
   sanitizingClues?: boolean
   healingNoteKey?: string | null
   healingSkillKey?: string | null
+  cleaningNoteId?: string | null
   onRefresh: () => void
   onOpenNote?: (project: string, noteId?: string) => void
   onOpenPendingClues?: () => void
   onOpenSkills?: () => void
   onSanitizeClues?: () => void
-  onPinNote?: (noteId: string, pinned: boolean) => void
+  onCleanupNote?: (noteId: string, title: string) => void
   onDismissRecurrence?: (clueId: string, targetId: string) => void
   onSelfHealNote?: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
   onSelfHealSkill?: (item: RsiSkillIssueItem) => void
@@ -45,12 +46,13 @@ export function RsiHealthPanel({
   sanitizingClues = false,
   healingNoteKey = null,
   healingSkillKey = null,
+  cleaningNoteId = null,
   onRefresh,
   onOpenNote,
   onOpenPendingClues,
   onOpenSkills,
   onSanitizeClues,
-  onPinNote,
+  onCleanupNote,
   onDismissRecurrence,
   onSelfHealNote,
   onSelfHealSkill,
@@ -420,6 +422,7 @@ export function RsiHealthPanel({
                 report.staleAnchors.slice(0, 8).map((item) => {
                   const healKey = `stale_anchor:${item.noteId}:`
                   const isHealingThis = healingNoteKey === healKey
+                  const isCleaningThis = cleaningNoteId === item.noteId
                   return (
                     <li
                       key={item.noteId}
@@ -463,6 +466,21 @@ export function RsiHealthPanel({
                               <Sparkles className="size-3" strokeWidth={1.8} />
                             )}
                             <span>{isHealingThis ? '修复中…' : 'AI 修复'}</span>
+                          </button>
+                        )}
+                        {onCleanupNote && (
+                          <button
+                            type="button"
+                            disabled={cleaningNoteId !== null}
+                            onClick={() => onCleanupNote(item.noteId, item.title)}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-red-500/30 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-45"
+                          >
+                            {isCleaningThis ? (
+                              <Loader2 className="size-3 animate-spin" strokeWidth={2} />
+                            ) : (
+                              <Trash2 className="size-3" strokeWidth={1.8} />
+                            )}
+                            <span>{isCleaningThis ? '清理中…' : '一键清理'}</span>
                           </button>
                         )}
                         {onOpenNote && (
@@ -599,49 +617,57 @@ export function RsiHealthPanel({
               {report.dormantNotes.length === 0 ? (
                 <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无长期未命中条目</li>
               ) : (
-                report.dormantNotes.slice(0, 8).map((item) => (
-                  <li
-                    key={item.noteId}
-                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
-                  >
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-                      <Clock className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.8} />
-                      <Badge tone="zinc">{item.project}</Badge>
-                      <button
-                        type="button"
-                        onClick={() => onOpenNote?.(item.project, item.noteId)}
-                        className="cursor-pointer truncate text-xs font-medium text-foreground hover:underline"
-                      >
-                        {item.title}
-                      </button>
-                      <span className="text-[11px] tabular-nums text-muted-foreground">
-                        更新于 {item.updatedAt} · 0 次命中
-                      </span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      {onPinNote && (
+                report.dormantNotes.slice(0, 8).map((item) => {
+                  const isCleaningThis = cleaningNoteId === item.noteId
+                  return (
+                    <li
+                      key={item.noteId}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                        <Clock className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.8} />
+                        <Badge tone="zinc">{item.project}</Badge>
                         <button
                           type="button"
-                          onClick={() => onPinNote(item.noteId, true)}
-                          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                          onClick={() => onOpenNote?.(item.project, item.noteId)}
+                          className="cursor-pointer truncate text-xs font-medium text-foreground hover:underline"
                         >
-                          <Pin className="size-3" strokeWidth={1.8} />
-                          <span>置顶</span>
+                          {item.title}
                         </button>
-                      )}
-                      {onOpenNote && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenNote(item.project, item.noteId)}
-                          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
-                        >
-                          <span>定位笔记</span>
-                          <ArrowRight className="size-3" strokeWidth={1.8} />
-                        </button>
-                      )}
-                    </div>
-                  </li>
-                ))
+                        <span className="text-[11px] tabular-nums text-muted-foreground">
+                          目录曝光 {item.exposedCount ?? 25} 场 · 0 次命中
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {onCleanupNote && (
+                          <button
+                            type="button"
+                            disabled={cleaningNoteId !== null}
+                            onClick={() => onCleanupNote(item.noteId, item.title)}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-red-500/30 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-45"
+                          >
+                            {isCleaningThis ? (
+                              <Loader2 className="size-3 animate-spin" strokeWidth={2} />
+                            ) : (
+                              <Trash2 className="size-3" strokeWidth={1.8} />
+                            )}
+                            <span>{isCleaningThis ? '清理中…' : '一键清理'}</span>
+                          </button>
+                        )}
+                        {onOpenNote && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenNote(item.project, item.noteId)}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                          >
+                            <span>定位笔记</span>
+                            <ArrowRight className="size-3" strokeWidth={1.8} />
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  )
+                })
               )}
             </ul>
           )}
