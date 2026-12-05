@@ -6997,6 +6997,13 @@ impl SevoStore {
         })
     }
 
+    pub fn resolve_project_for_cwd(&self, project_path: Option<&str>) -> String {
+        let all_projects = self.list_projects().unwrap_or_default();
+        let (resolved_project, _) =
+            self.resolve_project_for_bootstrap(None, project_path, &all_projects);
+        resolved_project
+    }
+
     pub fn recall_memories(
         &self,
         query: &str,
@@ -7005,6 +7012,49 @@ impl SevoStore {
         scope: Option<&str>,
         limit: usize,
         track_hits: bool,
+    ) -> Result<RecallResult, String> {
+        self.recall_memories_with_isolation(
+            query,
+            project,
+            project_path,
+            scope,
+            limit,
+            track_hits,
+            false,
+        )
+    }
+
+    /// 供自动 Hook 调用的严格项目隔离召回：当解析出明确业务项目（非空且非「通用」）时，
+    /// 仅允许召回当前项目与「通用」笔记，防止跨项目笔记串台并虚增 hit_count。
+    pub fn recall_memories_isolated(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        project_path: Option<&str>,
+        scope: Option<&str>,
+        limit: usize,
+        track_hits: bool,
+    ) -> Result<RecallResult, String> {
+        self.recall_memories_with_isolation(
+            query,
+            project,
+            project_path,
+            scope,
+            limit,
+            track_hits,
+            true,
+        )
+    }
+
+    fn recall_memories_with_isolation(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        project_path: Option<&str>,
+        scope: Option<&str>,
+        limit: usize,
+        track_hits: bool,
+        isolate_project: bool,
     ) -> Result<RecallResult, String> {
         let q_trimmed = query.trim();
         let all_projects = self.list_projects().unwrap_or_default();
@@ -7036,6 +7086,13 @@ impl SevoStore {
         if let Some(s) = scope_filter {
             sql.push_str(&format!(" AND n.scope = ?{idx}"));
             param_values.push(s.to_string());
+            idx += 1;
+        }
+        if isolate_project && !resolved_project.is_empty() && resolved_project != "通用" {
+            sql.push_str(&format!(
+                " AND (LOWER(n.project) = LOWER(?{idx}) OR n.project = '通用')"
+            ));
+            param_values.push(resolved_project.clone());
             idx += 1;
         }
         sql.push_str(&format!(" ORDER BY rank ASC, n.pinned DESC, n.updated_at DESC LIMIT ?{idx}"));

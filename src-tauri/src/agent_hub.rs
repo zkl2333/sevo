@@ -15,6 +15,8 @@ use crate::agent_catalog::{
 use crate::store::{truncate_chars, SevoStore};
 
 pub const HOOK_EVENTS_FILE: &str = "hook_events.jsonl";
+const HOOK_PROMPT_DEDUP_FILE: &str = "hook_prompt_dedup.json";
+const HOOK_PROMPT_DEDUP_MAX_ENTRIES: usize = 64;
 const MCP_REGISTRY_FILE: &str = "mcp_registry.json";
 const AGENT_HUB_META_FILE: &str = "agent_hub_meta.json";
 
@@ -371,8 +373,16 @@ pub fn run_hook_command(data_dir: &Path, agent: &str, event: &str, stdin_raw: &s
             format_session_start_output(&agent_norm, &context_md)
         }
         "prompt" | "user-prompt-submit" | "user_prompt_submit" | "userpromptsubmit" | "recall" => {
-            let prompt_text = extract_hook_prompt(&payload);
-            if prompt_text.chars().count() < 4 {
+            let Some(prompt_text) = extract_effective_hook_prompt(&payload) else {
+                return json!({});
+            };
+            let session_key = extract_hook_session_key(&payload, &agent_norm, &cwd);
+            let prompt_hash = fnv1a_64_hex(&prompt_text);
+            let dedup_sig = match extract_hook_invocation_num(&payload) {
+                Some(inv_num) => format!("inv:{inv_num}:{prompt_hash}"),
+                None => format!("prompt:{prompt_hash}"),
+            };
+            if is_duplicate_hook_prompt_and_record(data_dir, &session_key, &dedup_sig) {
                 return json!({});
             }
             let context_md = build_prompt_recall_context(data_dir, &cwd, &prompt_text);
@@ -485,6 +495,106 @@ fn extract_hook_prompt(payload: &Value) -> String {
     String::new()
 }
 
+fn extract_effective_hook_prompt(payload: &Value) -> Option<String> {
+    let mut prompt_text = extract_hook_prompt(payload);
+    if prompt_text.starts_with("【选择】") {
+        // Pure choice card button clicks carry no new query intent; only recall when custom "：其他：<input>" is present.
+        let (_, custom_input) = prompt_text.split_once("：其他：")?;
+        prompt_text = custom_input.trim().to_string();
+    }
+    if prompt_text.chars().count() < 4 {
+        return None;
+    }
+    Some(prompt_text)
+}
+
+fn extract_hook_session_key(payload: &Value, agent_norm: &str, cwd: &str) -> String {
+    for key in ["conversationId", "session_id", "sessionId", "thread_id"] {
+        if let Some(s) = payload.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    format!("{agent_norm}:{cwd}")
+}
+
+fn extract_hook_invocation_num(payload: &Value) -> Option<String> {
+    let val = payload.get("invocationNum")?;
+    if let Some(n) = val.as_i64() {
+        return Some(n.to_string());
+    }
+    if let Some(n) = val.as_u64() {
+        return Some(n.to_string());
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn fnv1a_64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in input.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HookPromptDedupEntry {
+    session_key: String,
+    last_sig: String,
+}
+
+fn is_duplicate_hook_prompt_and_record(
+    data_dir: &Path,
+    session_key: &str,
+    dedup_sig: &str,
+) -> bool {
+    let path = data_dir.join(HOOK_PROMPT_DEDUP_FILE);
+    let mut entries: Vec<HookPromptDedupEntry> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<HookPromptDedupEntry>>(&raw).ok())
+        .unwrap_or_default();
+
+    if let Some(pos) = entries.iter().position(|e| e.session_key == session_key) {
+        if entries[pos].last_sig == dedup_sig {
+            return true;
+        }
+        entries.remove(pos);
+    }
+
+    entries.push(HookPromptDedupEntry {
+        session_key: session_key.to_string(),
+        last_sig: dedup_sig.to_string(),
+    });
+    if entries.len() > HOOK_PROMPT_DEDUP_MAX_ENTRIES {
+        let excess = entries.len() - HOOK_PROMPT_DEDUP_MAX_ENTRIES;
+        entries.drain(0..excess);
+    }
+
+    if let Ok(serialized) = serde_json::to_string(&entries) {
+        let _ = fs::create_dir_all(data_dir);
+        let tmp_path = data_dir.join(format!(".{HOOK_PROMPT_DEDUP_FILE}.tmp.{}", std::process::id()));
+        if fs::write(&tmp_path, serialized.as_bytes()).is_ok() {
+            if fs::rename(&tmp_path, &path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::write(&path, serialized.as_bytes());
+            }
+        } else {
+            let _ = fs::write(&path, serialized.as_bytes());
+        }
+    }
+    false
+}
+
 fn build_session_start_context(data_dir: &Path, cwd: &str) -> String {
     let Ok(store) = SevoStore::open(data_dir.to_path_buf()) else {
         return String::new();
@@ -590,7 +700,7 @@ fn build_prompt_recall_context(data_dir: &Path, cwd: &str, prompt: &str) -> Stri
     } else {
         Some(cwd.trim())
     };
-    let Ok(res) = store.recall_memories(prompt, None, cwd_opt, None, 3, true) else {
+    let Ok(res) = store.recall_memories_isolated(prompt, None, cwd_opt, None, 3, true) else {
         return String::new();
     };
     if res.items.is_empty() && res.matched_habits.is_empty() {
@@ -3044,5 +3154,189 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_antigravity_preinvocation_dedup_choice_filter_and_project_isolation() {
+        let data_dir = temp_dir("preinv-dedup-data");
+        let repo_sevo = temp_dir("preinv-repo-sevo");
+
+        let store = SevoStore::open(data_dir.clone()).unwrap();
+        store
+            .add_project_path("sevo", &repo_sevo.to_string_lossy())
+            .unwrap();
+
+        let sevo_note = store
+            .create_note(
+                "sevo",
+                "缓存失效边界规范",
+                "# 缓存失效边界规范\n\n修改索引后必须清理 sevo 本地缓存失效边界。\n",
+            )
+            .unwrap();
+        let global_note = store
+            .create_note(
+                "通用",
+                "跨项目缓存失效排查清单",
+                "# 跨项目缓存失效排查清单\n\n先核对缓存失效边界与版本号。\n",
+            )
+            .unwrap();
+        let screeps_note = store
+            .create_note(
+                "screeps-bot",
+                "游戏房间缓存失效策略",
+                "# 游戏房间缓存失效策略\n\nscreeps-bot 在 tick 切换时清理缓存失效边界与选择规则。\n",
+            )
+            .unwrap();
+        store.toggle_note_pin(&screeps_note.id, true).unwrap();
+
+        let sevo_cwd = repo_sevo.to_string_lossy().to_string();
+
+        // a) Same conversationId + same invocationNum + same lastUserInput called 3 times:
+        // 1st recalls and increments hit_count once; 2nd & 3rd return {} with hit_count unchanged.
+        let payload_turn1 = serde_json::json!({
+            "conversationId": "conv-abc-1",
+            "invocationNum": 1,
+            "workspacePaths": [sevo_cwd.clone()],
+            "lastUserInput": "请帮我排查 sevo 缓存失效边界的问题"
+        })
+        .to_string();
+
+        let out1 = run_hook_command(&data_dir, "antigravity", "prompt", &payload_turn1);
+        let msg1 = out1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(msg1.contains("缓存失效边界规范"), "out1={out1}");
+        assert_eq!(store.read_note(&sevo_note.id).unwrap().hit_count, 1);
+
+        let out2 = run_hook_command(&data_dir, "antigravity", "prompt", &payload_turn1);
+        assert_eq!(out2, json!({}), "2nd PreInvocation in same turn must be deduped");
+        let out3 = run_hook_command(&data_dir, "antigravity", "prompt", &payload_turn1);
+        assert_eq!(out3, json!({}), "3rd PreInvocation in same turn must be deduped");
+        assert_eq!(
+            store.read_note(&sevo_note.id).unwrap().hit_count,
+            1,
+            "hit_count must stay 1 after same-turn tool loop retries"
+        );
+
+        // Switching to a new user prompt in the next turn recalls normally
+        let payload_turn2 = serde_json::json!({
+            "conversationId": "conv-abc-1",
+            "invocationNum": 2,
+            "workspacePaths": [sevo_cwd.clone()],
+            "lastUserInput": "继续核对 缓存失效边界规范 与本地索引"
+        })
+        .to_string();
+        let out_turn2 = run_hook_command(&data_dir, "antigravity", "prompt", &payload_turn2);
+        let msg_turn2 = out_turn2["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(msg_turn2.contains("缓存失效边界规范"), "out_turn2={out_turn2}");
+        assert_eq!(store.read_note(&sevo_note.id).unwrap().hit_count, 2);
+
+        // b) Pure choice receipt stays silent; choice with "：其他：" extracts custom input and recalls
+        let pure_choice_payload = serde_json::json!({
+            "conversationId": "conv-choice-1",
+            "invocationNum": 1,
+            "workspacePaths": [sevo_cwd.clone()],
+            "lastUserInput": "【选择】接下来怎么推进？：先保持现状"
+        })
+        .to_string();
+        assert_eq!(
+            run_hook_command(&data_dir, "antigravity", "prompt", &pure_choice_payload),
+            json!({})
+        );
+
+        let custom_choice_payload = serde_json::json!({
+            "conversationId": "conv-choice-1",
+            "invocationNum": 2,
+            "workspacePaths": [sevo_cwd.clone()],
+            "lastUserInput": "【选择】接下来怎么推进？：其他：请检查缓存失效边界"
+        })
+        .to_string();
+        let custom_out = run_hook_command(&data_dir, "antigravity", "prompt", &custom_choice_payload);
+        let custom_msg = custom_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            custom_msg.contains("缓存失效边界规范"),
+            "custom choice input must recall normally: {custom_out}"
+        );
+        assert_eq!(store.read_note(&sevo_note.id).unwrap().hit_count, 3);
+        // Repeat of custom choice in same invocation is also deduped
+        assert_eq!(
+            run_hook_command(&data_dir, "antigravity", "prompt", &custom_choice_payload),
+            json!({})
+        );
+        assert_eq!(store.read_note(&sevo_note.id).unwrap().hit_count, 3);
+
+        // c) Project isolation: bound sevo cwd recalls sevo + 通用, never screeps-bot (and screeps hit_count stays 0)
+        let iso_payload = serde_json::json!({
+            "conversationId": "conv-iso-1",
+            "invocationNum": 1,
+            "workspacePaths": [sevo_cwd.clone()],
+            "lastUserInput": "检查 缓存失效边界 与 选择规则"
+        })
+        .to_string();
+        let iso_out = run_hook_command(&data_dir, "antigravity", "prompt", &iso_payload);
+        let iso_msg = iso_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(iso_msg.contains("缓存失效边界规范"), "iso_out={iso_out}");
+        assert!(iso_msg.contains("跨项目缓存失效排查清单"), "iso_out={iso_out}");
+        assert!(
+            !iso_msg.contains("游戏房间缓存失效策略") && !iso_msg.contains("screeps-bot"),
+            "cross-project screeps-bot note must never leak into sevo: {iso_out}"
+        );
+        assert_eq!(
+            store.read_note(&global_note.id).unwrap().hit_count,
+            4,
+            "global note hit_count incremented across the 4 actual recalls"
+        );
+        assert_eq!(
+            store.read_note(&screeps_note.id).unwrap().hit_count,
+            0,
+            "filtered-out screeps-bot note must never gain hit_count"
+        );
+
+        // d) Dedup map caps at 64 sessions and evicts the oldest session
+        for i in 0..=64 {
+            let p = serde_json::json!({
+                "conversationId": format!("conv-lru-{i}"),
+                "invocationNum": 1,
+                "workspacePaths": [sevo_cwd.clone()],
+                "lastUserInput": "检查 缓存失效边界 规范"
+            })
+            .to_string();
+            let out = run_hook_command(&data_dir, "antigravity", "prompt", &p);
+            assert!(out.get("injectSteps").is_some(), "session {i} should recall");
+        }
+        // conv-lru-64 is still cached -> deduped; conv-lru-0 was evicted -> recalls again
+        let latest_retry = serde_json::json!({
+            "conversationId": "conv-lru-64",
+            "invocationNum": 1,
+            "workspacePaths": [sevo_cwd.clone()],
+            "lastUserInput": "检查 缓存失效边界 规范"
+        })
+        .to_string();
+        assert_eq!(
+            run_hook_command(&data_dir, "antigravity", "prompt", &latest_retry),
+            json!({})
+        );
+        let oldest_retry = serde_json::json!({
+            "conversationId": "conv-lru-0",
+            "invocationNum": 1,
+            "workspacePaths": [sevo_cwd],
+            "lastUserInput": "检查 缓存失效边界 规范"
+        })
+        .to_string();
+        assert!(
+            run_hook_command(&data_dir, "antigravity", "prompt", &oldest_retry)
+                .get("injectSteps")
+                .is_some(),
+            "evicted oldest session should recall again"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&repo_sevo);
     }
 }
