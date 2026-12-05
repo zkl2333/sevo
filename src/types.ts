@@ -37,10 +37,14 @@ export interface Proposal {
   beforeText: string
   afterText: string
   triggerHint: string
-  status: 'pending' | 'approved' | string
+  status: 'pending' | 'approved' | 'rejected' | 'undone' | string
   rejectReason: string | null
   revisionCount: number
   createdAt: string
+  autoApplied?: boolean
+  appliedAt?: string
+  gateHoldReason?: string
+  undoneAt?: string
   summaryPoints?: string[]
   originLabel?: string
   sourceClues?: ProposalSourceClue[]
@@ -328,7 +332,7 @@ export interface TriageProgressEvent {
   percent: number
 }
 
-export type AutomationMode = 'manual' | 'triage_only' | 'full_pipeline'
+export type AutomationMode = 'manual' | 'triage_only' | 'full_pipeline' | 'autonomous'
 export type ReasoningEffort = '' | 'off' | 'low' | 'medium' | 'high' | string
 
 export interface AutomationSettings {
@@ -359,6 +363,8 @@ export interface AutomationRunLog {
   triagedKept: number
   triagedDismissed: number
   proposalsCreated: number
+  autoAppliedCount?: number
+  gateHeldCount?: number
   fastEngineUsed: string
   qualityEngineUsed: string
   error: string

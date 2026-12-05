@@ -258,6 +258,23 @@ async fn approve_proposal(
 }
 
 #[tauri::command]
+async fn undo_proposal(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    proposal_id: String,
+) -> Result<Proposal, String> {
+    let data_dir = state.data_dir.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.undo_proposal(&proposal_id)
+    })
+    .await
+    .map_err(|e| format!("后台撤回提案异常: {e}"))??;
+    let _ = app.emit("sevo:refresh", "undo");
+    Ok(res)
+}
+
+#[tauri::command]
 fn list_habits(state: State<AppState>) -> Result<Vec<Habit>, String> {
     lock_store(&state)?.list_habits()
 }
@@ -1027,6 +1044,8 @@ async fn triage_clues(
             triaged_kept: r.kept_count,
             triaged_dismissed: r.dismissed_count,
             proposals_created: 0,
+            auto_applied_count: 0,
+            gate_held_count: 0,
             fast_engine_used: r.engine_used.clone(),
             quality_engine_used: String::new(),
             error: String::new(),
@@ -1042,6 +1061,8 @@ async fn triage_clues(
             triaged_kept: 0,
             triaged_dismissed: 0,
             proposals_created: 0,
+            auto_applied_count: 0,
+            gate_held_count: 0,
             fast_engine_used: String::new(),
             quality_engine_used: String::new(),
             error: err.clone(),
@@ -1146,6 +1167,8 @@ async fn curate_clues(
             triaged_kept: 0,
             triaged_dismissed: r.dismissed_count,
             proposals_created: r.created_proposal_count,
+            auto_applied_count: 0,
+            gate_held_count: 0,
             fast_engine_used: String::new(),
             quality_engine_used: r.engine_used.clone(),
             error: String::new(),
@@ -1161,6 +1184,8 @@ async fn curate_clues(
             triaged_kept: 0,
             triaged_dismissed: 0,
             proposals_created: 0,
+            auto_applied_count: 0,
+            gate_held_count: 0,
             fast_engine_used: String::new(),
             quality_engine_used: String::new(),
             error: err.clone(),
@@ -1814,11 +1839,28 @@ pub fn run() {
                             let mut triaged_kept = 0usize;
                             let mut triaged_dismissed = 0usize;
                             let mut proposals_created = 0usize;
+                            let mut auto_applied_count = 0usize;
+                            let mut gate_held_count = 0usize;
                             let mut fast_engine_used = String::new();
                             let mut quality_engine_used = String::new();
                             let mut pause_note = String::new();
                             let mut run_error = String::new();
                             let mut busy_yielded = false;
+
+                            let run_autonomous_gate = |store_ref: &Arc<Mutex<SevoStore>>,
+                                                       app_ref: &tauri::AppHandle,
+                                                       applied_acc: &mut usize,
+                                                       held_acc: &mut usize| {
+                                if let Ok(guard) = store_ref.lock() {
+                                    if let Ok((applied, held)) = guard.process_autonomous_proposals() {
+                                        *applied_acc += applied;
+                                        *held_acc += held;
+                                        if applied > 0 || held > 0 {
+                                            let _ = app_ref.emit("sevo:refresh", "auto");
+                                        }
+                                    }
+                                }
+                            };
 
                             // 阶段 1：扫描本机线索（scan_event 刚扫过则跳过重复扫描）
                             if trigger != "scan_event" {
@@ -1856,11 +1898,12 @@ pub fn run() {
                                 });
                             }
 
-                            // 阶段 2：快模型分批清仓初筛（triage_only / full_pipeline / 手动立即跑一轮）
+                            // 阶段 2：快模型分批清仓初筛（triage_only / full_pipeline / autonomous / 手动立即跑一轮）
                             let should_triage = run_error.is_empty()
                                 && !cancel_flag.load(Ordering::SeqCst)
                                 && (settings.mode == "triage_only"
                                     || settings.mode == "full_pipeline"
+                                    || settings.mode == "autonomous"
                                     || trigger == "manual");
                             if should_triage {
                                 let max_batches = settings.max_triage_batches_per_run.clamp(1, 20);
@@ -1934,11 +1977,25 @@ pub fn run() {
                                 }
                             }
 
-                            // 阶段 3：高质量模型提炼成「待确认提案」（full_pipeline 或手动模式下手动跑一轮）
+                            if settings.mode == "autonomous"
+                                && !busy_yielded
+                                && run_error.is_empty()
+                                && !cancel_flag.load(Ordering::SeqCst)
+                            {
+                                run_autonomous_gate(
+                                    &store_auto,
+                                    &auto_app,
+                                    &mut auto_applied_count,
+                                    &mut gate_held_count,
+                                );
+                            }
+
+                            // 阶段 3：高质量模型提炼成提案（full_pipeline / autonomous 或手动模式下手动跑一轮）
                             let should_curate = !busy_yielded
                                 && run_error.is_empty()
                                 && !cancel_flag.load(Ordering::SeqCst)
                                 && (settings.mode == "full_pipeline"
+                                    || settings.mode == "autonomous"
                                     || (settings.mode == "manual" && trigger == "manual"));
                             if should_curate {
                                 let max_curate_batches =
@@ -2033,6 +2090,14 @@ pub fn run() {
                                             if !res.engine_used.is_empty() {
                                                 quality_engine_used = res.engine_used;
                                             }
+                                            if settings.mode == "autonomous" {
+                                                run_autonomous_gate(
+                                                    &store_auto,
+                                                    &auto_app,
+                                                    &mut auto_applied_count,
+                                                    &mut gate_held_count,
+                                                );
+                                            }
                                             let _ = auto_app.emit("sevo:refresh", "auto");
                                             if res.processed_count == 0 {
                                                 break;
@@ -2063,7 +2128,7 @@ pub fn run() {
 
                             let mut auto_healed_silent = 0usize;
                             if !busy_yielded
-                                && settings.mode == "full_pipeline"
+                                && (settings.mode == "full_pipeline" || settings.mode == "autonomous")
                                 && run_error.is_empty()
                                 && !cancel_flag.load(Ordering::SeqCst)
                             {
@@ -2101,6 +2166,14 @@ pub fn run() {
                                         {
                                             quality_engine_used = heal_res.engine_used;
                                         }
+                                        if settings.mode == "autonomous" {
+                                            run_autonomous_gate(
+                                                &store_auto,
+                                                &auto_app,
+                                                &mut auto_applied_count,
+                                                &mut gate_held_count,
+                                            );
+                                        }
                                         if heal_res.proposals_created > 0
                                             || heal_res.silent_resolved_count > 0
                                         {
@@ -2122,7 +2195,20 @@ pub fn run() {
                                     triaged_kept + triaged_dismissed
                                 ));
                             }
-                            if proposals_created > 0 {
+                            if settings.mode == "autonomous" {
+                                if auto_applied_count > 0 {
+                                    parts.push(format!("自主生效 {auto_applied_count} 项"));
+                                }
+                                if gate_held_count > 0 {
+                                    parts.push(format!("安全挂起 {gate_held_count} 条"));
+                                } else {
+                                    let remaining_created = proposals_created
+                                        .saturating_sub(auto_applied_count + gate_held_count);
+                                    if remaining_created > 0 {
+                                        parts.push(format!("生成 {remaining_created} 条待审提案"));
+                                    }
+                                }
+                            } else if proposals_created > 0 {
                                 parts.push(format!("生成 {proposals_created} 条待审提案"));
                             }
                             if auto_healed_silent > 0 {
@@ -2145,6 +2231,8 @@ pub fn run() {
                                 || triaged_kept > 0
                                 || triaged_dismissed > 0
                                 || proposals_created > 0
+                                || auto_applied_count > 0
+                                || gate_held_count > 0
                                 || auto_healed_silent > 0
                                 || !pause_note.is_empty();
 
@@ -2161,6 +2249,8 @@ pub fn run() {
                                     triaged_kept,
                                     triaged_dismissed,
                                     proposals_created,
+                                    auto_applied_count,
+                                    gate_held_count,
                                     fast_engine_used,
                                     quality_engine_used,
                                     error: run_error.clone(),
@@ -2345,6 +2435,7 @@ pub fn run() {
             list_proposals,
             run_self_check,
             approve_proposal,
+            undo_proposal,
             list_habits,
             add_habit,
             delete_habit,

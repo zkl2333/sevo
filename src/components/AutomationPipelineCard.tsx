@@ -119,14 +119,19 @@ export function AutomationPipelineCard({
   )
 
   const modeOptions: { value: AutomationMode; label: string; hint: string }[] = [
-    { value: 'manual', label: '仅手动', hint: '关闭自动巡检，仅手动点击执行' },
-    { value: 'triage_only', label: '半自动 · 快筛', hint: '自动采集并由快模型分批初筛去噪' },
-    { value: 'full_pipeline', label: '全自动 · 提炼', hint: '采集 → 快筛清仓 → 高质量提炼成待审提案' },
+    { value: 'manual', label: '仅手动', hint: '关闭定时巡检，仅在手动触发时运行' },
+    { value: 'triage_only', label: '仅快筛', hint: '自动采集线索并由快模型完成初筛去噪' },
+    { value: 'full_pipeline', label: '生成待审', hint: '自动提炼为待确认提案，由人工逐条采纳' },
+    {
+      value: 'autonomous',
+      label: '自主演进',
+      hint: '通过机器安全闸门后自动落盘生效，全程留存快照可随时撤回',
+    },
   ]
 
   return (
     <section className="rounded-xl border border-border bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-3.5">
-      {/* 顶行：标题 + 实时阶段 + 3 档模式 + 立即运行/停止 */}
+      {/* 顶行：标题 + 实时阶段 + 4 档模式 + 立即运行/停止 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -215,14 +220,18 @@ export function AutomationPipelineCard({
           </span>
           <ArrowRight className="size-3 text-muted-foreground/60" />
           <span className="inline-flex items-center gap-1 tabular-nums text-foreground">
-            <span className="text-muted-foreground">高价值待提炼</span>
+            <span className="text-muted-foreground">
+              {settings.mode === 'autonomous' ? '待提炼' : '高价值待提炼'}
+            </span>
             <strong className="font-semibold text-emerald-700 dark:text-emerald-400">
               {runtime?.readyToCurateCount ?? 0}
             </strong>
           </span>
           <ArrowRight className="size-3 text-muted-foreground/60" />
           <span className="inline-flex items-center gap-1 tabular-nums text-foreground">
-            <span className="text-muted-foreground">待确认提案</span>
+            <span className="text-muted-foreground">
+              {settings.mode === 'autonomous' ? '待确认隔离' : '待确认提案'}
+            </span>
             <strong className="font-semibold">
               {runtime?.pendingProposalCount ?? 0} / {settings.maxPendingProposals}
             </strong>

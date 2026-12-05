@@ -819,7 +819,7 @@ fn test_real_user_db_copy_schema_migration_if_present() {
     let _pending = store.list_clues(Some("pending")).unwrap();
     let settings = store.get_automation_settings().unwrap();
     let logs = store.list_automation_run_logs().unwrap();
-    assert!(["manual", "triage_only", "full_pipeline"].contains(&settings.mode.as_str()));
+    assert!(["manual", "triage_only", "full_pipeline", "autonomous"].contains(&settings.mode.as_str()));
     assert!(logs.len() <= 100);
 
     // Copy real managed skills (if present) into temp_dir and verify zero false-positive douyin-open-cli / tscli-workbench issues

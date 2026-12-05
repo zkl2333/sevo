@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import clsx from 'clsx'
 import {
   ChevronDown,
@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Settings2,
   Share2,
+  ShieldAlert,
   Sparkles,
   Trash2,
   X,
@@ -32,6 +33,7 @@ import { Separator } from './ui/separator'
 import { Heading, Subheading } from './ui/heading'
 import { Input } from './ui/input'
 import type {
+  AutomationMode,
   Clue,
   ClueSignalKind,
   ClueSource,
@@ -46,7 +48,7 @@ import type {
 } from '../types'
 import { CurateStreamBanner } from './CurateStreamBanner'
 
-type PendingTab = 'pending' | 'approved' | 'all' | 'clues'
+type PendingTab = 'pending' | 'approved' | 'clues'
 type ClueSubFilter = 'pending' | 'processed'
 
 interface PendingViewProps {
@@ -56,6 +58,10 @@ interface PendingViewProps {
   habits: Habit[]
   pushedNoteIds: Record<string, boolean>
   busyId: string | null
+  undoingProposalId?: string | null
+  automationMode?: AutomationMode
+  initialTab?: PendingTab | null
+  onInitialTabConsumed?: () => void
   clearingApproved: boolean
   scanningSessions: boolean
   curatingTarget: string | null
@@ -69,6 +75,7 @@ interface PendingViewProps {
   restoringClueId?: string | null
   clearingProcessedClues: boolean
   onApprove: (proposalId: string) => void
+  onUndoProposal?: (proposalId: string) => Promise<void> | void
   onDismiss: (proposalId: string) => Promise<void>
   onClearApproved: () => Promise<void>
   onScanSessions: () => Promise<ScanSessionsResult | null>
@@ -188,6 +195,10 @@ export function PendingView({
   habits,
   pushedNoteIds,
   busyId,
+  undoingProposalId = null,
+  automationMode,
+  initialTab = null,
+  onInitialTabConsumed,
   clearingApproved,
   scanningSessions,
   curatingTarget,
@@ -201,6 +212,7 @@ export function PendingView({
   restoringClueId = null,
   clearingProcessedClues,
   onApprove,
+  onUndoProposal,
   onDismiss,
   onClearApproved,
   onScanSessions,
@@ -227,6 +239,13 @@ export function PendingView({
 }: PendingViewProps) {
   const [filter, setFilter] = useState<PendingTab>('pending')
   const [clueSubFilter, setClueSubFilter] = useState<ClueSubFilter>('pending')
+
+  useEffect(() => {
+    if (initialTab) {
+      setFilter(initialTab)
+      onInitialTabConsumed?.()
+    }
+  }, [initialTab, onInitialTabConsumed])
   const [projectFilter, setProjectFilter] = useState<string>('')
   const [expandedSnippets, setExpandedSnippets] = useState<Record<string, boolean>>({})
   const [expandedSourceClues, setExpandedSourceClues] = useState<Record<string, boolean>>({})
@@ -294,7 +313,9 @@ export function PendingView({
   )
 
   const pendingCount = scopedProposals.filter((p) => p.status === 'pending').length
-  const approvedCount = scopedProposals.filter((p) => p.status === 'approved').length
+  const appliedCount = scopedProposals.filter(
+    (p) => p.status === 'approved' || p.status === 'undone'
+  ).length
 
   const pendingClues = useMemo(() => scopedClues.filter((c) => c.status === 'pending'), [scopedClues])
   const processedClues = useMemo(() => scopedClues.filter((c) => c.status !== 'pending'), [scopedClues])
@@ -343,8 +364,7 @@ export function PendingView({
 
   const filteredProposals = scopedProposals.filter((proposal) => {
     if (filter === 'pending') return proposal.status === 'pending'
-    if (filter === 'approved') return proposal.status === 'approved'
-    return true
+    return proposal.status === 'approved' || proposal.status === 'undone'
   })
 
   const toggleSnippet = (clueId: string) => {
@@ -471,8 +491,7 @@ export function PendingView({
             {(
               [
                 { key: 'pending', label: `待确认 ${pendingCount}` },
-                { key: 'approved', label: `已采纳 ${approvedCount}` },
-                { key: 'all', label: '全部' },
+                { key: 'approved', label: `已生效记录 ${appliedCount}` },
                 { key: 'clues', label: `线索池 ${pendingClueCount}` },
               ] as const
             ).map((item) => {
@@ -537,7 +556,7 @@ export function PendingView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {filter !== 'clues' && approvedCount > 0 && (
+          {filter === 'approved' && appliedCount > 0 && (
             <Button
               variant="ghost"
               size="sm"
@@ -546,7 +565,7 @@ export function PendingView({
               onClick={() => void handleClearApprovedClick()}
             >
               <Trash2 data-slot="icon" strokeWidth={1.75} />
-              <span>{clearingApproved ? '清理中…' : '清理已采纳'}</span>
+              <span>{clearingApproved ? '清理中…' : '清理记录'}</span>
             </Button>
           )}
 
@@ -956,9 +975,13 @@ export function PendingView({
             <div className="rounded-xl border border-dashed border-zinc-300/80 dark:border-zinc-700/80 bg-white/75 dark:bg-zinc-900/75 px-6 py-11 text-center">
               {pendingClueCount > 0 ? (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前没有待确认提案</div>
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">
+                    {automationMode === 'autonomous' ? '安全闸门无拦截项' : '当前没有待确认提案'}
+                  </div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
-                    线索池中有 <span className="font-medium tabular-nums text-zinc-700 dark:text-zinc-300">{pendingClueCount}</span> 条新采集的踩坑线索待提炼，核实源码后即可生成精准改动提案。
+                    {automationMode === 'autonomous'
+                      ? `日常变更已自动演进生效；线索池中有 ${pendingClueCount} 条新线索待消化。`
+                      : `线索池中有 ${pendingClueCount} 条新采集的踩坑线索待提炼，核实源码后即可生成精准改动提案。`}
                   </p>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
@@ -989,12 +1012,18 @@ export function PendingView({
               ) : (
                 <>
                   <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">
-                    {effectiveProjectFilter ? `「${effectiveProjectFilter}」暂无待处理改动` : '暂无待处理改动'}
+                    {effectiveProjectFilter
+                      ? `「${effectiveProjectFilter}」暂无待处理改动`
+                      : automationMode === 'autonomous'
+                        ? '安全闸门无拦截项'
+                        : '暂无待处理改动'}
                   </div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                     {effectiveProjectFilter
                       ? '可切换其他项目或查看全部项目记录。'
-                      : '前往左侧「Harness 接入」开启本机 Harness 采集或知识库 MCP，日常排障沉淀的笔记改动建议会出现在这里等待你的确认。'}
+                      : automationMode === 'autonomous'
+                        ? '安全闸门无拦截项，日常变更已自动演进生效，可切至已生效记录查看或撤回。'
+                        : '前往左侧「Harness 接入」开启本机 Harness 采集或知识库 MCP，日常排障沉淀的笔记改动建议会出现在这里等待你的确认。'}
                   </p>
                   {effectiveProjectFilter && (
                     <div className="mt-4">
@@ -1010,10 +1039,15 @@ export function PendingView({
             <div className="rounded-xl border border-dashed border-zinc-300/80 dark:border-zinc-700/80 bg-white/75 dark:bg-zinc-900/75 px-6 py-10 text-center">
               {filter === 'pending' && pendingClueCount > 0 ? (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前没有待确认提案</div>
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">
+                    {automationMode === 'autonomous' ? '安全闸门无拦截项' : '当前没有待确认提案'}
+                  </div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
-                    线索池中有 <span className="font-medium tabular-nums text-zinc-700 dark:text-zinc-300">{pendingClueCount}</span> 条新采集的踩坑线索待提炼
-                    {approvedCount > 0 ? `，另有 ${approvedCount} 条已采纳记录可查看或分享到项目共享。` : '。'}
+                    {automationMode === 'autonomous'
+                      ? `日常变更已自动演进生效${appliedCount > 0 ? '，可切至已生效记录查看或撤回' : ''}；线索池中有 ${pendingClueCount} 条新线索待消化。`
+                      : `线索池中有 ${pendingClueCount} 条新采集的踩坑线索待提炼${
+                          appliedCount > 0 ? `，另有 ${appliedCount} 条已生效记录可查看或撤回。` : '。'
+                        }`}
                   </p>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
@@ -1039,35 +1073,38 @@ export function PendingView({
                         <span>{curateButtonLabel}</span>
                       </button>
                     )}
-                    {approvedCount > 0 && (
+                    {appliedCount > 0 && (
                       <button
                         type="button"
                         onClick={() => setFilter('approved')}
                         className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs leading-none font-medium tabular-nums text-zinc-500 dark:text-zinc-400 transition-[background-color,color] duration-150 hover:bg-accent hover:text-zinc-800 dark:hover:text-zinc-200"
                       >
-                        查看已采纳 {approvedCount} 条
+                        查看已生效记录 {appliedCount} 条
                       </button>
                     )}
                   </div>
                 </>
-              ) : filter === 'pending' && approvedCount > 0 ? (
+              ) : filter === 'pending' && appliedCount > 0 ? (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前没有待确认建议</div>
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">
+                    {automationMode === 'autonomous' ? '安全闸门无拦截项' : '当前没有待确认建议'}
+                  </div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
-                    所有建议均已处理完成，当前还有{' '}
-                    <span className="tabular-nums">{approvedCount}</span> 条已采纳记录可查看或分享到项目共享。
+                    {automationMode === 'autonomous'
+                      ? `安全闸门无拦截项，日常变更已自动演进生效，当前有 ${appliedCount} 条已生效记录可查看或撤回。`
+                      : `所有建议均已处理完成，当前还有 ${appliedCount} 条已生效记录可查看、撤回或分享到项目共享。`}
                   </p>
                   <div className="mt-4">
                     <Button variant="outline" onClick={() => setFilter('approved')}>
-                      <span className="tabular-nums">查看已采纳 {approvedCount} 条</span>
+                      <span className="tabular-nums">查看已生效记录 {appliedCount} 条</span>
                     </Button>
                   </div>
                 </>
               ) : filter === 'approved' ? (
                 <>
-                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">暂无已采纳记录</div>
+                  <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">暂无已生效记录</div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
-                    采纳待确认建议后，会在这里保留落盘记录并支持分享到项目共享。
+                    自动生效或手动采纳的提案会保留在这里，支持查看详情与一键撤回。
                   </p>
                   {pendingCount > 0 && (
                     <div className="mt-4">
@@ -1081,8 +1118,8 @@ export function PendingView({
                 <>
                   <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前筛选下暂无记录</div>
                   <div className="mt-4">
-                    <Button variant="outline" onClick={() => setFilter('all')}>
-                      查看全部
+                    <Button variant="outline" onClick={() => setFilter('approved')}>
+                      查看已生效记录
                     </Button>
                   </div>
                 </>
@@ -1092,6 +1129,8 @@ export function PendingView({
             filteredProposals.map((proposal) => {
               const isBusy = busyId === proposal.id
               const isApproved = proposal.status === 'approved'
+              const isUndone = proposal.status === 'undone'
+              const isUndoing = undoingProposalId === proposal.id
               const isDeleteCleanup = proposal.kind === '清理' && !proposal.afterText.trim()
               const pushed = Boolean(pushedNoteIds[proposal.targetNoteId])
               const isFullDiff = Boolean(expandedFullDiff[proposal.id])
@@ -1127,6 +1166,18 @@ export function PendingView({
                   key={proposal.id}
                   className="rounded-xl border border-zinc-200/65 dark:border-zinc-800/65 bg-white dark:bg-zinc-900 p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
                 >
+                  {proposal.status === 'pending' && proposal.gateHoldReason?.trim() && (
+                    <div className="mb-3 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/[0.10] dark:text-amber-200">
+                      <ShieldAlert
+                        className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+                        strokeWidth={1.9}
+                      />
+                      <div className="min-w-0 flex-1 font-medium">
+                        安全闸门拦截：{proposal.gateHoldReason}
+                      </div>
+                    </div>
+                  )}
+
                   {/* 标题与元信息 */}
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="space-y-1.5">
@@ -1147,7 +1198,13 @@ export function PendingView({
                         {proposal.originLabel && (
                           <Badge tone="zinc">来源 · {proposal.originLabel}</Badge>
                         )}
-                        {isApproved && <Badge tone="green">已采纳落盘</Badge>}
+                        {isUndone ? (
+                          <Badge tone="zinc">已撤回</Badge>
+                        ) : isApproved && proposal.autoApplied ? (
+                          <Badge tone="emerald">自主生效</Badge>
+                        ) : isApproved ? (
+                          <Badge tone="green">已采纳落盘</Badge>
+                        ) : null}
                       </div>
                       <Subheading className="text-[15px]/6 text-zinc-900 dark:text-zinc-100">
                         {proposal.title}
@@ -1418,9 +1475,15 @@ export function PendingView({
                   {/* 操作栏 */}
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/55 dark:border-zinc-800/55 pt-3.5">
                     <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                      {isDeleteCleanup
-                        ? '确认移除后将先备份版本快照，再删除本地笔记文件与检索索引。'
-                        : '采纳后立即改写本地 Markdown 文件并保存版本快照。'}
+                      {isUndone
+                        ? `已于 ${proposal.undoneAt || proposal.createdAt} 撤回此项变更并恢复上一版本。`
+                        : isApproved
+                          ? `${proposal.autoApplied ? '自主生效' : '已采纳'}于 ${
+                              proposal.appliedAt || proposal.createdAt
+                            }${isDeleteCleanup ? ' · 已留存恢复快照' : ''}`
+                          : isDeleteCleanup
+                            ? '确认移除后将先备份版本快照，再删除本地笔记文件与检索索引。'
+                            : '采纳后立即改写本地 Markdown 文件并保存版本快照。'}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -1451,19 +1514,39 @@ export function PendingView({
                           </span>
                         </Button>
                       )}
-                      {isApproved ? (
-                        !isDeleteCleanup && (
-                          <Button
-                            variant="outline"
-                            disabled={pushed}
-                            onClick={() =>
-                              onPromoteToTeam(proposal.targetNoteId, proposal.title, proposal.project)
-                            }
-                          >
-                            <Share2 data-slot="icon" strokeWidth={1.75} />
-                            <span>{pushed ? '已分享到项目共享' : '分享到项目共享'}</span>
-                          </Button>
-                        )
+                      {isUndone ? (
+                        <Badge tone="zinc">已撤回</Badge>
+                      ) : isApproved ? (
+                        <>
+                          {!isDeleteCleanup &&
+                            proposal.targetType !== 'skill' &&
+                            Boolean(proposal.targetNoteId) && (
+                              <Button
+                                variant="outline"
+                                disabled={pushed}
+                                onClick={() =>
+                                  onPromoteToTeam(proposal.targetNoteId, proposal.title, proposal.project)
+                                }
+                              >
+                                <Share2 data-slot="icon" strokeWidth={1.75} />
+                                <span>{pushed ? '已分享到项目共享' : '分享到项目共享'}</span>
+                              </Button>
+                            )}
+                          {onUndoProposal && (
+                            <Button
+                              variant="outline"
+                              disabled={undoingProposalId !== null}
+                              onClick={() => void onUndoProposal(proposal.id)}
+                            >
+                              {isUndoing ? (
+                                <Loader2 data-slot="icon" className="animate-spin" strokeWidth={1.85} />
+                              ) : (
+                                <RotateCcw data-slot="icon" strokeWidth={1.85} />
+                              )}
+                              <span>{isUndoing ? '撤回中…' : '撤回变更'}</span>
+                            </Button>
+                          )}
+                        </>
                       ) : (
                         <>
                           <Button

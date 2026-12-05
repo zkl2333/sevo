@@ -61,6 +61,7 @@ export default function App() {
   const [knowledgeInitialNoteId, setKnowledgeInitialNoteId] = useState<string | null>(null)
   const [skillsInitialSlug, setSkillsInitialSlug] = useState<string | null>(null)
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
+  const [pendingInitialTab, setPendingInitialTab] = useState<'pending' | 'approved' | 'clues' | null>(null)
 
   const { toast, showToast, dismissToast } = useToast()
   const updater = useUpdater(showToast)
@@ -492,6 +493,8 @@ export default function App() {
               aiBusy={ws.aiBusy}
               aiBusyLabel={ws.aiBusyLabel}
               savingAutomation={ws.savingAutomation}
+              undoingProposalId={ws.undoingProposalId}
+              onUndoProposal={ws.handleUndoProposal}
               onRefreshRsi={() => void ws.refreshRsiReport()}
               onCleanupRsiNote={(noteId, title) => void ws.handleCleanupRsiNote(noteId, title)}
               onDismissRsiRecurrence={(clueId, targetId) =>
@@ -513,6 +516,10 @@ export default function App() {
               onSyncAllPeers={() => void ws.handleSyncAllPeers()}
               onSyncPeer={(id) => void ws.handleSyncPeer(id)}
               onOpenPending={() => setTab('pending')}
+              onOpenApprovedHistory={() => {
+                setPendingInitialTab('approved')
+                setTab('pending')
+              }}
               onOpenKnowledge={handleOpenKnowledge}
               onOpenRunHistory={handleOpenRuns}
               onOpenIngestSources={handleOpenIngestSources}
@@ -532,6 +539,10 @@ export default function App() {
               habits={ws.habits}
               pushedNoteIds={ws.pushedNoteIds}
               busyId={ws.busyId}
+              undoingProposalId={ws.undoingProposalId}
+              automationMode={ws.automationSettings?.mode}
+              initialTab={pendingInitialTab}
+              onInitialTabConsumed={() => setPendingInitialTab(null)}
               clearingApproved={ws.clearingApproved}
               scanningSessions={ws.scanningTarget !== null}
               curatingTarget={ws.curatingTarget}
@@ -545,6 +556,7 @@ export default function App() {
               restoringClueId={ws.restoringClueId}
               clearingProcessedClues={ws.clearingProcessedClues}
               onApprove={(id) => void ws.handleApprove(id)}
+              onUndoProposal={ws.handleUndoProposal}
               onDismiss={ws.handleDismissProposal}
               onClearApproved={ws.handleClearApproved}
               onScanSessions={() => ws.handleScanSessions()}

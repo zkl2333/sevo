@@ -76,6 +76,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [p2pState, setP2pState] = useState<P2pState | null>(null)
   const [pushedNoteIds, setPushedNoteIds] = useState<Record<string, boolean>>({})
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [undoingProposalId, setUndoingProposalId] = useState<string | null>(null)
   const [clearingApproved, setClearingApproved] = useState(false)
   const [scanningTarget, setScanningTarget] = useState<string | null>(null)
   const [togglingSourceId, setTogglingSourceId] = useState<string | null>(null)
@@ -375,6 +376,21 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
       setBusyId(null)
+    }
+  }
+
+  const handleUndoProposal = async (proposalId: string) => {
+    if (undoingProposalId !== null) return
+    setUndoingProposalId(proposalId)
+    try {
+      await api.undoProposal(proposalId)
+      showToast('已撤回变更并恢复上一版本', 'success')
+      await Promise.all([refreshAll(), refreshRsiReport(true)])
+      setProjectVersion((v) => v + 1)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setUndoingProposalId(null)
     }
   }
 
@@ -1332,6 +1348,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     p2pState,
     pushedNoteIds,
     busyId,
+    undoingProposalId,
     clearingApproved,
     scanningTarget,
     togglingSourceId,
@@ -1371,6 +1388,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     projectVersion,
     refreshAll,
     handleApprove,
+    handleUndoProposal,
     handleDismissProposal,
     handleClearApproved,
     handleToggleIngestSource,

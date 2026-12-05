@@ -127,7 +127,7 @@ function runVolume(log: AutomationRunLog): number {
     log.scannedAdded +
     log.triagedKept +
     log.triagedDismissed +
-    log.proposalsCreated * 3
+    (log.proposalsCreated + (log.autoAppliedCount ?? 0)) * 3
   )
 }
 
@@ -556,30 +556,43 @@ export function RunHistoryView({
                         {(log.scannedAdded > 0 ||
                           log.triagedKept > 0 ||
                           log.triagedDismissed > 0 ||
-                          log.proposalsCreated > 0) && (
-                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10.5px] tabular-nums text-muted-foreground">
-                            {log.scannedAdded > 0 && (
-                              <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 dark:text-sky-400">
-                                +{log.scannedAdded} 采集
-                              </span>
-                            )}
-                            {log.triagedKept > 0 && (
-                              <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-400">
-                                留 {log.triagedKept}
-                              </span>
-                            )}
-                            {log.triagedDismissed > 0 && (
-                              <span className="rounded bg-zinc-500/10 px-1.5 py-0.5 text-zinc-600 dark:text-zinc-400">
-                                归档 {log.triagedDismissed}
-                              </span>
-                            )}
-                            {log.proposalsCreated > 0 && (
-                              <span className="rounded bg-amber-500/12 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400">
-                                +{log.proposalsCreated} 提案
-                              </span>
-                            )}
-                          </div>
-                        )}
+                          (log.autoAppliedCount ?? 0) > 0 ||
+                          log.proposalsCreated > 0) && (() => {
+                          const appliedCount = log.autoAppliedCount ?? 0
+                          const pendingCount = Math.max(
+                            log.gateHeldCount ?? 0,
+                            log.proposalsCreated - appliedCount
+                          )
+                          return (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10.5px] tabular-nums text-muted-foreground">
+                              {log.scannedAdded > 0 && (
+                                <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-sky-700 dark:text-sky-400">
+                                  +{log.scannedAdded} 采集
+                                </span>
+                              )}
+                              {log.triagedKept > 0 && (
+                                <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-400">
+                                  留 {log.triagedKept}
+                                </span>
+                              )}
+                              {log.triagedDismissed > 0 && (
+                                <span className="rounded bg-zinc-500/10 px-1.5 py-0.5 text-zinc-600 dark:text-zinc-400">
+                                  归档 {log.triagedDismissed}
+                                </span>
+                              )}
+                              {appliedCount > 0 && (
+                                <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-medium text-emerald-700 dark:text-emerald-400">
+                                  +{appliedCount} 生效
+                                </span>
+                              )}
+                              {pendingCount > 0 && (
+                                <span className="rounded bg-amber-500/12 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400">
+                                  +{pendingCount} 待确认
+                                </span>
+                              )}
+                            </div>
+                          )
+                        })()}
                       </button>
                     </li>
                   )
@@ -673,18 +686,32 @@ export function RunHistoryView({
                     </div>
 
                     <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
-                      <div className="text-[11px] text-muted-foreground">产出提案</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {(selectedRun.autoAppliedCount ?? 0) > 0 ? '自主生效' : '产出提案'}
+                      </div>
                       <div
                         className={clsx(
                           'mt-1 text-lg font-semibold tabular-nums',
-                          selectedRun.proposalsCreated > 0
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : 'text-foreground'
+                          (selectedRun.autoAppliedCount ?? 0) > 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : selectedRun.proposalsCreated > 0
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-foreground'
                         )}
                       >
-                        {selectedRun.proposalsCreated > 0 ? `+${selectedRun.proposalsCreated}` : '0'}
+                        {(selectedRun.autoAppliedCount ?? 0) > 0
+                          ? `+${selectedRun.autoAppliedCount}`
+                          : selectedRun.proposalsCreated > 0
+                            ? `+${selectedRun.proposalsCreated}`
+                            : '0'}
                       </div>
-                      <div className="mt-0.5 text-[11px] text-muted-foreground">等待审阅入库</div>
+                      <div className="mt-0.5 text-[11px] text-muted-foreground">
+                        {(selectedRun.autoAppliedCount ?? 0) > 0
+                          ? (selectedRun.gateHeldCount ?? 0) > 0
+                            ? `安全挂起 ${selectedRun.gateHeldCount} 条`
+                            : '已自动落盘并留存快照'
+                          : '等待审阅入库'}
+                      </div>
                     </div>
                   </div>
 
@@ -807,22 +834,31 @@ export function RunHistoryView({
                   </div>
                 )}
 
-                {selectedRun.ok && (selectedRun.proposalsCreated > 0 || selectedRun.triagedKept > 0) && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200/75 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/20 px-4 py-3">
-                    <div className="flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-300">
-                      <Layers className="size-4 shrink-0" strokeWidth={1.8} />
-                      <span>
-                        {selectedRun.proposalsCreated > 0
-                          ? `本轮已生成 ${selectedRun.proposalsCreated} 条待审提案，可前往工作台确认入库。`
-                          : `本轮精选保留了 ${selectedRun.triagedKept} 条高价值线索，可前往待处理继续提炼。`}
-                      </span>
+                {selectedRun.ok &&
+                  (selectedRun.proposalsCreated > 0 ||
+                    (selectedRun.autoAppliedCount ?? 0) > 0 ||
+                    selectedRun.triagedKept > 0) && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200/75 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/20 px-4 py-3">
+                      <div className="flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-300">
+                        <Layers className="size-4 shrink-0" strokeWidth={1.8} />
+                        <span>
+                          {(selectedRun.autoAppliedCount ?? 0) > 0
+                            ? `本轮已自主生效 ${selectedRun.autoAppliedCount} 项变更${
+                                (selectedRun.gateHeldCount ?? 0) > 0
+                                  ? `，另有 ${selectedRun.gateHeldCount} 条安全挂起待确认。`
+                                  : '，可在自主进化动态或已生效记录中查看与撤回。'
+                              }`
+                            : selectedRun.proposalsCreated > 0
+                              ? `本轮已生成 ${selectedRun.proposalsCreated} 条待审提案，可前往工作台确认入库。`
+                              : `本轮精选保留了 ${selectedRun.triagedKept} 条高价值线索，可前往待处理继续提炼。`}
+                        </span>
+                      </div>
+                      <Button variant="outline" size="xs" onClick={onOpenPending}>
+                        <span>前往待处理</span>
+                        <ArrowRight className="size-3" strokeWidth={2} />
+                      </Button>
                     </div>
-                    <Button variant="outline" size="xs" onClick={onOpenPending}>
-                      <span>前往待处理</span>
-                      <ArrowRight className="size-3" strokeWidth={2} />
-                    </Button>
-                  </div>
-                )}
+                  )}
               </div>
             )}
           </div>

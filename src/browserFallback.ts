@@ -283,7 +283,7 @@ let mockSkillHubState: SkillHubState = {
 }
 
 let automationSettingsDb: AutomationSettings = {
-  mode: 'triage_only',
+  mode: 'autonomous',
   scanIntervalMins: 15,
   autoSyncEnabled: true,
   autoSyncIntervalMins: 10,
@@ -1097,6 +1097,9 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       const nIdx = notesDb.findIndex((x) => x.id === p.targetNoteId)
       const n = nIdx >= 0 ? notesDb[nIdx] : undefined
       p.status = 'approved'
+      p.appliedAt = '刚刚'
+      p.gateHoldReason = ''
+      p.undoneAt = ''
       if (n && p.kind === '清理' && !p.afterText.trim()) {
         const snapshot = { ...n, version: n.version + 1, content: `已清理移除过时笔记《${n.title}》` }
         revisionsDb.unshift({
@@ -1111,6 +1114,26 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         return { proposal: { ...p }, updatedNote: snapshot } satisfies ApproveResult
       }
       if (!n) {
+        if (p.kind === '新增' || p.targetType === 'skill') {
+          return {
+            proposal: { ...p },
+            updatedNote: {
+              id: p.targetNoteId || `mock-${p.id}`,
+              scope: 'personal',
+              project: p.project,
+              slug: p.targetSkillSlug || p.id,
+              title: p.title,
+              content: p.afterText,
+              triggerHint: p.triggerHint,
+              pinned: false,
+              filePath: p.targetFilePath,
+              version: 1,
+              updatedAt: '刚刚',
+              hitCount: 0,
+              lastHitAt: '',
+            },
+          } satisfies ApproveResult
+        }
         throw new Error(`未找到笔记: ${p.targetNoteId}`)
       }
       n.content = p.beforeText
@@ -1129,6 +1152,42 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         createdAt: '刚刚',
       })
       return { proposal: { ...p }, updatedNote: { ...n } } satisfies ApproveResult
+    }
+    case 'undo_proposal': {
+      const pid = String(args.proposalId ?? '')
+      const p = proposalsDb.find((x) => x.id === pid)
+      if (!p || p.status !== 'approved' || p.undoneAt) {
+        throw new Error('仅支持撤回已生效且尚未撤回的提案')
+      }
+      if (p.kind === '新增' && p.targetNoteId) {
+        const idx = notesDb.findIndex((x) => x.id === p.targetNoteId)
+        if (idx >= 0) notesDb.splice(idx, 1)
+      } else if (p.kind === '清理' && p.targetNoteId && p.beforeText) {
+        notesDb.unshift({
+          id: p.targetNoteId,
+          scope: 'personal',
+          project: p.project,
+          slug: p.targetNoteId,
+          title: p.title,
+          content: p.beforeText,
+          triggerHint: p.triggerHint,
+          pinned: false,
+          filePath: p.targetFilePath,
+          version: 1,
+          updatedAt: '刚刚',
+          hitCount: 0,
+          lastHitAt: '',
+        })
+      } else if (p.targetNoteId && p.beforeText) {
+        const n = notesDb.find((x) => x.id === p.targetNoteId)
+        if (n) {
+          n.content = p.beforeText
+          n.version += 1
+        }
+      }
+      p.status = 'undone'
+      p.undoneAt = '刚刚'
+      return { ...p }
     }
     case 'list_habits':
       return [...habitsDb]
@@ -1175,7 +1234,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
     case 'clear_approved_proposals': {
       let removed = 0
       for (let i = proposalsDb.length - 1; i >= 0; i -= 1) {
-        if (proposalsDb[i].status === 'approved') {
+        if (proposalsDb[i].status === 'approved' || proposalsDb[i].status === 'undone') {
           proposalsDb.splice(i, 1)
           removed += 1
         }
@@ -2256,7 +2315,11 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
     case 'save_automation_settings': {
       const next = args.settings as AutomationSettings
       const mode =
-        next?.mode === 'triage_only' || next?.mode === 'full_pipeline' ? next.mode : 'manual'
+        next?.mode === 'triage_only' ||
+        next?.mode === 'full_pipeline' ||
+        next?.mode === 'autonomous'
+          ? next.mode
+          : 'manual'
       automationSettingsDb = {
         mode,
         scanIntervalMins: Math.min(Math.max(Number(next?.scanIntervalMins) || 15, 5), 24 * 60),
@@ -2301,6 +2364,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         triagedKept: 1,
         triagedDismissed: 1,
         proposalsCreated: 0,
+        autoAppliedCount: 0,
+        gateHeldCount: 0,
         fastEngineUsed: automationSettingsDb.fastEngineId || 'mock-fast',
         qualityEngineUsed: automationSettingsDb.qualityEngineId || 'mock-quality',
         error: '',

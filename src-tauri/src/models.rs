@@ -60,6 +60,14 @@ pub struct Proposal {
     pub revision_count: u32,
     pub created_at: String,
     #[serde(default)]
+    pub auto_applied: bool,
+    #[serde(default)]
+    pub applied_at: String,
+    #[serde(default)]
+    pub gate_hold_reason: String,
+    #[serde(default)]
+    pub undone_at: String,
+    #[serde(default)]
     pub summary_points: Vec<String>,
     #[serde(default)]
     pub origin_label: String,
@@ -769,7 +777,7 @@ pub struct ProjectOrganizePlan {
 }
 
 fn default_automation_mode() -> String {
-    "triage_only".to_string()
+    "autonomous".to_string()
 }
 
 fn default_scan_interval_mins() -> u32 {
@@ -803,7 +811,7 @@ fn default_max_pending_proposals() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationSettings {
-    /// 流水线运行模式：`"manual"`（仅手动）| `"triage_only"`（半自动：采集 → 快模型分批清仓初筛）| `"full_pipeline"`（全自动：采集 → 快筛 → 高质量提炼成待审提案）
+    /// 流水线运行模式：`"manual"` | `"triage_only"` | `"full_pipeline"` | `"autonomous"`
     #[serde(default = "default_automation_mode")]
     pub mode: String,
     /// 后台巡检/采集周期（分钟）
@@ -849,7 +857,7 @@ pub struct AutomationSettings {
 impl Default for AutomationSettings {
     fn default() -> Self {
         Self {
-            mode: "manual".to_string(),
+            mode: default_automation_mode(),
             scan_interval_mins: default_scan_interval_mins(),
             auto_sync_enabled: true,
             auto_sync_interval_mins: default_sync_interval_mins(),
@@ -881,6 +889,10 @@ pub struct AutomationRunLog {
     pub triaged_kept: usize,
     pub triaged_dismissed: usize,
     pub proposals_created: usize,
+    #[serde(default)]
+    pub auto_applied_count: usize,
+    #[serde(default)]
+    pub gate_held_count: usize,
     pub fast_engine_used: String,
     pub quality_engine_used: String,
     pub error: String,

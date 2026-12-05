@@ -1963,18 +1963,29 @@ pub struct SevoStore {
     data_dir: PathBuf,
     conn: Connection,
     skills_dir_override: Option<PathBuf>,
+    home_override: Option<PathBuf>,
 }
 
 impl SevoStore {
     pub fn open(data_dir: PathBuf) -> Result<Self, String> {
-        Self::open_internal(data_dir, None)
+        Self::open_internal(data_dir, None, None)
     }
 
     pub fn open_with_skills_dir(data_dir: PathBuf, skills_dir: PathBuf) -> Result<Self, String> {
-        Self::open_internal(data_dir, Some(skills_dir))
+        Self::open_internal(data_dir, Some(skills_dir), None)
     }
 
-    fn open_internal(data_dir: PathBuf, skills_dir_override: Option<PathBuf>) -> Result<Self, String> {
+    #[cfg(test)]
+    pub fn open_with_home(data_dir: PathBuf, home_dir: PathBuf) -> Result<Self, String> {
+        let skills_dir = home_dir.join(".agents").join("skills");
+        Self::open_internal(data_dir, Some(skills_dir), Some(home_dir))
+    }
+
+    fn open_internal(
+        data_dir: PathBuf,
+        skills_dir_override: Option<PathBuf>,
+        home_override: Option<PathBuf>,
+    ) -> Result<Self, String> {
         fs::create_dir_all(&data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
         fs::create_dir_all(data_dir.join("personal"))
             .map_err(|e| format!("创建个人笔记目录失败: {e}"))?;
@@ -1993,6 +2004,7 @@ impl SevoStore {
             data_dir,
             conn,
             skills_dir_override,
+            home_override,
         };
         store.init_schema()?;
         store.init_default_settings()?;
@@ -2104,7 +2116,12 @@ impl SevoStore {
                     reject_reason TEXT,
                     needs_rewrite INTEGER NOT NULL DEFAULT 0,
                     revision_count INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    auto_applied INTEGER NOT NULL DEFAULT 0,
+                    applied_at TEXT NOT NULL DEFAULT '',
+                    gate_hold_reason TEXT NOT NULL DEFAULT '',
+                    undone_at TEXT NOT NULL DEFAULT '',
+                    pre_apply_text TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS habits (
@@ -2408,6 +2425,46 @@ impl SevoStore {
                     [],
                 )
                 .map_err(|e| format!("迁移 proposals.summary_json 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "auto_applied") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN auto_applied INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.auto_applied 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "applied_at") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN applied_at TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.applied_at 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "gate_hold_reason") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN gate_hold_reason TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.gate_hold_reason 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "undone_at") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN undone_at TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.undone_at 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "pre_apply_text") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN pre_apply_text TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.pre_apply_text 失败: {e}"))?;
         }
         Ok(())
     }
@@ -2848,6 +2905,18 @@ impl SevoStore {
             tx.commit()
                 .map_err(|e| format!("提交 v0.6.9 记忆线索迁移事务失败: {e}"))?;
         }
+
+        if self.get_setting("migration_v070_enable_autonomous_mode_v1", "")? != "1" {
+            let raw = self.get_setting("automation_settings", "")?;
+            if !raw.trim().is_empty() {
+                let mut settings = self.get_automation_settings()?;
+                if settings.mode == "full_pipeline" {
+                    settings.mode = "autonomous".to_string();
+                    self.save_automation_settings(&settings)?;
+                }
+            }
+            self.set_setting("migration_v070_enable_autonomous_mode_v1", "1")?;
+        }
         Ok(())
     }
 
@@ -3043,13 +3112,20 @@ impl SevoStore {
         project: &str,
         title: &str,
     ) -> String {
-        if !db_file_path.is_empty() || !target_note_id.trim().is_empty() {
+        if !db_file_path.is_empty() {
             return db_file_path;
         }
-        let slug_hint = if target_slug.trim().is_empty() {
-            slugify(title)
-        } else {
+        let slug_hint = if !target_slug.trim().is_empty() {
             slugify(target_slug)
+        } else if let Some(rest) = target_note_id
+            .trim()
+            .strip_prefix(&format!("personal-{}-", project_folder(project)))
+        {
+            rest.to_string()
+        } else if !target_note_id.trim().is_empty() {
+            return String::new();
+        } else {
+            slugify(title)
         };
         self.note_disk_path("personal", project, &slug_hint)
             .to_string_lossy()
@@ -3064,11 +3140,17 @@ impl SevoStore {
                 "SELECT p.id, p.kind, p.title, p.project, p.target_note_id,
                         COALESCE(n.file_path, ''), p.target_slug, p.source_context, p.before_text,
                         p.after_text, p.trigger_hint, p.status, p.reject_reason, p.revision_count,
-                        p.created_at, COALESCE(p.target_type, 'note'), COALESCE(p.summary_json, '[]')
+                        p.created_at, COALESCE(p.target_type, 'note'), COALESCE(p.summary_json, '[]'),
+                        COALESCE(p.auto_applied, 0), COALESCE(p.applied_at, ''),
+                        COALESCE(p.gate_hold_reason, ''), COALESCE(p.undone_at, '')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.status != 'dismissed'
-                 ORDER BY CASE p.status WHEN 'pending' THEN 0 ELSE 1 END, p.rowid ASC",
+                 ORDER BY
+                    CASE p.status WHEN 'pending' THEN 0 ELSE 1 END ASC,
+                    CASE WHEN p.status = 'pending' THEN p.rowid ELSE 0 END ASC,
+                    COALESCE(NULLIF(p.applied_at, ''), p.created_at) DESC,
+                    p.rowid DESC",
             )
             .map_err(|e| format!("查询待处理建议失败: {e}"))?;
 
@@ -3087,6 +3169,10 @@ impl SevoStore {
                 let trigger_hint: String = row.get(10)?;
                 let target_type: String = row.get(15)?;
                 let summary_json: String = row.get(16)?;
+                let auto_applied: i64 = row.get(17)?;
+                let applied_at: String = row.get(18)?;
+                let gate_hold_reason: String = row.get(19)?;
+                let undone_at: String = row.get(20)?;
                 let target_file_path = if target_type == "skill" {
                     self.data_dir
                         .join("skills")
@@ -3139,6 +3225,10 @@ impl SevoStore {
                     reject_reason: row.get(12)?,
                     revision_count: row.get::<_, u32>(13)?,
                     created_at: row.get(14)?,
+                    auto_applied: auto_applied != 0,
+                    applied_at,
+                    gate_hold_reason,
+                    undone_at,
                     summary_points,
                     origin_label,
                     source_clues,
@@ -3147,8 +3237,15 @@ impl SevoStore {
             .map_err(|e| format!("映射建议列表失败: {e}"))?;
 
         let mut list = Vec::new();
+        let mut non_pending_count = 0usize;
         for item in rows {
-            list.push(item.map_err(|e| format!("读取建议行失败: {e}"))?);
+            let prop = item.map_err(|e| format!("读取建议行失败: {e}"))?;
+            if prop.status == "pending" {
+                list.push(prop);
+            } else if non_pending_count < 60 {
+                non_pending_count += 1;
+                list.push(prop);
+            }
         }
         Ok(list)
     }
@@ -3251,7 +3348,9 @@ impl SevoStore {
                         COALESCE(n.file_path, ''), p.target_slug, p.source_context, p.before_text,
                         p.after_text, p.trigger_hint, p.status, p.reject_reason, p.revision_count,
                         p.created_at, p.compact_after_text, COALESCE(p.target_type, 'note'),
-                        COALESCE(p.summary_json, '[]')
+                        COALESCE(p.summary_json, '[]'), COALESCE(p.auto_applied, 0),
+                        COALESCE(p.applied_at, ''), COALESCE(p.gate_hold_reason, ''),
+                        COALESCE(p.undone_at, '')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.id = ?1",
@@ -3270,6 +3369,10 @@ impl SevoStore {
                     let trigger_hint: String = row.get(10)?;
                     let target_type: String = row.get(16)?;
                     let summary_json: String = row.get(17)?;
+                    let auto_applied: i64 = row.get(18)?;
+                    let applied_at: String = row.get(19)?;
+                    let gate_hold_reason: String = row.get(20)?;
+                    let undone_at: String = row.get(21)?;
                     let target_file_path = if target_type == "skill" {
                         self.data_dir
                             .join("skills")
@@ -3327,6 +3430,10 @@ impl SevoStore {
                             reject_reason: row.get(12)?,
                             revision_count: row.get::<_, u32>(13)?,
                             created_at: row.get(14)?,
+                            auto_applied: auto_applied != 0,
+                            applied_at,
+                            gate_hold_reason,
+                            undone_at,
                             summary_points,
                             origin_label,
                             source_clues: source_clues.clone(),
@@ -3607,6 +3714,7 @@ impl SevoStore {
                          status = 'pending',
                          reject_reason = NULL,
                          needs_rewrite = 0,
+                         gate_hold_reason = '',
                          revision_count = ?10,
                          created_at = ?11
                      WHERE id = ?1",
@@ -3663,8 +3771,31 @@ impl SevoStore {
         Ok(proposal)
     }
 
+    fn resolve_skill_hub_home(&self) -> PathBuf {
+        if let Some(ref h) = self.home_override {
+            return h.clone();
+        }
+        #[cfg(test)]
+        {
+            return self.data_dir.join(".test-home");
+        }
+        #[cfg(not(test))]
+        {
+            crate::agent_hub::user_home_dir()
+        }
+    }
+
     pub fn approve_proposal(&self, proposal_id: &str) -> Result<ApproveResult, String> {
+        self.approve_proposal_internal(proposal_id, false)
+    }
+
+    pub fn approve_proposal_internal(
+        &self,
+        proposal_id: &str,
+        auto_applied: bool,
+    ) -> Result<ApproveResult, String> {
         let (proposal, _, target_slug) = self.get_proposal_raw(proposal_id)?;
+        let auto_flag: i64 = if auto_applied { 1 } else { 0 };
         if proposal.target_type == "skill" {
             let slug = if !proposal.target_skill_slug.trim().is_empty() {
                 proposal.target_skill_slug.clone()
@@ -3674,18 +3805,35 @@ impl SevoStore {
             let saved_path = if proposal.status == "approved" {
                 self.data_dir.join("skills").join(&slug).join("SKILL.md")
             } else {
-                let p = crate::skill_hub::apply_approved_skill_proposal(
+                let skill_md = self.data_dir.join("skills").join(&slug).join("SKILL.md");
+                let pre_apply_text = if skill_md.is_file() {
+                    fs::read_to_string(&skill_md).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let home = self.resolve_skill_hub_home();
+                let p = crate::skill_hub::apply_approved_skill_proposal_with_home(
                     &self.data_dir,
+                    &home,
                     self,
                     &slug,
                     &proposal.title,
                     &proposal.trigger_hint,
                     &proposal.after_text,
                 )?;
+                let now = now_str();
                 self.conn
                     .execute(
-                        "UPDATE proposals SET status = 'approved', needs_rewrite = 0 WHERE id = ?1",
-                        params![proposal.id],
+                        "UPDATE proposals
+                         SET status = 'approved',
+                             needs_rewrite = 0,
+                             auto_applied = ?1,
+                             applied_at = ?2,
+                             gate_hold_reason = '',
+                             undone_at = '',
+                             pre_apply_text = ?3
+                         WHERE id = ?4",
+                        params![auto_flag, now, pre_apply_text, proposal.id],
                     )
                     .map_err(|e| format!("更新 Skill 提案状态失败: {e}"))?;
                 let _ = self.conn.execute(
@@ -3779,21 +3927,29 @@ impl SevoStore {
                     proposal.after_text.trim_end()
                 )
             };
+            let summary_prefix = if auto_applied { "自主生效" } else { "采纳建议" };
             let created_note = self.create_note_internal(
                 &proposal.project,
                 &proposal.title,
                 &final_content,
                 Some(&preferred_slug),
-                &format!("采纳建议：{}", proposal.title),
+                &format!("{summary_prefix}：{}", proposal.title),
                 Some(&proposal.trigger_hint),
             )?;
-
+            let now = now_str();
             self.conn
                 .execute(
                     "UPDATE proposals
-                     SET status = 'approved', target_note_id = ?1, needs_rewrite = 0
-                     WHERE id = ?2",
-                    params![created_note.id, proposal.id],
+                     SET status = 'approved',
+                         target_note_id = ?1,
+                         needs_rewrite = 0,
+                         auto_applied = ?2,
+                         applied_at = ?3,
+                         gate_hold_reason = '',
+                         undone_at = '',
+                         pre_apply_text = ''
+                     WHERE id = ?4",
+                    params![created_note.id, auto_flag, now, proposal.id],
                 )
                 .map_err(|e| format!("更新建议状态失败: {e}"))?;
 
@@ -3810,6 +3966,7 @@ impl SevoStore {
         if note.scope != "personal" {
             return Err("共享只读副本为只读文件，请先在个人笔记修改后推送".to_string());
         }
+        let pre_apply_text = note.content.clone();
 
         if proposal.kind == "清理" && proposal.after_text.trim().is_empty() {
             let next_version = note.version + 1;
@@ -3847,8 +4004,16 @@ impl SevoStore {
 
             self.conn
                 .execute(
-                    "UPDATE proposals SET status = 'approved', needs_rewrite = 0 WHERE id = ?1",
-                    params![proposal.id],
+                    "UPDATE proposals
+                     SET status = 'approved',
+                         needs_rewrite = 0,
+                         auto_applied = ?1,
+                         applied_at = ?2,
+                         gate_hold_reason = '',
+                         undone_at = '',
+                         pre_apply_text = ?3
+                     WHERE id = ?4",
+                    params![auto_flag, now, pre_apply_text, proposal.id],
                 )
                 .map_err(|e| format!("更新建议状态失败: {e}"))?;
 
@@ -3964,6 +4129,7 @@ impl SevoStore {
             &updated_content,
         )?;
 
+        let summary_prefix = if auto_applied { "自主生效" } else { "采纳建议" };
         self.conn
             .execute(
                 "INSERT INTO revisions (note_id, version, content, summary, created_at)
@@ -3972,7 +4138,7 @@ impl SevoStore {
                     note.id,
                     next_version,
                     updated_content,
-                    format!("采纳建议：{}", proposal.title),
+                    format!("{summary_prefix}：{}", proposal.title),
                     now
                 ],
             )
@@ -3980,8 +4146,16 @@ impl SevoStore {
 
         self.conn
             .execute(
-                "UPDATE proposals SET status = 'approved', needs_rewrite = 0 WHERE id = ?1",
-                params![proposal.id],
+                "UPDATE proposals
+                 SET status = 'approved',
+                     needs_rewrite = 0,
+                     auto_applied = ?1,
+                     applied_at = ?2,
+                     gate_hold_reason = '',
+                     undone_at = '',
+                     pre_apply_text = ?3
+                 WHERE id = ?4",
+                params![auto_flag, now, pre_apply_text, proposal.id],
             )
             .map_err(|e| format!("更新建议状态失败: {e}"))?;
 
@@ -4021,6 +4195,569 @@ impl SevoStore {
             proposal: updated_proposal,
             updated_note,
         })
+    }
+
+    fn has_valid_skill_frontmatter(raw: &str) -> bool {
+        let normalized = raw.replace("\r\n", "\n");
+        let trimmed = normalized.trim_start();
+        let Some(rest) = trimmed.strip_prefix("---\n") else {
+            return false;
+        };
+        let end_idx = rest
+            .find("\n---\n")
+            .or_else(|| rest.ends_with("\n---").then(|| rest.len() - 4));
+        let Some(end_idx) = end_idx else {
+            return false;
+        };
+        let fm = &rest[..end_idx];
+        let lines: Vec<&str> = fm.lines().collect();
+        let mut has_name = false;
+        let mut has_desc = false;
+        let mut i = 0usize;
+        while i < lines.len() {
+            let line = lines[i].trim();
+            if let Some(val) = line.strip_prefix("name:") {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() {
+                    has_name = true;
+                }
+            } else if let Some(val) = line.strip_prefix("description:") {
+                let v = val.trim();
+                if matches!(v, ">-" | ">" | "|" | "|-") {
+                    let mut j = i + 1;
+                    let mut block_has_text = false;
+                    while j < lines.len()
+                        && (lines[j].starts_with(' ') || lines[j].starts_with('\t'))
+                    {
+                        if !lines[j].trim().is_empty() {
+                            block_has_text = true;
+                        }
+                        j += 1;
+                    }
+                    if block_has_text {
+                        has_desc = true;
+                    }
+                    i = j.saturating_sub(1);
+                } else {
+                    let cleaned = v.trim_matches('"').trim_matches('\'').trim();
+                    if !cleaned.is_empty() {
+                        has_desc = true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        has_name && has_desc
+    }
+
+    pub fn evaluate_autonomous_admission(&self, proposal: &Proposal) -> Result<(), String> {
+        if proposal.id.starts_with("prop-sync-")
+            || proposal.title.contains("冲突")
+            || proposal.source_context.contains("并发")
+        {
+            return Err("多设备并发修改冲突，需手动确认保留版本".to_string());
+        }
+
+        if proposal.kind == "清理" {
+            if proposal.target_type != "note" || proposal.target_note_id.trim().is_empty() {
+                return Err("清理提案缺少目标笔记标识".to_string());
+            }
+            let Ok(note) = self.read_note(&proposal.target_note_id) else {
+                return Err("目标个人笔记不存在或为只读副本".to_string());
+            };
+            if note.scope != "personal" {
+                return Err("目标个人笔记不存在或为只读副本".to_string());
+            }
+            if note.pinned {
+                return Err("置顶笔记受保护，不自动清理".to_string());
+            }
+            return Ok(());
+        }
+
+        if proposal.target_type == "skill" {
+            if !Self::has_valid_skill_frontmatter(&proposal.after_text) {
+                return Err("Skill 缺少合法的头部元数据".to_string());
+            }
+            let slug = proposal.target_skill_slug.trim().to_ascii_lowercase();
+            if !slug.is_empty() {
+                let skill_md = self.data_dir.join("skills").join(&slug).join("SKILL.md");
+                if skill_md.is_file() {
+                    if let Ok(existing) = fs::read_to_string(&skill_md) {
+                        if !existing.trim().is_empty() {
+                            let before_lines = existing.lines().count();
+                            let after_lines = proposal.after_text.lines().count();
+                            if before_lines >= 20 && after_lines * 100 < before_lines * 75 {
+                                return Err("Skill 篇幅缩减超过安全阈值，已挂起防误删".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if proposal.after_text.trim().is_empty() {
+            return Err("提案生成正文为空".to_string());
+        }
+
+        if proposal.target_note_id.trim().is_empty() {
+            let final_content = if proposal.after_text.trim_start().starts_with('#') {
+                format!("{}\n", proposal.after_text.trim_end())
+            } else {
+                format!(
+                    "# {}\n\n{}\n",
+                    proposal.title.trim(),
+                    proposal.after_text.trim_end()
+                )
+            };
+            let char_count = final_content.chars().count();
+            if char_count > 12_000 {
+                return Err("笔记正文超出长度上限".to_string());
+            }
+            let non_empty_lines = final_content
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            if non_empty_lines < 2 {
+                return Err("提案生成正文为空".to_string());
+            }
+            return Ok(());
+        }
+
+        let Ok(note) = self.read_note(&proposal.target_note_id) else {
+            return Err("目标个人笔记不存在或为只读副本".to_string());
+        };
+        if note.scope != "personal" {
+            return Err("目标个人笔记不存在或为只读副本".to_string());
+        }
+
+        let updated_content = if proposal.before_text.is_empty() {
+            let base = note.content.trim_end_matches('\n');
+            format!("{base}\n\n{}\n", proposal.after_text.trim_end())
+        } else {
+            apply_text_patch(&note.content, &proposal.before_text, &proposal.after_text)
+                .map_err(|_| "目标笔记原文已变动，补丁未能自动对齐".to_string())?
+        };
+        let before_chars = note.content.chars().count();
+        let after_chars = updated_content.chars().count();
+        if before_chars >= 200 && after_chars * 100 < before_chars * 55 {
+            return Err("笔记正文缩减超过安全阈值，已挂起防误删".to_string());
+        }
+        if after_chars > 12_000 {
+            return Err("笔记正文超出长度上限".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn process_autonomous_proposals(&self) -> Result<(usize, usize), String> {
+        let candidates: Vec<Proposal> = self
+            .list_proposals()?
+            .into_iter()
+            .filter(|p| p.status == "pending" && p.gate_hold_reason.trim().is_empty())
+            .collect();
+
+        let mut auto_applied_count = 0usize;
+        let mut gate_held_count = 0usize;
+
+        for proposal in candidates {
+            let current_status: Option<(String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT status, COALESCE(gate_hold_reason, '') FROM proposals WHERE id = ?1",
+                    params![proposal.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| format!("检查待审提案状态失败: {e}"))?;
+            let Some((status, hold_reason)) = current_status else {
+                continue;
+            };
+            if status != "pending" || !hold_reason.trim().is_empty() {
+                continue;
+            }
+
+            match self.evaluate_autonomous_admission(&proposal) {
+                Ok(()) => {
+                    self.approve_proposal_internal(&proposal.id, true)?;
+                    auto_applied_count += 1;
+                }
+                Err(reason) => {
+                    self.conn
+                        .execute(
+                            "UPDATE proposals SET gate_hold_reason = ?1 WHERE id = ?2",
+                            params![reason, proposal.id],
+                        )
+                        .map_err(|e| format!("写入安全闸门拦截原因失败: {e}"))?;
+                    gate_held_count += 1;
+                }
+            }
+        }
+
+        Ok((auto_applied_count, gate_held_count))
+    }
+
+    pub fn undo_proposal(&self, proposal_id: &str) -> Result<Proposal, String> {
+        let (proposal, _, target_slug) = self.get_proposal_raw(proposal_id)?;
+        if proposal.status != "approved" || !proposal.undone_at.trim().is_empty() {
+            return Err("仅支持撤回已生效且尚未撤回的提案".to_string());
+        }
+
+        let stored_pre_apply: String = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(pre_apply_text, '') FROM proposals WHERE id = ?1",
+                params![proposal_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("查询提案前序快照失败: {e}"))?
+            .unwrap_or_default();
+        let snapshot_text = if stored_pre_apply.is_empty() && proposal.kind != "新增" {
+            proposal.before_text.clone()
+        } else {
+            stored_pre_apply
+        };
+
+        let now = now_str();
+
+        if proposal.target_type == "skill" {
+            let slug = if !proposal.target_skill_slug.trim().is_empty() {
+                proposal.target_skill_slug.trim().to_ascii_lowercase()
+            } else {
+                target_slug.trim().to_ascii_lowercase()
+            };
+            if slug.is_empty() {
+                return Err("Skill 提案缺少目标标识，无法撤回".to_string());
+            }
+            let skill_dir = self.data_dir.join("skills").join(&slug);
+            let skill_md = skill_dir.join("SKILL.md");
+            if skill_md.is_file() {
+                let rev_dir = self.data_dir.join("backups").join("skill-revisions");
+                let _ = fs::create_dir_all(&rev_dir);
+                let ts = Local::now().format("%Y%m%d-%H%M%S");
+                let _ = fs::copy(&skill_md, rev_dir.join(format!("{slug}-undo-{ts}.md")));
+            }
+            let home = self.resolve_skill_hub_home();
+            if !snapshot_text.trim().is_empty() {
+                fs::create_dir_all(&skill_dir)
+                    .map_err(|e| format!("恢复 Skill 真源目录失败: {e}"))?;
+                fs::write(&skill_md, &snapshot_text)
+                    .map_err(|e| format!("恢复 Skill 原文失败: {e}"))?;
+                let _ = crate::skill_hub::sync_all_skills_multi_agent_with_home(
+                    &self.data_dir,
+                    &home,
+                    self,
+                    None,
+                );
+                self.maybe_auto_sync_skills();
+            } else {
+                let _ = crate::skill_hub::release_workflow_skill_with_home(
+                    &self.data_dir,
+                    &home,
+                    self,
+                    &slug,
+                    true,
+                );
+                if skill_dir.is_dir() {
+                    let _ = fs::remove_dir_all(&skill_dir);
+                }
+                let _ = crate::skill_hub::sync_all_skills_multi_agent_with_home(
+                    &self.data_dir,
+                    &home,
+                    self,
+                    None,
+                );
+                self.maybe_auto_sync_skills();
+            }
+
+            let _ = self.record_dismissal_feedback(
+                "工作流Skill",
+                &format!("撤回·{}", proposal.kind),
+                &proposal.title,
+                &proposal.source_context,
+            );
+            let linked_clue_ids: Vec<String> = self
+                .conn
+                .prepare("SELECT id FROM clues WHERE proposal_id = ?1")
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![proposal.id], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default();
+            for cid in linked_clue_ids {
+                let _ = self.conn.execute(
+                    "UPDATE clues
+                     SET status = 'dismissed',
+                         triage_status = 'dismissed',
+                         triage_reason = '对应 Skill 变更已被撤回'
+                     WHERE id = ?1",
+                    params![cid],
+                );
+                let pair_key = format!("{cid}:{slug}");
+                let _ = self.conn.execute(
+                    "INSERT OR REPLACE INTO rsi_dismissed_pairs (pair_key, created_at) VALUES (?1, ?2)",
+                    params![pair_key, now],
+                );
+            }
+        } else if proposal.kind == "新增" {
+            if !proposal.target_note_id.trim().is_empty() {
+                if let Ok(note) = self.read_note(&proposal.target_note_id) {
+                    if note.scope == "personal" {
+                        self.backup_deleted_personal_note(&note.slug, &note.title, &note.content);
+                        match fs::remove_file(Path::new(&note.file_path)) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                            Err(err) => return Err(format!("删除新增笔记磁盘文件失败: {err}")),
+                        }
+                        self.conn
+                            .execute("DELETE FROM notes_fts WHERE note_id = ?1", params![note.id])
+                            .map_err(|e| format!("清理全文索引失败: {e}"))?;
+                        self.conn
+                            .execute("DELETE FROM revisions WHERE note_id = ?1", params![note.id])
+                            .map_err(|e| format!("清理版本历史失败: {e}"))?;
+                        self.conn
+                            .execute("DELETE FROM team_inbox WHERE note_id = ?1", params![note.id])
+                            .map_err(|e| format!("清理协作待发布队列失败: {e}"))?;
+                        self.conn
+                            .execute("DELETE FROM notes WHERE id = ?1", params![note.id])
+                            .map_err(|e| format!("删除新增笔记记录失败: {e}"))?;
+                        let tomb_slug = if note.slug.trim().is_empty() {
+                            slugify(&note.title)
+                        } else {
+                            note.slug.clone()
+                        };
+                        self.record_personal_note_tombstone(
+                            &note.project,
+                            &tomb_slug,
+                            &content_hash(&note.content),
+                            &now,
+                        )?;
+                        self.maybe_auto_sync_skills();
+                    }
+                }
+            }
+            let _ = self.record_dismissal_feedback(
+                &proposal.project,
+                &format!("撤回·{}", proposal.kind),
+                &proposal.title,
+                &proposal.source_context,
+            );
+        } else if proposal.kind == "清理" {
+            if snapshot_text.trim().is_empty() {
+                return Err("缺少清理前原文快照，无法自动恢复该笔记".to_string());
+            }
+            let project = if proposal.project.trim().is_empty() {
+                "通用"
+            } else {
+                proposal.project.trim()
+            };
+            let note_id = proposal.target_note_id.trim();
+            if note_id.is_empty() {
+                return Err("清理提案缺少目标笔记标识，无法恢复".to_string());
+            }
+            let slug = if !target_slug.trim().is_empty() {
+                slugify(&target_slug)
+            } else if let Some(rest) =
+                note_id.strip_prefix(&format!("personal-{}-", project_folder(project)))
+            {
+                rest.to_string()
+            } else {
+                slugify(&proposal.title)
+            };
+            let disk_path = self.note_disk_path("personal", project, &slug);
+            self.write_note_file(&disk_path, &snapshot_text)?;
+            let restored_title = extract_leading_markdown_h1(&snapshot_text).unwrap_or_else(|| {
+                let cleaned = proposal
+                    .title
+                    .trim()
+                    .trim_start_matches("清理过时笔记：《")
+                    .trim_start_matches("清理沉睡笔记：《")
+                    .trim_end_matches('》')
+                    .trim();
+                if cleaned.is_empty() {
+                    slug.clone()
+                } else {
+                    cleaned.to_string()
+                }
+            });
+            let restored_hint = if !proposal.trigger_hint.trim().is_empty() {
+                clean_inline_trigger_text(&proposal.trigger_hint)
+            } else {
+                derive_default_trigger_hint(&restored_title, &snapshot_text)
+            };
+            let max_rev: u32 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version), 0) FROM revisions WHERE note_id = ?1",
+                    params![note_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            let next_version = max_rev + 1;
+            let path_str = disk_path.to_string_lossy().to_string();
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO notes (
+                        id, scope, project, slug, title, content, file_path,
+                        version, updated_at, trigger_hint, pinned, hit_count, exposed_count, last_hit_at
+                     ) VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, '')",
+                    params![
+                        note_id,
+                        project,
+                        slug,
+                        restored_title,
+                        snapshot_text,
+                        path_str,
+                        next_version,
+                        now,
+                        restored_hint
+                    ],
+                )
+                .map_err(|e| format!("恢复已清理笔记记录失败: {e}"))?;
+            self.upsert_fts(note_id, "personal", project, &restored_title, &snapshot_text)?;
+            self.conn
+                .execute(
+                    "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                     VALUES (?1, ?2, ?3, '撤回清理并恢复笔记', ?4)",
+                    params![note_id, next_version, snapshot_text, now],
+                )
+                .map_err(|e| format!("记录恢复快照失败: {e}"))?;
+            self.clear_personal_note_tombstone(project, &slug)?;
+            let note_lower = note_id.to_ascii_lowercase();
+            for prefix in ["dormant", "stale_anchor"] {
+                let pair_key = format!("{prefix}:{note_lower}");
+                let _ = self.conn.execute(
+                    "INSERT OR REPLACE INTO rsi_dismissed_pairs (pair_key, created_at) VALUES (?1, ?2)",
+                    params![pair_key, now],
+                );
+            }
+            self.maybe_auto_sync_skills();
+        } else {
+            if snapshot_text.trim().is_empty() {
+                return Err("缺少修订前原文快照，无法自动撤回".to_string());
+            }
+            if proposal.target_note_id.trim().is_empty() {
+                return Err("提案缺少目标笔记标识，无法撤回".to_string());
+            }
+            if let Ok(note) = self.read_note(&proposal.target_note_id) {
+                if note.scope != "personal" {
+                    return Err("共享只读副本不支持直接撤回修改".to_string());
+                }
+                let next_version = note.version + 1;
+                let restored_title = extract_leading_markdown_h1(&snapshot_text)
+                    .unwrap_or_else(|| note.title.clone());
+                self.write_note_file(Path::new(&note.file_path), &snapshot_text)?;
+                self.conn
+                    .execute(
+                        "UPDATE notes
+                         SET title = ?1, content = ?2, version = ?3, updated_at = ?4
+                         WHERE id = ?5",
+                        params![restored_title, snapshot_text, next_version, now, note.id],
+                    )
+                    .map_err(|e| format!("恢复笔记上一版本失败: {e}"))?;
+                self.upsert_fts(
+                    &note.id,
+                    &note.scope,
+                    &note.project,
+                    &restored_title,
+                    &snapshot_text,
+                )?;
+                self.conn
+                    .execute(
+                        "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                         VALUES (?1, ?2, ?3, '撤回演进修订并恢复上一版本', ?4)",
+                        params![note.id, next_version, snapshot_text, now],
+                    )
+                    .map_err(|e| format!("记录撤回快照失败: {e}"))?;
+            } else {
+                let project = if proposal.project.trim().is_empty() {
+                    "通用"
+                } else {
+                    proposal.project.trim()
+                };
+                let slug = if !target_slug.trim().is_empty() {
+                    slugify(&target_slug)
+                } else if let Some(rest) = proposal
+                    .target_note_id
+                    .trim()
+                    .strip_prefix(&format!("personal-{}-", project_folder(project)))
+                {
+                    rest.to_string()
+                } else {
+                    slugify(&proposal.title)
+                };
+                let disk_path = self.note_disk_path("personal", project, &slug);
+                self.write_note_file(&disk_path, &snapshot_text)?;
+                let restored_title = extract_leading_markdown_h1(&snapshot_text)
+                    .unwrap_or_else(|| proposal.title.clone());
+                let restored_hint = if !proposal.trigger_hint.trim().is_empty() {
+                    clean_inline_trigger_text(&proposal.trigger_hint)
+                } else {
+                    derive_default_trigger_hint(&restored_title, &snapshot_text)
+                };
+                let max_rev: u32 = self
+                    .conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(version), 0) FROM revisions WHERE note_id = ?1",
+                        params![proposal.target_note_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                let next_version = max_rev + 1;
+                let path_str = disk_path.to_string_lossy().to_string();
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO notes (
+                            id, scope, project, slug, title, content, file_path,
+                            version, updated_at, trigger_hint, pinned, hit_count, exposed_count, last_hit_at
+                         ) VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, '')",
+                        params![
+                            proposal.target_note_id,
+                            project,
+                            slug,
+                            restored_title,
+                            snapshot_text,
+                            path_str,
+                            next_version,
+                            now,
+                            restored_hint
+                        ],
+                    )
+                    .map_err(|e| format!("重建笔记记录失败: {e}"))?;
+                self.upsert_fts(
+                    &proposal.target_note_id,
+                    "personal",
+                    project,
+                    &restored_title,
+                    &snapshot_text,
+                )?;
+                self.conn
+                    .execute(
+                        "INSERT INTO revisions (note_id, version, content, summary, created_at)
+                         VALUES (?1, ?2, ?3, '撤回演进修订并恢复上一版本', ?4)",
+                        params![proposal.target_note_id, next_version, snapshot_text, now],
+                    )
+                    .map_err(|e| format!("记录撤回快照失败: {e}"))?;
+                self.clear_personal_note_tombstone(project, &slug)?;
+            }
+            let _ = self.record_dismissal_feedback(
+                &proposal.project,
+                &format!("撤回·{}", proposal.kind),
+                &proposal.title,
+                &proposal.source_context,
+            );
+            self.maybe_auto_sync_skills();
+        }
+
+        self.conn
+            .execute(
+                "UPDATE proposals SET status = 'undone', undone_at = ?1 WHERE id = ?2",
+                params![now, proposal.id],
+            )
+            .map_err(|e| format!("更新提案撤回状态失败: {e}"))?;
+
+        let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
+        Ok(updated_proposal)
     }
 
     pub fn list_habits(&self) -> Result<Vec<Habit>, String> {
@@ -4685,6 +5422,7 @@ impl SevoStore {
                          status = 'pending',
                          reject_reason = NULL,
                          needs_rewrite = 0,
+                         gate_hold_reason = '',
                          revision_count = ?10,
                          created_at = ?11
                      WHERE id = ?1",
@@ -4787,7 +5525,7 @@ impl SevoStore {
         self.conn
             .execute(
                 "UPDATE proposals
-                 SET title = ?1, after_text = ?2, needs_rewrite = 0, revision_count = ?3, status = 'pending'
+                 SET title = ?1, after_text = ?2, needs_rewrite = 0, gate_hold_reason = '', revision_count = ?3, status = 'pending'
                  WHERE id = ?4",
                 params![next_title, after_text, next_rev, proposal.id],
             )
@@ -5956,7 +6694,7 @@ impl SevoStore {
     pub fn clear_approved_proposals(&self) -> Result<usize, String> {
         let affected = self
             .conn
-            .execute("DELETE FROM proposals WHERE status = 'approved'", [])
+            .execute("DELETE FROM proposals WHERE status IN ('approved', 'undone')", [])
             .map_err(|e| format!("清理已采纳建议失败: {e}"))?;
         Ok(affected)
     }
@@ -6986,8 +7724,11 @@ impl SevoStore {
         }
         let mut settings: AutomationSettings =
             serde_json::from_str(&raw).unwrap_or_else(|_| AutomationSettings::default());
-        if !matches!(settings.mode.as_str(), "manual" | "triage_only" | "full_pipeline") {
-            settings.mode = "manual".to_string();
+        if !matches!(
+            settings.mode.as_str(),
+            "manual" | "triage_only" | "full_pipeline" | "autonomous"
+        ) {
+            settings.mode = "autonomous".to_string();
         }
         Ok(settings)
     }
@@ -6996,6 +7737,7 @@ impl SevoStore {
         let mode = match settings.mode.trim() {
             "triage_only" => "triage_only",
             "full_pipeline" => "full_pipeline",
+            "autonomous" => "autonomous",
             _ => "manual",
         }
         .to_string();
@@ -7048,6 +7790,8 @@ impl SevoStore {
             && entry.triaged_kept == 0
             && entry.triaged_dismissed == 0
             && entry.proposals_created == 0
+            && entry.auto_applied_count == 0
+            && entry.gate_held_count == 0
         {
             if let Some(latest) = logs.first_mut() {
                 let base_prev = latest
@@ -7694,6 +8438,8 @@ impl SevoStore {
                     && !n.pinned
                     && n.hit_count == 0
                     && n.exposed_count >= DORMANT_EXPOSURE_THRESHOLD
+                    && !pending_note_ids.contains(&n.id)
+                    && !dismissed_pairs.contains(&format!("dormant:{}", n.id.to_ascii_lowercase()))
             })
             .map(|n| RsiDormantNoteItem {
                 note_id: n.id.clone(),
@@ -13763,6 +14509,8 @@ mod tests {
             triaged_kept: 0,
             triaged_dismissed: 0,
             proposals_created: 0,
+            auto_applied_count: 0,
+            gate_held_count: 0,
             fast_engine_used: String::new(),
             quality_engine_used: String::new(),
             error: "快模型初筛失败：连接超时".to_string(),
@@ -14910,6 +15658,8 @@ mod tests {
                 triaged_kept: 0,
                 triaged_dismissed: 0,
                 proposals_created: 0,
+                auto_applied_count: 0,
+                gate_held_count: 0,
                 fast_engine_used: String::new(),
                 quality_engine_used: String::new(),
                 error: "正在提炼线索中，请稍候".to_string(),
@@ -14925,6 +15675,8 @@ mod tests {
                 triaged_kept: 0,
                 triaged_dismissed: 0,
                 proposals_created: 0,
+                auto_applied_count: 0,
+                gate_held_count: 0,
                 fast_engine_used: String::new(),
                 quality_engine_used: String::new(),
                 error: "模型调用超时".to_string(),
@@ -14940,6 +15692,8 @@ mod tests {
                 triaged_kept: 2,
                 triaged_dismissed: 1,
                 proposals_created: 1,
+                auto_applied_count: 0,
+                gate_held_count: 0,
                 fast_engine_used: "fast".to_string(),
                 quality_engine_used: "quality".to_string(),
                 error: String::new(),
@@ -15180,5 +15934,523 @@ mod tests {
                 .expect("read v069 flag"),
             "1"
         );
+    }
+
+    #[test]
+    fn test_migration_v070_enable_autonomous_mode_v1() {
+        // 1. Fresh store defaults to "autonomous"
+        let tmp_fresh = TempDirGuard::new("v070-fresh-default");
+        let fresh_store = SevoStore::open(tmp_fresh.path.join("data")).expect("open fresh store");
+        assert_eq!(
+            fresh_store
+                .get_automation_settings()
+                .expect("fresh settings")
+                .mode,
+            "autonomous"
+        );
+
+        // 2. Existing "full_pipeline" upgrades to "autonomous" while "manual" and "triage_only" remain unchanged
+        let tmp_upgrade = TempDirGuard::new("v070-upgrade-full");
+        let up_store = SevoStore::open(tmp_upgrade.path.join("data")).expect("open upgrade store");
+        up_store
+            .save_automation_settings(&AutomationSettings {
+                mode: "full_pipeline".to_string(),
+                ..AutomationSettings::default()
+            })
+            .expect("save full_pipeline");
+        up_store
+            .set_setting("migration_v070_enable_autonomous_mode_v1", "")
+            .expect("reset v070 flag");
+        up_store
+            .run_startup_data_migrations()
+            .expect("run v070 migration");
+        assert_eq!(
+            up_store
+                .get_automation_settings()
+                .expect("reloaded settings")
+                .mode,
+            "autonomous"
+        );
+        assert_eq!(
+            up_store
+                .get_setting("migration_v070_enable_autonomous_mode_v1", "")
+                .expect("flag"),
+            "1"
+        );
+
+        for preserved_mode in ["manual", "triage_only"] {
+            let tmp_keep = TempDirGuard::new(&format!("v070-keep-{preserved_mode}"));
+            let keep_store =
+                SevoStore::open(tmp_keep.path.join("data")).expect("open keep store");
+            keep_store
+                .save_automation_settings(&AutomationSettings {
+                    mode: preserved_mode.to_string(),
+                    ..AutomationSettings::default()
+                })
+                .expect("save preserved mode");
+            keep_store
+                .set_setting("migration_v070_enable_autonomous_mode_v1", "")
+                .expect("reset v070 flag");
+            keep_store
+                .run_startup_data_migrations()
+                .expect("run v070 migration");
+            assert_eq!(
+                keep_store
+                    .get_automation_settings()
+                    .expect("reloaded preserved")
+                    .mode,
+                preserved_mode
+            );
+        }
+    }
+
+    #[test]
+    fn test_autonomous_gate_admission_and_batch_processing() {
+        let tmp = TempDirGuard::new("v070-autonomous-gate");
+        let home = tmp.path.join("home");
+        let store =
+            SevoStore::open_with_home(tmp.path.join("data"), home).expect("open store with home");
+
+        // Prepare existing notes
+        let long_body = format!(
+            "# 正常修订目标\n\n{}\n",
+            "这是一段包含完整排障根因与参数约束的稳定经验正文，确保总字数超过二百字以便测试正文缩水安全阈值拦截。".repeat(4)
+        );
+        let note_ok = store
+            .create_note("sevo", "正常修订目标", &long_body)
+            .expect("create note_ok");
+        let note_shrink = store
+            .create_note("sevo", "高风险缩水目标", &long_body.replace("正常修订目标", "高风险缩水目标"))
+            .expect("create note_shrink");
+        let note_clean = store
+            .create_note("sevo", "可自动清理沉睡笔记", "# 可自动清理沉睡笔记\n\n- 旧脚本说明\n")
+            .expect("create note_clean");
+        let note_pinned = store
+            .create_note("sevo", "置顶受保护笔记", "# 置顶受保护笔记\n\n- 核心规范\n")
+            .expect("create note_pinned");
+        store
+            .toggle_note_pin(&note_pinned.id, true)
+            .expect("pin note");
+
+        // Prepare existing managed Skill (>= 20 lines) for shrink test
+        let long_skill_lines: Vec<String> = (1..=22)
+            .map(|i| format!("{i}. 执行第 {i} 步校验并检查退出码"))
+            .collect();
+        let long_skill_md = format!(
+            "---\nname: deploy-check\ndescription: \"构建与发布前的标准核查流程\"\n---\n\n# 发布核查\n\n{}\n",
+            long_skill_lines.join("\n")
+        );
+        let init_skill = store
+            .submit_skill_proposal(
+                "deploy-check",
+                "新增",
+                "初始化发布核查 Skill",
+                "工作流Skill",
+                "沉淀标准发布检查",
+                "",
+                &long_skill_md,
+                "构建与发布前的标准核查流程",
+                None,
+                None,
+            )
+            .expect("submit init skill");
+        store
+            .approve_proposal(&init_skill.id)
+            .expect("approve init skill");
+
+        // 1. Safe proposals: new note, valid patch, non-pinned cleanup, compliant skill
+        let prop_new = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "合规新增经验".to_string(),
+                scene: "会话中总结可复用构建规范".to_string(),
+                note_id: None,
+                target_slug: Some("compliant-new-note".to_string()),
+                before_text: None,
+                after_text: "# 合规新增经验\n\n- 统一使用 `pnpm build` 验证类型与产物。\n"
+                    .to_string(),
+                trigger_hint: Some("构建前端产物前核查".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit prop_new")
+            .proposal;
+
+        let updated_ok_text = format!("{long_body}\n- 追加一条安全验证规范\n");
+        let prop_edit_ok = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "合规修订目标".to_string(),
+                scene: "补充一条安全验证规范".to_string(),
+                note_id: Some(note_ok.id.clone()),
+                target_slug: None,
+                before_text: Some(long_body.clone()),
+                after_text: updated_ok_text,
+                trigger_hint: None,
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit prop_edit_ok")
+            .proposal;
+
+        let prop_clean_ok = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "清理".to_string(),
+                title: "清理沉睡笔记：《可自动清理沉睡笔记》".to_string(),
+                scene: "曝光满 25 场仍零命中".to_string(),
+                note_id: Some(note_clean.id.clone()),
+                target_slug: None,
+                before_text: Some(note_clean.content.clone()),
+                after_text: String::new(),
+                trigger_hint: None,
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit prop_clean_ok")
+            .proposal;
+
+        let prop_skill_ok = store
+            .submit_skill_proposal(
+                "release-guide",
+                "新增",
+                "工作流 · 发布指南",
+                "工作流Skill",
+                "沉淀标准发布步骤",
+                "",
+                "---\nname: release-guide\ndescription: \"发版前运行校验并生成更新日志\"\n---\n\n# 发布步骤\n\n1. 更新版本号\n2. 运行全量测试\n",
+                "发版前运行校验并生成更新日志",
+                None,
+                None,
+            )
+            .expect("submit prop_skill_ok");
+
+        // 2. High-risk proposals: shrink note > 45%, shrink skill > 25%, bad skill frontmatter, pinned cleanup, sync conflict
+        let prop_shrink_note = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "大幅缩水修订".to_string(),
+                scene: "模拟正文被意外截断".to_string(),
+                note_id: Some(note_shrink.id.clone()),
+                target_slug: None,
+                before_text: Some(note_shrink.content.clone()),
+                after_text: "# 高风险缩水目标\n\n仅剩一句极短内容。\n".to_string(),
+                trigger_hint: None,
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit prop_shrink_note")
+            .proposal;
+
+        let prop_shrink_skill = store
+            .submit_skill_proposal(
+                "deploy-check",
+                "修正",
+                "精简发布核查 Skill",
+                "工作流Skill",
+                "模拟 Skill 篇幅大幅缩水",
+                &long_skill_md,
+                "---\nname: deploy-check\ndescription: \"构建与发布前的标准核查流程\"\n---\n\n# 发布核查\n\n1. 仅剩一行\n",
+                "构建与发布前的标准核查流程",
+                None,
+                None,
+            )
+            .expect("submit prop_shrink_skill");
+
+        let prop_bad_skill_fm = store
+            .submit_skill_proposal(
+                "broken-skill",
+                "新增",
+                "缺少元数据的 Skill",
+                "工作流Skill",
+                "缺少合法 Frontmatter",
+                "",
+                "# Broken Skill\n\n1. No frontmatter here\n",
+                "",
+                None,
+                None,
+            )
+            .expect("submit prop_bad_skill_fm");
+
+        let prop_pinned_clean = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "清理".to_string(),
+                title: "清理置顶笔记".to_string(),
+                scene: "尝试清理置顶笔记".to_string(),
+                note_id: Some(note_pinned.id.clone()),
+                target_slug: None,
+                before_text: Some(note_pinned.content.clone()),
+                after_text: String::new(),
+                trigger_hint: None,
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit prop_pinned_clean")
+            .proposal;
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (
+                    id, kind, title, project, target_note_id, target_slug,
+                    source_context, before_text, after_text, compact_after_text,
+                    trigger_hint, status, needs_rewrite, revision_count, created_at
+                 ) VALUES (
+                    'prop-sync-conflict-1', '修正', '同步冲突合并：正常修订目标', 'sevo', ?1, 'normal',
+                    '来自设备的并发修改', ?2, ?2, ?2, '', 'pending', 0, 0, '2026-12-05 12:00:00'
+                 )",
+                params![note_ok.id, long_body],
+            )
+            .expect("insert prop-sync");
+
+        let (applied, held) = store
+            .process_autonomous_proposals()
+            .expect("process autonomous proposals");
+        assert_eq!(applied, 4, "4 safe proposals must be auto-applied");
+        assert_eq!(held, 5, "5 high-risk proposals must be held by gate");
+
+        let list = store.list_proposals().expect("list proposals");
+        let find = |id: &str| list.iter().find(|p| p.id == id).cloned().expect("proposal found");
+
+        for safe_id in [
+            prop_new.id.as_str(),
+            prop_edit_ok.id.as_str(),
+            prop_clean_ok.id.as_str(),
+            prop_skill_ok.id.as_str(),
+        ] {
+            let p = find(safe_id);
+            assert_eq!(p.status, "approved");
+            assert!(p.auto_applied, "safe proposal {safe_id} must mark auto_applied");
+            assert!(!p.applied_at.is_empty());
+            assert!(p.gate_hold_reason.is_empty());
+        }
+
+        let h_shrink_note = find(&prop_shrink_note.id);
+        assert_eq!(h_shrink_note.status, "pending");
+        assert!(h_shrink_note.gate_hold_reason.contains("笔记正文缩减超过安全阈值"));
+
+        let h_shrink_skill = find(&prop_shrink_skill.id);
+        assert_eq!(h_shrink_skill.status, "pending");
+        assert!(h_shrink_skill.gate_hold_reason.contains("Skill 篇幅缩减超过安全阈值"));
+
+        let h_bad_fm = find(&prop_bad_skill_fm.id);
+        assert_eq!(h_bad_fm.status, "pending");
+        assert!(h_bad_fm.gate_hold_reason.contains("Skill 缺少合法的头部元数据"));
+
+        let h_pinned = find(&prop_pinned_clean.id);
+        assert_eq!(h_pinned.status, "pending");
+        assert!(h_pinned.gate_hold_reason.contains("置顶笔记受保护"));
+
+        let h_sync = find("prop-sync-conflict-1");
+        assert_eq!(h_sync.status, "pending");
+        assert!(h_sync.gate_hold_reason.contains("并发修改冲突"));
+    }
+
+    #[test]
+    fn test_undo_proposal_all_four_categories_atomic_rollback() {
+        let tmp = TempDirGuard::new("v070-undo-all");
+        let home = tmp.path.join("home");
+        let store =
+            SevoStore::open_with_home(tmp.path.join("data"), home).expect("open store with home");
+
+        // 1. Undo 新增 note
+        let prop_new = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "新建待撤回笔记".to_string(),
+                scene: "测试新增撤回".to_string(),
+                note_id: None,
+                target_slug: Some("undo-new-note".to_string()),
+                before_text: None,
+                after_text: "# 新建待撤回笔记\n\n- 这是一条待撤回的新建笔记。\n".to_string(),
+                trigger_hint: Some("排查新建撤回场景".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit new note")
+            .proposal;
+        let approved_new = store
+            .approve_proposal_internal(&prop_new.id, true)
+            .expect("approve new note");
+        let new_note_path = PathBuf::from(&approved_new.updated_note.file_path);
+        assert!(new_note_path.is_file());
+
+        let undone_new = store.undo_proposal(&prop_new.id).expect("undo new note");
+        assert_eq!(undone_new.status, "undone");
+        assert!(!undone_new.undone_at.is_empty());
+        assert!(!new_note_path.exists(), "new note markdown must be deleted on undo");
+        assert!(store.read_note(&approved_new.updated_note.id).is_err());
+
+        // 2. Undo 修正 note -> exact pre_apply_text & revision history
+        let orig_content = "# 原有修订笔记\n\n- 原始条目 A\n- 原始条目 B\n";
+        let edit_note = store
+            .create_note("sevo", "原有修订笔记", orig_content)
+            .expect("create edit_note");
+        let new_content = "# 原有修订笔记\n\n- 原始条目 A\n- 修订后条目 C\n";
+        let prop_edit = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "修改条目 B".to_string(),
+                scene: "测试修正撤回".to_string(),
+                note_id: Some(edit_note.id.clone()),
+                target_slug: None,
+                before_text: Some(orig_content.to_string()),
+                after_text: new_content.to_string(),
+                trigger_hint: None,
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit edit")
+            .proposal;
+        store
+            .approve_proposal_internal(&prop_edit.id, true)
+            .expect("approve edit");
+        assert_eq!(
+            fs::read_to_string(&edit_note.file_path).expect("read edited disk"),
+            new_content
+        );
+
+        let undone_edit = store.undo_proposal(&prop_edit.id).expect("undo edit");
+        assert_eq!(undone_edit.status, "undone");
+        let restored_edit = store.read_note(&edit_note.id).expect("read restored edit note");
+        assert_eq!(restored_edit.content, orig_content);
+        assert_eq!(
+            fs::read_to_string(&edit_note.file_path).expect("read restored disk"),
+            orig_content
+        );
+        let revs = store.list_revisions(&edit_note.id).expect("list revisions");
+        assert!(revs
+            .iter()
+            .any(|r| r.summary == "撤回演进修订并恢复上一版本"));
+
+        // 3. Undo 清理 note -> resurrect disk file, remove tombstone, write dormant:<id> guard
+        let clean_content = "# 沉睡待恢复笔记\n\n- 保留的历史构建技巧\n";
+        let clean_note = store
+            .create_note("sevo", "沉睡待恢复笔记", clean_content)
+            .expect("create clean_note");
+        let prop_clean = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "清理".to_string(),
+                title: "清理沉睡笔记：《沉睡待恢复笔记》".to_string(),
+                scene: "测试清理撤回".to_string(),
+                note_id: Some(clean_note.id.clone()),
+                target_slug: None,
+                before_text: Some(clean_content.to_string()),
+                after_text: String::new(),
+                trigger_hint: None,
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit clean")
+            .proposal;
+        store
+            .approve_proposal_internal(&prop_clean.id, true)
+            .expect("approve clean");
+        assert!(!Path::new(&clean_note.file_path).exists());
+        assert!(store.read_note(&clean_note.id).is_err());
+
+        let undone_clean = store.undo_proposal(&prop_clean.id).expect("undo clean");
+        assert_eq!(undone_clean.status, "undone");
+        assert!(Path::new(&clean_note.file_path).is_file());
+        let resurrected = store.read_note(&clean_note.id).expect("read resurrected note");
+        assert_eq!(resurrected.content, clean_content);
+
+        // Even if exposed_count >= 25, dormant:<id> prevents immediate re-cleanup
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 30 WHERE id = ?1",
+                params![clean_note.id],
+            )
+            .expect("bump exposed_count");
+        let health = store.get_rsi_health_report().expect("health report");
+        assert!(
+            !health.dormant_notes.iter().any(|d| d.note_id == clean_note.id),
+            "undone cleanup note must be excluded from dormant_notes via dormant:<id> guard"
+        );
+
+        // 4. Undo Skill upgrade -> restores SKILL.md exact previous content
+        let skill_v1 = "---\nname: build-release\ndescription: \"构建并发布客户端安装包\"\n---\n\n# 构建步骤\n\n1. 执行类型检查\n2. 执行打包\n";
+        let skill_v2 = "---\nname: build-release\ndescription: \"构建并发布客户端安装包\"\n---\n\n# 构建步骤\n\n1. 执行类型检查\n2. 执行打包\n3. 校验签名产物\n";
+        let p_skill_v1 = store
+            .submit_skill_proposal(
+                "build-release",
+                "新增",
+                "新建构建发布 Skill",
+                "工作流Skill",
+                "初始化 Skill",
+                "",
+                skill_v1,
+                "构建并发布客户端安装包",
+                None,
+                None,
+            )
+            .expect("submit skill v1");
+        store
+            .approve_proposal_internal(&p_skill_v1.id, false)
+            .expect("approve skill v1");
+
+        let clue_skill = store
+            .insert_collected_clue(
+                "tspace",
+                Some("sess-skill-undo"),
+                None,
+                "sevo",
+                "用户纠正",
+                "构建发布流程补充签名核查",
+                "需要核查签名产物",
+                &[],
+                "check signature",
+            )
+            .expect("insert clue")
+            .expect("clue created");
+
+        let p_skill_v2 = store
+            .submit_skill_proposal(
+                "build-release",
+                "修正",
+                "升级构建发布 Skill",
+                "工作流Skill",
+                "补充签名核查步骤",
+                skill_v1,
+                skill_v2,
+                "构建并发布客户端安装包",
+                Some(&[clue_skill.id.clone()]),
+                None,
+            )
+            .expect("submit skill v2");
+        let approved_skill_v2 = store
+            .approve_proposal_internal(&p_skill_v2.id, true)
+            .expect("approve skill v2");
+        let skill_md_path = PathBuf::from(&approved_skill_v2.updated_note.file_path);
+        assert!(fs::read_to_string(&skill_md_path)
+            .expect("read v2 skill")
+            .contains("校验签名产物"));
+
+        let undone_skill = store.undo_proposal(&p_skill_v2.id).expect("undo skill v2");
+        assert_eq!(undone_skill.status, "undone");
+        let restored_skill = fs::read_to_string(&skill_md_path).expect("read restored v1 skill");
+        assert_eq!(restored_skill, skill_v1);
+        assert_eq!(
+            store.get_clue(&clue_skill.id).expect("get linked clue").status,
+            "dismissed"
+        );
+        let feedback = store.list_dismissal_feedback(20).expect("list dismissal feedback");
+        assert!(feedback.iter().any(|f| f.kind.starts_with("撤回·")));
     }
 }

@@ -3695,11 +3695,11 @@ pub fn run_autonomous_rsi_self_heal_pass(
     }
 
     let store = SevoStore::open(data_dir.clone())?;
-    if resolve_quality_engine(&store, None).is_err() {
+    let settings = store.get_automation_settings()?;
+    let has_quality_engine = resolve_quality_engine(&store, None).is_ok();
+    if !has_quality_engine && settings.mode != "autonomous" {
         return Ok(AutoSelfHealPassResult::default());
     }
-
-    let settings = store.get_automation_settings()?;
     let initial_pending = store
         .list_proposals()?
         .into_iter()
@@ -3731,80 +3731,82 @@ pub fn run_autonomous_rsi_self_heal_pass(
     let mut all_repos_clean_cache: Option<bool> = None;
     let mut candidates: Vec<AutoHealCandidate> = Vec::new();
 
-    // Priority 1: 同类踩坑复发
-    for item in &report.recurring_pitfalls {
-        let fp = build_recurrence_fingerprint(&item.note_id, &item.clue_id);
-        if store.has_auto_heal_fingerprint(&fp) {
-            continue;
-        }
-        candidates.push(AutoHealCandidate::Note {
-            fp,
-            kind: "recurrence".to_string(),
-            note_id: item.note_id.clone(),
-            clue_id: Some(item.clue_id.clone()),
-        });
-    }
-
-    // Priority 2: 失效锚点（需对应项目仓库主分支干净且已静默足够时间）
-    for item in &report.stale_anchors {
-        let fp = build_stale_anchor_fingerprint(&item.note_id, &item.missing_anchors);
-        if store.has_auto_heal_fingerprint(&fp) {
-            continue;
-        }
-        let repo_ok = *project_clean_cache
-            .entry(item.project.clone())
-            .or_insert_with(|| {
-                project_dirs
-                    .get(&item.project)
-                    .map(|dirs| is_repo_clean_and_settled_on_default_branch(dirs, min_repo_idle_secs))
-                    .unwrap_or(false)
-            });
-        if !repo_ok {
-            continue;
-        }
-        candidates.push(AutoHealCandidate::Note {
-            fp,
-            kind: "stale_anchor".to_string(),
-            note_id: item.note_id.clone(),
-            clue_id: None,
-        });
-    }
-
-    // Priority 3: 工作流 Skill 体检（排除仅需同步的 drift；stale_anchor 需仓库干净稳定）
-    for item in &report.skill_issues {
-        if item.issue_kind == "drift" {
-            continue;
-        }
-        let fp = build_skill_issue_fingerprint(
-            &item.slug,
-            &item.issue_kind,
-            &item.related_clue_id,
-            &item.detail,
-        );
-        if store.has_auto_heal_fingerprint(&fp) {
-            continue;
-        }
-        if item.issue_kind == "stale_anchor" {
-            let clean = *all_repos_clean_cache.get_or_insert_with(|| {
-                !all_repo_dirs.is_empty()
-                    && is_repo_clean_and_settled_on_default_branch(
-                        &all_repo_dirs,
-                        min_repo_idle_secs,
-                    )
-            });
-            if !clean {
+    if has_quality_engine {
+        // Priority 1: 同类踩坑复发
+        for item in &report.recurring_pitfalls {
+            let fp = build_recurrence_fingerprint(&item.note_id, &item.clue_id);
+            if store.has_auto_heal_fingerprint(&fp) {
                 continue;
             }
+            candidates.push(AutoHealCandidate::Note {
+                fp,
+                kind: "recurrence".to_string(),
+                note_id: item.note_id.clone(),
+                clue_id: Some(item.clue_id.clone()),
+            });
         }
-        candidates.push(AutoHealCandidate::Skill {
-            fp,
-            slug: item.slug.clone(),
-            issue_kind: item.issue_kind.clone(),
-            clue_id: (!item.related_clue_id.trim().is_empty())
-                .then(|| item.related_clue_id.clone()),
-            overlap_slug: (!item.overlap_slug.trim().is_empty())
-                .then(|| item.overlap_slug.clone()),
-        });
+
+        // Priority 2: 失效锚点（需对应项目仓库主分支干净且已静默足够时间）
+        for item in &report.stale_anchors {
+            let fp = build_stale_anchor_fingerprint(&item.note_id, &item.missing_anchors);
+            if store.has_auto_heal_fingerprint(&fp) {
+                continue;
+            }
+            let repo_ok = *project_clean_cache
+                .entry(item.project.clone())
+                .or_insert_with(|| {
+                    project_dirs
+                        .get(&item.project)
+                        .map(|dirs| is_repo_clean_and_settled_on_default_branch(dirs, min_repo_idle_secs))
+                        .unwrap_or(false)
+                });
+            if !repo_ok {
+                continue;
+            }
+            candidates.push(AutoHealCandidate::Note {
+                fp,
+                kind: "stale_anchor".to_string(),
+                note_id: item.note_id.clone(),
+                clue_id: None,
+            });
+        }
+
+        // Priority 3: 工作流 Skill 体检（排除仅需同步的 drift；stale_anchor 需仓库干净稳定）
+        for item in &report.skill_issues {
+            if item.issue_kind == "drift" {
+                continue;
+            }
+            let fp = build_skill_issue_fingerprint(
+                &item.slug,
+                &item.issue_kind,
+                &item.related_clue_id,
+                &item.detail,
+            );
+            if store.has_auto_heal_fingerprint(&fp) {
+                continue;
+            }
+            if item.issue_kind == "stale_anchor" {
+                let clean = *all_repos_clean_cache.get_or_insert_with(|| {
+                    !all_repo_dirs.is_empty()
+                        && is_repo_clean_and_settled_on_default_branch(
+                            &all_repo_dirs,
+                            min_repo_idle_secs,
+                        )
+                });
+                if !clean {
+                    continue;
+                }
+            }
+            candidates.push(AutoHealCandidate::Skill {
+                fp,
+                slug: item.slug.clone(),
+                issue_kind: item.issue_kind.clone(),
+                clue_id: (!item.related_clue_id.trim().is_empty())
+                    .then(|| item.related_clue_id.clone()),
+                overlap_slug: (!item.overlap_slug.trim().is_empty())
+                    .then(|| item.overlap_slug.clone()),
+            });
+        }
     }
 
     let mut out = AutoSelfHealPassResult::default();
@@ -3874,6 +3876,63 @@ pub fn run_autonomous_rsi_self_heal_pass(
             Err(err) => {
                 eprintln!("[sevo-auto-heal] 跳过/中止后台自愈：{err}");
                 break;
+            }
+        }
+    }
+
+    // Priority 4: 自主演进模式下，对满足曝光阈值且零命中的沉睡笔记生成清理提案（每次最多 2 篇）
+    if settings.mode == "autonomous" && !cancel_requested(&cancel) {
+        let mut dormant_created = 0usize;
+        for item in &report.dormant_notes {
+            if dormant_created >= 2 || cancel_requested(&cancel) {
+                break;
+            }
+            let current_pending = store
+                .list_proposals()?
+                .into_iter()
+                .filter(|p| p.status == "pending")
+                .count();
+            if current_pending >= settings.max_pending_proposals as usize {
+                break;
+            }
+            let fp = format!("dormant:{}", item.note_id.trim());
+            if store.has_auto_heal_fingerprint(&fp) {
+                continue;
+            }
+            let Ok(note) = store.read_note(&item.note_id) else {
+                continue;
+            };
+            if note.scope != "personal" || note.pinned {
+                continue;
+            }
+            let title = format!("清理沉睡笔记：《{}》", item.title);
+            let scene = format!(
+                "累计曝光 {} 场仍保持 0 次命中，自动归档精简上下文",
+                item.exposed_count
+            );
+            let summary_points = vec!["累计曝光满 25 场仍零命中，自动归档精简上下文".to_string()];
+            let make_input = |force_draft: bool| SubmitChangeInput {
+                project: note.project.clone(),
+                kind: "清理".to_string(),
+                title: title.clone(),
+                scene: scene.clone(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: Some(note.content.clone()),
+                after_text: String::new(),
+                trigger_hint: None,
+                force_draft: Some(force_draft),
+                source_clue_ids: None,
+                summary_points: Some(summary_points.clone()),
+            };
+            let submit_res = match store.submit_change(make_input(false)) {
+                Ok(res) => Ok(res),
+                Err(_) => store.submit_change(make_input(true)),
+            };
+            if submit_res.is_ok() {
+                store.record_auto_heal_fingerprint(&fp);
+                out.proposals_created += 1;
+                dormant_created += 1;
             }
         }
     }

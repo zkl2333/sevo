@@ -69,6 +69,8 @@ export const api = {
     callCommand<SelfCheckResult>('run_self_check', { proposalId }),
   approveProposal: (proposalId: string) =>
     callCommand<ApproveResult>('approve_proposal', { proposalId }),
+  undoProposal: (proposalId: string) =>
+    callCommand<Proposal>('undo_proposal', { proposalId }),
   dismissProposal: (proposalId: string) =>
     callCommand<void>('dismiss_proposal', { proposalId }),
   clearApprovedProposals: () => callCommand<number>('clear_approved_proposals'),
