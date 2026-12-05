@@ -1816,16 +1816,22 @@ pub fn run() {
                                                 .into_iter()
                                                 .filter(|p| p.status == "pending")
                                                 .count();
-                                            let kept_clues: Vec<String> = g
+                                            let kept_clues: Vec<models::Clue> = g
                                                 .list_clues(Some("pending"))
                                                 .ok()?
                                                 .into_iter()
                                                 .filter(|c| c.triage_status == "keep")
-                                                .map(|c| c.id)
                                                 .collect();
-                                            Some((pending_props, kept_clues.len(), kept_clues))
+                                            let kept_total = kept_clues.len();
+                                            let prioritized_ids =
+                                                curator::select_priority_curation_batch(
+                                                    &kept_clues,
+                                                    8,
+                                                );
+                                            Some((pending_props, kept_total, prioritized_ids))
                                         });
-                                    let Some((pending_props, kept_total, kept_ids)) = batch_check
+                                    let Some((pending_props, kept_total, ids_for_batch)) =
+                                        batch_check
                                     else {
                                         break;
                                     };
@@ -1839,8 +1845,6 @@ pub fn run() {
                                     if kept_total < settings.min_clues_to_curate as usize {
                                         break;
                                     }
-                                    let ids_for_batch: Vec<String> =
-                                        kept_ids.into_iter().take(8).collect();
                                     automation_bg.update_and_emit(&auto_app, &store_auto, |rt| {
                                         rt.running = true;
                                         rt.phase = "curating".to_string();

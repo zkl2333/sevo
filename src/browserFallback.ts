@@ -850,9 +850,9 @@ const mockIngestCatalog: MockIngestSourceMeta[] = [
   {
     id: 'cursor_and_repo_rules',
     category: 'memory',
-    label: 'Cursor 规则记忆与绑定仓库规则',
-    description: '只读读取 Cursor 个人规则与候选记忆，并扫描已绑定项目的仓库规则文件',
-    locationHint: 'Cursor state.vscdb (ItemTable) · 已绑定仓库 AGENTS.md / CLAUDE.md / .cursor/rules/*.mdc',
+    label: 'Cursor 个人记忆',
+    description: '只读采集 Cursor 全局个人偏好与候选记忆',
+    locationHint: 'Cursor state.vscdb',
     detected: true,
   },
 ]

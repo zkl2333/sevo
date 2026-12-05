@@ -125,7 +125,7 @@ function clueSourceLabel(source: ClueSource): string {
     case 'zcode_memory':
       return 'ZCode 记忆'
     case 'cursor_and_repo_rules':
-      return 'Cursor / 仓库规则'
+      return 'Cursor 个人记忆'
     default:
       return source
   }

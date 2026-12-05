@@ -669,18 +669,31 @@ pub struct PersonalSyncHabit {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PersonalSyncTombstone {
+    pub project: String,
+    pub slug: String,
+    pub deleted_at: String,
+    #[serde(default)]
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PersonalSyncSnapshot {
     pub device_name: String,
     pub notes: Vec<PersonalSyncNote>,
     pub habits: Vec<PersonalSyncHabit>,
     #[serde(default)]
     pub project_identities: Vec<SyncProjectIdentity>,
+    #[serde(default)]
+    pub deleted_notes: Vec<PersonalSyncTombstone>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct PersonalSyncApplyReport {
     pub added_notes: usize,
     pub updated_notes: usize,
+    pub deleted_notes: usize,
     pub conflict_proposals: usize,
     pub added_habits: usize,
 }

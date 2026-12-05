@@ -14,7 +14,8 @@ use crate::models::{
     BootstrapPinnedItem, Clue, CuratorEngineConfigInput, CuratorModelOption, DiscoveredRepo, DismissalFeedbackItem,
     DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
     Overview, P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncHabit, PersonalSyncNote,
-    PersonalSyncSnapshot, PrepareChangeNote, PrepareChangeResult, ProjectBoundPath,
+    PersonalSyncSnapshot, PersonalSyncTombstone, PrepareChangeNote, PrepareChangeResult,
+    ProjectBoundPath,
     ProjectMappingRecord, ProjectRuleGroup, ProjectSpaceView, Proposal, PublishResult,
     RecallMemoryItem, RecallResult,
     RejectedProposalHint, ResubmitRejectedResult, RsiDormantNoteItem, RsiHealthReport,
@@ -824,6 +825,128 @@ pub fn extract_existing_anchor_paths(anchors: &[String], base_dir: Option<&str>)
     out
 }
 
+const GENERIC_ALIAS_REPO_NAMES: &[&str] = &[
+    "docs", "common", "driver", "engine", "core", "cli", "web", "app", "server", "client",
+    "scripts", "test", "tools",
+];
+
+fn extract_worktree_main_repo_and_name(raw: &str) -> Option<(String, String)> {
+    let norm = normalize_dir_path(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    let mut offset = 0usize;
+    for seg in norm.split('/') {
+        let seg_len = seg.len();
+        let trimmed = seg.trim();
+        if let Some(repo) = trimmed.strip_suffix(".worktrees") {
+            let clean_repo = repo.trim();
+            if !clean_repo.is_empty() && !rsi::is_ephemeral_or_bogus_project_name(clean_repo) {
+                let prefix = &norm[..offset];
+                let inferred_main_repo = if prefix.is_empty() {
+                    clean_repo.to_string()
+                } else {
+                    format!("{prefix}{clean_repo}")
+                };
+                return Some((inferred_main_repo, clean_repo.to_string()));
+            }
+        }
+        offset += seg_len + 1;
+    }
+    None
+}
+
+/// 将路径目录名、已删除 worktree 仓库名或远程仓库末级名归一到已配置的逻辑项目名。
+pub fn canonicalize_project_alias(
+    raw_project: &str,
+    mappings: &[ProjectMappingRecord],
+    identities: &[SyncProjectIdentity],
+) -> String {
+    let trimmed = raw_project.trim();
+    if trimmed.is_empty() || trimmed == "通用" {
+        return trimmed.to_string();
+    }
+
+    // 1. 已有目标项目名精确匹配或大小写不敏感匹配
+    for m in mappings {
+        let p = m.project.trim();
+        if p == trimmed {
+            return p.to_string();
+        }
+    }
+    for id in identities {
+        let p = id.project.trim();
+        if p == trimmed {
+            return p.to_string();
+        }
+    }
+    for m in mappings {
+        let p = m.project.trim();
+        if !p.is_empty() && p.eq_ignore_ascii_case(trimmed) {
+            return p.to_string();
+        }
+    }
+    for id in identities {
+        let p = id.project.trim();
+        if !p.is_empty() && p.eq_ignore_ascii_case(trimmed) {
+            return p.to_string();
+        }
+    }
+
+    // 2. 绑定目录末级名唯一指向某个 project（如 /Users/zkl2333/workspace/zhengdian -> 整点）
+    let mut mapping_targets: HashSet<String> = HashSet::new();
+    for m in mappings {
+        let proj = m.project.trim();
+        if proj.is_empty() {
+            continue;
+        }
+        let norm_dir = normalize_dir_path(&m.dir_path);
+        let leaf = Path::new(&norm_dir)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim();
+        if !leaf.is_empty() && leaf.eq_ignore_ascii_case(trimmed) {
+            mapping_targets.insert(proj.to_string());
+        }
+    }
+    if mapping_targets.len() == 1 {
+        if let Some(only) = mapping_targets.into_iter().next() {
+            return only;
+        }
+    }
+
+    // 3. 远程仓库标识末级名唯一指向某个 project（长度 >= 4 且排除泛化词）
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.chars().count() >= 4 && !GENERIC_ALIAS_REPO_NAMES.contains(&lower.as_str()) {
+        let mut identity_targets: HashSet<String> = HashSet::new();
+        for id in identities {
+            let proj = id.project.trim();
+            if proj.is_empty() {
+                continue;
+            }
+            let repo_leaf = id
+                .repo_identity
+                .trim()
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !repo_leaf.is_empty() && repo_leaf.eq_ignore_ascii_case(trimmed) {
+                identity_targets.insert(proj.to_string());
+            }
+        }
+        if identity_targets.len() == 1 {
+            if let Some(only) = identity_targets.into_iter().next() {
+                return only;
+            }
+        }
+    }
+
+    trimmed.to_string()
+}
+
 /// Three-tier universal project resolver with cross-machine Git remote identity support.
 /// Candidate paths should be ordered with real existing anchor file paths first, and session `cwd` last.
 /// 1. Explicit local `project_mappings` longest path-boundary prefix match
@@ -845,52 +968,77 @@ pub fn resolve_project_for_paths_with_identities(
         return "通用".to_string();
     }
 
-    // Tier 1: Longest-prefix match against explicit project_mappings (anchors first, then cwd)
-    for cand in &clean_candidates {
-        if let Some(mapped) = match_longest_mapping(mappings, cand) {
-            return mapped;
-        }
-    }
-
-    // Tier 2: Git auto-discovery + Worktree main-repo resolution + Git remote identity lookup
-    for cand in &clean_candidates {
-        if let Some(git_root) = find_git_root(Path::new(cand)) {
-            let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
-            if is_system_non_project_path(&git_root_str) {
-                continue;
-            }
-            if let Some(mapped) = match_longest_mapping(mappings, &git_root_str) {
+    let raw_resolved = (|| -> String {
+        // Tier 1: Longest-prefix match against explicit project_mappings (anchors first, then cwd)
+        for cand in &clean_candidates {
+            if let Some(mapped) = match_longest_mapping(mappings, cand) {
                 return mapped;
             }
-            if let Some(by_remote) = match_git_remote_identity(identities, &git_root) {
-                return by_remote;
+        }
+
+        // Tier 2: Git auto-discovery + Worktree main-repo resolution + Git remote identity lookup
+        for cand in &clean_candidates {
+            if let Some(git_root) = find_git_root(Path::new(cand)) {
+                let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
+                if is_system_non_project_path(&git_root_str) {
+                    continue;
+                }
+                if let Some(mapped) = match_longest_mapping(mappings, &git_root_str) {
+                    return mapped;
+                }
+                if let Some(by_remote) = match_git_remote_identity(identities, &git_root) {
+                    return by_remote;
+                }
+                if let Some(repo_name) = git_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !rsi::is_ephemeral_or_bogus_project_name(s))
+                {
+                    return repo_name.to_string();
+                }
             }
-            if let Some(repo_name) = git_root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !rsi::is_ephemeral_or_bogus_project_name(s))
+        }
+
+        // Tier 2.5: 已删除 worktree 路径恢复（形如 `<repo>.worktrees/<branch>`）
+        for cand in &clean_candidates {
+            if let Some((inferred_main_repo, repo_name)) =
+                extract_worktree_main_repo_and_name(cand)
             {
-                return repo_name.to_string();
+                if let Some(mapped) = match_longest_mapping(mappings, &inferred_main_repo) {
+                    return mapped;
+                }
+                let main_path = Path::new(&inferred_main_repo);
+                if main_path.exists() {
+                    if let Some(git_root) = find_git_root(main_path) {
+                        let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
+                        if !is_system_non_project_path(&git_root_str) {
+                            if let Some(mapped) = match_longest_mapping(mappings, &git_root_str) {
+                                return mapped;
+                            }
+                            if let Some(by_remote) =
+                                match_git_remote_identity(identities, &git_root)
+                            {
+                                return by_remote;
+                            }
+                        }
+                    }
+                }
+                return repo_name;
             }
         }
-    }
 
-    // Tier 2.5: 已删除 worktree 路径恢复（形如 `<repo>.worktrees/<branch>`）
-    for cand in &clean_candidates {
-        if let Some(repo) = rsi::extract_repo_from_worktree_path(cand) {
-            return repo;
+        // Tier 3: Non-Git fallback (prefer cwd / directory candidate at the tail)
+        for cand in clean_candidates.iter().rev() {
+            if let Some(name) = dir_name_from_path(cand) {
+                return name;
+            }
         }
-    }
 
-    // Tier 3: Non-Git fallback (prefer cwd / directory candidate at the tail)
-    for cand in clean_candidates.iter().rev() {
-        if let Some(name) = dir_name_from_path(cand) {
-            return name;
-        }
-    }
+        "通用".to_string()
+    })();
 
-    "通用".to_string()
+    canonicalize_project_alias(&raw_resolved, mappings, identities)
 }
 
 pub fn resolve_project_for_paths(
@@ -1746,6 +1894,14 @@ impl SevoStore {
                 CREATE TABLE IF NOT EXISTS clue_session_notes (
                     clue_id TEXT PRIMARY KEY,
                     note_ids_json TEXT NOT NULL DEFAULT '[]'
+                );
+
+                CREATE TABLE IF NOT EXISTS deleted_personal_notes (
+                    project TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    deleted_at TEXT NOT NULL,
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (project, slug)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_clues_status ON clues(status);
@@ -2787,6 +2943,18 @@ impl SevoStore {
                 )
                 .map_err(|e| format!("更新建议状态失败: {e}"))?;
 
+            let tomb_slug = if note.slug.trim().is_empty() {
+                slugify(&note.title)
+            } else {
+                note.slug.clone()
+            };
+            self.record_personal_note_tombstone(
+                &note.project,
+                &tomb_slug,
+                &content_hash(&note.content),
+                &now,
+            )?;
+
             self.maybe_auto_sync_skills();
 
             let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
@@ -2890,6 +3058,8 @@ impl SevoStore {
                 params![proposal.id],
             )
             .map_err(|e| format!("更新建议状态失败: {e}"))?;
+
+        self.clear_personal_note_tombstone(&note.project, &note.slug)?;
 
         self.maybe_auto_sync_skills();
 
@@ -3213,6 +3383,8 @@ impl SevoStore {
             )
             .map_err(|e| format!("写入版本历史失败: {e}"))?;
 
+        self.clear_personal_note_tombstone(&existing.project, &existing.slug)?;
+
         self.maybe_auto_sync_skills();
         self.read_note(note_id)
     }
@@ -3317,6 +3489,8 @@ impl SevoStore {
                 params![id, final_content, revision_summary, now],
             )
             .map_err(|e| format!("记录初始版本失败: {e}"))?;
+
+        self.clear_personal_note_tombstone(clean_project, &slug)?;
 
         self.read_note(&id)
     }
@@ -4363,6 +4537,74 @@ impl SevoStore {
         Ok(list)
     }
 
+    pub fn record_personal_note_tombstone(
+        &self,
+        project: &str,
+        slug: &str,
+        content_hash: &str,
+        deleted_at: &str,
+    ) -> Result<(), String> {
+        let clean_project = project.trim();
+        let clean_slug = slug.trim();
+        if clean_project.is_empty() || clean_slug.is_empty() {
+            return Ok(());
+        }
+        let clean_hash = content_hash.trim();
+        let ts = if deleted_at.trim().is_empty() {
+            now_str()
+        } else {
+            deleted_at.trim().to_string()
+        };
+        self.conn
+            .execute(
+                "INSERT INTO deleted_personal_notes (project, slug, deleted_at, content_hash)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(project, slug) DO UPDATE SET
+                     deleted_at = excluded.deleted_at,
+                     content_hash = CASE
+                         WHEN excluded.deleted_at > deleted_personal_notes.deleted_at THEN excluded.content_hash
+                         WHEN excluded.content_hash != '' THEN excluded.content_hash
+                         ELSE deleted_personal_notes.content_hash
+                     END
+                 WHERE excluded.deleted_at >= deleted_personal_notes.deleted_at",
+                params![clean_project, clean_slug, ts, clean_hash],
+            )
+            .map_err(|e| format!("记录个人笔记删除墓碑失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn clear_personal_note_tombstone(&self, project: &str, slug: &str) -> Result<(), String> {
+        let clean_project = project.trim();
+        let clean_slug = slug.trim();
+        if clean_project.is_empty() || clean_slug.is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "DELETE FROM deleted_personal_notes WHERE project = ?1 AND slug = ?2",
+                params![clean_project, clean_slug],
+            )
+            .map_err(|e| format!("清理个人笔记删除墓碑失败: {e}"))?;
+        Ok(())
+    }
+
+    fn backup_deleted_personal_note(&self, slug: &str, title: &str, content: &str) {
+        let backup_slug = if slug.trim().is_empty() {
+            slugify(title)
+        } else {
+            slug.trim().to_string()
+        };
+        let backup_dir = self.data_dir.join("backups").join("deleted-notes");
+        if fs::create_dir_all(&backup_dir).is_ok() {
+            let backup_path = backup_dir.join(format!(
+                "{}-{}.md",
+                backup_slug,
+                Local::now().format("%Y%m%d-%H%M%S")
+            ));
+            let _ = fs::write(&backup_path, content);
+        }
+    }
+
     pub fn delete_note(&self, note_id: &str) -> Result<(), String> {
         let note = self.read_note(note_id)?;
         if note.scope != "personal" {
@@ -4378,20 +4620,7 @@ impl SevoStore {
                 return Err("该项目仍在共享中，请先在「分发与同步 → 项目共享」退出共享，再删除本地副本".to_string());
             }
         } else {
-            let backup_slug = if note.slug.trim().is_empty() {
-                slugify(&note.title)
-            } else {
-                note.slug.clone()
-            };
-            let backup_dir = self.data_dir.join("backups").join("deleted-notes");
-            if fs::create_dir_all(&backup_dir).is_ok() {
-                let backup_path = backup_dir.join(format!(
-                    "{}-{}.md",
-                    backup_slug,
-                    Local::now().format("%Y%m%d-%H%M%S")
-                ));
-                let _ = fs::write(&backup_path, &note.content);
-            }
+            self.backup_deleted_personal_note(&note.slug, &note.title, &note.content);
         }
 
         let disk_path = Path::new(&note.file_path);
@@ -4416,6 +4645,20 @@ impl SevoStore {
         self.conn
             .execute("DELETE FROM notes WHERE id = ?1", params![note.id])
             .map_err(|e| format!("删除笔记记录失败: {e}"))?;
+
+        if note.scope == "personal" {
+            let tomb_slug = if note.slug.trim().is_empty() {
+                slugify(&note.title)
+            } else {
+                note.slug.clone()
+            };
+            self.record_personal_note_tombstone(
+                &note.project,
+                &tomb_slug,
+                &content_hash(&note.content),
+                &now_str(),
+            )?;
+        }
 
         self.maybe_auto_sync_skills();
         Ok(())
@@ -4520,6 +4763,21 @@ impl SevoStore {
                 ],
             )
             .map_err(|e| format!("记录分类调整快照失败: {e}"))?;
+
+        let old_slug = if existing.slug.trim().is_empty() {
+            base_slug
+        } else {
+            existing.slug.clone()
+        };
+        if (existing.project.as_str(), old_slug.as_str()) != (clean_project, target_slug.as_str()) {
+            self.record_personal_note_tombstone(
+                &existing.project,
+                &old_slug,
+                &content_hash(&existing.content),
+                &now,
+            )?;
+            self.clear_personal_note_tombstone(clean_project, &target_slug)?;
+        }
 
         self.maybe_auto_sync_skills();
         self.read_note(&existing.id)
@@ -6636,6 +6894,7 @@ impl SevoStore {
             return Ok(());
         }
 
+        let now = now_str();
         // 1. Update project_mappings & project_identities
         self.conn
             .execute(
@@ -6646,7 +6905,7 @@ impl SevoStore {
         self.conn
             .execute(
                 "UPDATE project_identities SET project = ?1, manual = 1, updated_at = ?2 WHERE project = ?3",
-                params![new_clean, now_str(), old_clean],
+                params![new_clean, now, old_clean],
             )
             .map_err(|e| format!("更新项目仓库指纹名称失败: {e}"))?;
 
@@ -6683,6 +6942,11 @@ impl SevoStore {
         for (note_id, scope, slug, title, content, old_file_path) in notes_to_move {
             let base_slug = if slug.trim().is_empty() {
                 slugify(&title)
+            } else {
+                slug.clone()
+            };
+            let old_slug = if slug.trim().is_empty() {
+                base_slug.clone()
             } else {
                 slug
             };
@@ -6740,6 +7004,15 @@ impl SevoStore {
                 .map_err(|e| format!("更新笔记项目名失败: {e}"))?;
 
             self.upsert_fts(&note_id, &scope, new_clean, &title, &content)?;
+            if scope == "personal" {
+                self.record_personal_note_tombstone(
+                    old_clean,
+                    &old_slug,
+                    &content_hash(&content),
+                    &now,
+                )?;
+                self.clear_personal_note_tombstone(new_clean, &target_slug)?;
+            }
         }
 
         // Best-effort remove now-empty old project folders
@@ -6821,35 +7094,56 @@ impl SevoStore {
             }
         }
 
-        if candidates.is_empty() {
-            return explicit_clean.unwrap_or_default();
-        }
-
         let mappings = self.list_project_mapping_records().unwrap_or_default();
         let identities = self.list_project_identities().unwrap_or_default();
+
+        if candidates.is_empty() {
+            return explicit_clean
+                .map(|p| canonicalize_project_alias(&p, &mappings, &identities))
+                .unwrap_or_default();
+        }
 
         // If any candidate (or its resolved Git main repo) explicitly matches a user-configured mapping,
         // or a synced cross-machine Git remote identity, always align to that canonical project name.
         for cand in &candidates {
             if let Some(mapped) = match_longest_mapping(&mappings, cand) {
-                return mapped;
+                return canonicalize_project_alias(&mapped, &mappings, &identities);
             }
         }
         for cand in &candidates {
             if let Some(git_root) = find_git_root(Path::new(cand)) {
                 let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
                 if let Some(mapped) = match_longest_mapping(&mappings, &git_root_str) {
-                    return mapped;
+                    return canonicalize_project_alias(&mapped, &mappings, &identities);
                 }
                 if let Some(by_remote) = match_git_remote_identity(&identities, &git_root) {
-                    return by_remote;
+                    return canonicalize_project_alias(&by_remote, &mappings, &identities);
+                }
+            }
+        }
+        for cand in &candidates {
+            if let Some((inferred_main_repo, _)) = extract_worktree_main_repo_and_name(cand) {
+                if let Some(mapped) = match_longest_mapping(&mappings, &inferred_main_repo) {
+                    return canonicalize_project_alias(&mapped, &mappings, &identities);
+                }
+                let main_path = Path::new(&inferred_main_repo);
+                if main_path.exists() {
+                    if let Some(git_root) = find_git_root(main_path) {
+                        let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
+                        if let Some(mapped) = match_longest_mapping(&mappings, &git_root_str) {
+                            return canonicalize_project_alias(&mapped, &mappings, &identities);
+                        }
+                        if let Some(by_remote) = match_git_remote_identity(&identities, &git_root) {
+                            return canonicalize_project_alias(&by_remote, &mappings, &identities);
+                        }
+                    }
                 }
             }
         }
 
-        // Otherwise respect explicit project if provided; fall back to full 3-tier resolution when empty.
+        // Otherwise respect explicit project (canonicalized against aliases); fall back to full 3-tier resolution when empty.
         if let Some(proj) = explicit_clean {
-            return proj;
+            return canonicalize_project_alias(&proj, &mappings, &identities);
         }
         resolve_project_for_paths_with_identities(&mappings, &identities, &candidates)
     }
@@ -7089,26 +7383,38 @@ impl SevoStore {
             candidate
         };
 
-        if let Some(pp) = norm_path {
-            let mappings = self.list_project_mapping_records().unwrap_or_default();
-            let identities = self.list_project_identities().unwrap_or_default();
+        let mappings = self.list_project_mapping_records().unwrap_or_default();
+        let identities = self.list_project_identities().unwrap_or_default();
 
+        if let Some(pp) = norm_path {
             // 1. Direct longest-prefix match against explicit project_mappings
             if let Some(mapped) = match_longest_mapping(&mappings, &pp) {
-                return (align_case(mapped), "mapped_path".to_string());
+                return (
+                    align_case(canonicalize_project_alias(&mapped, &mappings, &identities)),
+                    "mapped_path".to_string(),
+                );
             }
 
             // 2. Git auto-discovery upward (including worktree -> main repo) + synced Git remote identity
             if let Some(git_root) = find_git_root(Path::new(&pp)) {
                 let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
                 if let Some(mapped) = match_longest_mapping(&mappings, &git_root_str) {
-                    return (align_case(mapped), "mapped_path".to_string());
+                    return (
+                        align_case(canonicalize_project_alias(&mapped, &mappings, &identities)),
+                        "mapped_path".to_string(),
+                    );
                 }
                 if let Some(by_remote) = match_git_remote_identity(&identities, &git_root) {
-                    return (align_case(by_remote), "git_remote".to_string());
+                    return (
+                        align_case(canonicalize_project_alias(&by_remote, &mappings, &identities)),
+                        "git_remote".to_string(),
+                    );
                 }
                 if let Some(exp) = explicit_clean {
-                    return (align_case(exp), "explicit_project".to_string());
+                    return (
+                        align_case(canonicalize_project_alias(&exp, &mappings, &identities)),
+                        "explicit_project".to_string(),
+                    );
                 }
                 if let Some(repo_name) = git_root
                     .file_name()
@@ -7116,22 +7422,74 @@ impl SevoStore {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    return (align_case(repo_name.to_string()), "git_root".to_string());
+                    return (
+                        align_case(canonicalize_project_alias(repo_name, &mappings, &identities)),
+                        "git_root".to_string(),
+                    );
                 }
+            }
+
+            // 2.5. 已删除 worktree 路径恢复（形如 `<repo>.worktrees/<branch>`）
+            if let Some((inferred_main_repo, repo_name)) =
+                extract_worktree_main_repo_and_name(&pp)
+            {
+                if let Some(mapped) = match_longest_mapping(&mappings, &inferred_main_repo) {
+                    return (
+                        align_case(canonicalize_project_alias(&mapped, &mappings, &identities)),
+                        "mapped_path".to_string(),
+                    );
+                }
+                let main_path = Path::new(&inferred_main_repo);
+                if main_path.exists() {
+                    if let Some(git_root) = find_git_root(main_path) {
+                        let git_root_str = normalize_dir_path(&git_root.to_string_lossy());
+                        if let Some(mapped) = match_longest_mapping(&mappings, &git_root_str) {
+                            return (
+                                align_case(canonicalize_project_alias(&mapped, &mappings, &identities)),
+                                "mapped_path".to_string(),
+                            );
+                        }
+                        if let Some(by_remote) = match_git_remote_identity(&identities, &git_root) {
+                            return (
+                                align_case(canonicalize_project_alias(&by_remote, &mappings, &identities)),
+                                "git_remote".to_string(),
+                            );
+                        }
+                    }
+                }
+                if let Some(exp) = explicit_clean {
+                    return (
+                        align_case(canonicalize_project_alias(&exp, &mappings, &identities)),
+                        "explicit_project".to_string(),
+                    );
+                }
+                return (
+                    align_case(canonicalize_project_alias(&repo_name, &mappings, &identities)),
+                    "worktree_repo".to_string(),
+                );
             }
 
             // 3. Explicit project or non-Git leaf directory fallback
             if let Some(exp) = explicit_clean {
-                return (align_case(exp), "explicit_project".to_string());
+                return (
+                    align_case(canonicalize_project_alias(&exp, &mappings, &identities)),
+                    "explicit_project".to_string(),
+                );
             }
             if let Some(dir_name) = dir_name_from_path(&pp) {
-                return (align_case(dir_name), "dir_name".to_string());
+                return (
+                    align_case(canonicalize_project_alias(&dir_name, &mappings, &identities)),
+                    "dir_name".to_string(),
+                );
             }
             return (String::new(), "overview".to_string());
         }
 
         if let Some(exp) = explicit_clean {
-            return (align_case(exp), "explicit_project".to_string());
+            return (
+                align_case(canonicalize_project_alias(&exp, &mappings, &identities)),
+                "explicit_project".to_string(),
+            );
         }
 
         (String::new(), "overview".to_string())
@@ -8140,11 +8498,34 @@ impl SevoStore {
 
         let project_identities = self.list_project_identities().unwrap_or_default();
 
+        let mut tomb_stmt = self
+            .conn
+            .prepare(
+                "SELECT project, slug, deleted_at, content_hash
+                 FROM deleted_personal_notes
+                 ORDER BY deleted_at DESC
+                 LIMIT 500",
+            )
+            .map_err(|e| format!("导出个人笔记删除墓碑失败: {e}"))?;
+        let deleted_notes = tomb_stmt
+            .query_map([], |row| {
+                Ok(PersonalSyncTombstone {
+                    project: row.get(0)?,
+                    slug: row.get(1)?,
+                    deleted_at: row.get(2)?,
+                    content_hash: row.get(3)?,
+                })
+            })
+            .map_err(|e| format!("映射个人笔记删除墓碑失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取个人笔记删除墓碑失败: {e}"))?;
+
         Ok(PersonalSyncSnapshot {
             device_name: cfg.device_name,
             notes,
             habits,
             project_identities,
+            deleted_notes,
         })
     }
 
@@ -8273,6 +8654,91 @@ impl SevoStore {
             }
         }
 
+        // 2.5 Reconcile remote deletion tombstones
+        for tomb in &snapshot.deleted_notes {
+            let t_project = tomb.project.trim();
+            let t_slug = tomb.slug.trim();
+            let t_deleted_at = tomb.deleted_at.trim();
+            if t_project.is_empty() || t_slug.is_empty() || t_deleted_at.is_empty() {
+                continue;
+            }
+            let t_hash = tomb.content_hash.trim();
+            self.record_personal_note_tombstone(t_project, t_slug, t_hash, t_deleted_at)?;
+
+            let key = (t_project.to_string(), t_slug.to_string());
+            let should_delete_local = local_map.get(&key).map(|local| {
+                local.updated_at.as_str() <= t_deleted_at
+                    || (!t_hash.is_empty() && local.content_hash == t_hash)
+            });
+            match should_delete_local {
+                Some(true) => {
+                    if let Some(local) = local_map.remove(&key) {
+                        self.backup_deleted_personal_note(t_slug, &local.title, &local.content);
+                        match fs::remove_file(Path::new(&local.file_path)) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                            Err(err) => return Err(format!("删除对端已删除笔记文件失败: {err}")),
+                        }
+                        self.conn
+                            .execute("DELETE FROM notes_fts WHERE note_id = ?1", params![local.id])
+                            .map_err(|e| format!("清理同步删除笔记全文索引失败: {e}"))?;
+                        self.conn
+                            .execute("DELETE FROM revisions WHERE note_id = ?1", params![local.id])
+                            .map_err(|e| format!("清理同步删除笔记版本历史失败: {e}"))?;
+                        self.conn
+                            .execute("DELETE FROM team_inbox WHERE note_id = ?1", params![local.id])
+                            .map_err(|e| format!("清理同步删除笔记待发布队列失败: {e}"))?;
+                        self.conn
+                            .execute(
+                                "UPDATE clues SET related_note_id = '' WHERE related_note_id = ?1",
+                                params![local.id],
+                            )
+                            .map_err(|e| format!("清理同步删除笔记线索引用失败: {e}"))?;
+                        self.conn
+                            .execute(
+                                "DELETE FROM proposals WHERE target_note_id = ?1 AND status = 'pending'",
+                                params![local.id],
+                            )
+                            .map_err(|e| format!("清理同步删除笔记待审提案失败: {e}"))?;
+                        self.conn
+                            .execute("DELETE FROM notes WHERE id = ?1", params![local.id])
+                            .map_err(|e| format!("删除同步已删笔记记录失败: {e}"))?;
+                        report.deleted_notes += 1;
+                        notes_changed = true;
+                    }
+                }
+                Some(false) => {
+                    // 本地记录严格晚于墓碑且内容不同，保留本地版本并清理该墓碑
+                    self.clear_personal_note_tombstone(t_project, t_slug)?;
+                }
+                None => {}
+            }
+        }
+
+        // Load all local tombstones to block resurrection from un-upgraded peers
+        let mut local_tombstones: HashMap<(String, String), (String, String)> = HashMap::new();
+        {
+            let mut tstmt = self
+                .conn
+                .prepare("SELECT project, slug, deleted_at, content_hash FROM deleted_personal_notes")
+                .map_err(|e| format!("查询本机个人笔记删除墓碑失败: {e}"))?;
+            let trows = tstmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| format!("映射本机个人笔记删除墓碑失败: {e}"))?;
+            for trow in trows {
+                let (p, s, deleted_at, c_hash) =
+                    trow.map_err(|e| format!("读取本机个人笔记删除墓碑失败: {e}"))?;
+                local_tombstones.insert((p, s), (deleted_at, c_hash));
+            }
+        }
+
         // 3. Reconcile each remote personal note
         for remote in &snapshot.notes {
             let project = remote.project.trim();
@@ -8294,6 +8760,16 @@ impl SevoStore {
             let key = (project.to_string(), slug.to_string());
             match local_map.get(&key) {
                 None => {
+                    let remote_updated_at = remote.updated_at.trim();
+                    if let Some((tomb_deleted_at, tomb_hash)) = local_tombstones.get(&key) {
+                        if remote_updated_at <= tomb_deleted_at.as_str()
+                            || (!tomb_hash.is_empty() && remote_hash == *tomb_hash)
+                        {
+                            continue;
+                        }
+                        self.clear_personal_note_tombstone(project, slug)?;
+                        local_tombstones.remove(&key);
+                    }
                     // Remote-only note -> create locally under ~/.sevo/personal/<project_folder>/<slug>.md
                     let note_id = self.allocate_sync_note_id("personal", project, slug)?;
                     let disk_path = self.note_disk_path("personal", project, slug);
@@ -12108,5 +12584,257 @@ mod tests {
             .expect("causal recurrence must be detected");
         assert_eq!(rec.recurrence_kind, "post_hit_recurrence");
         assert!(rec.reason.contains("本场会话已注入该笔记"));
+    }
+
+    #[test]
+    fn test_personal_sync_tombstones_block_resurrection_and_propagate_deletion() {
+        let tmp_a = TempDirGuard::new("tombstone-node-a");
+        let tmp_b = TempDirGuard::new("tombstone-node-b");
+        let store_a = SevoStore::open(tmp_a.path.clone()).expect("open node a");
+        let store_b = SevoStore::open(tmp_b.path.clone()).expect("open node b");
+
+        let note_keep = store_a
+            .create_note(
+                "zhengdian",
+                "架构约定",
+                "# 架构约定\n\n- 模块边界保持清晰。\n",
+            )
+            .expect("create note_keep");
+        let note_del = store_a
+            .create_note(
+                "zhengdian",
+                "旧同步方案",
+                "# 旧同步方案\n\n- 待删除旧笔记。\n",
+            )
+            .expect("create note_del");
+
+        // Initial sync A -> B
+        let snap_init = store_a.export_personal_sync_snapshot().expect("export init");
+        let rep_init = store_b
+            .apply_personal_sync_snapshot("NodeA", &snap_init)
+            .expect("apply init on B");
+        assert_eq!(rep_init.added_notes, 2);
+
+        // 1. Node A deletes `note_del` and renames `zhengdian` -> `整点`
+        store_a.delete_note(&note_del.id).expect("delete note_del on A");
+        store_a
+            .rename_project("zhengdian", "整点")
+            .expect("rename project on A");
+
+        // Ensure old un-upgraded snapshot from Node B (deleted_notes: vec![]) cannot resurrect old notes on Node A
+        let mut legacy_snap_b = store_b.export_personal_sync_snapshot().expect("export B");
+        legacy_snap_b.deleted_notes.clear();
+        let rep_legacy = store_a
+            .apply_personal_sync_snapshot("LegacyNodeB", &legacy_snap_b)
+            .expect("apply legacy B on A");
+        assert_eq!(rep_legacy.added_notes, 0, "legacy snapshot must not resurrect deleted/renamed notes");
+        assert!(
+            store_a
+                .search_notes(None, Some("personal"), Some("zhengdian"))
+                .unwrap()
+                .is_empty(),
+            "zhengdian notes must remain absent on A"
+        );
+
+        // 2. Export Node A snapshot with tombstones and apply to Node B -> B backs up and deletes stale notes
+        let snap_a_tomb = store_a.export_personal_sync_snapshot().expect("export A tombstones");
+        assert!(
+            snap_a_tomb
+                .deleted_notes
+                .iter()
+                .any(|t| t.project == "zhengdian" && t.slug == note_del.slug),
+            "deleted note tombstone must be exported"
+        );
+        assert!(
+            snap_a_tomb
+                .deleted_notes
+                .iter()
+                .any(|t| t.project == "zhengdian" && t.slug == note_keep.slug),
+            "renamed note old key tombstone must be exported"
+        );
+
+        let rep_b = store_b
+            .apply_personal_sync_snapshot("NodeA", &snap_a_tomb)
+            .expect("apply tombstones on B");
+        assert_eq!(rep_b.deleted_notes, 2, "B must delete both stale zhengdian notes");
+        assert_eq!(rep_b.added_notes, 1, "B must receive renamed note under 整点");
+        assert!(
+            store_b
+                .search_notes(None, Some("personal"), Some("zhengdian"))
+                .unwrap()
+                .is_empty(),
+            "B must have no lingering zhengdian notes"
+        );
+        let b_整点 = store_b
+            .search_notes(None, Some("personal"), Some("整点"))
+            .unwrap();
+        assert_eq!(b_整点.len(), 1);
+        assert_eq!(b_整点[0].title, "架构约定");
+
+        let backup_dir_b = tmp_b.path.join("backups").join("deleted-notes");
+        assert!(
+            fs::read_dir(&backup_dir_b)
+                .map(|rd| rd.filter_map(|e| e.ok()).count() >= 2)
+                .unwrap_or(false),
+            "Node B must archive deleted notes into backups/deleted-notes"
+        );
+
+        // 3. Re-creating or saving a note clears tombstone, and strictly newer remote edit overrides older tombstone
+        store_a
+            .record_personal_note_tombstone("整点", "reborn-note", "old-hash", "2020-01-01 00:00:00")
+            .expect("record old tombstone");
+        let newer_remote_snap = PersonalSyncSnapshot {
+            device_name: "NodeB".to_string(),
+            notes: vec![PersonalSyncNote {
+                project: "整点".to_string(),
+                slug: "reborn-note".to_string(),
+                title: "重生笔记".to_string(),
+                content: "# 重生笔记\n\n- 删后远程有更新。\n".to_string(),
+                content_hash: content_hash("# 重生笔记\n\n- 删后远程有更新。\n"),
+                trigger_hint: "测试".to_string(),
+                pinned: false,
+                version: 2,
+                updated_at: "2099-01-01 00:00:00".to_string(),
+                revision_hashes: vec![],
+            }],
+            habits: vec![],
+            project_identities: vec![],
+            deleted_notes: vec![],
+        };
+        let rep_reborn = store_a
+            .apply_personal_sync_snapshot("NodeB", &newer_remote_snap)
+            .expect("apply newer remote note");
+        assert_eq!(rep_reborn.added_notes, 1);
+
+        // 4. Local note newer than incoming remote tombstone with different content is preserved
+        let stale_remote_tomb_snap = PersonalSyncSnapshot {
+            device_name: "NodeB".to_string(),
+            notes: vec![],
+            habits: vec![],
+            project_identities: vec![],
+            deleted_notes: vec![PersonalSyncTombstone {
+                project: "整点".to_string(),
+                slug: "reborn-note".to_string(),
+                deleted_at: "2020-01-01 00:00:00".to_string(),
+                content_hash: "different-old-hash".to_string(),
+            }],
+        };
+        let rep_keep_local = store_a
+            .apply_personal_sync_snapshot("NodeB", &stale_remote_tomb_snap)
+            .expect("apply stale remote tombstone");
+        assert_eq!(rep_keep_local.deleted_notes, 0);
+        assert!(
+            !store_a
+                .search_notes(Some("重生笔记"), Some("personal"), Some("整点"))
+                .unwrap()
+                .is_empty(),
+            "newer local note must survive older remote tombstone"
+        );
+    }
+
+    #[test]
+    fn test_deleted_worktree_recovery_and_canonicalize_project_alias() {
+        let tmp = TempDirGuard::new("wt-alias-canon");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let main_repo = tmp.path.join("zhengdian");
+        fs::create_dir_all(&main_repo).unwrap();
+
+        // 1. Path mapping `/tmp/.../zhengdian -> 整点` resolves deleted worktree & explicit alias
+        store
+            .add_project_path("整点", &main_repo.to_string_lossy())
+            .expect("bind zhengdian to 整点");
+        let deleted_wt = tmp
+            .path
+            .join("zhengdian.worktrees")
+            .join("feat-tf")
+            .to_string_lossy()
+            .to_string();
+        assert!(!Path::new(&deleted_wt).exists());
+
+        let mappings = store.list_project_mapping_records().unwrap();
+        let identities = store.list_project_identities().unwrap();
+        assert_eq!(
+            resolve_project_for_paths_with_identities(&mappings, &identities, &[deleted_wt.clone()]),
+            "整点"
+        );
+        assert_eq!(
+            store.resolve_project_with_optional_path(None, Some(&deleted_wt), &[]),
+            "整点"
+        );
+        assert_eq!(
+            store.resolve_project_with_optional_path(Some("zhengdian"), None, &[]),
+            "整点"
+        );
+        assert_eq!(store.resolve_project_for_cwd(Some(&deleted_wt)), "整点");
+        assert_eq!(
+            store
+                .bootstrap_project(Some("zhengdian"), None)
+                .unwrap()
+                .resolved_project,
+            "整点"
+        );
+        assert_eq!(
+            store
+                .bootstrap_project(None, Some(&deleted_wt))
+                .unwrap()
+                .resolved_project,
+            "整点"
+        );
+
+        // 2. Synced Git remote identity `github.com/zkl2333/zhengdian -> 整点` canonicalizes without local path mapping
+        let remote_only_identities = vec![SyncProjectIdentity {
+            repo_identity: "github.com/zkl2333/zhengdian".to_string(),
+            project: "整点".to_string(),
+            manual: true,
+            updated_at: "2026-12-05 12:00:00".to_string(),
+        }];
+        assert_eq!(
+            canonicalize_project_alias("zhengdian", &[], &remote_only_identities),
+            "整点"
+        );
+        assert_eq!(
+            canonicalize_project_alias("ZHENGDIAN", &[], &remote_only_identities),
+            "整点"
+        );
+        assert_eq!(
+            resolve_project_for_paths_with_identities(
+                &[],
+                &remote_only_identities,
+                &["/nonexistent/ws/zhengdian.worktrees/fix-1".to_string()]
+            ),
+            "整点"
+        );
+
+        // 3. Generic names & short (<4 chars) names must NOT be falsely merged via remote leaf
+        let generic_identities = vec![
+            SyncProjectIdentity {
+                repo_identity: "github.com/org/core".to_string(),
+                project: "核心引擎".to_string(),
+                manual: true,
+                updated_at: "2026-12-05 12:00:00".to_string(),
+            },
+            SyncProjectIdentity {
+                repo_identity: "github.com/org/api".to_string(),
+                project: "网关".to_string(),
+                manual: true,
+                updated_at: "2026-12-05 12:00:00".to_string(),
+            },
+        ];
+        assert_eq!(
+            canonicalize_project_alias("core", &[], &generic_identities),
+            "core"
+        );
+        assert_eq!(
+            canonicalize_project_alias("api", &[], &generic_identities),
+            "api"
+        );
+        assert_eq!(
+            canonicalize_project_alias("通用", &mappings, &remote_only_identities),
+            "通用"
+        );
+        assert_eq!(
+            canonicalize_project_alias("", &mappings, &remote_only_identities),
+            ""
+        );
     }
 }

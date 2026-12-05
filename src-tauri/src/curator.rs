@@ -2179,6 +2179,65 @@ fn invoke_curator_cli(
     }
 }
 
+fn score_curation_clue(c: &Clue) -> i64 {
+    let mut score: i64 = 0;
+    if !c.related_note_id.trim().is_empty() || !c.related_skill_slug.trim().is_empty() {
+        score += 1000;
+    }
+    if c.source == "mcp" {
+        score += 500;
+    }
+    if c.signal_kind == "用户纠正" {
+        score += 300;
+    }
+    score += (c.triage_priority.clamp(0, 5) as i64) * 50;
+    score
+}
+
+/// 高价值与同项目聚批优先出队：
+/// 按 `(score DESC, created_at DESC, id ASC)` 排序，优先挑选与榜首线索同项目的线索，不足 `limit` 再按全局得分序补齐。
+pub fn select_priority_curation_batch(clues: &[Clue], limit: usize) -> Vec<String> {
+    if limit == 0 || clues.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ranked: Vec<(i64, &Clue)> = clues
+        .iter()
+        .map(|c| (score_curation_clue(c), c))
+        .collect();
+    ranked.sort_by(|(sa, a), (sb, b)| {
+        sb.cmp(sa)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let primary_project = ranked[0].1.project.trim();
+    let mut selected = Vec::with_capacity(limit.min(ranked.len()));
+    let mut seen_ids = HashSet::new();
+
+    for (_, c) in &ranked {
+        if selected.len() >= limit {
+            break;
+        }
+        if c.project.trim() == primary_project && seen_ids.insert(c.id.clone()) {
+            selected.push(c.id.clone());
+        }
+    }
+
+    if selected.len() < limit {
+        for (_, c) in &ranked {
+            if selected.len() >= limit {
+                break;
+            }
+            if c.project.trim() != primary_project && seen_ids.insert(c.id.clone()) {
+                selected.push(c.id.clone());
+            }
+        }
+    }
+
+    selected
+}
+
 pub fn curate_clues_with_cli(
     data_dir: PathBuf,
     clue_ids: Option<Vec<String>>,
@@ -2210,14 +2269,26 @@ pub fn curate_clues_with_cli(
     let pending_all = store.list_clues(Some("pending"))?;
     let batch: Vec<Clue> = match clue_ids {
         Some(ref ids) if !ids.is_empty() => {
-            let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
-            pending_all
+            let mut by_id: HashMap<String, Clue> = pending_all
                 .into_iter()
-                .filter(|c| id_set.contains(c.id.as_str()))
+                .map(|c| (c.id.clone(), c))
+                .collect();
+            ids.iter()
+                .filter_map(|id| by_id.remove(id))
                 .take(MAX_CLUES_PER_BATCH)
                 .collect()
         }
-        _ => pending_all.into_iter().take(MAX_CLUES_PER_BATCH).collect(),
+        _ => {
+            let selected_ids = select_priority_curation_batch(&pending_all, MAX_CLUES_PER_BATCH);
+            let mut by_id: HashMap<String, Clue> = pending_all
+                .into_iter()
+                .map(|c| (c.id.clone(), c))
+                .collect();
+            selected_ids
+                .into_iter()
+                .filter_map(|id| by_id.remove(&id))
+                .collect()
+        }
     };
 
     if batch.is_empty() {
@@ -4623,5 +4694,121 @@ mod tests {
         assert_eq!(delete_after, "");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_select_priority_curation_batch_prioritizes_recurrence_mcp_and_same_project() {
+        let make_clue = |id: &str,
+                         project: &str,
+                         source: &str,
+                         signal_kind: &str,
+                         priority: u8,
+                         related_note_id: &str,
+                         related_skill_slug: &str,
+                         created_at: &str| Clue {
+            id: id.to_string(),
+            source: source.to_string(),
+            canonical_thread_id: None,
+            project_path: None,
+            project: project.to_string(),
+            signal_kind: signal_kind.to_string(),
+            title: id.to_string(),
+            summary: String::new(),
+            anchors: vec![],
+            snippet: String::new(),
+            status: "pending".to_string(),
+            proposal_id: None,
+            created_at: created_at.to_string(),
+            triage_status: "keep".to_string(),
+            triage_priority: priority,
+            triage_reason: String::new(),
+            related_note_id: related_note_id.to_string(),
+            related_skill_slug: related_skill_slug.to_string(),
+        };
+
+        let mut clues = Vec::new();
+        // 10 low-priority clues in another project with newer timestamps
+        for i in 0..10 {
+            clues.push(make_clue(
+                &format!("low-other-{i:02}"),
+                "other-proj",
+                "codex",
+                "踩坑排障",
+                1,
+                "",
+                "",
+                "2026-12-05 12:30:00",
+            ));
+        }
+        // High-scoring clue in other-proj (mcp + user correction = 500 + 300 + 200 = 1000)
+        clues.push(make_clue(
+            "mcp-other",
+            "other-proj",
+            "mcp",
+            "用户纠正",
+            4,
+            "",
+            "",
+            "2026-12-05 11:00:00",
+        ));
+        // Skill recurrence clue in other-proj (1000 + 150 = 1150)
+        clues.push(make_clue(
+            "skill-rec-other",
+            "other-proj",
+            "claude",
+            "踩坑排障",
+            3,
+            "",
+            "release-gate",
+            "2026-12-05 10:00:00",
+        ));
+
+        // Top-scoring recurrence clue in zhengdian (1000 + 300 + 200 = 1500)
+        clues.push(make_clue(
+            "rec-zhengdian",
+            "zhengdian",
+            "claude",
+            "用户纠正",
+            4,
+            "personal-zhengdian-boot",
+            "",
+            "2026-12-05 09:00:00",
+        ));
+        // MCP clue in zhengdian (500 + 150 = 650)
+        clues.push(make_clue(
+            "mcp-zhengdian",
+            "zhengdian",
+            "mcp",
+            "外部记忆",
+            3,
+            "",
+            "",
+            "2026-12-05 09:05:00",
+        ));
+        // Lower-priority clue in zhengdian (50), must still cluster into zhengdian batch before other-proj
+        clues.push(make_clue(
+            "low-zhengdian",
+            "zhengdian",
+            "codex",
+            "踩坑排障",
+            1,
+            "",
+            "",
+            "2026-12-05 08:00:00",
+        ));
+
+        let batch = select_priority_curation_batch(&clues, 5);
+        assert_eq!(
+            batch,
+            vec![
+                "rec-zhengdian",
+                "mcp-zhengdian",
+                "low-zhengdian",
+                "skill-rec-other",
+                "mcp-other",
+            ]
+        );
+        assert!(select_priority_curation_batch(&clues, 0).is_empty());
+        assert!(select_priority_curation_batch(&[], 8).is_empty());
     }
 }

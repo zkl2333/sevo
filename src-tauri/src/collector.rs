@@ -14,7 +14,7 @@ use crate::models::{
     SourceCursor, SyncProjectIdentity,
 };
 use crate::store::{
-    extract_existing_anchor_paths, normalize_dir_path, normalize_path_for_compare,
+    extract_existing_anchor_paths, normalize_dir_path,
     resolve_project_for_paths_with_identities, truncate_chars, SevoStore,
 };
 
@@ -30,7 +30,6 @@ pub const DEFAULT_SESSION_IDLE_SECS: u64 = 900;
 const MEMORY_DEDUP_SOURCE: &str = "__memory_dedup__";
 const MEMORY_DEDUP_LOCATOR: &str = "__global__";
 const MAX_DEDUP_HASHES: usize = 2500;
-const REPO_RULE_MAX_DEPTH: usize = 4;
 
 struct IngestSourceDef {
     id: &'static str,
@@ -140,9 +139,9 @@ const INGEST_SOURCE_CATALOG: &[IngestSourceDef] = &[
     IngestSourceDef {
         id: "cursor_and_repo_rules",
         category: "memory",
-        label: "Cursor 规则记忆与绑定仓库规则",
-        description: "只读读取 Cursor 个人规则与候选记忆，并扫描已绑定项目的仓库规则文件",
-        location_hint: "Cursor state.vscdb (ItemTable) · 已绑定仓库 AGENTS.md / CLAUDE.md / .cursor/rules/*.mdc",
+        label: "Cursor 个人记忆",
+        description: "只读采集 Cursor 全局个人偏好与候选记忆",
+        location_hint: "Cursor state.vscdb",
     },
 ];
 
@@ -311,11 +310,7 @@ impl CollectorRoots {
     }
 }
 
-fn detect_ingest_source(
-    source_id: &str,
-    roots: &CollectorRoots,
-    mappings: &[ProjectMappingRecord],
-) -> bool {
+fn detect_ingest_source(source_id: &str, roots: &CollectorRoots) -> bool {
     match source_id {
         "tspace" => roots
             .tspace_root
@@ -396,15 +391,11 @@ fn detect_ingest_source(
                     || r.join("cli").join("memories").join("projects").is_dir()
             })
             .unwrap_or(false),
-        "cursor_and_repo_rules" => {
-            let has_cursor_db = roots
-                .cursor_root
-                .as_ref()
-                .map(|r| r.join("globalStorage").join("state.vscdb").is_file())
-                .unwrap_or(false);
-            let has_bound_repo = mappings.iter().any(|m| Path::new(&m.dir_path).is_dir());
-            has_cursor_db || has_bound_repo
-        }
+        "cursor_and_repo_rules" => roots
+            .cursor_root
+            .as_ref()
+            .map(|r| r.join("globalStorage").join("state.vscdb").is_file())
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -433,7 +424,6 @@ fn format_platform_location_hint(raw: &str) -> String {
 pub fn build_ingest_state(store: &SevoStore, roots: &CollectorRoots) -> Result<IngestState, String> {
     let disabled = store.get_disabled_ingest_sources()?;
     let counts = store.count_clues_by_source()?;
-    let mappings = store.list_project_mapping_records().unwrap_or_default();
     let last_scanned_at = store.get_last_ingest_scanned_at()?;
 
     let sources = INGEST_SOURCE_CATALOG
@@ -444,7 +434,7 @@ pub fn build_ingest_state(store: &SevoStore, roots: &CollectorRoots) -> Result<I
             label: def.label.to_string(),
             description: def.description.to_string(),
             location_hint: format_platform_location_hint(def.location_hint),
-            detected: detect_ingest_source(def.id, roots, &mappings),
+            detected: detect_ingest_source(def.id, roots),
             enabled: !disabled.contains(def.id),
             captured_count: counts.get(def.id).copied().unwrap_or(0),
         })
@@ -695,7 +685,6 @@ pub fn scan_sessions_with_roots_and_options(
                 ),
                 "cursor_and_repo_rules" => scan_cursor_and_repo_rules(
                     store,
-                    &mappings,
                     roots.cursor_root.as_deref(),
                     now_ms,
                     &mut memory_budget,
@@ -5996,85 +5985,7 @@ fn scan_zcode_memory(
     stat
 }
 
-// ==================== 10. Cursor Rules/Memories & Bound Repo Rules ====================
-
-fn collect_repo_rule_files(
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<PathBuf>,
-) {
-    if !dir.is_dir() || has_sevo_managed_marker(dir) {
-        return;
-    }
-
-    // 1. Prefer AGENTS.md before CLAUDE.md in the same directory so canonical dedup prefers AGENTS.md
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let candidate = dir.join(name);
-        if candidate.symlink_metadata().is_ok() {
-            out.push(candidate);
-        }
-    }
-
-    // 2. Inspect .cursor/rules/*.mdc and *.md explicitly
-    let cursor_rules_dir = dir.join(".cursor").join("rules");
-    if let Ok(meta) = fs::symlink_metadata(&cursor_rules_dir) {
-        if meta.file_type().is_dir() && !has_sevo_managed_marker(&cursor_rules_dir) {
-            let mut rule_entries: Vec<PathBuf> = fs::read_dir(&cursor_rules_dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .collect();
-            rule_entries.sort();
-            for p in rule_entries {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    let lower = fname.to_ascii_lowercase();
-                    if (lower.ends_with(".mdc") || lower.ends_with(".md")) && !lower.contains(".bak") {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-    }
-
-    if depth == 0 {
-        return;
-    }
-
-    let mut subdirs: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    subdirs.sort();
-
-    for sub in subdirs {
-        let Ok(meta) = fs::symlink_metadata(&sub) else {
-            continue;
-        };
-        if !meta.file_type().is_dir() {
-            // Skip files and symlinked directories (avoid symlink cycles)
-            continue;
-        }
-        let Some(name) = sub.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if is_blacklisted_dir_name(name) || name.eq_ignore_ascii_case(".cursor") {
-            continue;
-        }
-        if name.eq_ignore_ascii_case(".claude") {
-            // Skip .claude/worktrees/ copies and .claude internal dirs inside repos
-            continue;
-        }
-        if has_sevo_managed_marker(&sub) {
-            continue;
-        }
-        collect_repo_rule_files(&sub, depth - 1, out);
-    }
-}
+// ==================== 10. Cursor Personal Memories ====================
 
 fn scan_cursor_item_table_memories(
     store: &SevoStore,
@@ -6297,7 +6208,6 @@ fn scan_cursor_item_table_memories(
 
 fn scan_cursor_and_repo_rules(
     store: &SevoStore,
-    mappings: &[ProjectMappingRecord],
     cursor_root: Option<&Path>,
     now_ms: i64,
     remaining_budget: &mut usize,
@@ -6313,79 +6223,15 @@ fn scan_cursor_and_repo_rules(
     let has_cursor = cursor_root
         .map(|r| r.join("globalStorage").join("state.vscdb").is_file())
         .unwrap_or(false);
-    let existing_mappings: Vec<&ProjectMappingRecord> = mappings
-        .iter()
-        .filter(|m| Path::new(&m.dir_path).is_dir())
-        .collect();
 
-    if !has_cursor && existing_mappings.is_empty() {
-        stat.skipped_reason = Some("未检测到 Cursor 数据库且尚未绑定可用项目目录".to_string());
+    if !has_cursor {
+        stat.skipped_reason = Some("未检测到 Cursor 本地数据库".to_string());
         return stat;
     }
 
-    // 1. Cursor ItemTable personal rules & pending memories
+    // 仅扫描 Cursor ItemTable 中的全局个人偏好与候选记忆，不再采集项目内受 Git 管理的静态规则文件
     if let Some(root) = cursor_root.filter(|p| p.exists()) {
         scan_cursor_item_table_memories(store, root, now_ms, remaining_budget, dedup, &mut stat);
-    }
-
-    // 2. Bound repository rules (AGENTS.md / independent CLAUDE.md / .cursor/rules/*.mdc)
-    let mut seen_canonical_files: HashSet<String> = HashSet::new();
-    // 同一项目若同时绑定了主仓与多个 git worktree，相同相对路径的规则文件只采一次，防止 AGENTS.md 被重复切片
-    let mut seen_project_rel: HashSet<(String, String)> = HashSet::new();
-    for mapping in existing_mappings {
-        let root_dir = PathBuf::from(&mapping.dir_path);
-        let mut rule_files = Vec::new();
-        collect_repo_rule_files(&root_dir, REPO_RULE_MAX_DEPTH, &mut rule_files);
-
-        for file in rule_files {
-            let Some(canonical) = resolve_rule_file_safely(&file) else {
-                continue;
-            };
-            let canonical_cmp = normalize_path_for_compare(&canonical.to_string_lossy());
-            if !seen_canonical_files.insert(canonical_cmp) {
-                continue;
-            }
-            let rel_label = file
-                .strip_prefix(&root_dir)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| {
-                    file.file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("AGENTS.md")
-                        .to_string()
-                });
-            let canonical_str = normalize_dir_path(&canonical.to_string_lossy());
-            let resolved_project = classify_project_for_store(
-                store,
-                mappings,
-                &[canonical_str.clone()],
-                Some(&canonical_str),
-            );
-            if !seen_project_rel.insert((
-                resolved_project.to_ascii_lowercase(),
-                rel_label.to_ascii_lowercase(),
-            )) {
-                continue;
-            }
-            let title_prefix = format!("仓库规则({rel_label})");
-            let updated_prefix = format!("仓库规则更新({rel_label})");
-
-            scan_markdown_memory_file(
-                store,
-                "cursor_and_repo_rules",
-                &file,
-                &rel_label,
-                &resolved_project,
-                Some(&mapping.dir_path),
-                "仓库规则",
-                &title_prefix,
-                &updated_prefix,
-                now_ms,
-                remaining_budget,
-                dedup,
-                &mut stat,
-            );
-        }
     }
 
     stat
@@ -7381,28 +7227,75 @@ pnpm test
             .expect("bind repo");
 
         let roots = CollectorRoots::default();
+        // Bound repository alone without Cursor state.vscdb must NOT mark cursor_and_repo_rules detected
+        let state_without_cursor = build_ingest_state(&store, &roots).expect("ingest state");
+        assert!(
+            !state_without_cursor
+                .sources
+                .iter()
+                .find(|s| s.id == "cursor_and_repo_rules")
+                .unwrap()
+                .detected,
+            "bound repo alone must not detect cursor_and_repo_rules"
+        );
+
         let res = scan_sessions_with_roots(
             &store,
             &roots,
             Some(&["cursor_and_repo_rules".to_string()]),
             now_ms,
         )
-        .expect("scan repo rules");
+        .expect("scan without cursor db");
 
-        // Expect exactly 3 clues: root AGENTS.md + renderer/CLAUDE.md + .cursor/rules/ipc-style.mdc
-        assert_eq!(res.total_added, 3, "stats: {:?}", res.sources);
+        // Repository static AGENTS.md / CLAUDE.md / .cursor/rules/*.mdc must never produce clues
+        assert_eq!(res.total_added, 0, "repo rules must be ignored: {:?}", res.sources);
+        assert!(store.list_clues(Some("pending")).unwrap().is_empty());
+
+        // Cursor state.vscdb personal memory must still be detected and ingested normally
+        let cursor_root = tmp.path.join("cursor-user");
+        let cursor_db_dir = cursor_root.join("globalStorage");
+        fs::create_dir_all(&cursor_db_dir).unwrap();
+        {
+            let conn = Connection::open(cursor_db_dir.join("state.vscdb")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+                params![
+                    "aicontext.personalContext",
+                    "- 始终保留现有文档注释与类型约束，不擅自删除外部接口注释"
+                ],
+            )
+            .unwrap();
+        }
+        let roots_with_cursor = CollectorRoots {
+            cursor_root: Some(cursor_root),
+            ..Default::default()
+        };
+        let state_with_cursor = build_ingest_state(&store, &roots_with_cursor).expect("state with cursor");
+        assert!(
+            state_with_cursor
+                .sources
+                .iter()
+                .find(|s| s.id == "cursor_and_repo_rules")
+                .unwrap()
+                .detected
+        );
+        let res_cursor = scan_sessions_with_roots(
+            &store,
+            &roots_with_cursor,
+            Some(&["cursor_and_repo_rules".to_string()]),
+            now_ms + 1_000,
+        )
+        .expect("scan cursor memory");
+        assert_eq!(res_cursor.total_added, 1, "stats: {:?}", res_cursor.sources);
         let clues = store.list_clues(Some("pending")).unwrap();
-        assert_eq!(clues.len(), 3);
-        assert!(clues.iter().all(|c| c.signal_kind == "仓库规则"));
-        assert!(clues.iter().all(|c| c.project == "桌面客户端"));
-        assert!(clues.iter().any(|c| c.title.contains("打包校验")));
-        assert!(clues.iter().any(|c| c.title.contains("渲染层规范")));
-        assert!(clues
-            .iter()
-            .any(|c| c.title.contains("命名约定") && c.summary.contains("src/ipc/**/*.ts")));
-        assert!(clues.iter().all(|c| !c.snippet.contains("严禁回流采集")
-            && !c.snippet.contains("worktree 副本")
-            && !c.snippet.contains("SEVO_EDITOR_INTERNAL_RUN")));
+        assert_eq!(clues.len(), 1);
+        assert_eq!(clues[0].source, "cursor_and_repo_rules");
+        assert!(clues[0].snippet.contains("始终保留现有文档注释"));
+        assert!(clues.iter().all(|c| c.signal_kind != "仓库规则"));
     }
 
     #[test]

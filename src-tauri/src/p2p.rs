@@ -94,6 +94,8 @@ struct PersonalSyncResponse {
     peer_updated_notes: usize,
     peer_conflict_proposals: usize,
     peer_added_habits: usize,
+    #[serde(default)]
+    peer_deleted_notes: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -762,8 +764,10 @@ impl P2pManager {
             .lock_store()?
             .apply_personal_sync_snapshot(&peer.device_name, &resp.snapshot)?;
 
-        let pulled_notes = local_apply.added_notes + local_apply.updated_notes;
-        let pushed_notes = resp.peer_added_notes + resp.peer_updated_notes;
+        let pulled_notes =
+            local_apply.added_notes + local_apply.updated_notes + local_apply.deleted_notes;
+        let pushed_notes =
+            resp.peer_added_notes + resp.peer_updated_notes + resp.peer_deleted_notes;
         let synced_habits = local_apply.added_habits + resp.peer_added_habits;
         let conflict_proposals = local_apply.conflict_proposals;
 
@@ -1198,13 +1202,27 @@ async fn handle_personal_connection(conn: Connection, store: Arc<StdMutex<SevoSt
             return;
         };
 
+        let changed_notes =
+            apply_report.added_notes + apply_report.updated_notes + apply_report.deleted_notes;
         let status_text = if apply_report.conflict_proposals > 0 {
             format!("已同步（{} 篇并发冲突待确认）", apply_report.conflict_proposals)
-        } else if apply_report.added_notes + apply_report.updated_notes + apply_report.added_habits > 0 {
-            format!(
-                "已同步（收到 {} 篇笔记）",
-                apply_report.added_notes + apply_report.updated_notes
-            )
+        } else if changed_notes + apply_report.added_habits > 0 {
+            if apply_report.deleted_notes > 0
+                && apply_report.added_notes + apply_report.updated_notes == 0
+            {
+                format!("已同步 · 清理 {} 篇已删除笔记", apply_report.deleted_notes)
+            } else if apply_report.deleted_notes > 0 {
+                format!(
+                    "已同步 · 收到 {} 篇笔记，清理 {} 篇",
+                    apply_report.added_notes + apply_report.updated_notes,
+                    apply_report.deleted_notes
+                )
+            } else {
+                format!(
+                    "已同步（收到 {} 篇笔记）",
+                    apply_report.added_notes + apply_report.updated_notes
+                )
+            }
         } else {
             "已是最新".to_string()
         };
@@ -1216,6 +1234,7 @@ async fn handle_personal_connection(conn: Connection, store: Arc<StdMutex<SevoSt
             peer_updated_notes: apply_report.updated_notes,
             peer_conflict_proposals: apply_report.conflict_proposals,
             peer_added_habits: apply_report.added_habits,
+            peer_deleted_notes: apply_report.deleted_notes,
         }
     };
 
