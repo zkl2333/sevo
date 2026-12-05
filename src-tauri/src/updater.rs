@@ -12,8 +12,8 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use crate::curator;
 use crate::p2p::P2pManager;
 
-/// 常规后台巡检间隔：4 小时（对齐 Hermesh）
-pub const CHECK_INTERVAL_MS: u64 = 4 * 60 * 60 * 1000;
+/// 常规后台巡检间隔：45 分钟
+pub const CHECK_INTERVAL_MS: u64 = 45 * 60 * 1000;
 /// 失败重试指数退避：5 分钟 -> 30 分钟 -> 120 分钟（跨重启持久化）
 pub const BACKOFF_MINUTES: [u64; 3] = [5, 30, 120];
 /// 稍后提醒静音时长：24 小时
@@ -314,6 +314,20 @@ impl UpdaterController {
                         .is_some()
             })
             .unwrap_or(false)
+    }
+
+    pub fn should_check_on_cold_start(&self) -> bool {
+        if self.is_dev_build || self.is_ready_to_install() {
+            return false;
+        }
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+        guard.prefs.failures == 0
+            && !matches!(
+                guard.phase.as_str(),
+                "checking" | "downloading" | "installing" | "unsupported"
+            )
     }
 
     pub fn should_auto_install_now(&self, window_visible: bool, automation_running: bool) -> bool {
@@ -727,7 +741,7 @@ pub fn is_version_skipped(prefs: &UpdaterPrefs, version: &str) -> bool {
     !v.is_empty() && prefs.skipped_versions.iter().any(|item| item == v)
 }
 
-/// 计算距离下一次后台巡检的毫秒延迟（对齐 Hermesh：正常 4h，失败 5m / 30m / 120m）
+/// 计算距离下一次后台巡检的毫秒延迟（正常 45m，失败 5m / 30m / 120m）
 pub fn next_check_delay_ms(
     checked_at: Option<i64>,
     attempted_at: Option<i64>,
@@ -929,15 +943,15 @@ mod tests {
         let now = 1_000_000_000i64;
         // 首次从未检查 -> 立即检查
         assert_eq!(next_check_delay_ms(None, None, 0, now), 0);
-        // 刚检查过 1 小时 -> 还剩 3 小时
-        let one_hour_ago = now - 60 * 60 * 1000;
+        // 刚检查过 15 分钟 -> 还剩 30 分钟
+        let fifteen_mins_ago = now - 15 * 60 * 1000;
         assert_eq!(
-            next_check_delay_ms(Some(one_hour_ago), None, 0, now),
-            3 * 60 * 60 * 1000
+            next_check_delay_ms(Some(fifteen_mins_ago), None, 0, now),
+            30 * 60 * 1000
         );
-        // 4 小时前检查过 -> 立即检查
-        let five_hours_ago = now - 5 * 60 * 60 * 1000;
-        assert_eq!(next_check_delay_ms(Some(five_hours_ago), None, 0, now), 0);
+        // 45 分钟前（50 分钟前）检查过 -> 立即检查
+        let fifty_mins_ago = now - 50 * 60 * 1000;
+        assert_eq!(next_check_delay_ms(Some(fifty_mins_ago), None, 0, now), 0);
         // 失败退避：1次=5m, 2次=30m, 3次+=120m
         assert_eq!(next_check_delay_ms(Some(now), Some(now), 1, now), 5 * 60_000);
         assert_eq!(
@@ -1052,5 +1066,56 @@ mod tests {
         assert!(!dir.join("sevo-mcp.exe.old").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_should_check_on_cold_start_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-updater-cold-start-test-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let make_ctrl = |is_dev_build: bool, failures: u32, phase: &str| UpdaterController {
+            data_dir: dir.clone(),
+            current_version: "0.6.3".to_string(),
+            is_dev_build,
+            inner: Mutex::new(UpdaterInner {
+                prefs: UpdaterPrefs {
+                    checked_at: Some(now_ms()),
+                    failures,
+                    ..UpdaterPrefs::default()
+                },
+                phase: phase.to_string(),
+                version: String::new(),
+                date: String::new(),
+                body: String::new(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                error_reason: String::new(),
+                error_message: String::new(),
+                error_detail: String::new(),
+                cached: None,
+                window_hidden_since: None,
+            }),
+            installing_guard: AtomicBool::new(false),
+            wake_notify: tokio::sync::Notify::new(),
+        };
+
+        // 1. Release build, idle, failures == 0 -> even if checked_at is recent, cold start MUST check
+        assert!(make_ctrl(false, 0, "idle").should_check_on_cold_start());
+        assert!(make_ctrl(false, 0, "current").should_check_on_cold_start());
+
+        // 2. Dev build -> skipped
+        assert!(!make_ctrl(true, 0, "idle").should_check_on_cold_start());
+
+        // 3. Historical failures > 0 -> defer to exponential backoff
+        assert!(!make_ctrl(false, 1, "error").should_check_on_cold_start());
+
+        // 4. Active / unsupported phases -> skipped
+        for blocked_phase in ["checking", "downloading", "installing", "unsupported"] {
+            assert!(
+                !make_ctrl(false, 0, blocked_phase).should_check_on_cold_start(),
+                "phase {blocked_phase} must block cold-start check"
+            );
+        }
     }
 }

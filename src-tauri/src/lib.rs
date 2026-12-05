@@ -1552,7 +1552,7 @@ pub fn run() {
                 }
             });
 
-            // 后台无感升级调度器：15s 启动验活 + 4h 静默巡检预下载 + 托盘闲置 10 分钟无任务自动静默升级
+            // 后台无感升级调度器：15s 启动验活 + 冷启动静默必查 + 45m 巡检预下载 + 托盘闲置 10 分钟无任务自动静默升级
             let upd_app = app.handle().clone();
             let upd_ctrl = updater_bg.clone();
             let upd_auto = automation_upd.clone();
@@ -1563,17 +1563,21 @@ pub fn run() {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                 upd_ctrl.mark_startup_healthy();
 
-                // 启动 30 秒后开始首次静默巡检（开发构建跳过后台自动巡检，仅响应手动检查）
+                // 启动约 30 秒后开始首次静默巡检（开发构建跳过后台自动巡检，仅响应手动检查）
                 let is_dev = cfg!(debug_assertions);
                 let mut first_round = true;
                 loop {
                     if !is_dev {
                         if first_round {
                             first_round = false;
-                            let initial_wait = upd_ctrl.next_delay_ms().max(15_000);
                             upd_ctrl
-                                .wait_for_wake_or(std::time::Duration::from_millis(initial_wait))
+                                .wait_for_wake_or(std::time::Duration::from_millis(15_000))
                                 .await;
+                            if upd_ctrl.should_check_on_cold_start() {
+                                let _ = upd_ctrl
+                                    .check_for_updates(&upd_app, false, upd_auto.is_running())
+                                    .await;
+                            }
                         }
                         if !upd_ctrl.is_ready_to_install() && upd_ctrl.next_delay_ms() == 0 {
                             let _ = upd_ctrl

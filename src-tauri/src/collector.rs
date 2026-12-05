@@ -633,6 +633,9 @@ pub fn scan_sessions_with_roots_and_options(
             if !selected.contains(src) {
                 continue;
             }
+            let allow_zero_backfill = explicit_targeted
+                && selected.len() == 1
+                && existing_clue_counts.get(src).copied().unwrap_or(0) == 0;
             let stat = match src {
                 "codex_memory" => scan_codex_memory(
                     store,
@@ -655,6 +658,7 @@ pub fn scan_sessions_with_roots_and_options(
                     &mappings,
                     roots.claude_root.as_deref(),
                     now_ms,
+                    allow_zero_backfill,
                     &mut memory_budget,
                     &mut dedup,
                 ),
@@ -680,6 +684,7 @@ pub fn scan_sessions_with_roots_and_options(
                     &mappings,
                     roots.zcode_root.as_deref(),
                     now_ms,
+                    allow_zero_backfill,
                     &mut memory_budget,
                     &mut dedup,
                 ),
@@ -3977,6 +3982,8 @@ struct MemoryCursorExtra {
     #[serde(default)]
     last_rev: i64,
     #[serde(default)]
+    cold_skipped: bool,
+    #[serde(default)]
     items: BTreeMap<String, MemoryCursorItem>,
 }
 
@@ -4051,6 +4058,7 @@ impl CrossSourceDedup {
 #[derive(Debug, Clone, Default)]
 pub struct FrontmatterMeta {
     pub name: Option<String>,
+    pub title: Option<String>,
     pub description: Option<String>,
     pub globs: Option<String>,
     pub always_apply: Option<bool>,
@@ -4308,6 +4316,7 @@ pub fn strip_yaml_frontmatter(raw: &str) -> (FrontmatterMeta, &str) {
             }
             match key.as_str() {
                 "name" => meta.name = Some(val),
+                "title" => meta.title = Some(val),
                 "description" => meta.description = Some(val),
                 "globs" => meta.globs = Some(val),
                 "alwaysapply" => {
@@ -4850,6 +4859,7 @@ fn process_memory_items(
         file_sha256: file_sha256.to_string(),
         partial,
         last_rev: last_seq,
+        cold_skipped: false,
         items: next_items,
     };
     let _ = store.upsert_source_cursor(&SourceCursor {
@@ -4912,6 +4922,187 @@ fn should_skip_same_file_sha(
         return true;
     }
     false
+}
+
+fn first_h1_heading(markdown_body: &str) -> Option<String> {
+    let mut active_fence: Option<(char, usize)> = None;
+    for line in markdown_body.lines() {
+        if update_fence_state(line, &mut active_fence) {
+            continue;
+        }
+        if active_fence.is_none() {
+            if let Some((1, title)) = parse_atx_heading(line) {
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_markdown_topic_card_file(
+    store: &SevoStore,
+    source: &str,
+    path: &Path,
+    display_label: &str,
+    project: &str,
+    project_path: Option<&str>,
+    signal_kind: &'static str,
+    title_prefix: &str,
+    updated_title_prefix: &str,
+    now_ms: i64,
+    allow_zero_backfill: bool,
+    remaining_budget: &mut usize,
+    dedup: &mut CrossSourceDedup,
+    stat: &mut ScanSourceStat,
+) {
+    if let Some(parent) = path.parent() {
+        if has_sevo_managed_marker(parent) {
+            return;
+        }
+    }
+    let Some(canonical) = resolve_rule_file_safely(path) else {
+        return;
+    };
+    let Some((mtime_ms, size)) = file_mtime_and_size(&canonical) else {
+        return;
+    };
+    let locator = normalize_dir_path(&canonical.to_string_lossy());
+    let prev_cursor = store.get_source_cursor(source, &locator).ok().flatten();
+    let prev_extra: MemoryCursorExtra = prev_cursor
+        .as_ref()
+        .and_then(|c| serde_json::from_str(&c.extra_json).ok())
+        .unwrap_or_default();
+
+    let window_ms = if allow_zero_backfill {
+        SINGLE_SOURCE_BACKFILL_WINDOW_MS
+    } else {
+        COLD_START_WINDOW_MS
+    };
+    let cutoff_ms = now_ms - window_ms;
+    let should_backfill_cold =
+        allow_zero_backfill && prev_extra.cold_skipped && mtime_ms >= cutoff_ms;
+
+    if !should_backfill_cold
+        && should_skip_file_fast_path(prev_cursor.as_ref(), mtime_ms, size, now_ms)
+    {
+        return;
+    }
+
+    if prev_cursor.is_none() && mtime_ms < cutoff_ms {
+        let cold_extra = MemoryCursorExtra {
+            schema_version: 1,
+            cold_skipped: true,
+            ..Default::default()
+        };
+        let _ = store.upsert_source_cursor(&SourceCursor {
+            source: source.to_string(),
+            locator,
+            mtime_ms,
+            byte_offset: size,
+            last_seq: 0,
+            extra_json: serde_json::to_string(&cold_extra)
+                .unwrap_or_else(|_| r#"{"coldSkipped":true}"#.to_string()),
+            updated_at: String::new(),
+        });
+        return;
+    }
+
+    let Ok(raw) = fs::read_to_string(&canonical) else {
+        return;
+    };
+    if is_pointer_only_markdown(&raw) || contains_managed_or_internal_marker(&raw) {
+        return;
+    }
+
+    let file_sha256 = sha256_hex(raw.as_bytes());
+    if !should_backfill_cold
+        && should_skip_same_file_sha(store, prev_cursor.as_ref(), &file_sha256, mtime_ms, size, 0)
+    {
+        return;
+    }
+
+    stat.scanned_files += 1;
+    let (meta, body_str) = strip_yaml_frontmatter(&raw);
+    let norm_body = normalize_section_text(body_str);
+    let card_body = if norm_body.chars().count() > 3200 {
+        truncate_chars(&norm_body, 3199)
+    } else {
+        norm_body
+    };
+
+    let mut summary_ctx_parts = Vec::new();
+    if let Some(ref desc) = meta.description {
+        summary_ctx_parts.push(desc.clone());
+    }
+    if let Some(ref globs) = meta.globs {
+        summary_ctx_parts.push(format!("范围: {globs}"));
+    }
+    let file_ctx = if summary_ctx_parts.is_empty() {
+        None
+    } else {
+        Some(summary_ctx_parts.join(" · "))
+    };
+
+    let file_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("记忆卡");
+    let card_title = meta
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| meta.title.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(String::from)
+        .or_else(|| first_h1_heading(&card_body))
+        .unwrap_or_else(|| file_stem.to_string());
+
+    let mut anchors = vec![display_label.to_string()];
+    for tok in extract_anchors_from_texts(&[&card_title, &card_body]) {
+        if anchors.len() >= 8 {
+            break;
+        }
+        if !anchors.iter().any(|a| a == &tok) {
+            anchors.push(tok);
+        }
+    }
+
+    let short_title = truncate_chars(&card_title, 42);
+    let canonical_id = format!("topic_card:{}", display_label.to_ascii_lowercase());
+    let candidate = MemoryItemCandidate {
+        canonical_id,
+        heading_path: card_title.clone(),
+        project_path: project_path.map(String::from),
+        project: project.to_string(),
+        signal_kind,
+        title: format!("{title_prefix}：{short_title}"),
+        updated_title: format!("{updated_title_prefix}：{short_title}"),
+        summary_context: file_ctx,
+        anchors,
+        body: card_body,
+        snippet_header: format!("[来源] {display_label} / {card_title}"),
+    };
+
+    stat.added_clues += process_memory_items(
+        store,
+        source,
+        &locator,
+        mtime_ms,
+        size,
+        0,
+        &file_sha256,
+        prev_cursor.as_ref(),
+        vec![candidate],
+        now_ms,
+        remaining_budget,
+        dedup,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5532,6 +5723,7 @@ fn scan_claude_memory(
     mappings: &[ProjectMappingRecord],
     root: Option<&Path>,
     now_ms: i64,
+    allow_zero_backfill: bool,
     remaining_budget: &mut usize,
     dedup: &mut CrossSourceDedup,
 ) -> ScanSourceStat {
@@ -5608,6 +5800,9 @@ fn scan_claude_memory(
             .collect();
         proj_entries.sort();
         for proj_dir in proj_entries {
+            if *remaining_budget == 0 {
+                break;
+            }
             if !proj_dir.is_dir() || has_sevo_managed_marker(&proj_dir) {
                 continue;
             }
@@ -5623,11 +5818,19 @@ fn scan_claude_memory(
             let mut mem_files = Vec::new();
             collect_md_files_under(&mem_dir, 2, &mut mem_files);
             for file in mem_files {
+                if *remaining_budget == 0 {
+                    break;
+                }
+                let fname = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                // MEMORY.md in Claude project memory dir is purely a link index of sibling topic cards
+                if fname.eq_ignore_ascii_case("MEMORY.md") {
+                    continue;
+                }
                 let rel = file
                     .strip_prefix(root)
                     .map(|p| format!("~/.claude/{}", p.to_string_lossy().replace('\\', "/")))
                     .unwrap_or_else(|_| file.to_string_lossy().to_string());
-                scan_markdown_memory_file(
+                scan_markdown_topic_card_file(
                     store,
                     "claude_memory",
                     &file,
@@ -5638,6 +5841,7 @@ fn scan_claude_memory(
                     "Claude 记忆",
                     "Claude 记忆更新",
                     now_ms,
+                    allow_zero_backfill,
                     remaining_budget,
                     dedup,
                     &mut stat,
@@ -5860,6 +6064,7 @@ fn scan_zcode_memory(
     mappings: &[ProjectMappingRecord],
     root: Option<&Path>,
     now_ms: i64,
+    allow_zero_backfill: bool,
     remaining_budget: &mut usize,
     dedup: &mut CrossSourceDedup,
 ) -> ScanSourceStat {
@@ -5963,7 +6168,7 @@ fn scan_zcode_memory(
                     .map(|p| format!("~/.zcode/{}", p.to_string_lossy().replace('\\', "/")))
                     .unwrap_or_else(|_| file.to_string_lossy().to_string());
 
-                scan_markdown_memory_file(
+                scan_markdown_topic_card_file(
                     store,
                     "zcode_memory",
                     &file,
@@ -5974,6 +6179,7 @@ fn scan_zcode_memory(
                     "ZCode 记忆",
                     "ZCode 记忆更新",
                     now_ms,
+                    allow_zero_backfill,
                     remaining_budget,
                     dedup,
                     &mut stat,
@@ -7586,7 +7792,7 @@ pnpm test
         .unwrap();
         fs::write(
             mem_dir.join("proxy-rule.md"),
-            "---\nname: proxy-rule\ndescription: 前端代理规范\nmetadata:\n  type: project\n  originSessionId: sess_demo_1\n---\n\n## 前端代理约定\n\n所有接口请求统一通过 `src/preload/api.ts` 转发，禁止在渲染进程裸调 fetch，避免触发 Electron CORS 拦截。\n",
+            "---\nname: proxy-rule\ndescription: 前端代理规范\nmetadata:\n  type: project\n  originSessionId: sess_demo_1\n---\n\n## 背景\n\n渲染进程直连会触发 CORS 拦截。\n\n## 根因\n\nElectron 默认启用同源策略校验。\n\n## 命令\n\n所有接口请求统一通过 `src/preload/api.ts` 转发，禁止在渲染进程裸调 fetch。\n",
         )
         .unwrap();
 
@@ -7612,7 +7818,15 @@ pnpm test
         let clues = store.list_clues(Some("pending")).unwrap();
         assert!(clues.iter().all(|c| !c.title.contains("内部注入消息")));
         assert!(clues.iter().any(|c| c.source == "zcode" && c.project == "my-zcode-app"));
-        assert!(clues.iter().any(|c| c.source == "zcode_memory" && c.project == "my-zcode-app"));
+        let zmem_clues: Vec<_> = clues
+            .iter()
+            .filter(|c| c.source == "zcode_memory")
+            .collect();
+        assert_eq!(zmem_clues.len(), 1);
+        assert_eq!(zmem_clues[0].project, "my-zcode-app");
+        assert!(zmem_clues[0].snippet.contains("## 背景"));
+        assert!(zmem_clues[0].snippet.contains("## 根因"));
+        assert!(zmem_clues[0].snippet.contains("## 命令"));
     }
 
     fn make_raw_zstd_frame(payload: &[u8]) -> Vec<u8> {
@@ -8046,5 +8260,162 @@ pnpm test
         assert_eq!(idle_scan.total_added, 1);
         assert_eq!(store.count_source_cursors("tspace").unwrap(), 1);
         assert_eq!(store.list_clues(Some("pending")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_topic_card_whole_file_ingestion_and_cold_start_window() {
+        let tmp = TestTempDir::new("topic-card-whole");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let now_sys = std::time::SystemTime::now();
+        let now_ms = Local::now().timestamp_millis();
+
+        let claude_root = tmp.path.join("claude");
+        let zcode_root = tmp.path.join("zcode");
+        let claude_mem = claude_root.join("projects").join("demo-proj").join("memory");
+        let zcode_mem = zcode_root
+            .join("cli")
+            .join("memories")
+            .join("projects")
+            .join("demo-proj-0123456789abcdef")
+            .join("memory");
+        fs::create_dir_all(&claude_mem).unwrap();
+        fs::create_dir_all(&zcode_mem).unwrap();
+
+        // MEMORY.md index in Claude project memory dir must be skipped
+        fs::write(
+            claude_mem.join("MEMORY.md"),
+            "- [调试卡片](debug-card.md) — 索引\n",
+        )
+        .unwrap();
+
+        // Recent topic card with 3 H2 sections -> must produce strictly 1 whole clue
+        let claude_card = claude_mem.join("debug-card.md");
+        fs::write(
+            &claude_card,
+            "---\ntitle: 构建缓存排障\ndescription: Cargo 编译缓存失效定位\n---\n\n## 背景\n\n增量构建频繁全量重编。\n\n## 根因\n\nCARGO_HOME 路径在不同终端不一致。\n\n## 命令\n\n`export CARGO_HOME=/Users/demo/.cargo`\n",
+        )
+        .unwrap();
+
+        let zcode_card = zcode_mem.join("release-flow.md");
+        fs::write(
+            &zcode_card,
+            "# 发版提速流程\n\n## 背景\n\n旧版 4 小时巡检过慢。\n\n## 根因\n\n冷启动缺少主动检查。\n\n## 命令\n\n`cargo test --lib`\n",
+        )
+        .unwrap();
+
+        // 20-day-old topic card -> must be cold-skipped on initial regular scan (0 clues)
+        let old_card = claude_mem.join("stale-card.md");
+        fs::write(
+            &old_card,
+            "---\nname: stale-card\n---\n\n## 背景\n\n这是一张 20 天前的历史卡片。\n\n## 根因\n\n超过 14 天冷启动窗口。\n\n## 命令\n\n`echo stale`\n",
+        )
+        .unwrap();
+        let twenty_days_ago = now_sys - std::time::Duration::from_secs(20 * 24 * 3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_card)
+            .unwrap()
+            .set_modified(twenty_days_ago)
+            .unwrap();
+
+        let roots = CollectorRoots {
+            claude_root: Some(claude_root),
+            zcode_root: Some(zcode_root),
+            ..Default::default()
+        };
+
+        // 1. Initial regular scan (sources = None): 1 claude card + 1 zcode card = 2 clues; stale 20d card skipped
+        let scan1 = scan_sessions_with_roots(&store, &roots, None, now_ms).expect("scan1");
+        assert_eq!(scan1.total_added, 2, "stats: {:?}", scan1.sources);
+        let clues1 = store.list_clues(Some("pending")).unwrap();
+        assert_eq!(clues1.len(), 2);
+        let c_clue = clues1
+            .iter()
+            .find(|c| c.source == "claude_memory")
+            .expect("claude_memory clue");
+        assert!(c_clue.title.contains("构建缓存排障"));
+        assert!(c_clue.snippet.contains("## 背景"));
+        assert!(c_clue.snippet.contains("## 根因"));
+        assert!(c_clue.snippet.contains("## 命令"));
+        let z_clue = clues1
+            .iter()
+            .find(|c| c.source == "zcode_memory")
+            .expect("zcode_memory clue");
+        assert!(z_clue.title.contains("发版提速流程"));
+        assert!(z_clue.snippet.contains("## 背景"));
+        assert!(z_clue.snippet.contains("## 根因"));
+        assert!(z_clue.snippet.contains("## 命令"));
+
+        // Verify cold-skip cursor exists for stale-card.md
+        let old_locator = normalize_dir_path(&fs::canonicalize(&old_card).unwrap().to_string_lossy());
+        let old_cursor = store
+            .get_source_cursor("claude_memory", &old_locator)
+            .unwrap()
+            .expect("cold-skip cursor for 20d old card");
+        assert!(old_cursor.extra_json.contains("\"coldSkipped\":true"));
+
+        // 2. Subsequent regular scan without edits -> 0 clues
+        let scan2 =
+            scan_sessions_with_roots(&store, &roots, None, now_ms + 5_000).expect("scan2");
+        assert_eq!(scan2.total_added, 0);
+
+        // 3. Edit claude_card body -> generates exactly 1 updated clue
+        fs::write(
+            &claude_card,
+            "---\ntitle: 构建缓存排障\ndescription: Cargo 编译缓存失效定位\n---\n\n## 背景\n\n增量构建频繁全量重编。\n\n## 根因\n\nCARGO_HOME 与 RUSTUP_HOME 未固定。\n\n## 命令\n\n`export CARGO_HOME=/Users/demo/.cargo RUSTUP_HOME=/Users/demo/.rustup`\n",
+        )
+        .unwrap();
+        let scan3 =
+            scan_sessions_with_roots(&store, &roots, None, now_ms + 10_000).expect("scan3");
+        assert_eq!(scan3.total_added, 1);
+        let clues3 = store.list_clues(Some("pending")).unwrap();
+        assert_eq!(clues3.len(), 3);
+        let updated = &clues3[0];
+        assert_eq!(updated.source, "claude_memory");
+        assert!(updated.title.contains("更新"));
+        assert!(updated.snippet.contains("[内容哈希变更]"));
+        assert!(updated.snippet.contains("RUSTUP_HOME"));
+
+        // 4. Fresh store with only 20d old card: regular scan skips it (0 clues),
+        //    explicit single-source scan (allow_zero_backfill = true, 30d window) backfills it (1 clue)
+        let store_backfill = SevoStore::open(tmp.path.join("sevo-backfill")).expect("open backfill");
+        let claude_only_root = tmp.path.join("claude-old-only");
+        let claude_only_mem = claude_only_root
+            .join("projects")
+            .join("legacy-proj")
+            .join("memory");
+        fs::create_dir_all(&claude_only_mem).unwrap();
+        let backfill_card = claude_only_mem.join("legacy-topic.md");
+        fs::write(
+            &backfill_card,
+            "## 背景\n\n老项目经验卡片。\n\n## 根因\n\n20 天前写入。\n\n## 命令\n\n`pnpm build`\n",
+        )
+        .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&backfill_card)
+            .unwrap()
+            .set_modified(twenty_days_ago)
+            .unwrap();
+        let backfill_roots = CollectorRoots {
+            claude_root: Some(claude_only_root),
+            ..Default::default()
+        };
+        let regular_old =
+            scan_sessions_with_roots(&store_backfill, &backfill_roots, None, now_ms)
+                .expect("regular scan on 20d old card");
+        assert_eq!(regular_old.total_added, 0);
+
+        let manual_backfill = scan_sessions_with_roots(
+            &store_backfill,
+            &backfill_roots,
+            Some(&["claude_memory".to_string()]),
+            now_ms + 5_000,
+        )
+        .expect("single-source 30d backfill");
+        assert_eq!(manual_backfill.total_added, 1);
+        let backfilled_clues = store_backfill.list_clues(Some("pending")).unwrap();
+        assert_eq!(backfilled_clues.len(), 1);
+        assert!(backfilled_clues[0].title.contains("legacy-topic"));
     }
 }

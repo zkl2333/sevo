@@ -1678,6 +1678,7 @@ impl SevoStore {
         };
         store.init_schema()?;
         store.init_default_settings()?;
+        store.run_startup_data_migrations()?;
         Ok(store)
     }
 
@@ -2162,6 +2163,72 @@ impl SevoStore {
             self.set_setting("p2p_secret_key_hex", &hex)?;
         }
 
+        Ok(())
+    }
+
+    fn run_startup_data_migrations(&self) -> Result<(), String> {
+        if self.get_setting("migration_v063_retire_fragments_v1", "")? != "1" {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启启动数据迁移事务失败: {e}"))?;
+
+            // 1. 归档旧版静态仓库规则遗留：关联线索非空且全部为「仓库规则」的待审提案
+            tx.execute(
+                "UPDATE proposals
+                 SET status = 'dismissed',
+                     reject_reason = '版本升级自动归档：仓库静态规则不再重复抄录'
+                 WHERE status = 'pending'
+                   AND EXISTS (SELECT 1 FROM clues c WHERE c.proposal_id = proposals.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM clues c
+                       WHERE c.proposal_id = proposals.id AND c.signal_kind != '仓库规则'
+                   )",
+                [],
+            )
+            .map_err(|e| format!("迁移归档仓库规则提案失败: {e}"))?;
+
+            tx.execute(
+                "UPDATE clues
+                 SET status = 'dismissed',
+                     triage_status = 'dismissed',
+                     triage_reason = '版本升级自动归档：仓库静态规则不再重复抄录'
+                 WHERE status = 'pending' AND signal_kind = '仓库规则'",
+                [],
+            )
+            .map_err(|e| format!("迁移归档仓库规则线索失败: {e}"))?;
+
+            // 2. 归档旧版被切碎的项目记忆卡碎片并重置卡片游标
+            tx.execute(
+                "UPDATE clues
+                 SET status = 'dismissed',
+                     triage_status = 'dismissed',
+                     triage_reason = '版本升级自动归档：旧版切碎的主题记忆卡已改为整卡采集'
+                 WHERE status = 'pending'
+                   AND source IN ('zcode_memory', 'claude_memory')
+                   AND (anchors_json LIKE '%/memory/%' OR anchors_json LIKE '%\\memory\\%')",
+                [],
+            )
+            .map_err(|e| format!("迁移归档切碎记忆卡线索失败: {e}"))?;
+
+            tx.execute(
+                "DELETE FROM source_cursors
+                 WHERE source IN ('zcode_memory', 'claude_memory')
+                   AND (locator LIKE '%/memory/%' OR locator LIKE '%\\memory\\%')",
+                [],
+            )
+            .map_err(|e| format!("迁移重置记忆卡游标失败: {e}"))?;
+
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('migration_v063_retire_fragments_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|e| format!("写入迁移标记失败: {e}"))?;
+
+            tx.commit()
+                .map_err(|e| format!("提交启动数据迁移事务失败: {e}"))?;
+        }
         Ok(())
     }
 
@@ -12990,5 +13057,171 @@ mod tests {
             canonicalize_project_alias("", &mappings, &remote_only_identities),
             ""
         );
+    }
+
+    #[test]
+    fn test_startup_migration_v063_retires_fragments_idempotently() {
+        let tmp = TempDirGuard::new("migration-v063");
+        let data_dir = tmp.path.clone();
+
+        // 1. Initialize store, then reset migration flag & seed legacy pre-v0.6.3 state
+        let store = SevoStore::open(data_dir.clone()).expect("open initial store");
+        store
+            .conn
+            .execute(
+                "DELETE FROM settings WHERE key = 'migration_v063_retire_fragments_v1'",
+                [],
+            )
+            .unwrap();
+
+        // (1) Legacy 仓库规则 pending clue + pending proposal linked only to 仓库规则 clues
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, status, created_at)
+                 VALUES ('prop-repo-1', 'create', '旧仓库规则提案', 'sevo', '', 'repo-rule', 'ctx', '', 'after', 'after', '', 'pending', '2026-12-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+                 VALUES ('clue-repo-linked', 'cursor_and_repo_rules', 'repo:1', 'sevo', '仓库规则', '仓库规则提案源线索', 'summary', '[\"AGENTS.md\"]', 'snippet', 'converted', 'prop-repo-1', '2026-12-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+                 VALUES ('clue-repo-pending', 'cursor_and_repo_rules', 'repo:2', 'sevo', '仓库规则', '待审仓库规则线索', 'summary', '[\"CLAUDE.md\"]', 'snippet', 'pending', NULL, '2026-12-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+
+        // (2) Legacy fragmented zcode_memory /memory/foo.md clue + cursor (and Windows backslash variant)
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+                 VALUES ('clue-zcode-frag', 'zcode_memory', 'memhash:oldfrag1', 'sevo', '外部记忆', 'ZCode 记忆：背景', 'summary', '[\"~/.zcode/cli/memories/projects/sevo/memory/foo.md\"]', 'snippet', 'pending', NULL, '2026-12-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO source_cursors (source, locator, mtime_ms, byte_offset, last_seq, extra_json, updated_at)
+                 VALUES ('zcode_memory', '/Users/demo/.zcode/cli/memories/projects/sevo/memory/foo.md', 1000, 128, 0, '{}', '2026-12-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+        // Global AGENTS.md cursor (not under /memory/) must be preserved
+        store
+            .conn
+            .execute(
+                "INSERT INTO source_cursors (source, locator, mtime_ms, byte_offset, last_seq, extra_json, updated_at)
+                 VALUES ('zcode_memory', '/Users/demo/.zcode/AGENTS.md', 1000, 64, 0, '{}', '2026-12-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+
+        // (3) Normal tspace/mcp session clue & pending proposal must remain untouched
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, status, created_at)
+                 VALUES ('prop-sess-1', 'create', '正常会话提案', 'sevo', '', 'normal-fix', 'ctx', '', 'after', 'after', '', 'pending', '2026-12-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+                 VALUES ('clue-tspace-ok', 'tspace', 'tspace:1', 'sevo', '踩坑排障', '正常排障线索', 'summary', '[\"src/store.rs\"]', 'snippet', 'pending', NULL, '2026-12-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+                 VALUES ('clue-mcp-linked', 'mcp', 'mcp:1', 'sevo', '用户纠正', '正常 MCP 线索', 'summary', '[\"src/lib.rs\"]', 'snippet', 'converted', 'prop-sess-1', '2026-12-01 00:00:00')",
+                [],
+            )
+            .unwrap();
+        drop(store);
+
+        // 2. Reopen store -> triggers startup migration automatically
+        let migrated = SevoStore::open(data_dir.clone()).expect("reopen triggers migration");
+        assert_eq!(
+            migrated
+                .get_setting("migration_v063_retire_fragments_v1", "")
+                .unwrap(),
+            "1"
+        );
+
+        let proposals = migrated.list_proposals().unwrap();
+        let repo_prop = proposals.iter().find(|p| p.id == "prop-repo-1").unwrap();
+        assert_eq!(repo_prop.status, "dismissed");
+        assert_eq!(
+            repo_prop.reject_reason.as_deref(),
+            Some("版本升级自动归档：仓库静态规则不再重复抄录")
+        );
+        let sess_prop = proposals.iter().find(|p| p.id == "prop-sess-1").unwrap();
+        assert_eq!(sess_prop.status, "pending");
+
+        let all_clues = migrated.list_clues(Some("all")).unwrap();
+        let repo_pending = all_clues.iter().find(|c| c.id == "clue-repo-pending").unwrap();
+        assert_eq!(repo_pending.status, "dismissed");
+        assert_eq!(repo_pending.triage_status, "dismissed");
+        assert_eq!(
+            repo_pending.triage_reason,
+            "版本升级自动归档：仓库静态规则不再重复抄录"
+        );
+
+        let frag_clue = all_clues.iter().find(|c| c.id == "clue-zcode-frag").unwrap();
+        assert_eq!(frag_clue.status, "dismissed");
+        assert_eq!(frag_clue.triage_status, "dismissed");
+        assert_eq!(
+            frag_clue.triage_reason,
+            "版本升级自动归档：旧版切碎的主题记忆卡已改为整卡采集"
+        );
+
+        let normal_clue = all_clues.iter().find(|c| c.id == "clue-tspace-ok").unwrap();
+        assert_eq!(normal_clue.status, "pending");
+
+        assert!(migrated
+            .get_source_cursor(
+                "zcode_memory",
+                "/Users/demo/.zcode/cli/memories/projects/sevo/memory/foo.md"
+            )
+            .unwrap()
+            .is_none());
+        assert!(migrated
+            .get_source_cursor("zcode_memory", "/Users/demo/.zcode/AGENTS.md")
+            .unwrap()
+            .is_some());
+
+        // 3. Insert a new whole-card zcode_memory clue after migration and reopen -> idempotent, must NOT dismiss new clue
+        migrated
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+                 VALUES ('clue-zcode-whole', 'zcode_memory', 'memhash:whole1', 'sevo', '外部记忆', 'ZCode 记忆：foo', 'summary', '[\"~/.zcode/cli/memories/projects/sevo/memory/foo.md\"]', 'whole card body', 'pending', NULL, '2026-12-05 00:00:00')",
+                [],
+            )
+            .unwrap();
+        drop(migrated);
+
+        let reopened_again = SevoStore::open(data_dir).expect("second reopen is idempotent");
+        let after_clues = reopened_again.list_clues(Some("pending")).unwrap();
+        let whole_clue = after_clues
+            .iter()
+            .find(|c| c.id == "clue-zcode-whole")
+            .expect("new whole-card clue must survive second open");
+        assert_eq!(whole_clue.status, "pending");
     }
 }
