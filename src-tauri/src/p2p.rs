@@ -29,9 +29,9 @@ const PAIRING_TICKET_PREFIX: &str = "sevo-peer://";
 const PAIRING_TICKET_VERSION: u8 = 2;
 const PAIRING_TOKEN_TTL_SECS: u64 = 15 * 60;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(20);
-const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(45);
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 struct PendingPairingToken {
@@ -1151,9 +1151,14 @@ async fn handle_pair_connection(
     };
 
     if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
-        let _ = timeout(STREAM_IO_TIMEOUT, send.write_all(&resp_bytes)).await;
-        let _ = send.finish();
-        let _ = timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+        if matches!(
+            timeout(STREAM_IO_TIMEOUT, send.write_all(&resp_bytes)).await,
+            Ok(Ok(()))
+        ) {
+            let _ = send.finish();
+            let _ = timeout(STREAM_IO_TIMEOUT, send.stopped()).await;
+            let _ = timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+        }
     }
 }
 
@@ -1239,9 +1244,14 @@ async fn handle_personal_connection(conn: Connection, store: Arc<StdMutex<SevoSt
     };
 
     if let Ok(resp_bytes) = serde_json::to_vec(&response) {
-        let _ = timeout(STREAM_IO_TIMEOUT, send.write_all(&resp_bytes)).await;
-        let _ = send.finish();
-        let _ = timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+        if matches!(
+            timeout(STREAM_IO_TIMEOUT, send.write_all(&resp_bytes)).await,
+            Ok(Ok(()))
+        ) {
+            let _ = send.finish();
+            let _ = timeout(STREAM_IO_TIMEOUT, send.stopped()).await;
+            let _ = timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+        }
     }
 }
 
@@ -1398,9 +1408,14 @@ async fn handle_team_connection(conn: Connection, store: Arc<StdMutex<SevoStore>
     };
 
     if let Ok(resp_bytes) = serde_json::to_vec(&response) {
-        let _ = timeout(STREAM_IO_TIMEOUT, send.write_all(&resp_bytes)).await;
-        let _ = send.finish();
-        let _ = timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+        if matches!(
+            timeout(STREAM_IO_TIMEOUT, send.write_all(&resp_bytes)).await,
+            Ok(Ok(()))
+        ) {
+            let _ = send.finish();
+            let _ = timeout(STREAM_IO_TIMEOUT, send.stopped()).await;
+            let _ = timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+        }
     }
 }
 

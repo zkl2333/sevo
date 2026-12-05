@@ -178,6 +178,12 @@ fn backtrack_sandbox_home(raw_home: PathBuf) -> PathBuf {
             }
         }
     }
+    if let Some(idx) = norm.find("/.canvas-dev/data/agent-accounts/") {
+        let candidate = PathBuf::from(&norm[..idx]);
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
     raw_home
 }
 

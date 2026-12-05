@@ -107,10 +107,10 @@ export default function App() {
   const useMacOverlayBar = isMacOverlayTitleBar()
   const themeTitle =
     theme === 'light'
-      ? '当前外观：浅色（点击切换深色）'
+      ? '当前外观：浅色，点击切换深色'
       : theme === 'dark'
-        ? '当前外观：深色（点击跟随系统）'
-        : '当前外观：跟随系统（点击切换浅色）'
+        ? '当前外观：深色，点击跟随系统'
+        : '当前外观：跟随系统，点击切换浅色'
   const pendingCount = ws.overview?.pendingCount ?? 0
   const clueCount =
     ws.overview?.clueCount ?? ws.clues.filter((c) => c.status === 'pending').length
@@ -142,15 +142,16 @@ export default function App() {
   return (
     <TooltipProvider>
       <div className="flex h-screen flex-col overflow-clip border border-border bg-background text-foreground">
-        <WindowTitleBar theme={theme} onCycleTheme={cycleTheme} />
-
         <AppShell
           macOverlay={useMacOverlayBar}
+          topChrome={inTauri && !useMacOverlayBar ? <WindowTitleBar /> : undefined}
           sidebar={
             <Sidebar>
-              {useMacOverlayBar && (
+              {useMacOverlayBar ? (
                 <div data-tauri-drag-region className="h-[38px] shrink-0" />
-              )}
+              ) : inTauri ? (
+                <div data-tauri-drag-region className="h-2.5 shrink-0" />
+              ) : null}
               <SidebarBody className={useMacOverlayBar ? 'pt-1' : 'pt-2'}>
                 <div className="mb-4 flex items-center justify-between gap-2 px-2 select-none">
                   <div className="flex min-w-0 items-center gap-2">
@@ -170,23 +171,21 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  {useMacOverlayBar && (
-                    <button
-                      type="button"
-                      onClick={cycleTheme}
-                      title={themeTitle}
-                      aria-label={themeTitle}
-                      className="inline-flex size-6.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-                    >
-                      {theme === 'light' ? (
-                        <Sun className="size-3.5" strokeWidth={1.85} />
-                      ) : theme === 'dark' ? (
-                        <Moon className="size-3.5" strokeWidth={1.85} />
-                      ) : (
-                        <Monitor className="size-3.5" strokeWidth={1.85} />
-                      )}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={cycleTheme}
+                    title={themeTitle}
+                    aria-label={themeTitle}
+                    className="inline-flex size-6.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                  >
+                    {theme === 'light' ? (
+                      <Sun className="size-3.5" strokeWidth={1.85} />
+                    ) : theme === 'dark' ? (
+                      <Moon className="size-3.5" strokeWidth={1.85} />
+                    ) : (
+                      <Monitor className="size-3.5" strokeWidth={1.85} />
+                    )}
+                  </button>
                 </div>
 
                 <div className="space-y-1">
@@ -409,7 +408,6 @@ export default function App() {
               syncingPeerId={ws.syncingPeerId}
               rsiReport={ws.rsiReport}
               rsiLoading={ws.rsiLoading}
-              sanitizingClues={ws.sanitizingClues}
               healingNoteKey={ws.healingNoteKey}
               healingSkillKey={ws.healingSkillKey}
               cleaningNoteId={ws.cleaningRsiNoteId}
@@ -417,7 +415,6 @@ export default function App() {
               automationRuntime={ws.automationRuntime}
               savingAutomation={ws.savingAutomation}
               onRefreshRsi={() => void ws.refreshRsiReport()}
-              onSanitizeClues={() => void ws.handleSanitizeClues()}
               onCleanupRsiNote={(noteId, title) => void ws.handleCleanupRsiNote(noteId, title)}
               onDismissRsiRecurrence={(clueId, targetId) =>
                 void ws.handleDismissRsiRecurrence(clueId, targetId)

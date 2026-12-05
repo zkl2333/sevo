@@ -85,7 +85,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [cancellingCurate, setCancellingCurate] = useState(false)
   const [rsiReport, setRsiReport] = useState<RsiHealthReport | null>(null)
   const [rsiLoading, setRsiLoading] = useState(false)
-  const [sanitizingClues, setSanitizingClues] = useState(false)
   const [healingNoteKey, setHealingNoteKey] = useState<string | null>(null)
   const [healingSkillKey, setHealingSkillKey] = useState<string | null>(null)
   const [cleaningRsiNoteId, setCleaningRsiNoteId] = useState<string | null>(null)
@@ -537,26 +536,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     }
   }
 
-  const handleSanitizeClues = async () => {
-    if (sanitizingClues) return
-    setSanitizingClues(true)
-    try {
-      const res = await api.sanitizeExistingClues()
-      const changed = res.cleanedAnchorsCount + res.reclassifiedProjectsCount
-      showToast(
-        changed > 0
-          ? `已规范清洗 ${res.cleanedAnchorsCount} 条锚点、重归类 ${res.reclassifiedProjectsCount} 条异常项目名`
-          : '待处理线索均已规范，无需清洗',
-        changed > 0 ? 'success' : 'info'
-      )
-      await Promise.all([refreshAll(), refreshRsiReport(true)])
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
-    } finally {
-      setSanitizingClues(false)
-    }
-  }
-
   const handleCleanupRsiNote = async (noteId: string, title: string) => {
     if (cleaningRsiNoteId !== null) return
     setCleaningRsiNoteId(noteId)
@@ -575,7 +554,12 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const handleDismissRsiRecurrence = async (clueId: string, targetId: string) => {
     try {
       await api.dismissRsiRecurrence(clueId, targetId)
-      showToast('已标记为无关，后续不再重复提醒', 'info')
+      showToast(
+        clueId === 'stale_anchor'
+          ? '已忽略该路径变动提醒，更新笔记正文后将自动恢复检查'
+          : '已标记为无关，后续不再重复提醒',
+        'info'
+      )
       await refreshRsiReport(true)
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -1275,7 +1259,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     cancellingCurate,
     rsiReport,
     rsiLoading,
-    sanitizingClues,
     healingNoteKey,
     healingSkillKey,
     cleaningRsiNoteId,
@@ -1310,7 +1293,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handleCurateClues,
     handleCancelCurate,
     refreshRsiReport,
-    handleSanitizeClues,
     handleCleanupRsiNote,
     handleDismissRsiRecurrence,
     handleSelfHealRsiNote,

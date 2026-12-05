@@ -401,9 +401,9 @@ const BUILTIN_ENGINE_PRESETS: &[BuiltinEnginePreset] = &[
 #[cfg(not(target_os = "windows"))]
 fn unix_common_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(home);
+    if let Some(h) = user_home_dir() {
         dirs.push(h.join(".local").join("bin"));
+        dirs.push(h.join(".cargo").join("bin"));
         dirs.push(h.join(".local").join("node").join("bin"));
         dirs.push(h.join(".opencode").join("bin"));
         dirs.push(h.join(".kimi-code").join("bin"));
@@ -436,10 +436,12 @@ fn find_in_path(candidates: &[String]) -> Option<PathBuf> {
 }
 
 fn user_home_dir() -> Option<PathBuf> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok()
-        .map(PathBuf::from)
+    let home = crate::agent_hub::user_home_dir();
+    if home == Path::new(".") {
+        None
+    } else {
+        Some(home)
+    }
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -473,8 +475,8 @@ fn resolve_vendor_special_binary(command: &str) -> Option<PathBuf> {
         }
     }
     if lower == "codex" || lower == "codex.exe" {
-        if let Ok(home) = std::env::var("USERPROFILE") {
-            let tools_dir = PathBuf::from(&home).join(".canvas-dev").join("tools");
+        if let Some(home) = user_home_dir() {
+            let tools_dir = home.join(".canvas-dev").join("tools");
             if let Ok(entries) = fs::read_dir(&tools_dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
@@ -2695,8 +2697,20 @@ pub fn self_heal_rsi_note(
 
     match heal_kind {
         "stale_anchor" => {
-            let missing = rsi::find_missing_anchors(&note.content, &repo_dirs);
-            context_block.push_str("## 体检问题类型：源码锚点失效\n");
+            let mut project_repo_identities = std::collections::HashSet::new();
+            if let Ok(identities) = store.list_project_identities_for_projects(&[note.project.clone()]) {
+                for ident in identities {
+                    let repo_id = ident.repo_identity.trim();
+                    if !repo_id.is_empty() {
+                        project_repo_identities.insert(repo_id.to_ascii_lowercase());
+                    }
+                }
+            }
+            let multi_repo_project = project_repo_identities.len() > 1
+                && project_repo_identities.len() > repo_dirs.len();
+            let missing =
+                rsi::find_missing_anchors_scoped(&note.content, &repo_dirs, multi_repo_project);
+            context_block.push_str("## 体检问题类型：引用路径变动\n");
             if missing.is_empty() {
                 context_block.push_str("请检查笔记中引用的源码路径，将已移动或重命名的路径更新为当前仓库真实路径。\n");
             } else {

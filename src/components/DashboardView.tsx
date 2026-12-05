@@ -56,7 +56,6 @@ interface DashboardViewProps {
   syncingPeerId: string | null
   rsiReport: RsiHealthReport | null
   rsiLoading: boolean
-  sanitizingClues: boolean
   healingNoteKey: string | null
   healingSkillKey: string | null
   cleaningNoteId: string | null
@@ -64,7 +63,6 @@ interface DashboardViewProps {
   automationRuntime: AutomationRuntimeState | null
   savingAutomation: boolean
   onRefreshRsi: () => void
-  onSanitizeClues: () => void
   onCleanupRsiNote: (noteId: string, title: string) => void
   onDismissRsiRecurrence: (clueId: string, targetId: string) => void
   onSelfHealNote: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
@@ -104,7 +102,6 @@ export function DashboardView({
   syncingPeerId,
   rsiReport,
   rsiLoading,
-  sanitizingClues,
   healingNoteKey,
   healingSkillKey,
   cleaningNoteId,
@@ -112,7 +109,6 @@ export function DashboardView({
   automationRuntime,
   savingAutomation,
   onRefreshRsi,
-  onSanitizeClues,
   onCleanupRsiNote,
   onDismissRsiRecurrence,
   onSelfHealNote,
@@ -414,7 +410,6 @@ export function DashboardView({
       <RsiHealthPanel
         report={rsiReport}
         loading={rsiLoading}
-        sanitizingClues={sanitizingClues}
         healingNoteKey={healingNoteKey}
         healingSkillKey={healingSkillKey}
         cleaningNoteId={cleaningNoteId}
@@ -422,7 +417,6 @@ export function DashboardView({
         onOpenNote={(project, noteId) => onOpenKnowledge(project, noteId)}
         onOpenPendingClues={onOpenPending}
         onOpenSkills={onOpenSkills}
-        onSanitizeClues={onSanitizeClues}
         onCleanupNote={onCleanupRsiNote}
         onDismissRecurrence={onDismissRsiRecurrence}
         onSelfHealNote={onSelfHealNote}

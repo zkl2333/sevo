@@ -114,10 +114,25 @@ pub fn apply_clean_subprocess_env(
         "no_proxy",
     ];
 
+    let real_home = crate::agent_hub::user_home_dir();
+    let has_real_home = real_home != std::path::Path::new(".") && real_home.is_dir();
+
     let mut saved: Vec<(&str, std::ffi::OsString)> = Vec::with_capacity(passthrough_keys.len());
     for &key in passthrough_keys {
         if let Some(val) = std::env::var_os(key) {
             if !val.is_empty() {
+                if has_real_home
+                    && matches!(
+                        key,
+                        "XDG_CONFIG_HOME" | "XDG_DATA_HOME" | "XDG_STATE_HOME" | "XDG_CACHE_HOME"
+                    )
+                    && val
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .contains("/.canvas-dev/data/agent-accounts/")
+                {
+                    continue;
+                }
                 saved.push((key, val));
             }
         }
@@ -130,6 +145,14 @@ pub fn apply_clean_subprocess_env(
 
     #[cfg(not(target_os = "windows"))]
     {
+        if has_real_home {
+            let current_home_differs = std::env::var_os("HOME")
+                .map(|raw| std::path::PathBuf::from(raw) != real_home)
+                .unwrap_or(true);
+            if current_home_differs {
+                cmd.env("HOME", &real_home);
+            }
+        }
         if std::env::var_os("LANG").is_none() {
             cmd.env("LANG", "en_US.UTF-8");
         }
@@ -142,6 +165,14 @@ pub fn apply_clean_subprocess_env(
                 dirs.push(p);
             }
         };
+        if has_real_home {
+            for rel in [".local/bin", ".cargo/bin"] {
+                let candidate = real_home.join(rel);
+                if candidate.is_dir() {
+                    push_unique(candidate);
+                }
+            }
+        }
         for extra in extra_path_dirs {
             if extra.is_dir() {
                 push_unique(extra.clone());
@@ -177,9 +208,36 @@ pub fn apply_clean_subprocess_env(
     #[cfg(target_os = "windows")]
     {
         let _ = extra_path_dirs;
+        if has_real_home {
+            let current_profile_differs = std::env::var_os("USERPROFILE")
+                .map(|raw| std::path::PathBuf::from(raw) != real_home)
+                .unwrap_or(true);
+            if current_profile_differs {
+                cmd.env("USERPROFILE", &real_home);
+            }
+        }
         cmd.env("NO_COLOR", "1");
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        let mut push_unique = |p: std::path::PathBuf| {
+            if !p.as_os_str().is_empty() && !dirs.iter().any(|d| d == &p) {
+                dirs.push(p);
+            }
+        };
+        if has_real_home {
+            for rel in [".local/bin", ".cargo/bin"] {
+                let candidate = real_home.join(rel);
+                if candidate.is_dir() {
+                    push_unique(candidate);
+                }
+            }
+        }
         if let Some(raw_path) = prev_path {
-            cmd.env("PATH", raw_path);
+            for p in std::env::split_paths(&raw_path) {
+                push_unique(p);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("PATH", joined);
         }
     }
 

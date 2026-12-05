@@ -2954,6 +2954,7 @@ impl SevoStore {
                 &content_hash(&note.content),
                 &now,
             )?;
+            self.clear_stale_anchor_dismissal(&note.id);
 
             self.maybe_auto_sync_skills();
 
@@ -3060,6 +3061,7 @@ impl SevoStore {
             .map_err(|e| format!("更新建议状态失败: {e}"))?;
 
         self.clear_personal_note_tombstone(&note.project, &note.slug)?;
+        self.clear_stale_anchor_dismissal(&note.id);
 
         self.maybe_auto_sync_skills();
 
@@ -3384,6 +3386,7 @@ impl SevoStore {
             .map_err(|e| format!("写入版本历史失败: {e}"))?;
 
         self.clear_personal_note_tombstone(&existing.project, &existing.slug)?;
+        self.clear_stale_anchor_dismissal(&existing.id);
 
         self.maybe_auto_sync_skills();
         self.read_note(note_id)
@@ -6028,6 +6031,18 @@ impl SevoStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    fn clear_stale_anchor_dismissal(&self, note_id: &str) {
+        let trimmed = note_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let pair_key = format!("stale_anchor:{}", trimmed.to_ascii_lowercase());
+        let _ = self.conn.execute(
+            "DELETE FROM rsi_dismissed_pairs WHERE pair_key = ?1",
+            params![pair_key],
+        );
+    }
+
     /// 持久化标记复发对照对为「判定无关」，不再在健康体检中重复提醒
     pub fn dismiss_rsi_recurrence(&self, clue_id: &str, target_id: &str) -> Result<(), String> {
         let clue_trimmed = clue_id.trim();
@@ -6093,16 +6108,40 @@ impl SevoStore {
             }
         }
 
-        // 1. 源码锚点失效体检（仅检查已绑定目录的项目）
+        let dismissed_pairs = self.list_dismissed_rsi_pairs();
+
+        // 统计每个项目关联的不同仓库指纹数，用于识别多仓归并项目
+        let mut project_repo_identities: HashMap<String, HashSet<String>> = HashMap::new();
+        for ident in self.list_project_identities().unwrap_or_default() {
+            let proj = ident.project.trim();
+            let repo_id = ident.repo_identity.trim();
+            if !proj.is_empty() && !repo_id.is_empty() {
+                project_repo_identities
+                    .entry(proj.to_string())
+                    .or_default()
+                    .insert(repo_id.to_ascii_lowercase());
+            }
+        }
+
+        // 1. 引用路径变动体检（仅检查已绑定目录的项目，支持持久忽略与多仓/远端防误报）
         let mut stale_anchors: Vec<RsiStaleAnchorItem> = Vec::new();
         for summary in &summaries {
+            if dismissed_pairs.contains(&format!("stale_anchor:{}", summary.id.to_ascii_lowercase()))
+            {
+                continue;
+            }
             let Some(dirs) = project_dirs.get(&summary.project) else {
                 continue;
             };
             let Ok(detail) = self.read_note(&summary.id) else {
                 continue;
             };
-            let missing = rsi::find_missing_anchors(&detail.content, dirs);
+            let multi_repo_project = project_repo_identities
+                .get(&summary.project)
+                .map(|ids| ids.len() > 1 && ids.len() > dirs.len())
+                .unwrap_or(false);
+            let missing =
+                rsi::find_missing_anchors_scoped(&detail.content, dirs, multi_repo_project);
             if !missing.is_empty() {
                 stale_anchors.push(RsiStaleAnchorItem {
                     note_id: summary.id.clone(),
@@ -6116,19 +6155,19 @@ impl SevoStore {
             }
         }
 
-        // 2. 同类踩坑复发检测 + 命中后仍复发反向质检 + 存量脏线索计数
-        let dismissed_pairs = self.list_dismissed_rsi_pairs();
+        // 2. 同类踩坑复发检测 + 命中后仍复发反向质检（先静默规范清洗存量待处理线索）
         let clue_injected_map = self.load_all_clue_injected_notes();
         let mut recurring_pitfalls: Vec<RsiRecurringItem> = Vec::new();
-        let mut dirty_clue_count: usize = 0;
-        let pending_clues = self.list_clues(Some("pending"))?;
+        let dirty_clue_count: usize = 0;
+        let mut pending_clues = self.list_clues(Some("pending"))?;
         if !pending_clues.is_empty() {
-            for clue in &pending_clues {
-                let anchors_dirty = rsi::clean_clue_anchors(&clue.anchors) != clue.anchors;
-                let project_dirty = clue_project_needs_reclassify(clue);
-                if anchors_dirty || project_dirty {
-                    dirty_clue_count += 1;
-                }
+            let has_dirty_clues = pending_clues.iter().any(|clue| {
+                rsi::clean_clue_anchors(&clue.anchors) != clue.anchors
+                    || clue_project_needs_reclassify(clue)
+            });
+            if has_dirty_clues {
+                let _ = self.sanitize_existing_clues();
+                pending_clues = self.list_clues(Some("pending"))?;
             }
 
             let mut note_cache: HashMap<String, Vec<(String, String, String, String)>> =
@@ -11765,9 +11804,10 @@ mod tests {
             params!["clue-uuid-2"],
         );
 
-        // Before hit: recurrence_kind should be recall_miss, and dirty_clue_count == 2
+        // Before hit: get_rsi_health_report silently sanitizes dirty clues (dirty_clue_count == 0)
+        // and detects recurrence via symbol anchor as recall_miss
         let r1 = store.get_rsi_health_report().expect("rsi report 1");
-        assert_eq!(r1.dirty_clue_count, 2);
+        assert_eq!(r1.dirty_clue_count, 0);
         let rec1 = r1
             .recurring_pitfalls
             .iter()
@@ -11778,6 +11818,7 @@ mod tests {
         // Record a hit on p_note -> clue created_at (2099) >= last_hit_at -> must flip to post_hit_recurrence!
         store.record_note_hits(&[p_note.id.clone()]).expect("record hit");
         let r2 = store.get_rsi_health_report().expect("rsi report 2");
+        assert_eq!(r2.dirty_clue_count, 0);
         let rec2 = r2
             .recurring_pitfalls
             .iter()
@@ -11786,11 +11827,7 @@ mod tests {
         assert_eq!(rec2.recurrence_kind, "post_hit_recurrence");
         assert_eq!(rec2.note_hit_count, 1);
 
-        // 4. Run sanitize_existing_clues -> dirty anchors cleaned, worktree recovered to my-rust-app, UUID -> 通用
-        let san = store.sanitize_existing_clues().expect("sanitize");
-        assert_eq!(san.cleaned_anchors_count, 2);
-        assert_eq!(san.reclassified_projects_count, 2);
-
+        // Verify silent sanitization already normalized clues in SQLite
         let clues_after = store.list_clues(Some("pending")).expect("list clues after");
         let c1 = clues_after.iter().find(|c| c.id == "clue-dirty-1").unwrap();
         assert_eq!(c1.project, "my-rust-app");
@@ -11805,8 +11842,125 @@ mod tests {
         assert_eq!(c2.project, "通用");
         assert!(c2.anchors.is_empty());
 
-        let r3 = store.get_rsi_health_report().expect("rsi report 3");
-        assert_eq!(r3.dirty_clue_count, 0);
+        // Subsequent sanitize_existing_clues should report 0 changes
+        let san = store.sanitize_existing_clues().expect("sanitize");
+        assert_eq!(san.cleaned_anchors_count, 0);
+        assert_eq!(san.reclassified_projects_count, 0);
+    }
+
+    #[test]
+    fn test_rsi_stale_anchor_dismiss_and_note_update_restore() {
+        let tmp = TempDirGuard::new("rsi-stale-anchor-dismiss");
+        let repo_dir = tmp.path.join("screeps-bot");
+        fs::create_dir_all(repo_dir.join("src/utils/pathing")).expect("mkdir repo");
+        fs::write(
+            repo_dir.join("src/utils/pathing/cost-matrix.ts"),
+            "export const costMatrix = 1;\n",
+        )
+        .expect("write cost-matrix");
+
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        store
+            .add_project_path("screeps-bot", &repo_dir.to_string_lossy())
+            .expect("bind local repo");
+
+        // Record 2 distinct repo identities for screeps-bot with only 1 bound local dir -> multi_repo_project = true
+        store
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO project_identities (repo_identity, project, manual, updated_at)
+                 VALUES (?1, 'screeps-bot', 1, '2026-12-05 10:00:00'), (?2, 'screeps-bot', 1, '2026-12-05 10:00:00')",
+                params!["github.com/user/screeps-bot", "github.com/screeps/engine"],
+            )
+            .expect("insert project identities");
+
+        let note_missing = store
+            .create_note(
+                "screeps-bot",
+                "寻路工具迁移记录",
+                "# 寻路工具迁移记录\n\n- 保留 `src/utils/pathing/cost-matrix.ts`，清理旧 `src/utils/utilities.ts`。\n",
+            )
+            .expect("create missing note");
+        let _note_engine = store
+            .create_note(
+                "screeps-bot",
+                "官方引擎 tick 调度",
+                "# 官方引擎 tick 调度\n\n- 参考官方引擎仓 `controllers/tick.js`。\n",
+            )
+            .expect("create engine note");
+        let _note_remote = store
+            .create_note(
+                "screeps-bot",
+                "飞牛 NAS 看板部署",
+                "# 飞牛 NAS 看板部署\n\n- 通过 `ssh fnos` 更新 `dashboards-src/build_dashboards.py`。\n",
+            )
+            .expect("create remote note");
+
+        let report1 = store.get_rsi_health_report().expect("report 1");
+        assert_eq!(report1.stale_anchors.len(), 1);
+        assert_eq!(report1.stale_anchors[0].note_id, note_missing.id);
+        assert_eq!(
+            report1.stale_anchors[0].missing_anchors,
+            vec!["src/utils/utilities.ts".to_string()]
+        );
+
+        // Dismiss stale_anchor for note_missing -> must suppress alert
+        store
+            .dismiss_rsi_recurrence("stale_anchor", &note_missing.id)
+            .expect("dismiss stale_anchor");
+        let report2 = store.get_rsi_health_report().expect("report 2");
+        assert!(
+            report2.stale_anchors.is_empty(),
+            "dismissed stale_anchor must not reappear: {:?}",
+            report2.stale_anchors
+        );
+
+        // Updating note content via save_note clears stale_anchor dismissal and restores detection
+        store
+            .save_note(
+                &note_missing.id,
+                "寻路工具迁移记录",
+                "# 寻路工具迁移记录\n\n- 现已改用 `src/utils/new-missing.ts`。\n",
+                Some("更新引用路径"),
+            )
+            .expect("save note");
+        let report3 = store.get_rsi_health_report().expect("report 3");
+        assert_eq!(report3.stale_anchors.len(), 1);
+        assert_eq!(
+            report3.stale_anchors[0].missing_anchors,
+            vec!["src/utils/new-missing.ts".to_string()]
+        );
+
+        // Dismiss again, then approve a revision proposal -> must also clear dismissal and restore detection
+        store
+            .dismiss_rsi_recurrence("stale_anchor", &note_missing.id)
+            .expect("dismiss stale_anchor again");
+        assert!(store.get_rsi_health_report().expect("report 4").stale_anchors.is_empty());
+
+        let submit = store
+            .submit_change(SubmitChangeInput {
+                project: "screeps-bot".to_string(),
+                kind: "修正".to_string(),
+                title: "更新寻路路径".to_string(),
+                scene: "测试批准提案恢复检测".to_string(),
+                note_id: Some(note_missing.id.clone()),
+                target_slug: None,
+                before_text: Some("src/utils/new-missing.ts".to_string()),
+                after_text: "src/utils/another-missing.ts".to_string(),
+                trigger_hint: None,
+                force_draft: Some(false),
+                source_clue_ids: None,
+            })
+            .expect("submit proposal");
+        store
+            .approve_proposal(&submit.proposal.id)
+            .expect("approve proposal");
+        let report5 = store.get_rsi_health_report().expect("report 5");
+        assert_eq!(report5.stale_anchors.len(), 1);
+        assert_eq!(
+            report5.stale_anchors[0].missing_anchors,
+            vec!["src/utils/another-missing.ts".to_string()]
+        );
     }
 
     #[test]

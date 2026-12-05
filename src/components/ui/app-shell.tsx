@@ -70,11 +70,13 @@ export function AppShell({
   sidebar,
   mobileTitle = 'Sevo',
   macOverlay = false,
+  topChrome,
   children,
 }: React.PropsWithChildren<{
   sidebar: React.ReactNode
   mobileTitle?: string
   macOverlay?: boolean
+  topChrome?: React.ReactNode
 }>) {
   const [mobileOpen, setMobileOpen] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -144,12 +146,7 @@ export function AppShell({
       </header>
 
       {/* Main content pane */}
-      <main
-        className={cn(
-          'relative flex min-h-0 flex-1 flex-col lg:min-w-0 lg:pr-2 lg:pb-2',
-          macOverlay ? 'lg:pt-2' : 'lg:pt-0'
-        )}
-      >
+      <main className="relative flex min-h-0 flex-1 flex-col lg:min-w-0 lg:pt-2 lg:pr-2 lg:pb-2">
         {macOverlay && (
           <div
             data-tauri-drag-region
@@ -157,29 +154,34 @@ export function AppShell({
           />
         )}
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface lg:rounded-xl lg:border lg:border-border lg:shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-          <div
-            aria-hidden="true"
-            className={cn(
-              'pointer-events-none absolute inset-x-0 top-0 z-10 h-8 bg-gradient-to-b from-surface via-surface/80 to-transparent transition-opacity duration-200',
-              fadeTop ? 'opacity-100' : 'opacity-0'
-            )}
-          />
-          <ScrollArea
-            viewportRef={scrollRef}
-            onScroll={updateScrollFades}
-            viewportClassName="px-5 py-4 lg:px-6 lg:py-5"
-          >
-            <div ref={contentRef} className="mx-auto max-w-6xl">
-              {children}
-            </div>
-          </ScrollArea>
-          <div
-            aria-hidden="true"
-            className={cn(
-              'pointer-events-none absolute inset-x-0 bottom-0 z-10 h-8 bg-gradient-to-t from-surface via-surface/80 to-transparent transition-opacity duration-200',
-              fadeBottom ? 'opacity-100' : 'opacity-0'
-            )}
-          />
+          {topChrome}
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            <div
+              aria-hidden="true"
+              className={cn(
+                'pointer-events-none absolute inset-x-0 top-0 z-10 h-8 bg-gradient-to-b from-surface via-surface/80 to-transparent transition-opacity duration-200',
+                fadeTop ? 'opacity-100' : 'opacity-0'
+              )}
+            />
+            <ScrollArea
+              viewportRef={scrollRef}
+              onScroll={updateScrollFades}
+              viewportClassName={
+                topChrome ? 'px-5 pt-1.5 pb-4 lg:px-6 lg:pt-2 lg:pb-5' : 'px-5 py-4 lg:px-6 lg:py-5'
+              }
+            >
+              <div ref={contentRef} className="mx-auto max-w-6xl">
+                {children}
+              </div>
+            </ScrollArea>
+            <div
+              aria-hidden="true"
+              className={cn(
+                'pointer-events-none absolute inset-x-0 bottom-0 z-10 h-8 bg-gradient-to-t from-surface via-surface/80 to-transparent transition-opacity duration-200',
+                fadeBottom ? 'opacity-100' : 'opacity-0'
+              )}
+            />
+          </div>
         </div>
       </main>
     </div>

@@ -718,8 +718,133 @@ pub fn extract_code_anchors(markdown: &str) -> Vec<String> {
     out
 }
 
-/// 检查笔记中的相对源码锚点在项目绑定的本地目录中是否已失效（删除或改名）
-pub fn find_missing_anchors(markdown: &str, repo_roots: &[String]) -> Vec<String> {
+fn anchor_exists_in_roots(anchor: &str, existing_roots: &[&Path]) -> bool {
+    existing_roots.iter().any(|root| {
+        if root.join(anchor).exists() {
+            return true;
+        }
+        // 兼容形如 `role/transporter.ts` 省略了 `src/` 前缀的简写路径
+        if !anchor.starts_with("src/") && root.join("src").join(anchor).exists() {
+            return true;
+        }
+        // 兼容形如 `repo-name/src/App.tsx` 带了一层仓库目录名前缀的写法
+        if let Some(root_name) = root.file_name().and_then(|n| n.to_str()) {
+            if let Some(stripped) = anchor
+                .strip_prefix(root_name)
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                if root.join(stripped).exists() {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn contains_non_local_ipv4(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        if i > 0 {
+            let prev = bytes[i - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'.' || prev == b'_' {
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let mut end = i;
+        while end < len && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+            end += 1;
+        }
+        if end < len && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'_') {
+            i = end;
+            continue;
+        }
+        let candidate = &text[i..end];
+        let parts: Vec<&str> = candidate.split('.').collect();
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
+        {
+            let octets: [u8; 4] = [
+                parts[0].parse().unwrap_or(0),
+                parts[1].parse().unwrap_or(0),
+                parts[2].parse().unwrap_or(0),
+                parts[3].parse().unwrap_or(0),
+            ];
+            if octets != [127, 0, 0, 1] && octets != [0, 0, 0, 0] {
+                return true;
+            }
+        }
+        i = end;
+    }
+    false
+}
+
+fn detect_remote_host_marker(markdown: &str) -> bool {
+    let lower = markdown.to_ascii_lowercase();
+    if lower.contains("ssh ")
+        || lower.contains("scp ")
+        || lower.contains("/vol1/")
+        || lower.contains("/etc/systemd/")
+        || lower.contains("/var/www/")
+    {
+        return true;
+    }
+    contains_non_local_ipv4(markdown) && (markdown.contains('/') || markdown.contains(":/"))
+}
+
+fn anchor_prefix_exists_in_roots(anchor: &str, existing_roots: &[&Path]) -> bool {
+    let Some(first_seg) = anchor.split('/').next().filter(|_| anchor.contains('/')) else {
+        return false;
+    };
+    let parent_rel = Path::new(anchor).parent();
+    existing_roots.iter().any(|root| {
+        if root.join(first_seg).is_dir()
+            || (!anchor.starts_with("src/") && root.join("src").join(first_seg).is_dir())
+        {
+            return true;
+        }
+        if let Some(parent) = parent_rel.filter(|p| !p.as_os_str().is_empty()) {
+            if root.join(parent).is_dir()
+                || (!anchor.starts_with("src/") && root.join("src").join(parent).is_dir())
+            {
+                return true;
+            }
+        }
+        if let Some(root_name) = root.file_name().and_then(|n| n.to_str()) {
+            if let Some(stripped) = anchor
+                .strip_prefix(root_name)
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                if let Some(stripped_first) =
+                    stripped.split('/').next().filter(|_| stripped.contains('/'))
+                {
+                    if root.join(stripped_first).is_dir() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    })
+}
+
+/// 检查笔记中的相对源码锚点在项目绑定的本地目录中是否已失效（支持多仓库归并及远端宿主机上下文防误报）
+pub fn find_missing_anchors_scoped(
+    markdown: &str,
+    repo_roots: &[String],
+    multi_repo_project: bool,
+) -> Vec<String> {
     let existing_roots: Vec<&Path> = repo_roots
         .iter()
         .map(|s| Path::new(s.trim()))
@@ -730,34 +855,36 @@ pub fn find_missing_anchors(markdown: &str, repo_roots: &[String]) -> Vec<String
     }
 
     let anchors = extract_code_anchors(markdown);
+    if anchors.is_empty() {
+        return Vec::new();
+    }
+
+    let has_any_local_hit = anchors
+        .iter()
+        .any(|anchor| anchor_exists_in_roots(anchor, &existing_roots));
+    let has_remote_host_marker = detect_remote_host_marker(markdown);
+
     let mut missing = Vec::new();
     for anchor in anchors {
-        let found = existing_roots.iter().any(|root| {
-            if root.join(&anchor).exists() {
-                return true;
-            }
-            // 兼容形如 `role/transporter.ts` 省略了 `src/` 前缀的简写路径
-            if !anchor.starts_with("src/") && root.join("src").join(&anchor).exists() {
-                return true;
-            }
-            // 兼容形如 `repo-name/src/App.tsx` 带了一层仓库目录名前缀的写法
-            if let Some(root_name) = root.file_name().and_then(|n| n.to_str()) {
-                if let Some(stripped) = anchor
-                    .strip_prefix(root_name)
-                    .and_then(|rest| rest.strip_prefix('/'))
-                {
-                    if root.join(stripped).exists() {
-                        return true;
-                    }
-                }
-            }
-            false
-        });
-        if !found {
-            missing.push(anchor);
+        if anchor_exists_in_roots(&anchor, &existing_roots) {
+            continue;
         }
+        if !has_any_local_hit && (multi_repo_project || has_remote_host_marker) {
+            if !anchor.contains('/') && has_remote_host_marker {
+                continue;
+            }
+            if anchor.contains('/') && !anchor_prefix_exists_in_roots(&anchor, &existing_roots) {
+                continue;
+            }
+        }
+        missing.push(anchor);
     }
     missing
+}
+
+/// 检查笔记中的相对源码锚点在项目绑定的本地目录中是否已失效（删除或改名）
+pub fn find_missing_anchors(markdown: &str, repo_roots: &[String]) -> Vec<String> {
+    find_missing_anchors_scoped(markdown, repo_roots, false)
 }
 
 fn is_generic_anchor_leaf(anchor: &str) -> bool {
@@ -1030,5 +1157,65 @@ mod tests {
                 "src/rsi.rs",
             ]
         );
+    }
+
+    #[test]
+    fn test_find_missing_anchors_scoped_multi_repo_and_remote_host() {
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-rsi-scoped-anchors-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/utils/pathing")).unwrap();
+        fs::write(
+            dir.join("src/utils/pathing/cost-matrix.ts"),
+            "export const costMatrix = 1;",
+        )
+        .unwrap();
+        let roots = vec![dir.to_string_lossy().to_string()];
+
+        // 1. 同篇含有效本地锚点时，即使开启多仓归并仍精准检出失效的 src/utils/utilities.ts
+        let mixed_md = "复用 `src/utils/pathing/cost-matrix.ts`，避免直接调用已删除的 `src/utils/utilities.ts`。";
+        assert_eq!(
+            find_missing_anchors_scoped(mixed_md, &roots, true),
+            vec!["src/utils/utilities.ts"]
+        );
+
+        // 2. 单仓项目默认检测（未开启多仓归并且无远端运维特征）正常检出 src/utils/utilities.ts 与 controllers/tick.js
+        let single_repo_md = "参考 `src/utils/utilities.ts` 与 `controllers/tick.js`。";
+        assert_eq!(
+            find_missing_anchors_scoped(single_repo_md, &roots, false),
+            vec!["src/utils/utilities.ts", "controllers/tick.js"]
+        );
+
+        // 3. 多仓归并项目：无本地命中且首段目录 controllers/ 在本机仓不存在 -> 零误报
+        let multi_repo_external_md = "官方引擎仓在 `controllers/tick.js` 中调度房间循环。";
+        assert!(
+            find_missing_anchors_scoped(multi_repo_external_md, &roots, true).is_empty(),
+            "external repo path controllers/tick.js must not false-positive under multi_repo_project"
+        );
+
+        // 4. 多仓归并项目：首段目录 src/ 存在于本机仓 -> 仍精准检出失效路径
+        let multi_repo_local_missing_md = "清理旧工具函数 `src/utils/utilities.ts`。";
+        assert_eq!(
+            find_missing_anchors_scoped(multi_repo_local_missing_md, &roots, true),
+            vec!["src/utils/utilities.ts"]
+        );
+
+        // 5. 含 ssh fnos 远端宿主机特征的笔记：dashboards-src/build_dashboards.py 零误报
+        let remote_ssh_md = "登录 `ssh fnos` 后修改 `/vol1/1000/dashboards-src/build_dashboards.py` 或 `dashboards-src/build_dashboards.py`。";
+        assert!(
+            find_missing_anchors_scoped(remote_ssh_md, &roots, false).is_empty(),
+            "remote host script under ssh fnos must not false-positive"
+        );
+
+        // 6. 含内网 IPv4 + 路径描述的远端运维笔记：零误报
+        let remote_ip_md = "节点 192.168.10.20 部署脚本 `dashboards-src/build_dashboards.py` 负责生成面板。";
+        assert!(
+            find_missing_anchors_scoped(remote_ip_md, &roots, false).is_empty(),
+            "remote IPv4 note must not false-positive"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

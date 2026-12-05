@@ -13,7 +13,6 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
-  Wrench,
   X,
 } from 'lucide-react'
 import type { RsiHealthReport, RsiSkillIssueItem } from '../types'
@@ -22,7 +21,6 @@ import { Badge } from './ui/badge'
 interface RsiHealthPanelProps {
   report: RsiHealthReport | null
   loading: boolean
-  sanitizingClues?: boolean
   healingNoteKey?: string | null
   healingSkillKey?: string | null
   cleaningNoteId?: string | null
@@ -30,7 +28,6 @@ interface RsiHealthPanelProps {
   onOpenNote?: (project: string, noteId?: string) => void
   onOpenPendingClues?: () => void
   onOpenSkills?: () => void
-  onSanitizeClues?: () => void
   onCleanupNote?: (noteId: string, title: string) => void
   onDismissRecurrence?: (clueId: string, targetId: string) => void
   onSelfHealNote?: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
@@ -43,7 +40,6 @@ type HealthTab = 'recurring' | 'stale' | 'skills' | 'dormant'
 export function RsiHealthPanel({
   report,
   loading,
-  sanitizingClues = false,
   healingNoteKey = null,
   healingSkillKey = null,
   cleaningNoteId = null,
@@ -51,7 +47,6 @@ export function RsiHealthPanel({
   onOpenNote,
   onOpenPendingClues,
   onOpenSkills,
-  onSanitizeClues,
   onCleanupNote,
   onDismissRecurrence,
   onSelfHealNote,
@@ -66,7 +61,6 @@ export function RsiHealthPanel({
   const skillIssues = report?.skillIssues ?? []
   const skillIssueCount = skillIssues.length
   const dormantCount = report?.dormantNotes.length ?? 0
-  const dirtyClueCount = report?.dirtyClueCount ?? 0
   const postHitCount =
     report?.recurringPitfalls.filter((i) => i.recurrenceKind === 'post_hit_recurrence').length ?? 0
   const issueTotal = recurringCount + staleCount + skillIssueCount + dormantCount
@@ -140,32 +134,11 @@ export function RsiHealthPanel({
         </button>
       </div>
 
-      {/* 历史脏锚点 / 异常项目名一键清洗条 */}
-      {report && dirtyClueCount > 0 && onSanitizeClues && (
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-amber-500/20 bg-amber-500/8 px-3.5 py-2 text-xs text-amber-800 dark:border-amber-400/20 dark:bg-amber-500/10 dark:text-amber-300">
-          <div className="flex min-w-0 items-center gap-2">
-            <Wrench className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={1.85} />
-            <span className="text-pretty">
-              检测到 <span className="font-semibold tabular-nums">{dirtyClueCount}</span> 条存量线索含脏锚点或临时 Worktree / UUID 项目名，一键清洗可提升复发识别与提炼准确率。
-            </span>
-          </div>
-          <button
-            type="button"
-            disabled={sanitizingClues}
-            onClick={onSanitizeClues}
-            className="inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-md bg-primary px-2.5 text-[11.5px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
-          >
-            {sanitizingClues && <Loader2 className="size-3 animate-spin" strokeWidth={2} />}
-            <span>{sanitizingClues ? '清洗中…' : '一键规范清洗'}</span>
-          </button>
-        </div>
-      )}
-
       {/* 体检结果区 */}
       {report && issueTotal === 0 ? (
         <div className="flex items-center gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/8 px-3.5 py-2.5 text-xs text-emerald-700 dark:border-emerald-400/20 dark:bg-emerald-500/10 dark:text-emerald-300">
           <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.9} />
-          <span>所有已绑定仓库的源码锚点均有效，暂未发现同类踩坑复发或长期未命中条目。</span>
+          <span>所有已绑定仓库的引用路径均有效，暂未发现同类踩坑复发或长期未命中条目。</span>
         </div>
       ) : report ? (
         <div className="space-y-2.5">
@@ -177,7 +150,7 @@ export function RsiHealthPanel({
             {(
               [
                 { key: 'recurring', label: '同类踩坑复发', count: recurringCount },
-                { key: 'stale', label: '源码锚点失效', count: staleCount },
+                { key: 'stale', label: '引用路径变动', count: staleCount },
                 { key: 'skills', label: '工作流 Skill', count: skillIssueCount },
                 { key: 'dormant', label: '长期未命中', count: dormantCount },
               ] as const
@@ -417,12 +390,11 @@ export function RsiHealthPanel({
           {effectiveTab === 'stale' && (
             <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-muted/60">
               {report.staleAnchors.length === 0 ? (
-                <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无失效锚点</li>
+                <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无引用路径变动</li>
               ) : (
                 report.staleAnchors.slice(0, 8).map((item) => {
                   const healKey = `stale_anchor:${item.noteId}:`
                   const isHealingThis = healingNoteKey === healKey
-                  const isCleaningThis = cleaningNoteId === item.noteId
                   return (
                     <li
                       key={item.noteId}
@@ -440,7 +412,8 @@ export function RsiHealthPanel({
                             {item.title}
                           </button>
                         </div>
-                        <div className="flex flex-wrap gap-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-muted-foreground">本地仓库未找到</span>
                           {item.missingAnchors.slice(0, 4).map((anchor) => (
                             <span
                               key={anchor}
@@ -465,22 +438,17 @@ export function RsiHealthPanel({
                             ) : (
                               <Sparkles className="size-3" strokeWidth={1.8} />
                             )}
-                            <span>{isHealingThis ? '修复中…' : 'AI 修复'}</span>
+                            <span>{isHealingThis ? '生成中…' : 'AI 更新路径'}</span>
                           </button>
                         )}
-                        {onCleanupNote && (
+                        {onDismissRecurrence && (
                           <button
                             type="button"
-                            disabled={cleaningNoteId !== null}
-                            onClick={() => onCleanupNote(item.noteId, item.title)}
-                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-red-500/30 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-45"
+                            onClick={() => onDismissRecurrence('stale_anchor', item.noteId)}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                           >
-                            {isCleaningThis ? (
-                              <Loader2 className="size-3 animate-spin" strokeWidth={2} />
-                            ) : (
-                              <Trash2 className="size-3" strokeWidth={1.8} />
-                            )}
-                            <span>{isCleaningThis ? '清理中…' : '一键清理'}</span>
+                            <X className="size-3" strokeWidth={1.8} />
+                            <span>忽略</span>
                           </button>
                         )}
                         {onOpenNote && (
@@ -489,7 +457,7 @@ export function RsiHealthPanel({
                             onClick={() => onOpenNote(item.project, item.noteId)}
                             className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
                           >
-                            <span>定位笔记</span>
+                            <span>查看笔记</span>
                             <ArrowRight className="size-3" strokeWidth={1.8} />
                           </button>
                         )}
@@ -512,7 +480,7 @@ export function RsiHealthPanel({
                   const isDrift = item.issueKind === 'drift'
                   const badgeMeta: { label: string; tone: 'red' | 'amber' | 'sky' } =
                     item.issueKind === 'stale_anchor'
-                      ? { label: '锚点失效', tone: 'red' }
+                      ? { label: '路径变动', tone: 'red' }
                       : item.issueKind === 'post_use_correction'
                         ? { label: '踩坑复发', tone: 'red' }
                         : item.issueKind === 'overlap'
@@ -660,7 +628,7 @@ export function RsiHealthPanel({
                             onClick={() => onOpenNote(item.project, item.noteId)}
                             className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
                           >
-                            <span>定位笔记</span>
+                            <span>查看笔记</span>
                             <ArrowRight className="size-3" strokeWidth={1.8} />
                           </button>
                         )}
