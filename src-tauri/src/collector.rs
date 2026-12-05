@@ -967,35 +967,84 @@ fn contains_ascii_phrase_boundary(haystack_lower: &str, phrase_lower: &str) -> b
     false
 }
 
-fn is_task_delegation_or_spec_prompt(trimmed: &str) -> bool {
+fn strip_prompt_line_decorations(line: &str) -> String {
+    let mut s = line.trim();
+    loop {
+        let before = s;
+        s = s.trim_start_matches(['#', '*', '-', '>', ' ']).trim_start();
+        let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 {
+            let after_digits = &s[digit_len..];
+            if let Some(rest) = after_digits
+                .strip_prefix('.')
+                .or_else(|| after_digits.strip_prefix(')'))
+                .or_else(|| after_digits.strip_prefix("、"))
+            {
+                s = rest.trim_start();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s.to_string()
+}
+
+pub(crate) fn is_task_delegation_or_spec_prompt(trimmed: &str) -> bool {
     let char_len = trimmed.chars().count();
     let raw_first_line = trimmed
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
+    let stripped_raw_first = strip_prompt_line_decorations(raw_first_line);
     let first_line = first_meaningful_line(trimmed);
+    let stripped_first_line = strip_prompt_line_decorations(&first_line);
 
     const FIRST_LINE_PREFIXES: &[&str] = &[
         "任务：",
         "任务:",
         "任务目标：",
         "任务目标:",
+        "任务目标",
         "子任务：",
         "子任务:",
+        "返工修改意见",
+        "复审修改意见",
+        "允许修改的文件范围",
         "[TSpace ",
         "【选择】",
         "【表单】",
         "【草稿",
         "Implementation Spec",
     ];
-    if FIRST_LINE_PREFIXES
-        .iter()
-        .any(|prefix| first_line.starts_with(prefix))
-        || raw_first_line.starts_with("# Sevo v")
+    if FIRST_LINE_PREFIXES.iter().any(|prefix| {
+        stripped_raw_first.starts_with(prefix) || stripped_first_line.starts_with(prefix)
+    }) || raw_first_line.starts_with("# Sevo v")
         || first_line.starts_with("# Sevo v")
+        || stripped_raw_first.starts_with("Sevo v")
+        || stripped_first_line.starts_with("Sevo v")
     {
         return true;
+    }
+
+    if stripped_raw_first.starts_with("请修复") || stripped_first_line.starts_with("请修复") {
+        const REVIEW_SCOPE_MARKERS: &[&str] = &[
+            "复审",
+            "P0",
+            "P1",
+            "P2",
+            "仅改动",
+            "只改",
+            "仅需改动",
+            "文件范围",
+        ];
+        if REVIEW_SCOPE_MARKERS
+            .iter()
+            .any(|marker| trimmed.contains(marker))
+        {
+            return true;
+        }
     }
 
     const STRUCTURED_SPEC_MARKERS: &[&str] = &[
@@ -1003,6 +1052,7 @@ fn is_task_delegation_or_spec_prompt(trimmed: &str) -> bool {
         "## 任务：",
         "## 核心架构目标",
         "# 任务目标：",
+        "## 允许修改的文件范围",
         "[TSpace 委派约定]",
         "[TSpace 子任务通知]",
         "## Verification Commands",
@@ -1018,9 +1068,9 @@ fn is_task_delegation_or_spec_prompt(trimmed: &str) -> bool {
     }
 
     if char_len > 120
-        && (first_line.ends_with("规格说明")
-            || first_line.ends_with("实施方案")
-            || first_line.ends_with("任务清单"))
+        && (stripped_first_line.ends_with("规格说明")
+            || stripped_first_line.ends_with("实施方案")
+            || stripped_first_line.ends_with("任务清单"))
     {
         return true;
     }
@@ -1231,22 +1281,38 @@ fn is_unfinished_progress_reply(clean_reply: &str) -> bool {
         "正在跑",
         "正在运行",
         "先跑一下",
+        "等待执行",
         "等待结果",
+        "等待完成",
+        "后台运行",
+        "正在显式暂存",
+        "正在暂存",
+        "正在提交",
+        "开始读取",
+        "我先查看",
         "接下来检查",
         "马上排查",
         "稍后汇报",
+        "waiting for ",
+        "i will inspect",
+        "let me check",
+        "let me run",
     ];
     let char_count = clean_reply.chars().count();
-    let head: String = clean_reply.chars().take(80).collect();
-    let tail: String = if char_count > 80 {
-        clean_reply.chars().skip(char_count - 80).collect()
+    let head_lower: String = clean_reply.chars().take(80).collect::<String>().to_ascii_lowercase();
+    let tail_lower: String = if char_count > 80 {
+        clean_reply
+            .chars()
+            .skip(char_count - 80)
+            .collect::<String>()
+            .to_ascii_lowercase()
     } else {
-        clean_reply.to_string()
+        clean_reply.to_ascii_lowercase()
     };
 
     let has_progress_phrase = PROGRESS_PHRASES
         .iter()
-        .any(|kw| head.contains(kw) || tail.contains(kw));
+        .any(|kw| head_lower.contains(kw) || tail_lower.contains(kw));
     if !has_progress_phrase {
         return false;
     }
@@ -1255,7 +1321,7 @@ fn is_unfinished_progress_reply(clean_reply: &str) -> bool {
     }
 
     let lower = clean_reply.to_ascii_lowercase();
-    let tail_has_progress = PROGRESS_PHRASES.iter().any(|kw| tail.contains(kw));
+    let tail_has_progress = PROGRESS_PHRASES.iter().any(|kw| tail_lower.contains(kw));
     let has_substantive_summary = char_count >= 120
         && !tail_has_progress
         && [
@@ -1270,6 +1336,65 @@ fn is_unfinished_progress_reply(clean_reply: &str) -> bool {
         .any(|kw| lower.contains(kw));
 
     !has_substantive_summary
+}
+
+fn is_pure_status_or_commit_report(clean_reply: &str) -> bool {
+    let lower = clean_reply.to_ascii_lowercase();
+    const CAUSE_OR_MECHANISM_MARKERS: &[&str] = &[
+        "根因",
+        "原因",
+        "因为",
+        "由于",
+        "导致",
+        "改为",
+        "改成",
+        "换成",
+        "补齐",
+        "补充",
+        "缺少",
+        "冲突",
+        "失效",
+        "拦截",
+        "修复了",
+        "root cause",
+        "because",
+        "caused by",
+        "due to",
+        "fixed by",
+        "changed to",
+        "instead of",
+        "missing",
+    ];
+    if CAUSE_OR_MECHANISM_MARKERS
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
+
+    const REPORT_MARKERS: &[&str] = &[
+        "passed cleanly",
+        "all tests passed",
+        "tests passed",
+        "test result: ok",
+        "测试已全部通过",
+        "全部测试通过",
+        "测试全部通过",
+        "项测试通过",
+        "个测试通过",
+        "项通过",
+        "类型检查通过",
+        "构建通过",
+        "编译通过",
+        "已在 worktree 分支",
+        "worktree 分支",
+        "已暂存并提交",
+        "提交 commit",
+        "已提交",
+        "committed",
+        "commit ",
+    ];
+    REPORT_MARKERS.iter().any(|kw| lower.contains(kw))
 }
 
 fn has_code_identifier_token(text: &str) -> bool {
@@ -1317,15 +1442,26 @@ fn has_substantive_root_cause_with_anchor(
     joined_errors: &str,
     anchors: &[String],
 ) -> bool {
-    if clean_reply.chars().count() < 32 {
+    if clean_reply.chars().count() < 24 {
         return false;
     }
     let lower = clean_reply.to_ascii_lowercase();
     let has_root_cause_marker = [
         "根因",
         "原因",
+        "因为",
+        "由于",
+        "导致",
         "改为",
+        "改成",
+        "换成",
+        "修复",
         "补充",
+        "补齐",
+        "缺少",
+        "冲突",
+        "失效",
+        "拦截",
         "配置",
         "开关",
         "范围",
@@ -1333,8 +1469,12 @@ fn has_substantive_root_cause_with_anchor(
         "边界",
         "root cause",
         "because",
+        "caused by",
+        "due to",
         "fixed by",
         "changed to",
+        "instead of",
+        "missing",
     ]
     .iter()
     .any(|kw| lower.contains(kw));
@@ -1348,162 +1488,219 @@ fn has_substantive_root_cause_with_anchor(
 }
 
 fn extract_signals_from_turns(turns: &[TurnEvent]) -> Vec<ExtractedSignal> {
+    extract_signals_from_turns_with_options(turns, true)
+}
+
+fn extract_signals_from_turns_with_options(
+    turns: &[TurnEvent],
+    allow_user_directives: bool,
+) -> Vec<ExtractedSignal> {
     let mut signals = Vec::new();
     let mut troubleshooting_candidates: Vec<(usize, usize, ExtractedSignal)> = Vec::new();
-    let mut error_cluster: Vec<(String, String)> = Vec::new();
-    let mut saw_recovery = false;
 
+    // Split turns into segments bounded by TurnEvent::User
+    let mut segments: Vec<(Option<(usize, &str)>, usize, usize)> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut seg_user: Option<(usize, &str)> = None;
     for (idx, ev) in turns.iter().enumerate() {
-        match ev {
-            TurnEvent::User { text } => {
-                // Reset error cluster on new user turn
-                error_cluster.clear();
-                saw_recovery = false;
+        if let TurnEvent::User { text } = ev {
+            if idx > seg_start || seg_user.is_some() {
+                segments.push((seg_user, seg_start, idx));
+            }
+            seg_user = Some((idx, text.as_str()));
+            seg_start = idx + 1;
+        }
+    }
+    if seg_start < turns.len() || seg_user.is_some() {
+        segments.push((seg_user, seg_start, turns.len()));
+    }
 
-                let Some(cleaned_user) = clean_user_message(text) else {
-                    continue;
-                };
-                if !is_high_signal_user_directive(&cleaned_user) {
-                    continue;
-                }
+    for (user_opt, body_start, body_end) in segments {
+        let seg_events = &turns[body_start..body_end];
 
-                // Look ahead for the next assistant conclusion before the next user message
-                let mut next_assistant = String::new();
-                for follow in turns.iter().skip(idx + 1) {
-                    match follow {
-                        TurnEvent::User { .. } => break,
-                        TurnEvent::Assistant { text } => {
-                            let t = text.trim();
-                            if !t.is_empty() {
-                                if !next_assistant.is_empty() {
-                                    next_assistant.push('\n');
+        // 1. User directive extraction (only when allow_user_directives == true)
+        if allow_user_directives {
+            if let Some((user_idx, user_text)) = user_opt {
+                if let Some(cleaned_user) = clean_user_message(user_text) {
+                    if is_high_signal_user_directive(&cleaned_user) {
+                        let next_assistant = seg_events
+                            .iter()
+                            .rev()
+                            .find_map(|ev| match ev {
+                                TurnEvent::Assistant { text } => {
+                                    let t = text.trim();
+                                    if !t.is_empty() && !is_unfinished_progress_reply(t) {
+                                        Some(t.to_string())
+                                    } else {
+                                        None
+                                    }
                                 }
-                                next_assistant.push_str(t);
-                                if next_assistant.chars().count() >= 500 {
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+
+                        let mut prev_assistant = String::new();
+                        for prev in turns[..user_idx].iter().rev() {
+                            match prev {
+                                TurnEvent::Assistant { text } if !text.trim().is_empty() => {
+                                    prev_assistant = truncate_chars(text.trim(), 200);
                                     break;
                                 }
+                                TurnEvent::User { .. } => break,
+                                _ => {}
                             }
                         }
-                        _ => {}
-                    }
-                }
 
-                // Look behind for immediate previous assistant context
-                let mut prev_assistant = String::new();
-                for prev in turns[..idx].iter().rev() {
-                    match prev {
-                        TurnEvent::Assistant { text } if !text.trim().is_empty() => {
-                            prev_assistant = truncate_chars(text.trim(), 200);
-                            break;
+                        let user_line = first_meaningful_line(&cleaned_user);
+                        let title = format!("用户纠正：{}", truncate_chars(&user_line, 36));
+                        let conclusion_line = if next_assistant.trim().is_empty() {
+                            "（待总编结合源码核实）".to_string()
+                        } else {
+                            truncate_chars(&first_meaningful_line(&next_assistant), 140)
+                        };
+                        let summary = format!(
+                            "用户纠正「{}」；助手结论：{}",
+                            truncate_chars(&user_line, 100),
+                            conclusion_line
+                        );
+
+                        let anchors = extract_anchors_from_texts(&[
+                            &cleaned_user,
+                            &next_assistant,
+                            &prev_assistant,
+                        ]);
+                        let mut snippet =
+                            format!("[用户纠正]\n{}", truncate_chars(&cleaned_user, 450));
+                        if !next_assistant.trim().is_empty() {
+                            snippet.push_str("\n\n[助手结论]\n");
+                            snippet.push_str(&truncate_chars(&next_assistant, 550));
                         }
-                        TurnEvent::User { .. } => break,
-                        _ => {}
+
+                        signals.push(ExtractedSignal {
+                            signal_kind: "用户纠正",
+                            title,
+                            summary,
+                            anchors,
+                            snippet,
+                        });
                     }
                 }
-
-                let user_line = first_meaningful_line(&cleaned_user);
-                let title = format!("用户纠正：{}", truncate_chars(&user_line, 36));
-                let conclusion_line = if next_assistant.trim().is_empty() {
-                    "（待总编结合源码核实）".to_string()
-                } else {
-                    truncate_chars(&first_meaningful_line(&next_assistant), 140)
-                };
-                let summary = format!(
-                    "用户纠正「{}」；助手结论：{}",
-                    truncate_chars(&user_line, 100),
-                    conclusion_line
-                );
-
-                let anchors = extract_anchors_from_texts(&[
-                    &cleaned_user,
-                    &next_assistant,
-                    &prev_assistant,
-                ]);
-                let mut snippet = format!("[用户纠正]\n{}", truncate_chars(&cleaned_user, 450));
-                if !next_assistant.trim().is_empty() {
-                    snippet.push_str("\n\n[助手结论]\n");
-                    snippet.push_str(&truncate_chars(&next_assistant, 550));
-                }
-
-                signals.push(ExtractedSignal {
-                    signal_kind: "用户纠正",
-                    title,
-                    summary,
-                    anchors,
-                    snippet,
-                });
             }
-            TurnEvent::ToolError { tool, detail } => {
-                if !is_routine_probe_miss_error(detail) {
-                    let short_err = truncate_chars(&first_meaningful_line(detail), 140);
-                    error_cluster.push((tool.clone(), short_err));
+        }
+
+        // 2. End-of-segment troubleshooting extraction (enabled for ALL sessions, including workers)
+        let mut error_cluster: Vec<(String, String)> = Vec::new();
+        let mut first_error_pos: Option<usize> = None;
+        let mut saw_recovery = false;
+
+        for (rel_idx, ev) in seg_events.iter().enumerate() {
+            match ev {
+                TurnEvent::ToolError { tool, detail } => {
+                    if !is_routine_probe_miss_error(detail) {
+                        if first_error_pos.is_none() {
+                            first_error_pos = Some(rel_idx);
+                        }
+                        let short_err = truncate_chars(&first_meaningful_line(detail), 140);
+                        error_cluster.push((tool.clone(), short_err));
+                    }
                 }
-            }
-            TurnEvent::ToolOk => {
-                if !error_cluster.is_empty() {
-                    saw_recovery = true;
+                TurnEvent::ToolOk => {
+                    if !error_cluster.is_empty() {
+                        saw_recovery = true;
+                    }
                 }
+                _ => {}
             }
-            TurnEvent::Assistant { text } => {
-                let clean_reply = text.trim();
-                if error_cluster.len() >= 2 && clean_reply.chars().count() >= 18 {
-                    // Emit troubleshooting signal if recovered or assistant gives a resolution summary
+        }
+
+        if error_cluster.len() >= 2 {
+            if let Some(err_start) = first_error_pos {
+                let err_lines: Vec<String> = error_cluster
+                    .iter()
+                    .take(4)
+                    .map(|(tool, err)| format!("{tool}: {err}"))
+                    .collect();
+                let joined_errors = err_lines.join("\n");
+
+                for ev in seg_events[err_start + 1..].iter().rev() {
+                    let TurnEvent::Assistant { text } = ev else {
+                        continue;
+                    };
+                    let clean_reply = text.trim();
+                    if clean_reply.chars().count() < 24 {
+                        continue;
+                    }
+                    if is_unfinished_progress_reply(clean_reply) {
+                        continue;
+                    }
+                    if is_pure_status_or_commit_report(clean_reply) {
+                        continue;
+                    }
+
                     let reply_looks_resolved = saw_recovery
                         || [
-                            "修复", "解决", "通过", "原因", "改成", "改为", "成功", "恢复", "已处理",
-                            "根因", "定位", "fixed", "resolved", "passed",
+                            "修复",
+                            "解决",
+                            "通过",
+                            "原因",
+                            "根因",
+                            "改成",
+                            "改为",
+                            "换成",
+                            "补齐",
+                            "补充",
+                            "成功",
+                            "恢复",
+                            "已处理",
+                            "定位",
+                            "fixed",
+                            "resolved",
+                            "passed",
+                            "fixed by",
+                            "changed to",
                         ]
                         .iter()
                         .any(|kw| clean_reply.to_ascii_lowercase().contains(kw));
-
-                    if reply_looks_resolved && !is_unfinished_progress_reply(clean_reply) {
-                        let err_lines: Vec<String> = error_cluster
-                            .iter()
-                            .take(4)
-                            .map(|(tool, err)| format!("{tool}: {err}"))
-                            .collect();
-                        let joined_errors = err_lines.join("\n");
-                        let anchors = extract_anchors_from_texts(&[&joined_errors, clean_reply]);
-
-                        // Require >= 3 consecutive errors OR a substantive root-cause analysis with code/config anchor
-                        let qualifies = error_cluster.len() >= 3
-                            || has_substantive_root_cause_with_anchor(
-                                clean_reply,
-                                &joined_errors,
-                                &anchors,
-                            );
-
-                        if qualifies {
-                            let reply_head = first_meaningful_line(clean_reply);
-                            let title = format!("排障修复：{}", truncate_chars(&reply_head, 36));
-                            let summary = format!(
-                                "连续 {} 次工具报错后修通：{}",
-                                error_cluster.len(),
-                                truncate_chars(&reply_head, 160)
-                            );
-                            let snippet = format!(
-                                "[连续报错({}次)]\n{}\n\n[最终修复]\n{}",
-                                error_cluster.len(),
-                                truncate_chars(&joined_errors, 450),
-                                truncate_chars(clean_reply, 600)
-                            );
-
-                            let score = error_cluster.len() * 10
-                                + anchors.len() * 5
-                                + clean_reply.chars().count().min(200) / 20;
-                            let sig = ExtractedSignal {
-                                signal_kind: "踩坑排障",
-                                title,
-                                summary,
-                                anchors,
-                                snippet,
-                            };
-                            let slot_idx = signals.len() + troubleshooting_candidates.len();
-                            troubleshooting_candidates.push((slot_idx, score, sig));
-                            error_cluster.clear();
-                            saw_recovery = false;
-                        }
+                    if !reply_looks_resolved {
+                        continue;
                     }
+
+                    let anchors = extract_anchors_from_texts(&[&joined_errors, clean_reply]);
+                    if !has_substantive_root_cause_with_anchor(
+                        clean_reply,
+                        &joined_errors,
+                        &anchors,
+                    ) {
+                        continue;
+                    }
+
+                    let reply_head = first_meaningful_line(clean_reply);
+                    let title = format!("排障修复：{}", truncate_chars(&reply_head, 36));
+                    let summary = format!(
+                        "连续 {} 次工具报错后修通：{}",
+                        error_cluster.len(),
+                        truncate_chars(&reply_head, 160)
+                    );
+                    let snippet = format!(
+                        "[连续报错({}次)]\n{}\n\n[最终修复]\n{}",
+                        error_cluster.len(),
+                        truncate_chars(&joined_errors, 450),
+                        truncate_chars(clean_reply, 600)
+                    );
+
+                    let score = error_cluster.len() * 10
+                        + anchors.len() * 5
+                        + clean_reply.chars().count().min(200) / 20;
+                    let sig = ExtractedSignal {
+                        signal_kind: "踩坑排障",
+                        title,
+                        summary,
+                        anchors,
+                        snippet,
+                    };
+                    let slot_idx = signals.len() + troubleshooting_candidates.len();
+                    troubleshooting_candidates.push((slot_idx, score, sig));
+                    break;
                 }
             }
         }
@@ -1585,6 +1782,130 @@ fn persist_signals(
 
 // ==================== 1. TSpace Collector ====================
 
+fn load_tspace_delegations(root: &Path) -> HashMap<String, Option<String>> {
+    let mut map = HashMap::new();
+    let delegations_dir = root.join("delegations");
+    let Ok(entries) = fs::read_dir(&delegations_dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let task_json = dir.join("task.json");
+        let closed_json = dir.join("closed.json");
+        if !task_json.is_file() && !closed_json.is_file() {
+            continue;
+        }
+        let session_name = entry.file_name().to_string_lossy().to_string();
+        let mut candidate_path: Option<String> = None;
+        for meta_path in [&closed_json, &task_json] {
+            if let Ok(text) = fs::read_to_string(meta_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                    let wt = val
+                        .get("worktree")
+                        .and_then(|v| {
+                            v.as_str()
+                                .or_else(|| v.get("path").and_then(|p| p.as_str()))
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let cwd = val
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    candidate_path = wt.or(cwd);
+                    if candidate_path.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        map.insert(session_name, candidate_path);
+    }
+    map
+}
+
+fn load_tspace_bot_sessions(
+    root: &Path,
+    workspace_paths: &HashMap<String, String>,
+) -> (HashSet<String>, HashMap<String, String>) {
+    let mut work_sessions = HashSet::new();
+    let mut session_paths = HashMap::new();
+    let bots_json_path = root.join("bots").join("bots.json");
+    let Ok(raw) = fs::read_to_string(&bots_json_path) else {
+        return (work_sessions, session_paths);
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return (work_sessions, session_paths);
+    };
+    let bots = parsed
+        .get("bots")
+        .and_then(|v| v.as_array())
+        .or_else(|| parsed.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    for bot in bots {
+        let bot_path = bot
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                bot.get("workspace_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "__bot__")
+                    .and_then(|wid| workspace_paths.get(wid).cloned())
+            });
+
+        if let Some(ws) = bot
+            .get("work_session")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            work_sessions.insert(ws.to_string());
+            if let Some(ref p) = bot_path {
+                session_paths.insert(ws.to_string(), p.clone());
+            }
+        }
+
+        if let Some(cs) = bot
+            .get("current_session")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(ref p) = bot_path {
+                session_paths.insert(cs.to_string(), p.clone());
+            }
+        }
+
+        if let Some(prev_arr) = bot.get("previous_sessions").and_then(|v| v.as_array()) {
+            for item in prev_arr {
+                let s = item
+                    .as_str()
+                    .or_else(|| item.get("session").and_then(|v| v.as_str()))
+                    .or_else(|| item.get("name").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let (Some(sess), Some(ref p)) = (s, &bot_path) {
+                    session_paths.insert(sess.to_string(), p.clone());
+                }
+            }
+        }
+    }
+
+    (work_sessions, session_paths)
+}
+
 fn scan_tspace(
     store: &SevoStore,
     mappings: &[ProjectMappingRecord],
@@ -1649,6 +1970,8 @@ fn scan_tspace(
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
     let sessions_dir = root.join("sessions");
+    let delegation_paths = load_tspace_delegations(root);
+    let (bot_work_sessions, bot_session_paths) = load_tspace_bot_sessions(root, &workspace_paths);
 
     for (mtime_ms, size, session_name, snap_path) in candidates {
         let locator = snap_path.to_string_lossy().to_string();
@@ -1800,6 +2123,9 @@ fn scan_tspace(
             .unwrap_or(&session_name)
             .to_string();
 
+        let is_delegated_worker = delegation_paths.contains_key(&session_name);
+        let is_bot_work_session = bot_work_sessions.contains(&session_name);
+
         let project_path = session_meta
             .as_ref()
             .and_then(|m| {
@@ -1812,10 +2138,17 @@ fn scan_tspace(
                             .and_then(|v| v.as_str())
                             .and_then(|wid| workspace_paths.get(wid).cloned())
                     })
-            });
+            })
+            .or_else(|| {
+                delegation_paths
+                    .get(&session_name)
+                    .and_then(|opt| opt.clone())
+            })
+            .or_else(|| bot_session_paths.get(&session_name).cloned());
 
         if !turns.is_empty() {
-            let signals = extract_signals_from_turns(&turns);
+            let allow_user_directives = !(is_delegated_worker || is_bot_work_session);
+            let signals = extract_signals_from_turns_with_options(&turns, allow_user_directives);
             stat.added_clues += persist_signals(
                 store,
                 mappings,
@@ -4022,6 +4355,12 @@ struct MemoryCursorItem {
     heading_path: String,
     content_hash: String,
     updated_at_ms: i64,
+    #[serde(default)]
+    body_snapshot: String,
+    #[serde(default)]
+    last_clue_thread_id: String,
+    #[serde(default)]
+    section_dedup_key: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -4129,6 +4468,7 @@ pub struct MarkdownSection {
 #[derive(Debug, Clone)]
 struct MemoryItemCandidate {
     canonical_id: String,
+    section_dedup_key: String,
     heading_path: String,
     project_path: Option<String>,
     project: String,
@@ -4136,6 +4476,7 @@ struct MemoryItemCandidate {
     title: String,
     updated_title: String,
     summary_context: Option<String>,
+    base_anchors: Vec<String>,
     anchors: Vec<String>,
     body: String,
     snippet_header: String,
@@ -4772,6 +5113,74 @@ fn parse_codex_memory_md(raw: &str) -> Vec<CodexTaskGroupEntry> {
     results
 }
 
+fn normalize_memory_line_for_diff(line: &str) -> String {
+    let mut s = line.trim();
+    loop {
+        let before = s;
+        if let Some(open) = s.rfind('（') {
+            if s.ends_with('）') {
+                let inner_start = open + '（'.len_utf8();
+                let inner_end = s.len() - '）'.len_utf8();
+                if inner_start < inner_end {
+                    let inner = &s[inner_start..inner_end];
+                    if inner.starts_with("20")
+                        && inner.len() >= 6
+                        && inner.as_bytes()[4] == b'-'
+                    {
+                        s = s[..open].trim_end();
+                    }
+                }
+            }
+        }
+        if let Some(open) = s.rfind('(') {
+            if s.ends_with(')') {
+                let inner_start = open + 1;
+                let inner_end = s.len() - 1;
+                if inner_start < inner_end {
+                    let inner = &s[inner_start..inner_end];
+                    if inner.starts_with("20")
+                        && inner.len() >= 6
+                        && inner.as_bytes()[4] == b'-'
+                    {
+                        s = s[..open].trim_end();
+                    }
+                }
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
+fn extract_memory_delta_lines(prev_snapshot: &str, curr_norm_body: &str) -> Vec<String> {
+    let prev_norm_set: HashSet<String> = strip_html_comments(prev_snapshot)
+        .lines()
+        .map(normalize_memory_line_for_diff)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    strip_html_comments(curr_norm_body)
+        .lines()
+        .filter_map(|raw_line| {
+            let norm_line = normalize_memory_line_for_diff(raw_line);
+            if norm_line.is_empty()
+                || norm_line
+                    .trim_matches(|c: char| matches!(c, '-' | '*' | '#' | '>' | ' ' | '\t'))
+                    .is_empty()
+            {
+                return None;
+            }
+            if prev_norm_set.contains(&norm_line) {
+                None
+            } else {
+                Some(raw_line.trim().to_string())
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_memory_items(
     store: &SevoStore,
@@ -4806,11 +5215,37 @@ fn process_memory_items(
             continue;
         }
         let content_hash = sha256_hex(norm_body.as_bytes());
+        let body_snapshot = truncate_chars(&norm_body, 16_000);
         let prev_item = prev_extra.items.get(&item.canonical_id);
 
         if let Some(prev) = prev_item {
             if prev.content_hash == content_hash {
                 next_items.insert(item.canonical_id, prev.clone());
+                continue;
+            }
+        }
+
+        let delta_lines_opt = prev_item.and_then(|prev| {
+            if prev.body_snapshot.trim().is_empty() {
+                None
+            } else {
+                Some(extract_memory_delta_lines(&prev.body_snapshot, &norm_body))
+            }
+        });
+
+        if let (Some(prev), Some(delta_lines)) = (prev_item, delta_lines_opt.as_ref()) {
+            if delta_lines.is_empty() {
+                next_items.insert(
+                    item.canonical_id,
+                    MemoryCursorItem {
+                        heading_path: item.heading_path,
+                        content_hash,
+                        updated_at_ms: now_ms,
+                        body_snapshot,
+                        last_clue_thread_id: prev.last_clue_thread_id.clone(),
+                        section_dedup_key: item.section_dedup_key,
+                    },
+                );
                 continue;
             }
         }
@@ -4829,6 +5264,9 @@ fn process_memory_items(
                     heading_path: item.heading_path,
                     content_hash,
                     updated_at_ms: now_ms,
+                    body_snapshot,
+                    last_clue_thread_id: canonical_hash_id,
+                    section_dedup_key: item.section_dedup_key,
                 },
             );
             continue;
@@ -4842,6 +5280,15 @@ fn process_memory_items(
             continue;
         }
 
+        if let Some(prev) = prev_item {
+            let _ = store.retire_superseded_pending_memory_clues(
+                source,
+                &prev.last_clue_thread_id,
+                &item.title,
+                &item.updated_title,
+            );
+        }
+
         let is_modified = prev_item.is_some();
         let title = if is_modified {
             item.updated_title
@@ -4853,7 +5300,34 @@ fn process_memory_items(
         } else {
             "新增记忆章节"
         };
-        let preview_line = first_meaningful_line(&strip_html_comments(&norm_body));
+
+        let (preview_line, final_anchors, delta_block) = match delta_lines_opt {
+            Some(ref delta_lines) if !delta_lines.is_empty() => {
+                let delta_text = delta_lines.join("\n");
+                let first = first_meaningful_line(&delta_lines[0]);
+                let preview = if first.chars().count() >= 4 {
+                    first
+                } else {
+                    first_meaningful_line(&delta_text)
+                };
+                let mut d_anchors = item.base_anchors.clone();
+                for tok in extract_anchors_from_texts(&[&delta_text]) {
+                    if d_anchors.len() >= 8 {
+                        break;
+                    }
+                    if !d_anchors.iter().any(|a| a == &tok) {
+                        d_anchors.push(tok);
+                    }
+                }
+                (preview, d_anchors, Some(delta_text))
+            }
+            _ => (
+                first_meaningful_line(&strip_html_comments(&norm_body)),
+                item.anchors,
+                None,
+            ),
+        };
+
         let summary = match item.summary_context {
             Some(ctx) if !ctx.trim().is_empty() => format!(
                 "{change_label}（{}）：{}",
@@ -4873,13 +5347,19 @@ fn process_memory_items(
             let next_short = &content_hash[..content_hash.len().min(8)];
             snippet.push_str(&format!("[内容哈希变更] {prev_short} -> {next_short}\n"));
         }
-        snippet.push('\n');
-        snippet.push_str(&norm_body);
+        if let Some(ref delta_text) = delta_block {
+            snippet.push_str(&format!(
+                "\n[本次新增/变更条目]\n{delta_text}\n\n[所属章节完整上下文]\n{norm_body}"
+            ));
+        } else {
+            snippet.push('\n');
+            snippet.push_str(&norm_body);
+        }
 
-        let anchors = if item.anchors.is_empty() {
+        let anchors = if final_anchors.is_empty() {
             vec![format!("source:{source}")]
         } else {
-            item.anchors
+            final_anchors
         };
 
         if let Ok(Some(_)) = store.insert_memory_clue(
@@ -4904,6 +5384,9 @@ fn process_memory_items(
                 heading_path: item.heading_path,
                 content_hash,
                 updated_at_ms: now_ms,
+                body_snapshot,
+                last_clue_thread_id: canonical_hash_id,
+                section_dedup_key: item.section_dedup_key,
             },
         );
     }
@@ -5129,8 +5612,11 @@ fn scan_markdown_topic_card_file(
 
     let short_title = truncate_chars(&card_title, 42);
     let canonical_id = format!("topic_card:{}", display_label.to_ascii_lowercase());
+    let section_dedup_key = format!("{locator}::{canonical_id}");
+    let base_anchors = vec![display_label.to_string()];
     let candidate = MemoryItemCandidate {
         canonical_id,
+        section_dedup_key,
         heading_path: card_title.clone(),
         project_path: project_path.map(String::from),
         project: project.to_string(),
@@ -5138,6 +5624,7 @@ fn scan_markdown_topic_card_file(
         title: format!("{title_prefix}：{short_title}"),
         updated_title: format!("{updated_title_prefix}：{short_title}"),
         summary_context: file_ctx,
+        base_anchors,
         anchors,
         body: card_body,
         snippet_header: format!("[来源] {display_label} / {card_title}"),
@@ -5233,8 +5720,10 @@ fn scan_markdown_memory_file(
                 }
             }
             let short_heading = truncate_chars(&sec.heading, 42);
+            let section_dedup_key = format!("{locator}::{}", sec.canonical_id);
             MemoryItemCandidate {
                 canonical_id: sec.canonical_id,
+                section_dedup_key,
                 heading_path: sec.heading.clone(),
                 project_path: project_path.map(String::from),
                 project: project.to_string(),
@@ -5242,6 +5731,7 @@ fn scan_markdown_memory_file(
                 title: format!("{title_prefix}：{short_heading}"),
                 updated_title: format!("{updated_title_prefix}：{short_heading}"),
                 summary_context: file_ctx.clone(),
+                base_anchors: vec![display_label.to_string()],
                 anchors,
                 body: sec.body,
                 snippet_header: format!("[来源] {display_label} / {}", sec.heading),
@@ -5365,8 +5855,10 @@ fn scan_codex_memory(
                                             g.group_cwd.as_deref(),
                                         );
                                         let short_topic = truncate_chars(&g.topic, 42);
+                                        let section_dedup_key = format!("{locator}::{}", g.canonical_id);
                                         MemoryItemCandidate {
                                             canonical_id: g.canonical_id,
+                                            section_dedup_key,
                                             heading_path: g.heading_path.clone(),
                                             project_path: g.group_cwd.clone(),
                                             project,
@@ -5374,6 +5866,7 @@ fn scan_codex_memory(
                                             title: format!("Codex 记忆：{short_topic}"),
                                             updated_title: format!("Codex 记忆更新：{short_topic}"),
                                             summary_context: g.group_cwd.clone(),
+                                            base_anchors: vec!["~/.codex/memories/MEMORY.md".to_string()],
                                             anchors,
                                             body: g.body,
                                             snippet_header: format!(
@@ -5398,8 +5891,10 @@ fn scan_codex_memory(
                                             }
                                         }
                                         let short_h = truncate_chars(&sec.heading, 42);
+                                        let section_dedup_key = format!("{locator}::{}", sec.canonical_id);
                                         MemoryItemCandidate {
                                             canonical_id: sec.canonical_id,
+                                            section_dedup_key,
                                             heading_path: sec.heading.clone(),
                                             project_path: None,
                                             project: "通用".to_string(),
@@ -5407,6 +5902,7 @@ fn scan_codex_memory(
                                             title: format!("Codex 记忆：{short_h}"),
                                             updated_title: format!("Codex 记忆更新：{short_h}"),
                                             summary_context: None,
+                                            base_anchors: vec!["~/.codex/memories/MEMORY.md".to_string()],
                                             anchors,
                                             body: sec.body,
                                             snippet_header: format!(
@@ -5548,6 +6044,44 @@ fn extract_tspace_memory_pages(pages_val: &Value) -> Vec<(String, String, String
     out
 }
 
+fn is_transient_tspace_memory_heading(heading: &str) -> bool {
+    matches!(heading.trim(), "进行中" | "当前进行中" | "最近的运行")
+}
+
+fn resolve_tspace_bot_project(
+    store: &SevoStore,
+    mappings: &[ProjectMappingRecord],
+    existing_projects: &[String],
+    anchors: &[String],
+    bot_cwd: Option<&str>,
+    bot_display_name: Option<&str>,
+) -> String {
+    let classified = classify_project_for_store(store, mappings, anchors, bot_cwd);
+    if bot_cwd.is_some() || classified != "通用" {
+        return classified;
+    }
+    let Some(name) = bot_display_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return classified;
+    };
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "助手" | "bot" | "assistant" | "通用") {
+        return classified;
+    }
+    if let Some(existing) = existing_projects
+        .iter()
+        .find(|p| p.eq_ignore_ascii_case(name))
+    {
+        return existing.clone();
+    }
+    if let Some(mapped) = mappings
+        .iter()
+        .find(|m| m.project.eq_ignore_ascii_case(name))
+    {
+        return mapped.project.clone();
+    }
+    name.to_string()
+}
+
 fn scan_tspace_memory(
     store: &SevoStore,
     mappings: &[ProjectMappingRecord],
@@ -5589,6 +6123,7 @@ fn scan_tspace_memory(
         .or_else(|| parsed.as_array())
         .cloned()
         .unwrap_or_default();
+    let existing_projects = store.list_projects().unwrap_or_default();
 
     for bot in bots {
         let Some(bot_id) = bot
@@ -5598,11 +6133,12 @@ fn scan_tspace_memory(
         else {
             continue;
         };
-        let bot_name = bot
+        let raw_bot_name = bot
             .get("name")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(bot_id);
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bot_name = raw_bot_name.unwrap_or(bot_id);
         let bot_cwd = bot
             .get("cwd")
             .and_then(|v| v.as_str())
@@ -5663,7 +6199,11 @@ fn scan_tspace_memory(
         if !memory_str.trim().is_empty() && !contains_managed_or_internal_marker(memory_str) {
             let (_, sections) = split_markdown_sections(memory_str);
             for sec in sections {
-                let mut anchors = vec![format!("tspace:bot:{bot_id}"), "bots.json".to_string()];
+                if is_transient_tspace_memory_heading(&sec.heading) {
+                    continue;
+                }
+                let base_anchors = vec![format!("tspace:bot:{bot_id}"), "bots.json".to_string()];
+                let mut anchors = base_anchors.clone();
                 for tok in extract_anchors_from_texts(&[&sec.heading, &sec.body]) {
                     if anchors.len() >= 8 {
                         break;
@@ -5672,12 +6212,21 @@ fn scan_tspace_memory(
                         anchors.push(tok);
                     }
                 }
-                let project =
-                    classify_project_for_store(store, mappings, &anchors, bot_cwd.as_deref());
+                let project = resolve_tspace_bot_project(
+                    store,
+                    mappings,
+                    &existing_projects,
+                    &anchors,
+                    bot_cwd.as_deref(),
+                    raw_bot_name,
+                );
                 let heading_display = format!("{bot_name} · {}", sec.heading);
                 let short_h = truncate_chars(&heading_display, 42);
+                let canonical_id = format!("memory::{}", sec.canonical_id);
+                let section_dedup_key = format!("{locator}::{canonical_id}");
                 candidates.push(MemoryItemCandidate {
-                    canonical_id: format!("memory::{}", sec.canonical_id),
+                    canonical_id,
+                    section_dedup_key,
                     heading_path: heading_display.clone(),
                     project_path: bot_cwd.clone(),
                     project,
@@ -5685,6 +6234,7 @@ fn scan_tspace_memory(
                     title: format!("TSpace 记忆：{short_h}"),
                     updated_title: format!("TSpace 记忆更新：{short_h}"),
                     summary_context: bot_cwd.clone(),
+                    base_anchors,
                     anchors,
                     body: sec.body,
                     snippet_header: format!("[来源] TSpace 助手({bot_name}) / {}", sec.heading),
@@ -5698,7 +6248,11 @@ fn scan_tspace_memory(
             }
             let (_, sections) = split_markdown_sections(&page_content);
             for sec in sections {
-                let mut anchors = vec![format!("tspace:bot:{bot_id}"), format!("page:{slug}")];
+                if is_transient_tspace_memory_heading(&sec.heading) {
+                    continue;
+                }
+                let base_anchors = vec![format!("tspace:bot:{bot_id}"), format!("page:{slug}")];
+                let mut anchors = base_anchors.clone();
                 for tok in extract_anchors_from_texts(&[&page_title, &sec.heading, &sec.body]) {
                     if anchors.len() >= 8 {
                         break;
@@ -5707,12 +6261,21 @@ fn scan_tspace_memory(
                         anchors.push(tok);
                     }
                 }
-                let project =
-                    classify_project_for_store(store, mappings, &anchors, bot_cwd.as_deref());
+                let project = resolve_tspace_bot_project(
+                    store,
+                    mappings,
+                    &existing_projects,
+                    &anchors,
+                    bot_cwd.as_deref(),
+                    raw_bot_name,
+                );
                 let heading_display = format!("{bot_name} · {page_title} / {}", sec.heading);
                 let short_h = truncate_chars(&heading_display, 42);
+                let canonical_id = format!("page::{slug}::{}", sec.canonical_id);
+                let section_dedup_key = format!("{locator}::{canonical_id}");
                 candidates.push(MemoryItemCandidate {
-                    canonical_id: format!("page::{slug}::{}", sec.canonical_id),
+                    canonical_id,
+                    section_dedup_key,
                     heading_path: heading_display.clone(),
                     project_path: bot_cwd.clone(),
                     project,
@@ -5720,6 +6283,7 @@ fn scan_tspace_memory(
                     title: format!("TSpace 记忆：{short_h}"),
                     updated_title: format!("TSpace 记忆更新：{short_h}"),
                     summary_context: bot_cwd.clone(),
+                    base_anchors,
                     anchors,
                     body: sec.body,
                     snippet_header: format!(
@@ -6329,8 +6893,11 @@ fn scan_cursor_item_table_memories(
                         }
                     }
                     let short_h = truncate_chars(&sec.heading, 42);
+                    let canonical_id = format!("personal::{}", sec.canonical_id);
+                    let section_dedup_key = format!("{locator}::{canonical_id}");
                     MemoryItemCandidate {
-                        canonical_id: format!("personal::{}", sec.canonical_id),
+                        canonical_id,
+                        section_dedup_key,
                         heading_path: format!("Cursor 个人规则 / {}", sec.heading),
                         project_path: None,
                         project: "通用".to_string(),
@@ -6338,6 +6905,7 @@ fn scan_cursor_item_table_memories(
                         title: format!("Cursor 个人规则：{short_h}"),
                         updated_title: format!("Cursor 个人规则更新：{short_h}"),
                         summary_context: Some("Cursor 全局个人规则".to_string()),
+                        base_anchors: vec!["cursor:aicontext.personalContext".to_string()],
                         anchors,
                         body: sec.body,
                         snippet_header: "[来源] Cursor state.vscdb / aicontext.personalContext"
@@ -6432,8 +7000,10 @@ fn scan_cursor_item_table_memories(
                         anchors.push(tok);
                     }
                 }
+                let section_dedup_key = format!("{locator}::{canonical_id}");
                 candidates.push(MemoryItemCandidate {
                     canonical_id,
+                    section_dedup_key,
                     heading_path: format!("Cursor 候选记忆 / {display_title}"),
                     project_path: None,
                     project: "通用".to_string(),
@@ -6441,6 +7011,7 @@ fn scan_cursor_item_table_memories(
                     title: format!("Cursor 候选记忆：{short_t}"),
                     updated_title: format!("Cursor 候选记忆更新：{short_t}"),
                     summary_context: Some("Cursor 待确认候选记忆".to_string()),
+                    base_anchors: vec!["cursor:pendingMemories".to_string()],
                     anchors,
                     body: combined_body,
                     snippet_header: "[来源] Cursor state.vscdb / cursor/pendingMemories（候选）"
@@ -7251,12 +7822,16 @@ pnpm test
         assert_eq!(scan3.total_added, 1, "only modified section should emit: {:?}", scan3.sources);
 
         let clues3 = store.list_clues(Some("pending")).unwrap();
-        assert_eq!(clues3.len(), 10);
+        assert_eq!(clues3.len(), 9);
         let updated_clue = &clues3[0];
         assert!(updated_clue.title.contains("响应风格"));
         assert!(updated_clue.title.contains("更新"));
         assert!(updated_clue.snippet.contains("[内容哈希变更]"));
+        assert!(updated_clue.snippet.contains("[本次新增/变更条目]"));
         assert!(updated_clue.snippet.contains("结论附带验证命令与结果"));
+        let dismissed3 = store.list_clues(Some("dismissed")).unwrap();
+        assert_eq!(dismissed3.len(), 1);
+        assert_eq!(dismissed3[0].triage_reason, "已被同章节最新记忆更新覆盖");
 
         // Fourth scan with no further changes -> 0 added
         let scan4 = scan_sessions_with_roots(
@@ -8423,12 +8998,16 @@ pnpm test
             scan_sessions_with_roots(&store, &roots, None, now_ms + 10_000).expect("scan3");
         assert_eq!(scan3.total_added, 1);
         let clues3 = store.list_clues(Some("pending")).unwrap();
-        assert_eq!(clues3.len(), 3);
+        assert_eq!(clues3.len(), 2);
         let updated = &clues3[0];
         assert_eq!(updated.source, "claude_memory");
         assert!(updated.title.contains("更新"));
         assert!(updated.snippet.contains("[内容哈希变更]"));
+        assert!(updated.snippet.contains("[本次新增/变更条目]"));
         assert!(updated.snippet.contains("RUSTUP_HOME"));
+        let dismissed3 = store.list_clues(Some("dismissed")).unwrap();
+        assert_eq!(dismissed3.len(), 1);
+        assert_eq!(dismissed3[0].triage_reason, "已被同章节最新记忆更新覆盖");
 
         // 4. Fresh store with only 20d old card: regular scan skips it (0 clues),
         //    explicit single-source scan (allow_zero_backfill = true, 30d window) backfills it (1 clue)
@@ -8497,5 +9076,374 @@ pnpm test
         assert!(is_high_signal_user_directive(
             "以后统一不要再用 Vercel 部署整点官网，全部走 1Panel"
         ));
+        assert!(!is_high_signal_user_directive(
+            "## 任务目标\n升级采集引擎并修准信号"
+        ));
+        assert!(!is_high_signal_user_directive(
+            "# 返工修改意见\n请补齐单测"
+        ));
+        assert!(!is_high_signal_user_directive(
+            "**任务目标**\n1. 改造 collector.rs"
+        ));
+        assert!(!is_high_signal_user_directive(
+            "请修复第 3 轮独立复审指出的 P0 问题，仅改动 `src-tauri/src/collector.rs`"
+        ));
+    }
+
+    #[test]
+    fn test_v069_end_of_turn_root_cause_and_status_report_rejection() {
+        // 1. Mid-turn progress reply + ToolOk followed by end-of-turn root cause -> picks LAST root cause
+        let turns_with_mid_progress = vec![
+            TurnEvent::User {
+                text: "帮我排查这个锁边界报错".to_string(),
+            },
+            TurnEvent::ToolError {
+                tool: "run_command".to_string(),
+                detail: "error[E0597]: `guard` in `src-tauri/src/lib.rs` does not live long enough"
+                    .to_string(),
+            },
+            TurnEvent::ToolError {
+                tool: "run_command".to_string(),
+                detail: "error[E0716]: temporary value dropped while borrowed in `src-tauri/src/lib.rs`"
+                    .to_string(),
+            },
+            TurnEvent::ToolOk,
+            TurnEvent::Assistant {
+                text: "已启动全量测试，等待执行完成。".to_string(),
+            },
+            TurnEvent::ToolOk,
+            TurnEvent::Assistant {
+                text: "已修复 `src-tauri/src/lib.rs` 锁跨 await 报错，根因是 MutexGuard 跨越了异步挂起点，改为先 clone 数据并 drop 锁后再 await。".to_string(),
+            },
+        ];
+        let sigs = extract_signals_from_turns(&turns_with_mid_progress);
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].signal_kind, "踩坑排障");
+        assert!(sigs[0].snippet.contains("MutexGuard 跨越了异步挂起点"));
+        assert!(!sigs[0].snippet.contains("等待执行完成"));
+
+        // 2. >= 3 errors followed ONLY by pure test-pass/git-commit status report -> must NOT emit
+        let pure_report_turns = vec![
+            TurnEvent::User {
+                text: "跑一下测试然后提交".to_string(),
+            },
+            TurnEvent::ToolError {
+                tool: "run_command".to_string(),
+                detail: "compile error 1".to_string(),
+            },
+            TurnEvent::ToolError {
+                tool: "run_command".to_string(),
+                detail: "compile error 2".to_string(),
+            },
+            TurnEvent::ToolError {
+                tool: "run_command".to_string(),
+                detail: "compile error 3".to_string(),
+            },
+            TurnEvent::ToolOk,
+            TurnEvent::Assistant {
+                text: "cargo test 133 项测试全部通过，tsc --noEmit passed cleanly，已在 worktree 分支 feat/v069 提交 commit a1b2c3d。".to_string(),
+            },
+        ];
+        let report_sigs = extract_signals_from_turns(&pure_report_turns);
+        assert!(
+            report_sigs.is_empty(),
+            "pure test/commit status report must not emit troubleshooting clue: {report_sigs:?}"
+        );
+
+        // 3. User directive picks last non-unfinished assistant reply instead of initial ack
+        let directive_turns = vec![
+            TurnEvent::User {
+                text: "以后统一不要在 `src-tauri/src/collector.rs` 里提前清空 error_cluster".to_string(),
+            },
+            TurnEvent::Assistant {
+                text: "收到，我先查看 `collector.rs` 相关实现，正在运行检查。".to_string(),
+            },
+            TurnEvent::Assistant {
+                text: "已改为按回合分段并在段末从后往前挑选真根因结论，不再在第一条过渡回复上提前清空。".to_string(),
+            },
+        ];
+        let dir_sigs = extract_signals_from_turns(&directive_turns);
+        assert_eq!(dir_sigs.len(), 1);
+        assert_eq!(dir_sigs[0].signal_kind, "用户纠正");
+        assert!(dir_sigs[0].summary.contains("按回合分段"));
+        assert!(!dir_sigs[0].summary.contains("收到，我先查看"));
+    }
+
+    #[test]
+    fn test_v069_tspace_delegated_worker_and_bot_work_session_filtering() {
+        let tmp = TestTempDir::new("v069-delegation");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let ts_root = tmp.path.join("tspace");
+        let repo_dir = tmp.path.join("demo-worker-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        // Delegated worker session without sessions/<name>.json, only delegations/<name>/closed.json
+        let worker_session = "chat-worker-01";
+        fs::create_dir_all(ts_root.join("delegations").join(worker_session)).unwrap();
+        fs::write(
+            ts_root
+                .join("delegations")
+                .join(worker_session)
+                .join("closed.json"),
+            json!({
+                "session": worker_session,
+                "worktree": repo_str,
+                "status": "completed"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(ts_root.join("agent_threads").join(worker_session)).unwrap();
+        fs::write(
+            ts_root
+                .join("agent_threads")
+                .join(worker_session)
+                .join("snapshot.json"),
+            json!({
+                "seq": 8,
+                "thread_id": "worker-thread-1",
+                "items": [
+                    {
+                        "type": "userMessage",
+                        "text": "## 任务目标\n请修复第 3 轮独立复审指出的 P0 问题，严禁跨文件修改",
+                        "status": "completed"
+                    },
+                    {
+                        "type": "userMessage",
+                        "text": "不对，不要修改无关文件，必须严格遵守范围约束",
+                        "status": "completed"
+                    },
+                    {
+                        "type": "mcpToolCall",
+                        "tool": "run_command",
+                        "result": "cargo test failed: missing cursor_id in `src/export.rs`",
+                        "error": true,
+                        "status": "failed"
+                    },
+                    {
+                        "type": "mcpToolCall",
+                        "tool": "run_command",
+                        "result": "cargo test failed: pagination infinite loop in `src/export.rs`",
+                        "error": true,
+                        "status": "failed"
+                    },
+                    {
+                        "type": "mcpToolCall",
+                        "tool": "run_command",
+                        "result": "test result: ok. 18 passed",
+                        "error": false,
+                        "status": "completed"
+                    },
+                    {
+                        "type": "agentMessage",
+                        "text": "已修复 `src/export.rs` 分页死循环，根因是游标变量未按末条 ID 推进，改为递增 cursor_id 后测试通过。",
+                        "status": "completed"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Bot work_session in bots/bots.json
+        let bot_work_sess = "chat-bot-cron-01";
+        fs::create_dir_all(ts_root.join("bots")).unwrap();
+        fs::write(
+            ts_root.join("bots").join("bots.json"),
+            json!({
+                "version": 1,
+                "bots": [
+                    {
+                        "id": "bot-worker",
+                        "name": "值守助手",
+                        "cwd": repo_dir.to_string_lossy(),
+                        "work_session": bot_work_sess
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(ts_root.join("agent_threads").join(bot_work_sess)).unwrap();
+        fs::write(
+            ts_root
+                .join("agent_threads")
+                .join(bot_work_sess)
+                .join("snapshot.json"),
+            json!({
+                "seq": 2,
+                "thread_id": "bot-work-1",
+                "items": [
+                    {
+                        "type": "userMessage",
+                        "text": "定时唤醒：不要遗漏异常检查，统一输出巡检摘要",
+                        "status": "completed"
+                    },
+                    {
+                        "type": "agentMessage",
+                        "text": "巡检完成，一切正常。",
+                        "status": "completed"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let now_ms = Local::now().timestamp_millis();
+        let roots = CollectorRoots {
+            tspace_root: Some(ts_root),
+            ..Default::default()
+        };
+        let scan = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["tspace".to_string()]),
+            now_ms + 5_000,
+        )
+        .expect("scan tspace");
+        assert_eq!(scan.total_added, 1, "only worker troubleshooting signal should emit");
+
+        let clues = store.list_clues(Some("pending")).unwrap();
+        assert_eq!(clues.len(), 1);
+        assert_eq!(clues[0].signal_kind, "踩坑排障");
+        assert_eq!(clues[0].project, "demo-worker-repo");
+        assert_eq!(
+            clues[0].project_path.as_deref(),
+            Some(repo_str.as_str())
+        );
+    }
+
+    #[test]
+    fn test_v069_tspace_memory_delta_retire_skip_in_progress_and_bot_project() {
+        let tmp = TestTempDir::new("v069-tspace-mem");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let ts_root = tmp.path.join("tspace");
+        let bots_dir = ts_root.join("bots");
+        fs::create_dir_all(&bots_dir).unwrap();
+        let bots_json = bots_dir.join("bots.json");
+
+        let write_bots = |pokemon_core: &str| {
+            fs::write(
+                &bots_json,
+                json!({
+                    "version": 1,
+                    "bots": [
+                        {
+                            "id": "bot-pokemon",
+                            "name": "宝可梦代肝",
+                            "workspace_id": "__bot__",
+                            "cwd": "",
+                            "memory": format!(
+                                "## 进行中\n第 4 轮代肝执行中\n\n\
+                                 ## 当前进行中\n等待战斗结束\n\n\
+                                 ## 最近的运行\n上一轮耗时 12s\n\n\
+                                 ## 核心机制\n{pokemon_core}"
+                            )
+                        },
+                        {
+                            "id": "bot-generic",
+                            "name": "助手",
+                            "workspace_id": "__bot__",
+                            "cwd": "",
+                            "memory": "## 沟通偏好\n- 回答简洁直接\n"
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        // 1. Initial scan: transient headings skipped; independent bot routed to "宝可梦代肝", generic bot stays "通用"
+        write_bots(
+            "- 优先使用地面系技能应对电系道馆 `src/old/legacy_gym.rs`（2026-12-01）\n\
+             - 体力低于 20% 自动回精灵中心补血（2026-12-01）\n",
+        );
+        let now_ms = Local::now().timestamp_millis();
+        let roots = CollectorRoots {
+            tspace_root: Some(ts_root),
+            ..Default::default()
+        };
+        let scan1 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["tspace_memory".to_string()]),
+            now_ms,
+        )
+        .expect("scan1");
+        assert_eq!(scan1.total_added, 2);
+
+        let pending1 = store.list_clues(Some("pending")).unwrap();
+        assert_eq!(pending1.len(), 2);
+        assert!(pending1.iter().all(|c| {
+            !c.title.contains("进行中") && !c.title.contains("最近的运行")
+        }));
+        let pokemon_clue1 = pending1
+            .iter()
+            .find(|c| c.title.contains("宝可梦代肝"))
+            .expect("pokemon clue");
+        assert_eq!(pokemon_clue1.project, "宝可梦代肝");
+        let generic_clue = pending1
+            .iter()
+            .find(|c| c.title.contains("沟通偏好"))
+            .expect("generic clue");
+        assert_eq!(generic_clue.project, "通用");
+
+        // 2. Update 核心机制: append a new line + refresh old date suffix -> retires old pending clue, focuses delta
+        write_bots(
+            "- 优先使用地面系技能应对电系道馆 `src/old/legacy_gym.rs`（2026-12-05）\n\
+             - 体力低于 20% 自动回精灵中心补血（2026-12-01）\n\
+             - 修复 `src/pokemon/battle_loop.ts` 技能冷却判定失误（2026-12-05）\n",
+        );
+        let scan2 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["tspace_memory".to_string()]),
+            now_ms + 5_000,
+        )
+        .expect("scan2");
+        assert_eq!(scan2.total_added, 1);
+
+        let pending2 = store.list_clues(Some("pending")).unwrap();
+        assert_eq!(pending2.len(), 2);
+        let updated_pokemon = pending2
+            .iter()
+            .find(|c| c.title.contains("宝可梦代肝"))
+            .expect("updated pokemon clue");
+        assert!(updated_pokemon.summary.contains("battle_loop.ts"));
+        assert!(!updated_pokemon.summary.contains("legacy_gym.rs"));
+        assert!(updated_pokemon
+            .anchors
+            .iter()
+            .any(|a| a.contains("battle_loop.ts")));
+        assert!(!updated_pokemon
+            .anchors
+            .iter()
+            .any(|a| a.contains("legacy_gym.rs")));
+        assert!(updated_pokemon.snippet.contains("[本次新增/变更条目]"));
+        assert!(updated_pokemon.snippet.contains("[所属章节完整上下文]"));
+
+        let dismissed2 = store.list_clues(Some("dismissed")).unwrap();
+        assert_eq!(dismissed2.len(), 1);
+        assert_eq!(dismissed2[0].id, pokemon_clue1.id);
+        assert_eq!(dismissed2[0].triage_status, "dismissed");
+        assert_eq!(dismissed2[0].triage_reason, "已被同章节最新记忆更新覆盖");
+
+        // 3. Pure deletion + timestamp-only edit -> 0 new clues added!
+        write_bots(
+            "- 优先使用地面系技能应对电系道馆 `src/old/legacy_gym.rs`（2026-12-06）\n\
+             - 修复 `src/pokemon/battle_loop.ts` 技能冷却判定失误（2026-12-06）\n",
+        );
+        let scan3 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["tspace_memory".to_string()]),
+            now_ms + 10_000,
+        )
+        .expect("scan3");
+        assert_eq!(scan3.total_added, 0, "deletion/date-only edit must not emit clue");
+        assert_eq!(store.list_clues(Some("pending")).unwrap().len(), 2);
     }
 }

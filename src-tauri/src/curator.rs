@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::acp;
-use crate::collector::INTERNAL_RUN_MARKER;
+use crate::collector::{is_task_delegation_or_spec_prompt, INTERNAL_RUN_MARKER};
 use crate::models::{
     Clue, CurateProgressEvent, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
     CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DismissalFeedbackItem, Habit,
@@ -4988,6 +4988,18 @@ pub fn resolve_fast_engine(store: &SevoStore) -> Result<CuratorEngineInfo, Strin
     Ok(chosen)
 }
 
+fn clue_is_task_delegation_or_spec(clue: &Clue) -> bool {
+    if clue.signal_kind != "用户纠正" {
+        return false;
+    }
+    let body = clue
+        .snippet
+        .strip_prefix("[用户纠正]\n")
+        .unwrap_or(&clue.snippet);
+    let user_part = body.split("\n\n[助手结论]").next().unwrap_or(body).trim();
+    !user_part.is_empty() && is_task_delegation_or_spec_prompt(user_part)
+}
+
 pub fn triage_pending_clues(
     data_dir: PathBuf,
     clue_ids: Option<Vec<String>>,
@@ -5044,6 +5056,7 @@ pub fn triage_pending_clues_with_progress(
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "全部");
 
+    let mut pre_dismissed_count = 0usize;
     let batch: Vec<Clue> = match clue_ids {
         Some(ref ids) if !ids.is_empty() => {
             let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
@@ -5053,15 +5066,58 @@ pub fn triage_pending_clues_with_progress(
                 .take(batch_limit)
                 .collect()
         }
-        _ => pending_all
-            .into_iter()
-            .filter(|c| c.triage_status.trim().is_empty())
-            .filter(|c| proj_clean.map(|p| c.project == p).unwrap_or(true))
-            .take(batch_limit)
-            .collect(),
+        _ => {
+            let mut filtered = Vec::new();
+            for c in pending_all
+                .into_iter()
+                .filter(|c| c.triage_status.trim().is_empty())
+                .filter(|c| proj_clean.map(|p| c.project == p).unwrap_or(true))
+            {
+                if clue_is_task_delegation_or_spec(&c) {
+                    if store
+                        .apply_clue_triage_with_relations(
+                            &c.id,
+                            false,
+                            0,
+                            "派生子会话派单或规格说明",
+                            "",
+                            "",
+                        )
+                        .unwrap_or(false)
+                    {
+                        pre_dismissed_count += 1;
+                    }
+                    continue;
+                }
+                filtered.push(c);
+                if filtered.len() >= batch_limit {
+                    break;
+                }
+            }
+            filtered
+        }
     };
 
     if batch.is_empty() {
+        if pre_dismissed_count > 0 {
+            emit(
+                "done",
+                "rule-filter",
+                format!("初筛完成：保留 0 条 · 规则过滤归档 {pre_dismissed_count} 条"),
+                pre_dismissed_count,
+                pre_dismissed_count,
+                0,
+                pre_dismissed_count,
+                100,
+            );
+            return Ok(TriageResult {
+                scanned_count: pre_dismissed_count,
+                kept_count: 0,
+                dismissed_count: pre_dismissed_count,
+                engine_used: "rule-filter".to_string(),
+                warnings: Vec::new(),
+            });
+        }
         return Err("当前没有未初筛的待处理线索".to_string());
     }
 
@@ -5364,21 +5420,23 @@ pub fn triage_pending_clues_with_progress(
         ));
     }
 
+    let total_scanned = batch.len() + pre_dismissed_count;
+    let total_dismissed = dismissed_count + pre_dismissed_count;
     emit(
         "done",
         &engine_used,
-        format!("初筛完成：保留 {kept_count} 条 · 去噪归档 {dismissed_count} 条"),
+        format!("初筛完成：保留 {kept_count} 条 · 去噪归档 {total_dismissed} 条"),
         batch_total,
         batch_total,
         kept_count,
-        dismissed_count,
+        total_dismissed,
         100,
     );
 
     Ok(TriageResult {
-        scanned_count: batch.len(),
+        scanned_count: total_scanned,
         kept_count,
-        dismissed_count,
+        dismissed_count: total_dismissed,
         engine_used,
         warnings,
     })

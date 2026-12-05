@@ -1405,6 +1405,47 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn normalize_memory_title_for_grouping(title: &str) -> String {
+    let mut s = title.trim();
+    const PREFIXES: &[&str] = &[
+        "TSpace 记忆更新：",
+        "TSpace 记忆更新:",
+        "TSpace 记忆：",
+        "TSpace 记忆:",
+        "Claude 记忆更新：",
+        "Claude 记忆更新:",
+        "Claude 记忆：",
+        "Claude 记忆:",
+        "Codex 记忆更新：",
+        "Codex 记忆更新:",
+        "Codex 记忆：",
+        "Codex 记忆:",
+        "Gemini 记忆更新：",
+        "Gemini 记忆更新:",
+        "Gemini 记忆：",
+        "Gemini 记忆:",
+        "OpenCode 记忆更新：",
+        "OpenCode 记忆更新:",
+        "OpenCode 记忆：",
+        "OpenCode 记忆:",
+        "ZCode 记忆更新：",
+        "ZCode 记忆更新:",
+        "ZCode 记忆：",
+        "ZCode 记忆:",
+        "外部规则更新：",
+        "外部规则更新:",
+        "外部规则：",
+        "外部规则:",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    s.to_lowercase()
+}
+
 pub fn humanize_clue_source(source: &str) -> String {
     match source.trim().to_ascii_lowercase().as_str() {
         "claude" => "Claude Code 会话".to_string(),
@@ -2730,6 +2771,82 @@ impl SevoStore {
             }
 
             self.set_setting("migration_v068_retire_retriggered_skill_proposals_v1", "1")?;
+        }
+
+        if self.get_setting("migration_v069_clean_superseded_memory_clues_v1", "")? != "1" {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启 v0.6.9 记忆线索去重迁移事务失败: {e}"))?;
+
+            let pending_memory_rows: Vec<(String, String, String)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, source, title
+                         FROM clues
+                         WHERE status = 'pending'
+                           AND source IN ('tspace_memory', 'claude_memory', 'codex_memory', 'gemini_memory', 'opencode_memory')
+                         ORDER BY created_at DESC, rowid DESC",
+                    )
+                    .map_err(|e| format!("查询待处理外部记忆线索失败: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| format!("映射待处理外部记忆线索失败: {e}"))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("读取待处理外部记忆线索失败: {e}"))?
+            };
+
+            let mut seen_groups: HashSet<(String, String)> = HashSet::new();
+            for (clue_id, source, title) in pending_memory_rows {
+                let norm_heading = normalize_memory_title_for_grouping(&title);
+                if norm_heading.is_empty() {
+                    continue;
+                }
+                let group_key = (source, norm_heading);
+                if !seen_groups.insert(group_key) {
+                    tx.execute(
+                        "UPDATE clues
+                         SET status = 'dismissed',
+                             triage_status = 'dismissed',
+                             triage_priority = 0,
+                             triage_reason = '已被同章节最新记忆更新覆盖'
+                         WHERE id = ?1 AND status = 'pending'",
+                        params![clue_id],
+                    )
+                    .map_err(|e| format!("归档同章节重复记忆线索失败: {e}"))?;
+                }
+            }
+
+            tx.execute(
+                "UPDATE clues
+                 SET project = '宝可梦代肝',
+                     related_note_id = CASE
+                         WHEN related_note_id LIKE 'personal-通用-%' THEN ''
+                         ELSE related_note_id
+                     END
+                 WHERE source = 'tspace_memory'
+                   AND status = 'pending'
+                   AND project = '通用'
+                   AND title LIKE '%宝可梦代肝 ·%'",
+                [],
+            )
+            .map_err(|e| format!("修正独立 Bot 记忆线索项目归属失败: {e}"))?;
+
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('migration_v069_clean_superseded_memory_clues_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|e| format!("写入 v0.6.9 记忆线索迁移标记失败: {e}"))?;
+
+            tx.commit()
+                .map_err(|e| format!("提交 v0.6.9 记忆线索迁移事务失败: {e}"))?;
         }
         Ok(())
     }
@@ -6388,6 +6505,54 @@ impl SevoStore {
         }
 
         Ok(Some(self.get_clue(&id)?))
+    }
+
+    pub fn retire_superseded_pending_memory_clues(
+        &self,
+        source: &str,
+        prev_thread_id: &str,
+        title: &str,
+        updated_title: &str,
+    ) -> Result<usize, String> {
+        let clean_source = source.trim();
+        let clean_prev_tid = prev_thread_id.trim();
+        let clean_title = truncate_chars(title.trim(), 80);
+        let clean_updated_title = truncate_chars(updated_title.trim(), 80);
+        if clean_source.is_empty() {
+            return Ok(0);
+        }
+        let affected = if !clean_prev_tid.is_empty() {
+            self.conn
+                .execute(
+                    "UPDATE clues
+                     SET status = 'dismissed',
+                         triage_status = 'dismissed',
+                         triage_priority = 0,
+                         triage_reason = '已被同章节最新记忆更新覆盖'
+                     WHERE source = ?1
+                       AND status = 'pending'
+                       AND canonical_thread_id = ?2",
+                    params![clean_source, clean_prev_tid],
+                )
+                .map_err(|e| format!("覆盖旧记忆线索失败: {e}"))?
+        } else if !clean_title.is_empty() || !clean_updated_title.is_empty() {
+            self.conn
+                .execute(
+                    "UPDATE clues
+                     SET status = 'dismissed',
+                         triage_status = 'dismissed',
+                         triage_priority = 0,
+                         triage_reason = '已被同章节最新记忆更新覆盖'
+                     WHERE source = ?1
+                       AND status = 'pending'
+                       AND (title = ?2 OR title = ?3)",
+                    params![clean_source, clean_title, clean_updated_title],
+                )
+                .map_err(|e| format!("按标题覆盖旧记忆线索失败: {e}"))?
+        } else {
+            0
+        };
+        Ok(affected)
     }
 
     pub fn has_clue_with_canonical_thread_id(
@@ -14946,6 +15111,73 @@ mod tests {
             store
                 .get_setting("migration_v068_retire_retriggered_skill_proposals_v1", "")
                 .expect("read retire flag"),
+            "1"
+        );
+    }
+
+    #[test]
+    fn test_migration_v069_cleans_superseded_memory_clues_idempotently() {
+        let tmp = TempDirGuard::new("v069-mem-migration");
+        let store = SevoStore::open(tmp.path.join("data")).expect("open store");
+
+        // 1. Seed duplicate pending clues across title / updated_title for the same section
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+                 VALUES ('clue-mem-old', 'tspace_memory', 'memhash:old1', '博客管家', '外部记忆', 'TSpace 记忆：博客管家 · 发布规范', '旧摘要', '[]', '旧正文', 'pending', NULL, '2026-12-05 09:00:00')",
+                [],
+            )
+            .expect("insert old memory clue");
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
+                 VALUES ('clue-mem-new', 'tspace_memory', 'memhash:new2', '博客管家', '外部记忆', 'TSpace 记忆更新：博客管家 · 发布规范', '新摘要', '[]', '新正文', 'pending', NULL, '2026-12-05 11:00:00')",
+                [],
+            )
+            .expect("insert new memory clue");
+
+        // 2. Seed misrouted 宝可梦代肝 pending clue with project='通用' and related_note_id='personal-通用-old'
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, related_note_id)
+                 VALUES ('clue-pokemon-misrouted', 'tspace_memory', 'memhash:poke1', '通用', '外部记忆', 'TSpace 记忆：宝可梦代肝 · 对战策略', '策略摘要', '[]', '正文', 'pending', NULL, '2026-12-05 10:00:00', 'personal-通用-old')",
+                [],
+            )
+            .expect("insert misrouted pokemon clue");
+
+        // Reset flag and run startup migrations twice to verify idempotency
+        store
+            .set_setting("migration_v069_clean_superseded_memory_clues_v1", "")
+            .expect("reset v069 flag");
+        store
+            .run_startup_data_migrations()
+            .expect("run v069 migration pass 1");
+        store
+            .run_startup_data_migrations()
+            .expect("run v069 migration pass 2");
+
+        let old_clue = store.get_clue("clue-mem-old").expect("get old clue");
+        assert_eq!(old_clue.status, "dismissed");
+        assert_eq!(old_clue.triage_status, "dismissed");
+        assert_eq!(old_clue.triage_reason, "已被同章节最新记忆更新覆盖");
+
+        let new_clue = store.get_clue("clue-mem-new").expect("get new clue");
+        assert_eq!(new_clue.status, "pending");
+
+        let poke_clue = store
+            .get_clue("clue-pokemon-misrouted")
+            .expect("get pokemon clue");
+        assert_eq!(poke_clue.status, "pending");
+        assert_eq!(poke_clue.project, "宝可梦代肝");
+        assert_eq!(poke_clue.related_note_id, "");
+
+        assert_eq!(
+            store
+                .get_setting("migration_v069_clean_superseded_memory_clues_v1", "")
+                .expect("read v069 flag"),
             "1"
         );
     }
