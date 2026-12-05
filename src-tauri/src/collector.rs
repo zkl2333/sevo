@@ -1782,7 +1782,10 @@ fn persist_signals(
 
 // ==================== 1. TSpace Collector ====================
 
-fn load_tspace_delegations(root: &Path) -> HashMap<String, Option<String>> {
+fn load_tspace_delegations(
+    root: &Path,
+    workspace_paths: &HashMap<String, String>,
+) -> HashMap<String, Option<String>> {
     let mut map = HashMap::new();
     let delegations_dir = root.join("delegations");
     let Ok(entries) = fs::read_dir(&delegations_dir) else {
@@ -1803,22 +1806,33 @@ fn load_tspace_delegations(root: &Path) -> HashMap<String, Option<String>> {
         for meta_path in [&closed_json, &task_json] {
             if let Ok(text) = fs::read_to_string(meta_path) {
                 if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                    let wt = val
-                        .get("worktree")
-                        .and_then(|v| {
-                            v.as_str()
-                                .or_else(|| v.get("path").and_then(|p| p.as_str()))
-                        })
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from);
-                    let cwd = val
-                        .get("cwd")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from);
-                    candidate_path = wt.or(cwd);
+                    let nested = val.get("delegation");
+                    let extract_wt = |obj: &Value| -> Option<String> {
+                        obj.get("worktree")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .or_else(|| v.get("path").and_then(|p| p.as_str()))
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                    };
+                    let extract_str = |obj: &Value, key: &str| -> Option<String> {
+                        obj.get(key)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                    };
+                    let wt = nested.and_then(extract_wt).or_else(|| extract_wt(&val));
+                    let cwd = nested
+                        .and_then(|d| extract_str(d, "cwd"))
+                        .or_else(|| extract_str(&val, "cwd"));
+                    let ws_fallback = nested
+                        .and_then(|d| extract_str(d, "workspace_id"))
+                        .or_else(|| extract_str(&val, "workspace_id"))
+                        .and_then(|wid| workspace_paths.get(&wid).cloned());
+                    candidate_path = wt.or(cwd).or(ws_fallback);
                     if candidate_path.is_some() {
                         break;
                     }
@@ -1970,7 +1984,7 @@ fn scan_tspace(
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
     let sessions_dir = root.join("sessions");
-    let delegation_paths = load_tspace_delegations(root);
+    let delegation_paths = load_tspace_delegations(root, &workspace_paths);
     let (bot_work_sessions, bot_session_paths) = load_tspace_bot_sessions(root, &workspace_paths);
 
     for (mtime_ms, size, session_name, snap_path) in candidates {
@@ -9187,9 +9201,14 @@ pnpm test
                 .join(worker_session)
                 .join("closed.json"),
             json!({
-                "session": worker_session,
-                "worktree": repo_str,
-                "status": "completed"
+                "principal": "owner",
+                "parent_session": "chat-coordinator-01",
+                "delegation": {
+                    "version": 1,
+                    "isolation": "worktree",
+                    "kind": "implement",
+                    "worktree": repo_str
+                }
             })
             .to_string(),
         )
