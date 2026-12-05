@@ -16,6 +16,7 @@ import {
   Moon,
   Plug,
   RefreshCw,
+  ShieldCheck,
   Sun,
   X,
 } from 'lucide-react'
@@ -38,6 +39,7 @@ import { KnowledgeView } from './components/KnowledgeView'
 import { ModelsProjectsView, type ModelsProjectsSubTab } from './components/ModelsProjectsView'
 import { PendingView } from './components/PendingView'
 import { RunHistoryView } from './components/RunHistoryView'
+import { SkillsView } from './components/SkillsView'
 import { ToolsHubView } from './components/ToolsHubView'
 import { UpdateModal } from './components/UpdateModal'
 import { WindowTitleBar, isMacOverlayTitleBar } from './components/WindowTitleBar'
@@ -48,14 +50,15 @@ import { useTheme } from './hooks/useTheme'
 
 export type { ToastTone } from './hooks/useToast'
 
-type NavTab = 'dashboard' | 'pending' | 'knowledge' | 'runs' | 'tools' | 'models' | 'sync'
+type NavTab = 'dashboard' | 'pending' | 'knowledge' | 'skills' | 'runs' | 'tools' | 'models' | 'sync'
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>('dashboard')
   const [modelsSubTab, setModelsSubTab] = useState<ModelsProjectsSubTab>('engines')
-  const [deliverySubTab, setDeliverySubTab] = useState<DeliverySubTab>('skills')
+  const [deliverySubTab, setDeliverySubTab] = useState<DeliverySubTab>('p2p')
   const [knowledgeInitialProject, setKnowledgeInitialProject] = useState<string | null>(null)
   const [knowledgeInitialNoteId, setKnowledgeInitialNoteId] = useState<string | null>(null)
+  const [skillsInitialSlug, setSkillsInitialSlug] = useState<string | null>(null)
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
 
   const { toast, showToast, dismissToast } = useToast()
@@ -93,9 +96,9 @@ export default function App() {
     setTab('sync')
   }, [])
 
-  const handleOpenSkills = useCallback(() => {
-    setDeliverySubTab('skills')
-    setTab('sync')
+  const handleOpenSkills = useCallback((slug?: string) => {
+    setSkillsInitialSlug(slug?.trim() || null)
+    setTab('skills')
   }, [])
 
   const handleOpenRuns = useCallback((runId?: string) => {
@@ -122,7 +125,6 @@ export default function App() {
     ws.skillSyncState?.syncedCount ?? ws.overview?.syncedSkillCount ?? 0
   const skillSyncEnabled = ws.skillSyncState?.enabled ?? true
   const trustedPeerCount = ws.p2pState?.peers.length ?? 0
-  const deliveryBadgeCount = (skillSyncEnabled ? syncedSkillCount : 0) + trustedPeerCount
   const mcpBinaryPath = ws.overview?.mcpBinaryPath || 'sevo-mcp.exe'
   const dataDir = ws.overview?.dataDir || '默认本地数据目录'
 
@@ -235,6 +237,19 @@ export default function App() {
                     </SidebarItem>
 
                     <SidebarItem
+                      current={tab === 'skills'}
+                      onClick={() => handleOpenSkills()}
+                    >
+                      <Layers data-slot="icon" strokeWidth={1.75} />
+                      <SidebarLabel className="text-[13px]">Skills</SidebarLabel>
+                      {skillSyncEnabled && syncedSkillCount > 0 && (
+                        <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
+                          {syncedSkillCount}
+                        </span>
+                      )}
+                    </SidebarItem>
+
+                    <SidebarItem
                       current={tab === 'runs'}
                       onClick={() => handleOpenRuns()}
                     >
@@ -252,13 +267,13 @@ export default function App() {
                 </div>
 
                 <div className="mt-5 space-y-1">
-                  <div className="px-2.5 text-[11px] font-medium tracking-wide text-zinc-400 dark:text-zinc-500">
+                  <div className="px-2.5 text-[11px] font-medium tracking-wide text-muted-foreground/80">
                     连接与配置
                   </div>
                   <SidebarSection>
                     <SidebarItem current={tab === 'tools'} onClick={() => setTab('tools')}>
                       <Plug data-slot="icon" strokeWidth={1.75} />
-                      <SidebarLabel className="text-[13px]">工具接入</SidebarLabel>
+                      <SidebarLabel className="text-[13px]">Harness 接入</SidebarLabel>
                       {totalIngestCount > 0 && (
                         <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
                           {enabledIngestCount}/{totalIngestCount}
@@ -277,8 +292,8 @@ export default function App() {
                     </SidebarItem>
 
                     <SidebarItem current={tab === 'sync'} onClick={() => setTab('sync')}>
-                      <Layers data-slot="icon" strokeWidth={1.75} />
-                      <SidebarLabel className="text-[13px]">Skills 与同步</SidebarLabel>
+                      <ShieldCheck data-slot="icon" strokeWidth={1.75} />
+                      <SidebarLabel className="text-[13px]">设备与共享</SidebarLabel>
                       {queuedTeamCount > 0 ? (
                         <Badge
                           tone="amber"
@@ -286,12 +301,12 @@ export default function App() {
                         >
                           {queuedTeamCount}
                         </Badge>
-                      ) : deliveryBadgeCount > 0 ? (
+                      ) : trustedPeerCount > 0 ? (
                         <span
-                          title={`全局 Skills ${skillSyncEnabled ? syncedSkillCount : 0} 项 · 已配对设备 ${trustedPeerCount} 台`}
+                          title={`已配对设备 ${trustedPeerCount} 台`}
                           className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500"
                         >
-                          {deliveryBadgeCount}
+                          {trustedPeerCount}
                         </span>
                       ) : null}
                     </SidebarItem>
@@ -508,6 +523,20 @@ export default function App() {
             />
           )}
 
+          {tab === 'skills' && (
+            <SkillsView
+              projectIndexEnabled={skillSyncEnabled}
+              projectIndexBusy={ws.skillSyncBusy}
+              projects={ws.projects}
+              initialSkillSlug={skillsInitialSlug}
+              onInitialSkillConsumed={() => setSkillsInitialSlug(null)}
+              onToggleProjectIndex={(enabled) => void ws.handleToggleSkillSync(enabled)}
+              onOpenKnowledge={handleOpenKnowledge}
+              onProposalCreated={() => void ws.refreshAll()}
+              onNotify={showToast}
+            />
+          )}
+
           {tab === 'runs' && (
             <RunHistoryView
               runtime={ws.automationRuntime}
@@ -562,8 +591,6 @@ export default function App() {
             <DeliveryView
               activeSubTab={deliverySubTab}
               onSubTabChange={setDeliverySubTab}
-              skillSyncState={ws.skillSyncState}
-              skillSyncBusy={ws.skillSyncBusy}
               teamState={ws.teamState}
               teamBusy={ws.teamBusy}
               projects={ws.projects}
@@ -574,8 +601,6 @@ export default function App() {
               syncingPeerId={ws.syncingPeerId}
               syncingAllPeers={ws.syncingAllPeers}
               removingPeerId={ws.removingPeerId}
-              onToggleSkillSync={(enabled) => void ws.handleToggleSkillSync(enabled)}
-              onSyncAllSkills={() => void ws.handleSyncAllSkills()}
               onUpsertProjectSpace={(project, mode, role) =>
                 void ws.handleUpsertProjectSpace(project, mode, role)
               }
@@ -593,7 +618,6 @@ export default function App() {
               onSyncAllPeers={ws.handleSyncAllPeers}
               onRemovePeer={ws.handleRemovePeer}
               onOpenKnowledge={handleOpenKnowledge}
-              onProposalCreated={() => void ws.refreshAll()}
               onNotify={showToast}
             />
           )}

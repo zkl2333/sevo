@@ -13,7 +13,6 @@ import {
   FileText,
   Globe,
   KeyRound,
-  Layers,
   Link2,
   Loader2,
   LogOut,
@@ -36,14 +35,12 @@ import type {
   ProjectSpaceMode,
   ProjectSpaceRole,
   ProjectSpaceView,
-  SkillSyncState,
   SyncPeerResult,
   TeamInboxItem,
   TeamState,
   TrustedPeerView,
 } from '../types'
 import { MarkdownViewer } from './MarkdownViewer'
-import { SkillHubPanel } from './SkillHubPanel'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import {
@@ -57,13 +54,11 @@ import { Heading, Subheading } from './ui/heading'
 import { UiSelect } from './ui/select'
 import { Switch } from './ui/switch'
 
-export type DeliverySubTab = 'skills' | 'p2p' | 'team'
+export type DeliverySubTab = 'p2p' | 'team'
 
 interface DeliveryViewProps {
   activeSubTab: DeliverySubTab
   onSubTabChange: (tab: DeliverySubTab) => void
-  skillSyncState: SkillSyncState | null
-  skillSyncBusy: boolean
   teamState: TeamState | null
   teamBusy: boolean
   projects: string[]
@@ -74,8 +69,6 @@ interface DeliveryViewProps {
   syncingPeerId: string | null
   syncingAllPeers: boolean
   removingPeerId: string | null
-  onToggleSkillSync: (enabled: boolean) => void
-  onSyncAllSkills: () => void
   onUpsertProjectSpace: (
     project: string,
     mode: ProjectSpaceMode,
@@ -100,7 +93,6 @@ interface DeliveryViewProps {
   onSyncAllPeers: () => Promise<void>
   onRemovePeer: (endpointId: string) => Promise<void>
   onOpenKnowledge: (project?: string) => void
-  onProposalCreated?: () => void
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
 }
 
@@ -136,8 +128,6 @@ async function copyPlainText(text: string): Promise<boolean> {
 export function DeliveryView({
   activeSubTab,
   onSubTabChange,
-  skillSyncState,
-  skillSyncBusy,
   teamState,
   teamBusy,
   projects,
@@ -148,8 +138,6 @@ export function DeliveryView({
   syncingPeerId,
   syncingAllPeers,
   removingPeerId,
-  onToggleSkillSync,
-  onSyncAllSkills: _onSyncAllSkills,
   onUpsertProjectSpace,
   onRemoveProjectSpace,
   onDismissInboxItem,
@@ -162,7 +150,6 @@ export function DeliveryView({
   onSyncAllPeers,
   onRemovePeer,
   onOpenKnowledge,
-  onProposalCreated,
   onNotify,
 }: DeliveryViewProps) {
   const [copiedEndpointId, setCopiedEndpointId] = useState(false)
@@ -198,8 +185,6 @@ export function DeliveryView({
     }
   }, [editingName])
 
-  const skillsEnabled = skillSyncState?.enabled ?? true
-  const syncedSkillCount = skillSyncState?.syncedCount ?? 0
   const spaces = teamState?.spaces ?? []
   const queuedItems = teamState?.inbox.filter((item) => item.status === 'queued') ?? []
 
@@ -482,9 +467,9 @@ export function DeliveryView({
     <div className="space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 space-y-0.5">
-          <Heading>Skills 与同步</Heading>
+          <Heading>设备与共享</Heading>
           <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
-            统一管理多端工作流 Skills，并通过加密直连同步我的设备与项目共享空间。
+            通过端到端加密直连同步我的多台设备，或按项目开启共享空间。
           </p>
         </div>
 
@@ -503,34 +488,13 @@ export function DeliveryView({
         )}
       </header>
 
-      {/* 顶部紧凑分段切换器（3 子面板） */}
+      {/* 顶部紧凑分段切换器 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
-          aria-label="Skills 与同步子面板"
+          aria-label="设备与共享子面板"
           className="inline-flex items-center rounded-lg bg-muted p-0.5"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSubTab === 'skills'}
-            onClick={() => onSubTabChange('skills')}
-            className={clsx(
-              'inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
-              activeSubTab === 'skills'
-                ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                : 'text-muted-foreground hover:text-foreground'
-            )}
-          >
-            <Layers className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>Skills 中心</span>
-            {syncedSkillCount > 0 && (
-              <span className="inline-flex items-center justify-center rounded bg-secondary px-1 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
-                {syncedSkillCount}
-              </span>
-            )}
-          </button>
-
           <button
             type="button"
             role="tab"
@@ -577,26 +541,7 @@ export function DeliveryView({
             ) : null}
           </button>
         </div>
-
-        {activeSubTab === 'skills' && skillSyncState?.lastSyncedAt && (
-          <span className="text-xs leading-none tabular-nums text-muted-foreground">
-            上次同步：{skillSyncState.lastSyncedAt}
-          </span>
-        )}
       </div>
-
-      {/* 子面板 1：Skills 中心 */}
-      {activeSubTab === 'skills' && (
-        <SkillHubPanel
-          projectIndexEnabled={skillsEnabled}
-          projectIndexBusy={skillSyncBusy}
-          projects={projects}
-          onToggleProjectIndex={onToggleSkillSync}
-          onOpenKnowledge={onOpenKnowledge}
-          onProposalCreated={onProposalCreated}
-          onNotify={onNotify}
-        />
-      )}
 
       {/* 子面板 2：我的设备（专注个人多设备加密直连） */}
       {activeSubTab === 'p2p' && (
@@ -690,7 +635,7 @@ export function DeliveryView({
                           </button>
 
                           <span
-                            title="所有同步内容均在设备间通过端到端加密（E2EE）传输，身份私钥仅保存在本机"
+                            title="所有同步内容均在设备间通过端到端加密传输，身份私钥仅保存在本机"
                             className="inline-flex items-center justify-center gap-1 rounded-md bg-secondary px-2 py-[3.5px] text-[11px] leading-none font-medium text-muted-foreground"
                           >
                             <ShieldCheck
@@ -709,8 +654,8 @@ export function DeliveryView({
                       {!p2pState.enabled
                         ? '端到端加密直连已关闭；开启后可在个人多台设备与项目共享成员间直接加密同步，不经过第三方云存储。'
                         : p2pState.lanOnly
-                          ? '仅限局域网模式（E2EE）：全程端到端加密并在本地局域网直连互访，零公网外联。'
-                          : '端到端加密直连（E2EE）：优先局域网自动发现直连，跨网络时经加密通道穿透，不留存云端副本。'}
+                          ? '仅限局域网模式：全程端到端加密并在本地局域网直连互访，零公网外联。'
+                          : '端到端加密直连：优先局域网自动发现直连，跨网络时经加密通道穿透，不留存云端副本。'}
                     </p>
                   </div>
 
@@ -729,7 +674,7 @@ export function DeliveryView({
                       }
                       title={
                         p2pState.lanOnly
-                          ? '当前仅限局域网（零公网外联），点击恢复默认跨网 + 局域网模式'
+                          ? '当前仅限局域网，点击恢复默认跨网与局域网模式'
                           : '当前支持局域网自动发现与跨网穿透，点击切换为仅限局域网模式'
                       }
                       className={clsx(
@@ -1235,7 +1180,7 @@ export function DeliveryView({
                       <div className="space-y-2 rounded-lg border border-border bg-muted/60 p-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-[11.5px] font-medium text-foreground">
-                            「{space.project}」共享邀请码（有效期至 {ticketInfo.expiresAt}）
+                            「{space.project}」共享邀请码 · 有效期至 {ticketInfo.expiresAt}
                           </span>
                           <div className="flex items-center gap-1.5">
                             <Button
@@ -1286,7 +1231,7 @@ export function DeliveryView({
                     <div className="space-y-2 border-t border-border pt-3">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-medium text-foreground/85">
-                          共享成员 ({spaceMembers.length})
+                          共享成员 · {spaceMembers.length}
                         </span>
                       </div>
 
@@ -1399,7 +1344,7 @@ export function DeliveryView({
                               onClick={() => onPublishRelease(space.project)}
                             >
                               <BadgeCheck className="size-3.5 shrink-0" strokeWidth={1.8} />
-                              <span>全部通过发布 ({spaceInbox.length})</span>
+                              <span>全部通过发布 · {spaceInbox.length}</span>
                             </Button>
                           ) : (
                             <span className="text-[11.5px] text-muted-foreground">
@@ -1610,7 +1555,7 @@ export function DeliveryView({
                   <Badge tone="zinc">{reviewingItem.project}</Badge>
                   <Badge tone={reviewingHasExisting ? 'sky' : 'emerald'}>
                     {reviewingHasExisting
-                      ? `更新现有笔记 (v${reviewingItem.existingVersion ?? 1})`
+                      ? `更新现有笔记 · v${reviewingItem.existingVersion ?? 1}`
                       : '新增共享笔记'}
                   </Badge>
                   <span className="text-xs tabular-nums text-muted-foreground">
@@ -1690,7 +1635,7 @@ export function DeliveryView({
                 <div className="overflow-hidden rounded-xl border border-border bg-card">
                   <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/50 px-3.5 py-2 text-xs">
                     <span className="font-medium text-muted-foreground">
-                      与当前共享版本（v{reviewingItem.existingVersion ?? 1}）逐行对比
+                      与当前共享版本 v{reviewingItem.existingVersion ?? 1} 逐行对比
                     </span>
                     <span className="font-mono text-[11.5px] tabular-nums">
                       {reviewingDiff.hasChanges ? (

@@ -1462,6 +1462,21 @@ fn extract_first_key_point(content: &str) -> String {
     String::new()
 }
 
+fn extract_leading_markdown_h1(markdown: &str) -> Option<String> {
+    let first_line = markdown
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let rest = first_line.strip_prefix("# ")?;
+    let clean = rest.trim().trim_matches('`').trim();
+    let char_len = clean.chars().count();
+    if (2..=90).contains(&char_len) {
+        Some(clean.to_string())
+    } else {
+        None
+    }
+}
+
 /// Generate a compact (<= 60 chars) trigger hint from title + first key point when `trigger_hint` is empty.
 pub fn derive_default_trigger_hint(title: &str, content: &str) -> String {
     let clean_title = clean_inline_trigger_text(title);
@@ -2309,6 +2324,63 @@ impl SevoStore {
 
             tx.commit()
                 .map_err(|e| format!("提交 v0.6.5 提案去重迁移事务失败: {e}"))?;
+        }
+
+        if self.get_setting("migration_v066_sync_note_h1_titles_v1", "")? != "1" {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启 v0.6.6 笔记标题对齐迁移事务失败: {e}"))?;
+
+            let mut updates: Vec<(String, String, String, String, String)> = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, scope, project, title, content
+                         FROM notes
+                         WHERE scope = 'personal'",
+                    )
+                    .map_err(|e| format!("查询待对齐标题的个人笔记失败: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    })
+                    .map_err(|e| format!("读取待对齐标题的个人笔记失败: {e}"))?;
+                for row in rows {
+                    let (id, scope, project, title, content) =
+                        row.map_err(|e| format!("解析个人笔记标题对齐行失败: {e}"))?;
+                    if let Some(h1) = extract_leading_markdown_h1(&content) {
+                        if h1 != title {
+                            updates.push((id, scope, project, h1, content));
+                        }
+                    }
+                }
+            }
+
+            for (id, scope, project, h1, content) in updates {
+                tx.execute(
+                    "UPDATE notes SET title = ?1 WHERE id = ?2",
+                    params![h1, id],
+                )
+                .map_err(|e| format!("同步个人笔记 H1 标题失败: {e}"))?;
+                self.upsert_fts(&id, &scope, &project, &h1, &content)?;
+            }
+
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('migration_v066_sync_note_h1_titles_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|e| format!("写入 v0.6.6 标题对齐迁移标记失败: {e}"))?;
+
+            tx.commit()
+                .map_err(|e| format!("提交 v0.6.6 笔记标题对齐迁移事务失败: {e}"))?;
         }
         Ok(())
     }
@@ -3216,6 +3288,13 @@ impl SevoStore {
         } else {
             apply_text_patch(&note.content, &proposal.before_text, &proposal.after_text)?
         };
+        let is_whole_note_rewrite = !proposal.before_text.trim().is_empty()
+            && proposal.before_text.trim() == note.content.trim();
+        let effective_title = if is_whole_note_rewrite {
+            extract_leading_markdown_h1(&updated_content).unwrap_or_else(|| note.title.clone())
+        } else {
+            note.title.clone()
+        };
         let next_version = note.version + 1;
         let now = now_str();
         let clean_proposal_hint = clean_inline_trigger_text(&proposal.trigger_hint);
@@ -3244,15 +3323,15 @@ impl SevoStore {
         if should_update_trigger {
             self.conn
                 .execute(
-                    "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3, trigger_hint = ?4, exposed_count = 0 WHERE id = ?5",
-                    params![updated_content, next_version, now, clean_proposal_hint, note.id],
+                    "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, trigger_hint = ?5, exposed_count = 0 WHERE id = ?6",
+                    params![effective_title, updated_content, next_version, now, clean_proposal_hint, note.id],
                 )
                 .map_err(|e| format!("更新笔记失败: {e}"))?;
         } else {
             self.conn
                 .execute(
-                    "UPDATE notes SET content = ?1, version = ?2, updated_at = ?3, exposed_count = 0 WHERE id = ?4",
-                    params![updated_content, next_version, now, note.id],
+                    "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, exposed_count = 0 WHERE id = ?5",
+                    params![effective_title, updated_content, next_version, now, note.id],
                 )
                 .map_err(|e| format!("更新笔记失败: {e}"))?;
         }
@@ -3261,7 +3340,7 @@ impl SevoStore {
             &note.id,
             &note.scope,
             &note.project,
-            &note.title,
+            &effective_title,
             &updated_content,
         )?;
 
@@ -13810,12 +13889,98 @@ mod tests {
             .dismiss_proposal(&submitted.proposal.id)
             .expect("dismiss pending proposal");
         let report_after_dismiss = store.get_rsi_health_report().expect("report after dismiss");
-        assert!(
-            report_after_dismiss
-                .stale_anchors
-                .iter()
-                .any(|item| item.note_id == note.id),
+        assert!(report_after_dismiss
+            .stale_anchors
+            .iter()
+            .any(|item| item.note_id == note.id),
             "stale anchor must reappear after pending proposal is dismissed"
+        );
+    }
+
+    #[test]
+    fn test_whole_note_rewrite_approve_and_migration_v066_sync_h1_title() {
+        let tmp = TempDirGuard::new("v066-sync-h1-title");
+        let data_dir = tmp.path.join("sevo-data");
+        let store = SevoStore::open(data_dir.clone()).expect("open store");
+
+        let note = store
+            .create_note(
+                "zhengdian",
+                "整点 Vercel 旧部署说明",
+                "# 整点 Vercel 旧部署说明\n\n- 旧配置在 `web/vercel.json`。\n",
+            )
+            .expect("create note");
+
+        let rewrite_after = "# 整点公开站 1Panel 部署与 R2 下载\n\n- 改为 OpenResty 与 1Panel 部署。\n";
+        let submitted = store
+            .submit_change(SubmitChangeInput {
+                project: "zhengdian".to_string(),
+                kind: "修正".to_string(),
+                title: "整点公开站 1Panel 部署与 R2 下载".to_string(),
+                scene: "整篇迁移为 1Panel 与 R2 部署文档".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: Some(note.content.clone()),
+                after_text: rewrite_after.to_string(),
+                trigger_hint: Some("部署整点公开站时查阅".to_string()),
+                force_draft: None,
+                source_clue_ids: None,
+            })
+            .expect("submit whole-note rewrite");
+
+        let approved = store
+            .approve_proposal(&submitted.proposal.id)
+            .expect("approve whole-note rewrite");
+        assert_eq!(approved.updated_note.title, "整点公开站 1Panel 部署与 R2 下载");
+
+        let hits = store
+            .search_notes(Some("1Panel 部署"), Some("personal"), Some("zhengdian"))
+            .expect("search updated title in fts");
+        assert!(
+            hits.iter().any(|h| h.id == note.id && h.title == "整点公开站 1Panel 部署与 R2 下载"),
+            "FTS and note title should reflect new H1 heading after whole-note rewrite"
+        );
+
+        let legacy = store
+            .create_note(
+                "zhengdian",
+                "遗留旧标题",
+                "# 对齐后的新标题\n\n- 正文内容。\n",
+            )
+            .expect("create legacy note");
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET title = '遗留旧标题' WHERE id = ?1",
+                params![legacy.id],
+            )
+            .expect("simulate lagging DB title");
+        store
+            .conn
+            .execute(
+                "DELETE FROM settings WHERE key = 'migration_v066_sync_note_h1_titles_v1'",
+                [],
+            )
+            .expect("reset v066 migration flag");
+        drop(store);
+
+        let reopened = SevoStore::open(data_dir).expect("reopen triggers v066 migration");
+        assert_eq!(
+            reopened
+                .get_setting("migration_v066_sync_note_h1_titles_v1", "")
+                .unwrap(),
+            "1"
+        );
+        let migrated = reopened.read_note(&legacy.id).expect("read migrated note");
+        assert_eq!(migrated.title, "对齐后的新标题");
+        let fts_hits = reopened
+            .search_notes(Some("对齐后的新标题"), Some("personal"), Some("zhengdian"))
+            .expect("search migrated title in fts");
+        assert!(
+            fts_hits
+                .iter()
+                .any(|h| h.id == legacy.id && h.title == "对齐后的新标题"),
+            "FTS must be updated by migration_v066_sync_note_h1_titles_v1"
         );
     }
 }

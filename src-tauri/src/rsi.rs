@@ -56,6 +56,27 @@ const INTERNAL_NOISE_PATH_MARKERS: &[&str] = &[
     "/target/release/",
 ];
 
+const HISTORICAL_REMOVED_MARKERS: &[&str] = &[
+    "已删除",
+    "已清理",
+    "已移除",
+    "已不存在",
+    "不再存在",
+    "已废弃",
+    "已弃用",
+    "已下线",
+    "已迁出",
+    "已迁移至",
+    "已合并至",
+    "已合并入",
+    "已拆分为",
+    "已重命名",
+    "不再使用",
+    "勿恢复",
+    "不要恢复",
+    "切勿恢复",
+];
+
 /// 从路径中识别 `<repo>.worktrees/<branch>` 并提取主仓库名（即使该 worktree 目录已删除）
 pub fn extract_repo_from_worktree_path(raw: &str) -> Option<String> {
     let norm = raw.trim().replace('\\', "/");
@@ -629,18 +650,165 @@ fn normalize_candidate_anchor(raw: &str) -> Option<String> {
     Some(s)
 }
 
+fn extract_anchors_from_fragment<F>(fragment: &str, mut push_anchor: F) -> bool
+where
+    F: FnMut(String) -> bool,
+{
+    let mut parts = fragment.split('`');
+    let mut inside = false;
+    for seg in &mut parts {
+        if inside {
+            for token in seg.split_whitespace() {
+                if let Some(anchor) = normalize_candidate_anchor(token) {
+                    if push_anchor(anchor) {
+                        return true;
+                    }
+                }
+            }
+        } else {
+            // 扫描 Markdown 链接 `[label](target)` 中的本地相对/文件链接
+            let mut rest = seg;
+            while let Some(pos) = rest.find("](") {
+                let after = &rest[pos + 2..];
+                if let Some(close) = after.find(')') {
+                    let target = after[..close].trim();
+                    if let Some(clean) = clean_clue_anchor(target) {
+                        if clean.contains('/') && push_anchor(clean) {
+                            return true;
+                        }
+                    }
+                    rest = &after[close + 1..];
+                } else {
+                    break;
+                }
+            }
+
+            // 扫描正文中的裸相对源码路径（如 `src/config/profiles/official.ts`）
+            for token in seg.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '（' | '）'
+                            | '，'
+                            | '。'
+                            | '、'
+                            | '；'
+                            | '：'
+                            | '「'
+                            | '」'
+                            | '【'
+                            | '】'
+                            | '('
+                            | ')'
+                            | ','
+                            | ';'
+                    )
+            }) {
+                if !token.contains('/') {
+                    continue;
+                }
+                if let Some(anchor) = normalize_candidate_anchor(token) {
+                    if push_anchor(anchor) {
+                        return true;
+                    }
+                }
+            }
+        }
+        inside = !inside;
+    }
+    false
+}
+
+fn contains_historical_removed_marker(text: &str, include_ascii: bool) -> bool {
+    if HISTORICAL_REMOVED_MARKERS.iter().any(|m| text.contains(m)) {
+        return true;
+    }
+    if include_ascii {
+        let lower = text.to_ascii_lowercase();
+        if contains_ascii_word(&lower, "removed")
+            || contains_ascii_word(&lower, "deleted")
+            || contains_ascii_word(&lower, "deprecated")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn subclause_marks_legacy_path(subclause: &str) -> bool {
+    ["原 ", "原`", "旧 ", "旧`", "废弃", "移除", "清理", "删除"]
+        .iter()
+        .any(|m| subclause.contains(m))
+}
+
+fn strip_negative_parenthetical_spans(line: &str) -> String {
+    let mut negative_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut in_backtick = false;
+    let mut prev_char: Option<char> = None;
+
+    for (idx, ch) in line.char_indices() {
+        if ch == '`' {
+            in_backtick = !in_backtick;
+            prev_char = Some(ch);
+            continue;
+        }
+        if !in_backtick {
+            if ch == '（' || ch == '(' {
+                let is_md_link = ch == '(' && prev_char == Some(']');
+                stack.push((idx, is_md_link));
+            } else if ch == '）' || ch == ')' {
+                if let Some((start, is_md_link)) = stack.pop() {
+                    if !is_md_link {
+                        let end = idx + ch.len_utf8();
+                        if contains_historical_removed_marker(&line[start..end], true) {
+                            negative_ranges.push((start, end));
+                        }
+                    }
+                }
+            }
+        }
+        prev_char = Some(ch);
+    }
+
+    if negative_ranges.is_empty() {
+        return line.to_string();
+    }
+
+    negative_ranges.sort_by_key(|(start, _)| *start);
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in negative_ranges {
+        if let Some((_, prev_end)) = merged.last_mut() {
+            if start <= *prev_end {
+                if end > *prev_end {
+                    *prev_end = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    for (start, end) in merged {
+        if start > cursor {
+            out.push_str(&line[cursor..start]);
+        }
+        out.push(' ');
+        cursor = end;
+    }
+    if cursor < line.len() {
+        out.push_str(&line[cursor..]);
+    }
+    out
+}
+
 /// 从 Markdown 笔记正文中提取相对源码路径锚点（支持行内反引号、Markdown 链接与正文裸路径）
 pub fn extract_code_anchors(markdown: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut in_fence = false;
-
-    let mut push_anchor = |anchor: String| -> bool {
-        if seen.insert(anchor.to_ascii_lowercase()) {
-            out.push(anchor);
-        }
-        out.len() >= 24
-    };
 
     for line in markdown.lines() {
         let trimmed = line.trim();
@@ -651,68 +819,54 @@ pub fn extract_code_anchors(markdown: &str) -> Vec<String> {
         if in_fence {
             continue;
         }
-        // 1. 提取反引号片段 `...` 与非反引号文本中的裸相对源码路径 / Markdown 链接
-        let mut parts = line.split('`');
-        let mut inside = false;
-        for seg in &mut parts {
-            if inside {
-                for token in seg.split_whitespace() {
-                    if let Some(anchor) = normalize_candidate_anchor(token) {
-                        if push_anchor(anchor) {
-                            return out;
-                        }
-                    }
-                }
-            } else {
-                // 扫描 Markdown 链接 `[label](target)` 中的本地相对/文件链接
-                let mut rest = seg;
-                while let Some(pos) = rest.find("](") {
-                    let after = &rest[pos + 2..];
-                    if let Some(close) = after.find(')') {
-                        let target = after[..close].trim();
-                        if let Some(clean) = clean_clue_anchor(target) {
-                            if clean.contains('/') && push_anchor(clean) {
-                                return out;
-                            }
-                        }
-                        rest = &after[close + 1..];
-                    } else {
-                        break;
-                    }
-                }
+        let stopped = extract_anchors_from_fragment(line, |anchor| {
+            if seen.insert(anchor.to_ascii_lowercase()) {
+                out.push(anchor);
+            }
+            out.len() >= 24
+        });
+        if stopped {
+            return out;
+        }
+    }
+    out
+}
 
-                // 扫描正文中的裸相对源码路径（如 `src/config/profiles/official.ts`）
-                for token in seg.split(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '（' | '）'
-                                | '，'
-                                | '。'
-                                | '、'
-                                | '；'
-                                | '：'
-                                | '「'
-                                | '」'
-                                | '【'
-                                | '】'
-                                | '('
-                                | ')'
-                                | ','
-                                | ';'
-                        )
-                }) {
-                    if !token.contains('/') {
-                        continue;
+/// 从 Markdown 笔记正文中提取当前活跃的相对源码路径锚点（自动跳过明确标注为已删除/已清理/已废弃的历史路径说明）
+pub fn extract_active_code_anchors(markdown: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut in_fence = false;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        let outer_line = strip_negative_parenthetical_spans(line);
+        for sentence in outer_line.split(['。', '；', ';']) {
+            let sentence_has_removed = contains_historical_removed_marker(sentence, false);
+            for subclause in sentence.split(['，', ',']) {
+                if contains_historical_removed_marker(subclause, false)
+                    || (sentence_has_removed && subclause_marks_legacy_path(subclause))
+                {
+                    continue;
+                }
+                let stopped = extract_anchors_from_fragment(subclause, |anchor| {
+                    if seen.insert(anchor.to_ascii_lowercase()) {
+                        out.push(anchor);
                     }
-                    if let Some(anchor) = normalize_candidate_anchor(token) {
-                        if push_anchor(anchor) {
-                            return out;
-                        }
-                    }
+                    out.len() >= 24
+                });
+                if stopped {
+                    return out;
                 }
             }
-            inside = !inside;
         }
     }
     out
@@ -854,7 +1008,7 @@ pub fn find_missing_anchors_scoped(
         return Vec::new();
     }
 
-    let anchors = extract_code_anchors(markdown);
+    let anchors = extract_active_code_anchors(markdown);
     if anchors.is_empty() {
         return Vec::new();
     }
@@ -1175,7 +1329,7 @@ mod tests {
         let roots = vec![dir.to_string_lossy().to_string()];
 
         // 1. 同篇含有效本地锚点时，即使开启多仓归并仍精准检出失效的 src/utils/utilities.ts
-        let mixed_md = "复用 `src/utils/pathing/cost-matrix.ts`，避免直接调用已删除的 `src/utils/utilities.ts`。";
+        let mixed_md = "复用 `src/utils/pathing/cost-matrix.ts`，不要直接修改 `src/utils/utilities.ts`。";
         assert_eq!(
             find_missing_anchors_scoped(mixed_md, &roots, true),
             vec!["src/utils/utilities.ts"]
@@ -1214,6 +1368,36 @@ mod tests {
         assert!(
             find_missing_anchors_scoped(remote_ip_md, &roots, false).is_empty(),
             "remote IPv4 note must not false-positive"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_find_missing_anchors_skips_historical_deleted_mentions() {
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-rsi-historical-deleted-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/utils")).unwrap();
+        fs::write(
+            dir.join("src/utils/cost-matrix.ts"),
+            "export const costMatrix = 1;",
+        )
+        .unwrap();
+        let roots = vec![dir.to_string_lossy().to_string()];
+
+        let case_a = "云端 Vercel zhengdian 项目已删除；原 `web/vercel.json` 及发版脚本、工作流、文档和 Swift 注释中的 Vercel 耦合已清理。";
+        assert_eq!(
+            find_missing_anchors_scoped(case_a, &roots, false),
+            Vec::<String>::new()
+        );
+
+        let case_b = "当前入口是 `src/utils/cost-matrix.ts`（`src/utils/utilities.ts` 已不存在），排查时还应检查 `src/utils/missing-active.ts`。";
+        assert_eq!(
+            find_missing_anchors_scoped(case_b, &roots, false),
+            vec!["src/utils/missing-active.ts"]
         );
 
         let _ = fs::remove_dir_all(&dir);

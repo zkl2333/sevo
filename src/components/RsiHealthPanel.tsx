@@ -27,7 +27,7 @@ interface RsiHealthPanelProps {
   onRefresh: () => void
   onOpenNote?: (project: string, noteId?: string) => void
   onOpenPendingClues?: () => void
-  onOpenSkills?: () => void
+  onOpenSkills?: (slug?: string) => void
   onCleanupNote?: (noteId: string, title: string) => void
   onDismissRecurrence?: (clueId: string, targetId: string) => void
   onSelfHealNote?: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
@@ -53,7 +53,7 @@ export function RsiHealthPanel({
   onSelfHealSkill,
   onSyncSkillDrift,
 }: RsiHealthPanelProps) {
-  const [activeTab, setActiveTab] = useState<HealthTab>('recurring')
+  const [selectedTab, setSelectedTab] = useState<HealthTab | null>(null)
   const [collapsedCards, setCollapsedCards] = useState<Record<string, boolean>>({})
 
   const recurringCount = report?.recurringPitfalls.length ?? 0
@@ -65,19 +65,15 @@ export function RsiHealthPanel({
     report?.recurringPitfalls.filter((i) => i.recurrenceKind === 'post_hit_recurrence').length ?? 0
   const issueTotal = recurringCount + staleCount + skillIssueCount + dormantCount
 
-  const effectiveTab: HealthTab =
-    (activeTab === 'recurring' && recurringCount > 0) ||
-    (activeTab === 'stale' && staleCount > 0) ||
-    (activeTab === 'skills' && skillIssueCount > 0) ||
-    (activeTab === 'dormant' && dormantCount > 0)
-      ? activeTab
-      : recurringCount > 0
-        ? 'recurring'
-        : staleCount > 0
-          ? 'stale'
-          : skillIssueCount > 0
-            ? 'skills'
-            : 'dormant'
+  const defaultTab: HealthTab =
+    recurringCount > 0
+      ? 'recurring'
+      : staleCount > 0
+        ? 'stale'
+        : skillIssueCount > 0
+          ? 'skills'
+          : 'dormant'
+  const effectiveTab: HealthTab = selectedTab ?? defaultTab
 
   return (
     <section className="space-y-4 rounded-xl border border-border bg-card p-5 text-card-foreground shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
@@ -162,7 +158,7 @@ export function RsiHealthPanel({
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  onClick={() => setActiveTab(item.key)}
+                  onClick={() => setSelectedTab(item.key)}
                   className={clsx(
                     'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium tabular-nums transition-colors',
                     active
@@ -206,7 +202,7 @@ export function RsiHealthPanel({
             <div className="space-y-2.5">
               {report.recurringPitfalls.length === 0 ? (
                 <div className="rounded-lg border border-border bg-muted/60 px-3.5 py-4 text-center text-xs text-muted-foreground">
-                  暂无复发告警
+                  当前没有踩坑复发告警
                 </div>
               ) : (
                 report.recurringPitfalls.slice(0, 8).map((item) => {
@@ -400,7 +396,7 @@ export function RsiHealthPanel({
           {effectiveTab === 'stale' && (
             <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-muted/60">
               {report.staleAnchors.length === 0 ? (
-                <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无疑似过时条目</li>
+                <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">当前没有疑似过时条目</li>
               ) : (
                 report.staleAnchors.slice(0, 8).map((item) => {
                   const healKey = `stale_anchor:${item.noteId}:`
@@ -483,7 +479,7 @@ export function RsiHealthPanel({
             <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-muted/60">
               {skillIssues.length === 0 ? (
                 <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">
-                  所有托管工作流 Skill 状态健康
+                  所有托管工作流 Skill 状态良好
                 </li>
               ) : (
                 skillIssues.slice(0, 10).map((item) => {
@@ -555,7 +551,7 @@ export function RsiHealthPanel({
                             ) : (
                               <Sparkles className="size-3" strokeWidth={1.8} />
                             )}
-                            <span>{isBusyThis ? '修订中…' : 'AI 自愈修订'}</span>
+                            <span>{isBusyThis ? '升级中…' : 'AI 升级 Skill'}</span>
                           </button>
                         ) : null}
 
@@ -575,10 +571,10 @@ export function RsiHealthPanel({
                         {onOpenSkills && (
                           <button
                             type="button"
-                            onClick={onOpenSkills}
+                            onClick={() => onOpenSkills(item.slug)}
                             className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
                           >
-                            <span>Skills 中心</span>
+                            <span>查看 Skill</span>
                             <ArrowRight className="size-3" strokeWidth={1.8} />
                           </button>
                         )}
@@ -593,7 +589,7 @@ export function RsiHealthPanel({
           {effectiveTab === 'dormant' && (
             <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-muted/60">
               {report.dormantNotes.length === 0 ? (
-                <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">暂无长期未用条目</li>
+                <li className="px-3.5 py-4 text-center text-xs text-muted-foreground">当前没有长期未用条目</li>
               ) : (
                 report.dormantNotes.slice(0, 8).map((item) => {
                   const isCleaningThis = cleaningNoteId === item.noteId

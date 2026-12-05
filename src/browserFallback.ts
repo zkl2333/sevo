@@ -1335,7 +1335,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       if (notesDb[idx].scope !== 'personal') {
         const project = notesDb[idx].project
         if (projectSpacesDb.some((sp) => sp.project === project)) {
-          throw new Error('该项目仍在共享中，请先在「Skills 与同步 → 项目共享」退出共享，再删除本地副本')
+          throw new Error('该项目仍在共享中，请先在「设备与共享 → 项目共享」退出共享，再删除本地副本')
         }
       }
       notesDb.splice(idx, 1)

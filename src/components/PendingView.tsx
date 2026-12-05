@@ -671,7 +671,7 @@ export function PendingView({
                 <>
                   <div className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">当前没有待提炼的线索</div>
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
-                    点击「扫描已启用源」或前往左侧「工具接入」管理本机 Harness 与采集源，也可由 AI 通过 MCP 主动上报线索。
+                    点击「扫描已启用源」或前往左侧「Harness 接入」管理本机 Harness 与采集源，也可由 AI 通过 MCP 主动上报线索。
                   </p>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
@@ -923,7 +923,7 @@ export function PendingView({
                   <p className="mt-1.5 text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                     {effectiveProjectFilter
                       ? '可切换其他项目或查看全部项目记录。'
-                      : '前往左侧「工具接入」开启本机 Harness 采集或知识库 MCP，日常排障沉淀的笔记改动建议会出现在这里等待你的确认。'}
+                      : '前往左侧「Harness 接入」开启本机 Harness 采集或知识库 MCP，日常排障沉淀的笔记改动建议会出现在这里等待你的确认。'}
                   </p>
                   {effectiveProjectFilter && (
                     <div className="mt-4">

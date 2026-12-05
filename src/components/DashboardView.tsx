@@ -84,7 +84,7 @@ interface DashboardViewProps {
   onOpenCuratorEngines: () => void
   onOpenP2p: () => void
   onOpenProjectSpaces: () => void
-  onOpenSkills: () => void
+  onOpenSkills: (slug?: string) => void
 }
 
 export function DashboardView({
@@ -343,37 +343,11 @@ export function DashboardView({
 
         <button
           type="button"
-          onClick={onOpenProjectSpaces}
+          onClick={() => onOpenSkills()}
           className="group flex cursor-pointer flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 hover:shadow-[0_2px_8px_rgba(15,23,42,0.06)]"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">项目共享与设备</span>
-            <Users
-              className="size-3.5 text-zinc-400 dark:text-zinc-500 transition-colors group-hover:text-zinc-700 dark:group-hover:text-zinc-300"
-              strokeWidth={1.75}
-            />
-          </div>
-          <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900 dark:text-zinc-100">
-              {spaces.length}
-            </span>
-            <span className="text-xs text-zinc-400 dark:text-zinc-500">个共享项目</span>
-          </div>
-          <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500 dark:text-zinc-400">
-            <span className="tabular-nums">
-              已信设备 {peers.length} 台{onlinePeerCount > 0 ? ` · ${onlinePeerCount} 在线` : ''}
-            </span>
-            <ArrowRight className="size-3 text-zinc-300 dark:text-zinc-600 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600 dark:group-hover:text-zinc-400" />
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenSkills}
-          className="group flex cursor-pointer flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 hover:shadow-[0_2px_8px_rgba(15,23,42,0.06)]"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">全局 Skills 分发</span>
+            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">工作流 Skills</span>
             <Layers
               className="size-3.5 text-zinc-400 dark:text-zinc-500 transition-colors group-hover:text-zinc-700 dark:group-hover:text-zinc-300"
               strokeWidth={1.75}
@@ -387,6 +361,47 @@ export function DashboardView({
           </div>
           <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500 dark:text-zinc-400">
             <span>{skillSyncState?.enabled === false ? '自动同步已暂停' : '自动同步已开启'}</span>
+            <ArrowRight className="size-3 text-zinc-300 dark:text-zinc-600 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600 dark:group-hover:text-zinc-400" />
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={spaces.length > 0 ? onOpenProjectSpaces : onOpenP2p}
+          className="group flex cursor-pointer flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 hover:shadow-[0_2px_8px_rgba(15,23,42,0.06)]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">设备与共享</span>
+            {spaces.length > 0 ? (
+              <Users
+                className="size-3.5 text-zinc-400 dark:text-zinc-500 transition-colors group-hover:text-zinc-700 dark:group-hover:text-zinc-300"
+                strokeWidth={1.75}
+              />
+            ) : (
+              <ShieldCheck
+                className="size-3.5 text-zinc-400 dark:text-zinc-500 transition-colors group-hover:text-zinc-700 dark:group-hover:text-zinc-300"
+                strokeWidth={1.75}
+              />
+            )}
+          </div>
+          <div className="mt-2.5 flex items-baseline gap-2">
+            <span className="text-2xl font-semibold tracking-tight tabular-nums text-zinc-900 dark:text-zinc-100">
+              {spaces.length > 0 ? spaces.length : peers.length}
+            </span>
+            <span className="text-xs text-zinc-400 dark:text-zinc-500">
+              {spaces.length > 0 ? '个共享项目' : '台已连设备'}
+            </span>
+          </div>
+          <div className="mt-2 flex items-center justify-between text-[11.5px] text-zinc-500 dark:text-zinc-400">
+            <span className="tabular-nums">
+              {spaces.length > 0
+                ? `已连设备 ${peers.length} 台${onlinePeerCount > 0 ? ` · ${onlinePeerCount} 在线` : ''}`
+                : peers.length > 0
+                  ? onlinePeerCount > 0
+                    ? `${onlinePeerCount} 台在线 · 加密直连已就绪`
+                    : '加密直连已就绪'
+                  : '配对电脑或开启项目共享'}
+            </span>
             <ArrowRight className="size-3 text-zinc-300 dark:text-zinc-600 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-600 dark:group-hover:text-zinc-400" />
           </div>
         </button>
@@ -874,7 +889,7 @@ export function DashboardView({
           <Card>
             <CardHeader className="flex flex-wrap items-center justify-between gap-2 pb-3">
               <div>
-                <CardTitle>加密直连 (E2EE)</CardTitle>
+                <CardTitle>加密直连</CardTitle>
                 <CardDescription>
                   {p2pState?.enabled
                     ? `${p2pState.deviceName} · ${p2pState.lanOnly ? '仅限局域网' : '直连 + 加密穿透'}`
@@ -889,7 +904,7 @@ export function DashboardView({
             <CardContent>
               {peers.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-zinc-200/90 dark:border-zinc-800/90 bg-zinc-50/50 dark:bg-zinc-800/50 px-4 py-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                  暂未配对其他设备，前往「Skills 与同步 → 我的设备」即可用一次性配对码连接我的多台设备或项目共享成员。
+                  暂未配对其他设备，前往「设备与共享 → 我的设备」即可用一次性配对码连接我的多台设备或项目共享成员。
                 </div>
               ) : (
                 <ul className="divide-y divide-zinc-200/50 dark:divide-zinc-800/50 rounded-lg bg-zinc-900/[0.025] dark:bg-white/[0.04]">

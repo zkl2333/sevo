@@ -133,7 +133,7 @@ export function ToolsHubView({
     <div className="space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 space-y-0.5">
-          <Heading>工具接入</Heading>
+          <Heading>Harness 接入</Heading>
           <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
             一站式管理本机 Harness 的采集、Hook、记忆接管与 MCP 服务。
           </p>
