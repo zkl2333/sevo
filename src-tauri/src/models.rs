@@ -15,6 +15,24 @@ pub struct Overview {
     pub data_dir: String,
     pub mcp_binary_path: String,
     pub synced_skill_count: usize,
+    #[serde(default)]
+    pub source_cursor_count: usize,
+    #[serde(default)]
+    pub total_clue_count: usize,
+    #[serde(default)]
+    pub dismissed_clue_count: usize,
+    #[serde(default)]
+    pub active_hit_note_count: usize,
+    #[serde(default)]
+    pub total_hit_count: u64,
+    #[serde(default)]
+    pub workflow_skill_count: usize,
+    #[serde(default)]
+    pub approved_proposal_count: usize,
+    #[serde(default)]
+    pub maintenance_count: usize,
+    #[serde(default)]
+    pub project_hit_counts: BTreeMap<String, u64>,
 }
 
 fn default_proposal_target_type() -> String {

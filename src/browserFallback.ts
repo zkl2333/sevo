@@ -1064,7 +1064,19 @@ function extractImportTitle(content: string, fileStem: string): string {
 
 export async function runBrowserFallback(cmd: string, args: Record<string, unknown> = {}): Promise<unknown> {
   switch (cmd) {
-    case 'get_overview':
+    case 'get_overview': {
+      const projectHitCounts: Record<string, number> = {}
+      let totalHitCount = 0
+      let activeHitNoteCount = 0
+      for (const note of notesDb) {
+        const hits = note.hitCount ?? 0
+        totalHitCount += hits
+        if (hits > 0) activeHitNoteCount += 1
+        if (note.project.trim()) {
+          projectHitCounts[note.project] = (projectHitCounts[note.project] ?? 0) + hits
+        }
+      }
+      const approvedProposals = proposalsDb.filter((p) => p.status === 'approved')
       return {
         pendingCount: proposalsDb.filter((p) => p.status === 'pending').length,
         clueCount: cluesDb.filter((c) => c.status === 'pending').length,
@@ -1076,7 +1088,17 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         dataDir: '.sevo（浏览器预览模式）',
         mcpBinaryPath: 'sevo-mcp.exe',
         syncedSkillCount: buildMockSkillItems().length,
+        sourceCursorCount: buildMockIngestState().sources.reduce((acc, s) => acc + s.capturedCount, 0),
+        totalClueCount: cluesDb.length,
+        dismissedClueCount: cluesDb.filter((c) => c.status === 'dismissed').length,
+        activeHitNoteCount,
+        totalHitCount,
+        workflowSkillCount: mockSkillHubState.workflowSkills.length,
+        approvedProposalCount: approvedProposals.length,
+        maintenanceCount: approvedProposals.filter((p) => p.kind === '清理' || p.kind === '修正').length,
+        projectHitCounts,
       } satisfies Overview
+    }
     case 'list_proposals':
       return [...proposalsDb]
     case 'run_self_check': {

@@ -3089,6 +3089,74 @@ impl SevoStore {
             .query_row("SELECT COUNT(*) FROM project_spaces", [], |row| row.get(0))
             .map_err(|e| format!("统计协作项目数失败: {e}"))?;
         let synced_skill_count = inspect_synced_skills(&self.resolve_skills_dir()).len();
+        let source_cursor_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM source_cursors", [], |row| row.get(0))
+            .map_err(|e| format!("统计跟踪会话数失败: {e}"))?;
+        let total_clue_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM clues", [], |row| row.get(0))
+            .map_err(|e| format!("统计总线索数失败: {e}"))?;
+        let dismissed_clue_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM clues WHERE status = 'dismissed'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计已过滤杂音数失败: {e}"))?;
+        let active_hit_note_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE hit_count > 0",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计已命中笔记数失败: {e}"))?;
+        let total_hit_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(hit_count), 0) FROM notes",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计累计命中次数失败: {e}"))?;
+        let workflow_skill_count = self.count_managed_workflow_skills();
+        let approved_proposal_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM proposals WHERE status = 'approved'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计已完成更新数失败: {e}"))?;
+        let maintenance_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM proposals WHERE status = 'approved' AND kind IN ('清理', '修正')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计维护更新次数失败: {e}"))?;
+        let mut project_hit_counts: BTreeMap<String, u64> = BTreeMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT project, COALESCE(SUM(hit_count), 0) FROM notes GROUP BY project")
+                .map_err(|e| format!("查询各项目命中次数失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let project: String = row.get(0)?;
+                    let hits: i64 = row.get(1)?;
+                    Ok((project, hits.max(0) as u64))
+                })
+                .map_err(|e| format!("读取各项目命中次数失败: {e}"))?;
+            for row in rows.flatten() {
+                if !row.0.trim().is_empty() {
+                    project_hit_counts.insert(row.0, row.1);
+                }
+            }
+        }
 
         Ok(Overview {
             pending_count: pending_count as usize,
@@ -3101,7 +3169,38 @@ impl SevoStore {
             data_dir: self.data_dir.to_string_lossy().to_string(),
             mcp_binary_path: resolve_mcp_binary_path(),
             synced_skill_count,
+            source_cursor_count: source_cursor_count.max(0) as usize,
+            total_clue_count: total_clue_count.max(0) as usize,
+            dismissed_clue_count: dismissed_clue_count.max(0) as usize,
+            active_hit_note_count: active_hit_note_count.max(0) as usize,
+            total_hit_count: total_hit_count.max(0) as u64,
+            workflow_skill_count,
+            approved_proposal_count: approved_proposal_count.max(0) as usize,
+            maintenance_count: maintenance_count.max(0) as usize,
+            project_hit_counts,
         })
+    }
+
+    fn count_managed_workflow_skills(&self) -> usize {
+        let skills_root = self.data_dir.join("skills");
+        if !skills_root.is_dir() {
+            return 0;
+        }
+        let Ok(entries) = fs::read_dir(&skills_root) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with('.') {
+                    return false;
+                }
+                let path = entry.path();
+                path.is_dir() && path.join("SKILL.md").is_file()
+            })
+            .count()
     }
 
     fn resolve_proposal_file_path(
@@ -16452,5 +16551,148 @@ mod tests {
         );
         let feedback = store.list_dismissal_feedback(20).expect("list dismissal feedback");
         assert!(feedback.iter().any(|f| f.kind.starts_with("撤回·")));
+    }
+
+    #[test]
+    fn test_overview_extended_metrics_v071() {
+        let tmp = TempDirGuard::new("overview-v071");
+        let store = SevoStore::open(tmp.path.clone()).expect("open store");
+
+        // 1. 插入 2 条 source_cursors
+        store
+            .conn
+            .execute(
+                "INSERT INTO source_cursors (source, locator, mtime_ms, byte_offset, last_seq, extra_json, updated_at)
+                 VALUES ('codex', 'sess-1', 100, 50, 1, '{}', '2026-12-06 00:00:00'),
+                        ('claude', 'sess-2', 200, 80, 2, '{}', '2026-12-06 00:01:00')",
+                [],
+            )
+            .expect("insert cursors");
+
+        // 2. 插入 3 条线索（1 pending, 1 dismissed, 1 curated）
+        let c_pending = store
+            .drop_clue(DropClueInput {
+                project: "alpha".to_string(),
+                project_path: None,
+                signal_kind: Some("踩坑排障".to_string()),
+                title: "c1".to_string(),
+                summary: "s1".to_string(),
+                anchors: vec!["src/a1.rs".to_string()],
+                snippet: None,
+            })
+            .unwrap();
+        let c_dismiss = store
+            .drop_clue(DropClueInput {
+                project: "alpha".to_string(),
+                project_path: None,
+                signal_kind: Some("踩坑排障".to_string()),
+                title: "c2".to_string(),
+                summary: "s2".to_string(),
+                anchors: vec!["src/a2.rs".to_string()],
+                snippet: None,
+            })
+            .unwrap();
+        let c_curated = store
+            .drop_clue(DropClueInput {
+                project: "beta".to_string(),
+                project_path: None,
+                signal_kind: Some("用户纠正".to_string()),
+                title: "c3".to_string(),
+                summary: "s3".to_string(),
+                anchors: vec!["src/b1.rs".to_string()],
+                snippet: None,
+            })
+            .unwrap();
+        store.dismiss_clue(&c_dismiss.id).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE clues SET status = 'curated' WHERE id = ?1",
+                params![c_curated.id],
+            )
+            .unwrap();
+
+        // 3. 导入两篇笔记并为 alpha 笔记增加命中次数
+        let n_alpha = store
+            .import_markdown_files(
+                "alpha",
+                vec![ImportFileInput {
+                    filename: "a1.md".to_string(),
+                    content: "# A1\n\n- 规则 1\n".to_string(),
+                }],
+            )
+            .unwrap();
+        let n_beta = store
+            .import_markdown_files(
+                "beta",
+                vec![ImportFileInput {
+                    filename: "b1.md".to_string(),
+                    content: "# B1\n\n- 规则 2\n".to_string(),
+                }],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET hit_count = 7 WHERE id = ?1",
+                params![n_alpha[0].id],
+            )
+            .unwrap();
+
+        // 4. 创建 1 个工作流 Skill
+        let skill_dir = tmp.path.join("skills").join("wf-deploy");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "---\nname: wf-deploy\n---\n# Deploy\n").unwrap();
+
+        // 5. 生成并批准 1 条新增、1 条修正提案
+        let p_add = store
+            .submit_change(SubmitChangeInput {
+                project: "alpha".to_string(),
+                kind: "新增".to_string(),
+                title: "新增 alpha 笔记".to_string(),
+                scene: "新增场景".to_string(),
+                note_id: None,
+                target_slug: Some("a2".to_string()),
+                before_text: None,
+                after_text: "# A2\n\n- 新规则\n".to_string(),
+                trigger_hint: Some("构建时".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: Some(vec![c_pending.id.clone()]),
+                summary_points: None,
+            })
+            .unwrap()
+            .proposal;
+        store.approve_proposal_internal(&p_add.id, true).unwrap();
+
+        let p_fix = store
+            .submit_change(SubmitChangeInput {
+                project: "beta".to_string(),
+                kind: "修正".to_string(),
+                title: "修正 beta 笔记".to_string(),
+                scene: "修正场景".to_string(),
+                note_id: Some(n_beta[0].id.clone()),
+                target_slug: None,
+                before_text: Some("# B1\n\n- 规则 2\n".to_string()),
+                after_text: "# B1\n\n- 规则 2 更新\n".to_string(),
+                trigger_hint: Some("排查时".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .unwrap()
+            .proposal;
+        store.approve_proposal_internal(&p_fix.id, true).unwrap();
+
+        let ov = store.get_overview().expect("get overview");
+        assert_eq!(ov.source_cursor_count, 2);
+        assert_eq!(ov.total_clue_count, 3);
+        assert_eq!(ov.dismissed_clue_count, 1);
+        assert_eq!(ov.active_hit_note_count, 1);
+        assert_eq!(ov.total_hit_count, 7);
+        assert_eq!(ov.workflow_skill_count, 1);
+        assert_eq!(ov.approved_proposal_count, 2);
+        assert_eq!(ov.maintenance_count, 1);
+        assert_eq!(ov.project_hit_counts.get("alpha").copied(), Some(7));
+        assert_eq!(ov.project_hit_counts.get("beta").copied(), Some(0));
     }
 }

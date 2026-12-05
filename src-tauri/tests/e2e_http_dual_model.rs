@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use sevo_lib::curator::{
-    curate_clues_with_cli, self_heal_rsi_note, test_curator_engine, test_model_slot,
-    triage_pending_clues,
+    curate_clues_with_cli, run_autonomous_rsi_self_heal_pass, self_heal_rsi_note,
+    test_curator_engine, test_model_slot, triage_pending_clues,
 };
 
 static CURATOR_E2E_LOCK: Mutex<()> = Mutex::new(());
@@ -845,6 +845,123 @@ fn test_real_user_db_copy_schema_migration_if_present() {
             report.skill_issues
         );
     }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_autonomous_rsi_self_heal_pass_dedups_note_across_recurrence_and_dormant() {
+    let _curator_guard = CURATOR_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sevo-self-heal-dedup-{}-{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_millis()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let store = SevoStore::open(temp_dir.clone()).unwrap();
+    let seeded = store
+        .import_markdown_files(
+            "sevo",
+            vec![ImportFileInput {
+                filename: "dup-target.md".to_string(),
+                content: "# 重复触发测试笔记\n\n> 适用场景：排查打包异常时\n\n保留旧规则。\n".to_string(),
+            }],
+        )
+        .unwrap();
+    let target_note_id = seeded[0].id.clone();
+
+    let clue = store
+        .drop_clue(DropClueInput {
+            project: "sevo".to_string(),
+            title: "打包脚本异常复发".to_string(),
+            summary: "需要补充打包校验说明".to_string(),
+            snippet: None,
+            anchors: vec!["scripts/tauri-build.mjs".to_string()],
+            signal_kind: Some("踩坑排障".to_string()),
+            project_path: None,
+        })
+        .unwrap();
+    {
+        let db = rusqlite::Connection::open(temp_dir.join("sevo.db")).unwrap();
+        db.execute(
+            "UPDATE notes SET exposed_count = 30, hit_count = 0 WHERE id = ?1",
+            rusqlite::params![target_note_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE clues SET triage_status = 'keep', triage_priority = 5, triage_reason = '复发', related_note_id = ?1 WHERE id = ?2",
+            rusqlite::params![target_note_id, clue.id],
+        )
+        .unwrap();
+    }
+
+    let report = store.get_rsi_health_report().unwrap();
+    assert!(
+        report.recurring_pitfalls.iter().any(|r| r.note_id == target_note_id),
+        "note should appear in recurring_pitfalls"
+    );
+    assert!(
+        report.dormant_notes.iter().any(|d| d.note_id == target_note_id),
+        "note should also appear in dormant_notes"
+    );
+
+    let (mock_base, _handle) = spawn_mock_http_server(|_method, _head, _body| {
+        let tool_input = serde_json::json!({
+            "decision": "update",
+            "title": "补充《重复触发测试笔记》校验说明",
+            "trigger_hint": "排查打包异常时",
+            "scene": "补充打包校验步骤",
+            "before_text": "",
+            "after_text": "# 重复触发测试笔记\n\n> 适用场景：排查打包异常时\n\n- 保留旧规则。\n- 新增打包校验步骤。\n"
+        });
+        (
+            200,
+            serde_json::json!({
+                "id": "msg_dedup_heal",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_dedup_heal",
+                    "name": "submit_result",
+                    "input": tool_input
+                }]
+            })
+            .to_string(),
+        )
+    });
+
+    store
+        .save_curator_engine_override(&CuratorEngineConfigInput {
+            id: "api-anthropic-dedup-test".to_string(),
+            label: "Anthropic Dedup Test".to_string(),
+            protocol: "anthropic_api".to_string(),
+            command: String::new(),
+            base_url: mock_base,
+            api_key: "sk-ant-dedup-test".to_string(),
+            args: vec![],
+            env: Default::default(),
+            model: "claude-sonnet-4-6".to_string(),
+            note: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+    store
+        .save_automation_settings(&AutomationSettings {
+            mode: "autonomous".to_string(),
+            quality_engine_id: "api-anthropic-dedup-test".to_string(),
+            quality_model: "claude-sonnet-4-6".to_string(),
+            ..AutomationSettings::default()
+        })
+        .unwrap();
+
+    let res = run_autonomous_rsi_self_heal_pass(temp_dir.clone(), 2, 0, None).unwrap();
+    assert_eq!(
+        res.proposals_created, 1,
+        "same note_id in both recurring_pitfalls and dormant_notes must only create 1 proposal in the same pass"
+    );
+    let proposals = store.list_proposals().unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].kind, "修正");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

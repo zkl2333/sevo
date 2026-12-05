@@ -31,6 +31,7 @@ import { Heading } from './ui/heading'
 export interface RunHistoryViewProps {
   runtime: AutomationRuntimeState | null
   settings: AutomationSettings | null
+  embedded?: boolean
   aiBusy?: boolean
   aiBusyLabel?: string
   canStop?: boolean
@@ -134,6 +135,7 @@ function runVolume(log: AutomationRunLog): number {
 export function RunHistoryView({
   runtime,
   settings,
+  embedded = false,
   aiBusy = false,
   aiBusyLabel = '',
   canStop = true,
@@ -230,54 +232,97 @@ export function RunHistoryView({
   return (
     <div className="space-y-5">
       {/* 页头 */}
-      <header className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0 space-y-0.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <Heading>运行记录</Heading>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             {running && (
               <Badge tone="sky">
                 <Loader2 className="mr-1 inline size-3 animate-spin" strokeWidth={2} />
-                流水线运行中
+                后台运行中
               </Badge>
             )}
+            {runtime?.nextRunAt && settings?.mode !== 'manual' && !running && (
+              <span className="tabular-nums">下次检查 {runtime.nextRunAt}</span>
+            )}
           </div>
-          <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
-            追踪每次被动采集、快模型去噪与高质量提炼的执行明细与累计沉淀成果。
-          </p>
-        </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          {runtime?.nextRunAt && settings?.mode !== 'manual' && !running && (
-            <span className="hidden text-xs tabular-nums text-muted-foreground sm:inline">
-              下次巡检 {runtime.nextRunAt}
-            </span>
-          )}
-          {running ? (
-            canStop ? (
-              <Button variant="outline" size="sm" onClick={onStop}>
-                <Square className="size-3 fill-current" strokeWidth={2} />
-                <span>停止当前轮次</span>
-              </Button>
+          <div className="flex shrink-0 items-center gap-2">
+            {running ? (
+              canStop ? (
+                <Button variant="outline" size="sm" onClick={onStop}>
+                  <Square className="size-3 fill-current" strokeWidth={2} />
+                  <span>停止当前轮次</span>
+                </Button>
+              ) : (
+                <Badge tone="sky">
+                  <Loader2 className="mr-1 inline size-3 animate-spin" strokeWidth={2} />
+                  任务执行中
+                </Badge>
+              )
             ) : (
-              <Badge tone="sky">
-                <Loader2 className="mr-1 inline size-3 animate-spin" strokeWidth={2} />
-                任务执行中
-              </Badge>
-            )
-          ) : (
-            <Button
-              variant="default"
-              size="sm"
-              disabled={!canRunNow}
-              onClick={onRunNow}
-              title="立即执行一轮采集、初筛与提炼"
-            >
-              <Play className="size-3 fill-current" strokeWidth={2} />
-              <span>立即跑一轮</span>
-            </Button>
-          )}
+              <Button
+                variant="default"
+                size="sm"
+                disabled={!canRunNow}
+                onClick={onRunNow}
+                title="立即执行一轮采集、初筛与提炼"
+              >
+                <Play className="size-3 fill-current" strokeWidth={2} />
+                <span>立即跑一轮</span>
+              </Button>
+            )}
+          </div>
         </div>
-      </header>
+      ) : (
+        <header className="flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Heading>运行记录</Heading>
+              {running && (
+                <Badge tone="sky">
+                  <Loader2 className="mr-1 inline size-3 animate-spin" strokeWidth={2} />
+                  后台运行中
+                </Badge>
+              )}
+            </div>
+            <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
+              追踪每次自动采集、过滤杂音与整理入库的执行明细。
+            </p>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {runtime?.nextRunAt && settings?.mode !== 'manual' && !running && (
+              <span className="hidden text-xs tabular-nums text-muted-foreground sm:inline">
+                下次检查 {runtime.nextRunAt}
+              </span>
+            )}
+            {running ? (
+              canStop ? (
+                <Button variant="outline" size="sm" onClick={onStop}>
+                  <Square className="size-3 fill-current" strokeWidth={2} />
+                  <span>停止当前轮次</span>
+                </Button>
+              ) : (
+                <Badge tone="sky">
+                  <Loader2 className="mr-1 inline size-3 animate-spin" strokeWidth={2} />
+                  任务执行中
+                </Badge>
+              )
+            ) : (
+              <Button
+                variant="default"
+                size="sm"
+                disabled={!canRunNow}
+                onClick={onRunNow}
+                title="立即执行一轮采集、初筛与提炼"
+              >
+                <Play className="size-3 fill-current" strokeWidth={2} />
+                <span>立即跑一轮</span>
+              </Button>
+            )}
+          </div>
+        </header>
+      )}
 
       {/* 顶部成就感累计战报卡（4 格） */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">

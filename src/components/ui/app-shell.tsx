@@ -150,11 +150,14 @@ export function AppShell({
         {macOverlay && (
           <div
             data-tauri-drag-region
-            className="pointer-events-auto absolute inset-x-0 top-0 z-20 hidden h-4 lg:block"
+            className="pointer-events-auto absolute inset-x-0 top-0 z-20 hidden h-[38px] lg:block"
           />
         )}
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface lg:rounded-xl lg:border lg:border-border lg:shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+        <div className="main-surface relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface lg:rounded-xl lg:border lg:border-border lg:shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
           {topChrome}
+          {macOverlay && (
+            <div data-tauri-drag-region className="hidden h-6 shrink-0 lg:block" />
+          )}
           <div className="relative flex min-h-0 flex-1 flex-col">
             <div
               aria-hidden="true"
@@ -167,7 +170,9 @@ export function AppShell({
               viewportRef={scrollRef}
               onScroll={updateScrollFades}
               viewportClassName={
-                topChrome ? 'px-5 pt-1.5 pb-4 lg:px-6 lg:pt-2 lg:pb-5' : 'px-5 py-4 lg:px-6 lg:py-5'
+                topChrome || macOverlay
+                  ? 'px-5 pt-1.5 pb-4 lg:px-6 lg:pt-2 lg:pb-5'
+                  : 'px-5 py-4 lg:px-6 lg:py-5'
               }
             >
               <div ref={contentRef} className="mx-auto max-w-6xl">

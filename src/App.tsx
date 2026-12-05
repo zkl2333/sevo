@@ -1,14 +1,12 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   AlertCircle,
   BookOpen,
   CheckCircle2,
-  Cpu,
   Download,
   FolderOpen,
   History,
-  Inbox,
   Info,
   Layers,
   LayoutDashboard,
@@ -17,6 +15,7 @@ import {
   Moon,
   Plug,
   RefreshCw,
+  Settings2,
   ShieldCheck,
   Sun,
   X,
@@ -38,8 +37,7 @@ import { DashboardView } from './components/DashboardView'
 import { DeliveryView, type DeliverySubTab } from './components/DeliveryView'
 import { KnowledgeView } from './components/KnowledgeView'
 import { ModelsProjectsView, type ModelsProjectsSubTab } from './components/ModelsProjectsView'
-import { PendingView } from './components/PendingView'
-import { RunHistoryView } from './components/RunHistoryView'
+import { PendingView, type PendingTab } from './components/PendingView'
 import { SkillsView } from './components/SkillsView'
 import { ToolsHubView } from './components/ToolsHubView'
 import { UpdateModal } from './components/UpdateModal'
@@ -51,35 +49,50 @@ import { useTheme } from './hooks/useTheme'
 
 export type { ToastTone } from './hooks/useToast'
 
-type NavTab = 'dashboard' | 'pending' | 'knowledge' | 'skills' | 'runs' | 'tools' | 'models' | 'sync'
+type NavTab = 'dashboard' | 'records' | 'knowledge' | 'skills' | 'tools' | 'sync' | 'settings'
+
+const HARNESS_SOURCE_MAP: Record<string, string[]> = {
+  claude: ['claude', 'claude_memory'],
+  codex: ['codex', 'codex_memory'],
+  antigravity: ['antigravity', 'gemini_memory'],
+  gemini: ['gemini_memory'],
+  cursor: ['cursor', 'cursor_and_repo_rules'],
+  opencode: ['opencode_memory'],
+  pi: ['opencode_memory'],
+  zcode: ['zcode', 'zcode_memory'],
+  dsh: ['dsh'],
+  tspace: ['tspace', 'tspace_memory'],
+}
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>('dashboard')
-  const [modelsSubTab, setModelsSubTab] = useState<ModelsProjectsSubTab>('engines')
+  const [settingsSubTab, setSettingsSubTab] = useState<ModelsProjectsSubTab>('engines')
   const [deliverySubTab, setDeliverySubTab] = useState<DeliverySubTab>('p2p')
   const [knowledgeInitialProject, setKnowledgeInitialProject] = useState<string | null>(null)
   const [knowledgeInitialNoteId, setKnowledgeInitialNoteId] = useState<string | null>(null)
   const [skillsInitialSlug, setSkillsInitialSlug] = useState<string | null>(null)
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
-  const [pendingInitialTab, setPendingInitialTab] = useState<'pending' | 'approved' | 'clues' | null>(null)
+  const [recordsInitialTab, setRecordsInitialTab] = useState<PendingTab | null>(null)
 
   const { toast, showToast, dismissToast } = useToast()
   const updater = useUpdater(showToast)
   const ws = useSevoWorkspace(showToast)
   const { theme, cycleTheme } = useTheme()
 
+  useEffect(() => {
+    if (tab === 'dashboard') {
+      void ws.refreshAgentHubState()
+    }
+  }, [tab, ws.refreshAgentHubState])
+
   const handleOpenProjectMapping = useCallback(() => {
-    setModelsSubTab('projects')
-    setTab('models')
+    setSettingsSubTab('projects')
+    setTab('settings')
   }, [])
 
   const handleOpenCuratorEngines = useCallback(() => {
-    setModelsSubTab('engines')
-    setTab('models')
-  }, [])
-
-  const handleOpenIngestSources = useCallback(() => {
-    setTab('tools')
+    setSettingsSubTab('engines')
+    setTab('settings')
   }, [])
 
   const handleOpenKnowledge = useCallback((project?: string, noteId?: string) => {
@@ -105,7 +118,18 @@ export default function App() {
 
   const handleOpenRuns = useCallback((runId?: string) => {
     setSelectedRunId(runId?.trim() || null)
-    setTab('runs')
+    setRecordsInitialTab('runs')
+    setTab('records')
+  }, [])
+
+  const handleOpenPending = useCallback(() => {
+    setRecordsInitialTab('pending')
+    setTab('records')
+  }, [])
+
+  const handleOpenApprovedHistory = useCallback(() => {
+    setRecordsInitialTab('approved')
+    setTab('records')
   }, [])
 
   const inTauri = isTauriRuntime()
@@ -116,52 +140,64 @@ export default function App() {
       : theme === 'dark'
         ? '当前外观：深色，点击跟随系统'
         : '当前外观：跟随系统，点击切换浅色'
+
   const pendingCount = ws.overview?.pendingCount ?? 0
-  const clueCount =
-    ws.overview?.clueCount ?? ws.clues.filter((c) => c.status === 'pending').length
+  const approvedProposalCount =
+    ws.overview?.approvedProposalCount ??
+    ws.proposals.filter((p) => p.status === 'approved').length
   const totalNoteCount =
     (ws.overview?.personalNoteCount ?? 0) + (ws.overview?.teamNoteCount ?? 0)
   const queuedTeamCount =
     ws.teamState?.inbox.filter((i) => i.status === 'queued').length ?? 0
   const syncedSkillCount =
     ws.skillSyncState?.syncedCount ?? ws.overview?.syncedSkillCount ?? 0
+  const workflowSkillCount = ws.overview?.workflowSkillCount ?? 0
+  const skillsNavCount = workflowSkillCount || syncedSkillCount
   const skillSyncEnabled = ws.skillSyncState?.enabled ?? true
   const trustedPeerCount = ws.p2pState?.peers.length ?? 0
   const mcpBinaryPath = ws.overview?.mcpBinaryPath || 'sevo-mcp.exe'
   const dataDir = ws.overview?.dataDir || '默认本地数据目录'
 
-  const { enabledIngestCount, totalIngestCount } = useMemo(() => {
-    const list = ws.ingestState?.sources ?? []
-    return {
-      enabledIngestCount: list.filter((s) => s.enabled).length,
-      totalIngestCount: list.length,
+  const { installedHarnessCount, connectedHarnessCount } = useMemo(() => {
+    const enabledSourceIds = new Set<string>()
+    for (const src of ws.ingestState?.sources ?? []) {
+      if (src.enabled) enabledSourceIds.add(src.id)
     }
-  }, [ws.ingestState])
-
-  const availableEngineCount = useMemo(
-    () => ws.curatorEngines.filter((e) => e.available).length,
-    [ws.curatorEngines]
-  )
+    const installed = (ws.agentHubState?.agents ?? []).filter((a) => a.installed)
+    const connected = installed.filter(
+      (a) =>
+        a.hookInstalled ||
+        a.memoryTakeoverInstalled ||
+        a.sevoMcpConnected ||
+        (HARNESS_SOURCE_MAP[a.id] ?? []).some((id) => enabledSourceIds.has(id))
+    )
+    return {
+      installedHarnessCount: installed.length,
+      connectedHarnessCount: connected.length,
+    }
+  }, [ws.agentHubState, ws.ingestState])
 
   const sidebarLiveTitle =
     ws.scanningTarget !== null && !ws.aiBusy
       ? '扫描会话线索中'
       : ws.curatingTarget !== null || ws.automationRuntime?.phase === 'curating'
-        ? '总编提炼中'
+        ? '整理笔记中'
         : ws.triagingClues || ws.automationRuntime?.phase === 'triaging'
-          ? '快模型初筛中'
+          ? '过滤杂音中'
           : ws.healingNoteKey !== null || ws.healingSkillKey !== null
-            ? '健康核查中'
+            ? '健康检查中'
             : ws.synthesizingSkillKey !== null
               ? '总结 Skill 中'
               : ws.automationRuntime?.phase === 'scanning'
                 ? '扫描会话线索中'
-                : '流水线运行中'
+                : '后台运行中'
 
   const sidebarLiveDetail =
     ws.scanningTarget !== null && !ws.aiBusy
-      ? '正在扫描本机会话线索…'
+      ? '正在扫描本机会话…'
       : ws.aiBusyLabel || '正在后台执行任务…'
+
+  const ThemeIcon = theme === 'light' ? Sun : theme === 'dark' ? Moon : Monitor
 
   return (
     <TooltipProvider>
@@ -174,11 +210,14 @@ export default function App() {
               {useMacOverlayBar ? (
                 <div data-tauri-drag-region className="h-[38px] shrink-0" />
               ) : inTauri ? (
-                <div data-tauri-drag-region className="h-2.5 shrink-0" />
+                <div data-tauri-drag-region className="h-9 shrink-0" />
               ) : null}
-              <SidebarBody className={useMacOverlayBar ? 'pt-1' : 'pt-2'}>
-                <div className="mb-4 flex items-center justify-between gap-2 px-2 select-none">
-                  <div className="flex min-w-0 items-center gap-2">
+              <SidebarBody className={useMacOverlayBar || inTauri ? 'pt-1' : 'pt-2'}>
+                <div
+                  data-tauri-drag-region
+                  className="mb-4 flex items-center justify-between gap-2 px-2 select-none"
+                >
+                  <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
                     <img
                       src={appIcon}
                       alt=""
@@ -195,21 +234,39 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={cycleTheme}
-                    title={themeTitle}
-                    aria-label={themeTitle}
-                    className="inline-flex size-6.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-                  >
-                    {theme === 'light' ? (
-                      <Sun className="size-3.5" strokeWidth={1.85} />
-                    ) : theme === 'dark' ? (
-                      <Moon className="size-3.5" strokeWidth={1.85} />
-                    ) : (
-                      <Monitor className="size-3.5" strokeWidth={1.85} />
-                    )}
-                  </button>
+
+                  {ws.aiBusy ? (
+                    <button
+                      type="button"
+                      data-tauri-drag-region="false"
+                      onClick={() => handleOpenRuns()}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10.5px] leading-none font-medium text-sky-700 transition-colors hover:bg-sky-500/25 dark:bg-sky-400/15 dark:text-sky-300"
+                    >
+                      <Loader2 className="size-2.5 animate-spin" strokeWidth={2.2} />
+                      <span>运行中</span>
+                    </button>
+                  ) : ws.automationSettings?.mode === 'autonomous' ? (
+                    <button
+                      type="button"
+                      data-tauri-drag-region="false"
+                      onClick={handleOpenCuratorEngines}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-emerald-500/12 px-2 py-1 text-[10.5px] leading-none font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:bg-emerald-400/15 dark:text-emerald-300"
+                    >
+                      <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+                      <span>自动运行</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-tauri-drag-region="false"
+                      onClick={cycleTheme}
+                      title={themeTitle}
+                      aria-label={themeTitle}
+                      className="inline-flex size-6.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                    >
+                      <ThemeIcon className="size-3.5" strokeWidth={1.85} />
+                    </button>
+                  )}
                 </div>
 
                 <div className="space-y-1">
@@ -225,9 +282,15 @@ export default function App() {
                       <SidebarLabel className="text-[13px]">总览</SidebarLabel>
                     </SidebarItem>
 
-                    <SidebarItem current={tab === 'pending'} onClick={() => setTab('pending')}>
-                      <Inbox data-slot="icon" strokeWidth={1.75} />
-                      <SidebarLabel className="text-[13px]">待处理</SidebarLabel>
+                    <SidebarItem
+                      current={tab === 'records'}
+                      onClick={() => {
+                        setRecordsInitialTab(pendingCount > 0 ? 'pending' : 'approved')
+                        setTab('records')
+                      }}
+                    >
+                      <History data-slot="icon" strokeWidth={1.75} />
+                      <SidebarLabel className="text-[13px]">记录</SidebarLabel>
                       {pendingCount > 0 ? (
                         <Badge
                           tone="amber"
@@ -235,13 +298,10 @@ export default function App() {
                         >
                           {pendingCount}
                         </Badge>
-                      ) : clueCount > 0 ? (
-                        <Badge
-                          tone="zinc"
-                          className="ml-auto px-1.5 py-[2.5px] text-[11px] tabular-nums"
-                        >
-                          {clueCount}
-                        </Badge>
+                      ) : approvedProposalCount > 0 ? (
+                        <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
+                          {approvedProposalCount}
+                        </span>
                       ) : null}
                     </SidebarItem>
 
@@ -264,29 +324,11 @@ export default function App() {
                     >
                       <Layers data-slot="icon" strokeWidth={1.75} />
                       <SidebarLabel className="text-[13px]">Skills</SidebarLabel>
-                      {skillSyncEnabled && syncedSkillCount > 0 && (
+                      {skillsNavCount > 0 && (
                         <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
-                          {syncedSkillCount}
+                          {skillsNavCount}
                         </span>
                       )}
-                    </SidebarItem>
-
-                    <SidebarItem
-                      current={tab === 'runs'}
-                      onClick={() => handleOpenRuns()}
-                    >
-                      <History data-slot="icon" strokeWidth={1.75} />
-                      <SidebarLabel className="text-[13px]">运行记录</SidebarLabel>
-                      {ws.aiBusy ? (
-                        <span className="ml-auto inline-flex items-center gap-1 rounded-md bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] leading-none font-medium text-sky-700 dark:bg-sky-400/15 dark:text-sky-300">
-                          <Loader2 className="size-2.5 animate-spin" strokeWidth={2.2} />
-                          <span>运行中</span>
-                        </span>
-                      ) : (ws.automationRuntime?.recentRuns?.length ?? 0) > 0 ? (
-                        <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
-                          {ws.automationRuntime?.recentRuns.length}
-                        </span>
-                      ) : null}
                     </SidebarItem>
                   </SidebarSection>
                 </div>
@@ -299,19 +341,9 @@ export default function App() {
                     <SidebarItem current={tab === 'tools'} onClick={() => setTab('tools')}>
                       <Plug data-slot="icon" strokeWidth={1.75} />
                       <SidebarLabel className="text-[13px]">Harness 接入</SidebarLabel>
-                      {totalIngestCount > 0 && (
+                      {installedHarnessCount > 0 && (
                         <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
-                          {enabledIngestCount}/{totalIngestCount}
-                        </span>
-                      )}
-                    </SidebarItem>
-
-                    <SidebarItem current={tab === 'models'} onClick={() => setTab('models')}>
-                      <Cpu data-slot="icon" strokeWidth={1.75} />
-                      <SidebarLabel className="text-[13px]">模型与项目</SidebarLabel>
-                      {availableEngineCount > 0 && (
-                        <span className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500">
-                          {availableEngineCount}
+                          {connectedHarnessCount}/{installedHarnessCount}
                         </span>
                       )}
                     </SidebarItem>
@@ -331,9 +363,14 @@ export default function App() {
                           title={`已配对设备 ${trustedPeerCount} 台`}
                           className="ml-auto text-[11px] leading-none font-medium tabular-nums text-zinc-400 dark:text-zinc-500"
                         >
-                          {trustedPeerCount}
+                          {trustedPeerCount} 台
                         </span>
                       ) : null}
+                    </SidebarItem>
+
+                    <SidebarItem current={tab === 'settings'} onClick={() => setTab('settings')}>
+                      <Settings2 data-slot="icon" strokeWidth={1.75} />
+                      <SidebarLabel className="text-[13px]">设置</SidebarLabel>
                     </SidebarItem>
                   </SidebarSection>
                 </div>
@@ -378,14 +415,25 @@ export default function App() {
 
               <SidebarFooter className="space-y-1">
                 <div className="flex items-center justify-between gap-2 px-2 py-0.5">
-                  <button
-                    type="button"
-                    onClick={() => void updater.openUpdateCenter(false)}
-                    title="查看软件更新与无感升级设置"
-                    className="cursor-pointer font-mono text-[10.5px] leading-none text-muted-foreground transition-colors hover:text-foreground"
-                  >
-                    v{updater.appVersion}
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void updater.openUpdateCenter(false)}
+                      title="查看软件更新与无感升级设置"
+                      className="cursor-pointer font-mono text-[10.5px] leading-none text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      v{updater.appVersion}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cycleTheme}
+                      title={themeTitle}
+                      aria-label={themeTitle}
+                      className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                    >
+                      <ThemeIcon className="size-3" strokeWidth={1.85} />
+                    </button>
+                  </div>
                   {updater.shouldShowReminder && updater.state.phase === 'ready' ? (
                     <button
                       type="button"
@@ -476,62 +524,34 @@ export default function App() {
               clues={ws.clues}
               curatorEngines={ws.curatorEngines}
               ingestState={ws.ingestState}
+              agentHubState={ws.agentHubState}
               skillSyncState={ws.skillSyncState}
               teamState={ws.teamState}
               p2pState={ws.p2pState}
               projectMappings={ws.projectMappings}
               scanningSessions={ws.scanningTarget !== null}
-              syncingAllPeers={ws.syncingAllPeers}
-              syncingPeerId={ws.syncingPeerId}
               rsiReport={ws.rsiReport}
-              rsiLoading={ws.rsiLoading}
-              healingNoteKey={ws.healingNoteKey}
-              healingSkillKey={ws.healingSkillKey}
-              cleaningNoteId={ws.cleaningRsiNoteId}
               automationSettings={ws.automationSettings}
               automationRuntime={ws.automationRuntime}
               aiBusy={ws.aiBusy}
-              aiBusyLabel={ws.aiBusyLabel}
-              savingAutomation={ws.savingAutomation}
+              aiCancellable={ws.aiCancellable}
               undoingProposalId={ws.undoingProposalId}
               onUndoProposal={ws.handleUndoProposal}
-              onRefreshRsi={() => void ws.refreshRsiReport()}
-              onCleanupRsiNote={(noteId, title) => void ws.handleCleanupRsiNote(noteId, title)}
-              onDismissRsiRecurrence={(clueId, targetId) =>
-                void ws.handleDismissRsiRecurrence(clueId, targetId)
-              }
-              onSelfHealNote={(kind, noteId, clueId) =>
-                void ws.handleSelfHealRsiNote(kind, noteId, clueId)
-              }
-              onSelfHealSkill={(item) => void ws.handleSelfHealRsiSkill(item)}
-              onSyncSkillDrift={(slug) => void ws.handleSyncSkillDrift(slug)}
-              onUpdateAutomation={(next) => void ws.handleUpdateAutomation(next)}
-              onRunAutomationNow={() => void ws.handleRunAutomationNow()}
               onStopAutomation={() => void ws.handleStopAutomation()}
               onScanSessions={() => void ws.handleScanSessions()}
-              onToggleIngestSource={(sourceId, enabled) =>
-                void ws.handleToggleIngestSource(sourceId, enabled)
-              }
-              togglingSourceId={ws.togglingSourceId}
-              onSyncAllPeers={() => void ws.handleSyncAllPeers()}
-              onSyncPeer={(id) => void ws.handleSyncPeer(id)}
-              onOpenPending={() => setTab('pending')}
-              onOpenApprovedHistory={() => {
-                setPendingInitialTab('approved')
-                setTab('pending')
-              }}
+              onOpenPending={handleOpenPending}
+              onOpenApprovedHistory={handleOpenApprovedHistory}
               onOpenKnowledge={handleOpenKnowledge}
               onOpenRunHistory={handleOpenRuns}
-              onOpenIngestSources={handleOpenIngestSources}
+              onOpenToolsHub={() => setTab('tools')}
               onOpenProjectMapping={handleOpenProjectMapping}
               onOpenCuratorEngines={handleOpenCuratorEngines}
               onOpenP2p={handleOpenP2p}
               onOpenProjectSpaces={handleOpenProjectSpaces}
-              onOpenSkills={handleOpenSkills}
             />
           )}
 
-          {tab === 'pending' && (
+          {tab === 'records' && (
             <PendingView
               proposals={ws.proposals}
               clues={ws.clues}
@@ -541,8 +561,12 @@ export default function App() {
               busyId={ws.busyId}
               undoingProposalId={ws.undoingProposalId}
               automationMode={ws.automationSettings?.mode}
-              initialTab={pendingInitialTab}
-              onInitialTabConsumed={() => setPendingInitialTab(null)}
+              automationRuntime={ws.automationRuntime}
+              automationSettings={ws.automationSettings}
+              initialTab={recordsInitialTab}
+              onInitialTabConsumed={() => setRecordsInitialTab(null)}
+              initialSelectedRunId={selectedRunId}
+              onInitialSelectedRunConsumed={() => setSelectedRunId(null)}
               clearingApproved={ws.clearingApproved}
               scanningSessions={ws.scanningTarget !== null}
               curatingTarget={ws.curatingTarget}
@@ -576,7 +600,9 @@ export default function App() {
               aiBusy={ws.aiBusy}
               aiBusyPhase={ws.automationRuntime?.phase ?? 'idle'}
               aiBusyLabel={ws.aiBusyLabel}
+              canStopAi={ws.aiCancellable}
               onStopAi={ws.aiCancellable ? () => void ws.handleStopAutomation() : undefined}
+              onRunAutomationNow={() => void ws.handleRunAutomationNow()}
               onOpenRuns={() => handleOpenRuns()}
               onAddHabit={ws.handleAddHabit}
               onUpdateHabit={ws.handleUpdateHabit}
@@ -621,23 +647,6 @@ export default function App() {
             />
           )}
 
-          {tab === 'runs' && (
-            <RunHistoryView
-              runtime={ws.automationRuntime}
-              settings={ws.automationSettings}
-              aiBusy={ws.aiBusy}
-              aiBusyLabel={ws.aiBusyLabel}
-              canStop={ws.aiCancellable}
-              canRunNow={ws.curatorEngines.some((e) => e.available)}
-              initialSelectedRunId={selectedRunId}
-              onInitialSelectedConsumed={() => setSelectedRunId(null)}
-              onRunNow={() => void ws.handleRunAutomationNow()}
-              onStop={() => void ws.handleStopAutomation()}
-              onOpenPending={() => setTab('pending')}
-              onOpenModels={handleOpenCuratorEngines}
-            />
-          )}
-
           {tab === 'tools' && (
             <ToolsHubView
               ingestState={ws.ingestState}
@@ -651,18 +660,30 @@ export default function App() {
             />
           )}
 
-          {tab === 'models' && (
+          {tab === 'settings' && (
             <ModelsProjectsView
-              activeSubTab={modelsSubTab}
-              onSubTabChange={setModelsSubTab}
+              activeSubTab={settingsSubTab}
+              onSubTabChange={setSettingsSubTab}
               curatorEngines={ws.curatorEngines}
               refreshingEngines={ws.refreshingEngines}
               savingEngine={ws.savingEngine}
               testingEngineId={ws.testingEngineId}
               testingSlot={ws.testingSlot}
               automationSettings={ws.automationSettings}
+              automationRuntime={ws.automationRuntime}
+              aiBusy={ws.aiBusy}
+              aiBusyLabel={ws.aiBusyLabel}
               savingAutomation={ws.savingAutomation}
               onUpdateAutomation={(next) => void ws.handleUpdateAutomation(next)}
+              onRunAutomationNow={() => void ws.handleRunAutomationNow()}
+              onStopAutomation={() => void ws.handleStopAutomation()}
+              onOpenRecords={handleOpenPending}
+              onOpenRunHistory={handleOpenRuns}
+              ingestState={ws.ingestState}
+              scanningTarget={ws.scanningTarget}
+              togglingSourceId={ws.togglingSourceId}
+              onScanSessions={ws.handleScanSessions}
+              onToggleIngestSource={ws.handleToggleIngestSource}
               onTestModelSlot={ws.handleTestModelSlot}
               onProjectMappingChanged={ws.handleProjectMappingChanged}
               onRefreshCuratorEngines={ws.handleRefreshCuratorEngines}

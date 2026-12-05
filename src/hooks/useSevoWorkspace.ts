@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { api, isTauriRuntime } from '../api'
 import type {
+  AgentHubState,
   AutomationRuntimeState,
   AutomationSettings,
   Clue,
@@ -72,6 +73,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [projects, setProjects] = useState<string[]>([])
   const [projectMappings, setProjectMappings] = useState<ProjectRuleGroup[]>([])
   const [ingestState, setIngestState] = useState<IngestState | null>(null)
+  const [agentHubState, setAgentHubState] = useState<AgentHubState | null>(null)
   const [skillSyncState, setSkillSyncState] = useState<SkillSyncState | null>(null)
   const [p2pState, setP2pState] = useState<P2pState | null>(null)
   const [pushedNoteIds, setPushedNoteIds] = useState<Record<string, boolean>>({})
@@ -113,6 +115,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [projectVersion, setProjectVersion] = useState(0)
 
   const refreshingRef = useRef(false)
+  const prevAutomationRunningRef = useRef(false)
   const activeCurateRunIdRef = useRef<string | null>(null)
   const activeTriageRunIdRef = useRef<string | null>(null)
 
@@ -263,11 +266,20 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
           showToast(err instanceof Error ? err.message : String(err), 'error')
         }
       } finally {
-        setRsiLoading(false)
+        if (!silent) setRsiLoading(false)
       }
     },
     [showToast]
   )
+
+  const refreshAgentHubState = useCallback(async () => {
+    try {
+      const next = await api.getAgentHubState()
+      setAgentHubState((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+    } catch {
+      // 忽略静默拉取异常
+    }
+  }, [])
 
   useEffect(() => {
     void refreshAll(false)
@@ -283,8 +295,17 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       .getAutomationRuntime()
       .then((rt) => setAutomationRuntime(rt))
       .catch(() => {})
+    void refreshAgentHubState()
     void refreshRsiReport(true)
-  }, [refreshAll, refreshRsiReport])
+  }, [refreshAll, refreshAgentHubState, refreshRsiReport])
+
+  useEffect(() => {
+    const nowRunning = Boolean(automationRuntime?.running)
+    if (prevAutomationRunningRef.current && !nowRunning) {
+      void refreshRsiReport(true)
+    }
+    prevAutomationRunningRef.current = nowRunning
+  }, [automationRuntime?.running, refreshRsiReport])
 
   // 总编流式进度 & 快模型初筛进度事件订阅（仅 Tauri 桌面端）
   useEffect(() => {
@@ -335,6 +356,8 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     if (isTauriRuntime()) {
       void listen<string>('sevo:refresh', () => {
         void refreshAll(true)
+        void refreshRsiReport(true)
+        void refreshAgentHubState()
         void api.getAutomationRuntime().then((rt) => setAutomationRuntime(rt)).catch(() => {})
       })
         .then((fn) => {
@@ -358,7 +381,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       unlistenTray?.()
       unlistenAuto?.()
     }
-  }, [refreshAll])
+  }, [refreshAll, refreshAgentHubState, refreshRsiReport])
 
   const handleApprove = async (proposalId: string) => {
     setBusyId(proposalId)
@@ -1344,6 +1367,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     projects,
     projectMappings,
     ingestState,
+    agentHubState,
     skillSyncState,
     p2pState,
     pushedNoteIds,
@@ -1387,6 +1411,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     loadError,
     projectVersion,
     refreshAll,
+    refreshAgentHubState,
     handleApprove,
     handleUndoProposal,
     handleDismissProposal,

@@ -124,8 +124,8 @@ export function AutomationPipelineCard({
     { value: 'full_pipeline', label: '生成待审', hint: '自动提炼为待确认提案，由人工逐条采纳' },
     {
       value: 'autonomous',
-      label: '自主演进',
-      hint: '通过机器安全闸门后自动落盘生效，全程留存快照可随时撤回',
+      label: '全自动',
+      hint: '通过安全检查后自动完成更新，每次改动都留有记录可随时撤回',
     },
   ]
 
@@ -136,7 +136,7 @@ export function AutomationPipelineCard({
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <Activity className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.85} />
-            <h2 className="text-[14px] font-semibold text-foreground">自动消化流水线</h2>
+            <h2 className="text-[14px] font-semibold text-foreground">自动运行方式</h2>
             <Badge tone={phase.tone}>
               {running && <Loader2 className="mr-1 inline size-3 animate-spin" strokeWidth={2} />}
               {phase.text}
@@ -207,7 +207,7 @@ export function AutomationPipelineCard({
         </div>
       </div>
 
-      {/* 中间漏斗态势条 + 双模型槽位胶囊 */}
+      {/* 中间漏斗状态条 + 双模型槽位胶囊 */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/80 bg-muted/45 px-3.5 py-2.5 text-xs">
         <button
           type="button"
@@ -279,7 +279,7 @@ export function AutomationPipelineCard({
               onClick={() => onOpenRunHistory()}
               className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-muted hover:text-foreground dark:text-zinc-400"
             >
-              <span>查看详情战报</span>
+              <span>查看运行记录</span>
               <ArrowRight className="size-3" strokeWidth={1.9} />
             </button>
           )}

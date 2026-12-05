@@ -3730,14 +3730,20 @@ pub fn run_autonomous_rsi_self_heal_pass(
     let mut project_clean_cache: HashMap<String, bool> = HashMap::new();
     let mut all_repos_clean_cache: Option<bool> = None;
     let mut candidates: Vec<AutoHealCandidate> = Vec::new();
+    let mut seen_note_ids: HashSet<String> = HashSet::new();
 
     if has_quality_engine {
         // Priority 1: 同类踩坑复发
         for item in &report.recurring_pitfalls {
+            let note_key = item.note_id.trim();
+            if note_key.is_empty() || seen_note_ids.contains(note_key) {
+                continue;
+            }
             let fp = build_recurrence_fingerprint(&item.note_id, &item.clue_id);
             if store.has_auto_heal_fingerprint(&fp) {
                 continue;
             }
+            seen_note_ids.insert(note_key.to_string());
             candidates.push(AutoHealCandidate::Note {
                 fp,
                 kind: "recurrence".to_string(),
@@ -3748,6 +3754,10 @@ pub fn run_autonomous_rsi_self_heal_pass(
 
         // Priority 2: 失效锚点（需对应项目仓库主分支干净且已静默足够时间）
         for item in &report.stale_anchors {
+            let note_key = item.note_id.trim();
+            if note_key.is_empty() || seen_note_ids.contains(note_key) {
+                continue;
+            }
             let fp = build_stale_anchor_fingerprint(&item.note_id, &item.missing_anchors);
             if store.has_auto_heal_fingerprint(&fp) {
                 continue;
@@ -3763,6 +3773,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
             if !repo_ok {
                 continue;
             }
+            seen_note_ids.insert(note_key.to_string());
             candidates.push(AutoHealCandidate::Note {
                 fp,
                 kind: "stale_anchor".to_string(),
@@ -3895,7 +3906,11 @@ pub fn run_autonomous_rsi_self_heal_pass(
             if current_pending >= settings.max_pending_proposals as usize {
                 break;
             }
-            let fp = format!("dormant:{}", item.note_id.trim());
+            let note_key = item.note_id.trim();
+            if note_key.is_empty() || seen_note_ids.contains(note_key) {
+                continue;
+            }
+            let fp = format!("dormant:{note_key}");
             if store.has_auto_heal_fingerprint(&fp) {
                 continue;
             }

@@ -76,7 +76,7 @@ export function WindowTitleBar() {
   }
 
   return (
-    <header className="flex h-7 shrink-0 select-none items-center justify-between">
+    <header className="flex h-9 shrink-0 select-none items-center justify-between">
       <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
 
       <div className="flex h-full shrink-0 items-center">
@@ -85,7 +85,7 @@ export function WindowTitleBar() {
           onClick={handleMinimize}
           aria-label="最小化"
           title="最小化"
-          className="inline-flex h-7 w-9 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground"
+          className="inline-flex h-9 w-11 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground"
         >
           <svg className="size-3" viewBox="0 0 12 12" fill="none" aria-hidden="true">
             <path d="M2 6h8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
@@ -97,7 +97,7 @@ export function WindowTitleBar() {
           onClick={handleToggleMaximize}
           aria-label={maximized ? '还原' : '最大化'}
           title={maximized ? '还原' : '最大化'}
-          className="inline-flex h-7 w-9 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground"
+          className="inline-flex h-9 w-11 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground"
         >
           {maximized ? (
             <svg className="size-3" viewBox="0 0 12 12" fill="none" aria-hidden="true">
@@ -137,7 +137,7 @@ export function WindowTitleBar() {
           onClick={handleClose}
           aria-label="关闭"
           title="关闭"
-          className="inline-flex h-7 w-9 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-red-500 hover:text-white active:bg-red-600"
+          className="inline-flex h-9 w-11 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-red-500 hover:text-white active:bg-red-600"
         >
           <svg className="size-3" viewBox="0 0 12 12" fill="none" aria-hidden="true">
             <path

@@ -34,6 +34,8 @@ import { Heading, Subheading } from './ui/heading'
 import { Input } from './ui/input'
 import type {
   AutomationMode,
+  AutomationRuntimeState,
+  AutomationSettings,
   Clue,
   ClueSignalKind,
   ClueSource,
@@ -47,8 +49,9 @@ import type {
   TriageResult,
 } from '../types'
 import { CurateStreamBanner } from './CurateStreamBanner'
+import { RunHistoryView } from './RunHistoryView'
 
-type PendingTab = 'pending' | 'approved' | 'clues'
+export type PendingTab = 'approved' | 'pending' | 'runs' | 'clues'
 type ClueSubFilter = 'pending' | 'processed'
 
 interface PendingViewProps {
@@ -60,8 +63,12 @@ interface PendingViewProps {
   busyId: string | null
   undoingProposalId?: string | null
   automationMode?: AutomationMode
+  automationRuntime?: AutomationRuntimeState | null
+  automationSettings?: AutomationSettings | null
   initialTab?: PendingTab | null
   onInitialTabConsumed?: () => void
+  initialSelectedRunId?: string | null
+  onInitialSelectedRunConsumed?: () => void
   clearingApproved: boolean
   scanningSessions: boolean
   curatingTarget: string | null
@@ -97,7 +104,9 @@ interface PendingViewProps {
   aiBusy?: boolean
   aiBusyPhase?: string
   aiBusyLabel?: string
+  canStopAi?: boolean
   onStopAi?: () => void
+  onRunAutomationNow?: () => void
   onOpenRuns?: () => void
   onAddHabit: (ruleText: string) => Promise<void>
   onUpdateHabit: (id: number, ruleText: string) => Promise<void>
@@ -197,8 +206,12 @@ export function PendingView({
   busyId,
   undoingProposalId = null,
   automationMode,
+  automationRuntime = null,
+  automationSettings = null,
   initialTab = null,
   onInitialTabConsumed,
+  initialSelectedRunId = null,
+  onInitialSelectedRunConsumed,
   clearingApproved,
   scanningSessions,
   curatingTarget,
@@ -230,14 +243,19 @@ export function PendingView({
   aiBusy = false,
   aiBusyPhase = 'idle',
   aiBusyLabel = '',
+  canStopAi = false,
   onStopAi,
+  onRunAutomationNow,
   onOpenRuns,
   onAddHabit,
   onUpdateHabit,
   onDeleteHabit,
   onOpenCuratorEngines,
 }: PendingViewProps) {
-  const [filter, setFilter] = useState<PendingTab>('pending')
+  const [filter, setFilter] = useState<PendingTab>(() => {
+    if (initialTab) return initialTab
+    return proposals.some((p) => p.status === 'pending') ? 'pending' : 'approved'
+  })
   const [clueSubFilter, setClueSubFilter] = useState<ClueSubFilter>('pending')
 
   useEffect(() => {
@@ -459,15 +477,15 @@ export function PendingView({
     <div className="space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 space-y-0.5">
-          <Heading>待处理</Heading>
+          <Heading>记录</Heading>
           <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
-            审阅笔记与 Skill 改动提案，并从捕获的排障与纠偏线索中初筛提炼经验。
+            查看后台自动更新历史、运行明细与待确认修改。
           </p>
         </div>
 
-        {projectOptions.length > 0 && (
+        {filter !== 'runs' && projectOptions.length > 0 && (
           <UiSelect
-            ariaLabel="按项目筛选待处理内容"
+            ariaLabel="按项目筛选记录"
             size="sm"
             value={effectiveProjectFilter}
             onValueChange={(val) => setProjectFilter(val)}
@@ -480,19 +498,23 @@ export function PendingView({
         )}
       </header>
 
-      {/* 统一二级标签与上下文操作栏（四个 Tab 切换零跳动、卡片起始高度一致） */}
+      {/* 统一二级标签与上下文操作栏 */}
       <div className="flex min-h-8 flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
-            aria-label="待处理队列状态筛选"
+            aria-label="记录分类切换"
             className="inline-flex h-8 items-center rounded-lg bg-muted p-0.5"
           >
             {(
               [
+                { key: 'approved', label: `更新历史 ${appliedCount}` },
                 { key: 'pending', label: `待确认 ${pendingCount}` },
-                { key: 'approved', label: `已生效记录 ${appliedCount}` },
-                { key: 'clues', label: `线索池 ${pendingClueCount}` },
+                {
+                  key: 'runs',
+                  label: `运行记录 ${automationRuntime?.recentRuns?.length ?? 0}`,
+                },
+                { key: 'clues', label: `原始线索 ${pendingClueCount}` },
               ] as const
             ).map((item) => {
               const active = filter === item.key
@@ -510,8 +532,8 @@ export function PendingView({
                   }
                 >
                   <span>{item.label}</span>
-                  {item.key === 'clues' && pendingClueCount > 0 && !active && (
-                    <span className="size-1.5 shrink-0 rounded-full bg-amber-500/80" aria-hidden="true" />
+                  {item.key === 'pending' && pendingCount > 0 && !active && (
+                    <span className="size-1.5 shrink-0 rounded-full bg-amber-500/90" aria-hidden="true" />
                   )}
                 </button>
               )
@@ -661,7 +683,7 @@ export function PendingView({
       </div>
 
       {/* 跨视图 AI 任务进行中提示横幅 */}
-      {aiBusy && curatingTarget === null && !triagingClues && (
+      {filter !== 'runs' && aiBusy && curatingTarget === null && !triagingClues && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/25 bg-sky-500/[0.06] px-3.5 py-2.5 text-xs">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Loader2
@@ -669,18 +691,16 @@ export function PendingView({
               strokeWidth={2}
             />
             <span className="font-medium text-foreground">
-              {aiBusyLabel || '后台流水线正在执行中…'}
+              {aiBusyLabel || '后台正在运行中…'}
             </span>
             <span className="text-muted-foreground">
               待当前任务完成后即可手动发起初筛或提炼
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            {onOpenRuns && (
-              <Button variant="ghost" size="xs" onClick={onOpenRuns}>
-                查看运行记录
-              </Button>
-            )}
+            <Button variant="ghost" size="xs" onClick={() => (onOpenRuns ? onOpenRuns() : setFilter('runs'))}>
+              查看运行记录
+            </Button>
             {onStopAi && (
               <Button variant="outline" size="xs" onClick={onStopAi}>
                 停止
@@ -752,7 +772,23 @@ export function PendingView({
         </div>
       )}
 
-      {filter === 'clues' ? (
+      {filter === 'runs' ? (
+        <RunHistoryView
+          embedded
+          runtime={automationRuntime}
+          settings={automationSettings}
+          aiBusy={aiBusy}
+          aiBusyLabel={aiBusyLabel}
+          canStop={canStopAi}
+          canRunNow={availableEngines.length > 0}
+          initialSelectedRunId={initialSelectedRunId}
+          onInitialSelectedConsumed={onInitialSelectedRunConsumed}
+          onRunNow={() => onRunAutomationNow?.()}
+          onStop={() => onStopAi?.()}
+          onOpenPending={() => setFilter('pending')}
+          onOpenModels={() => onOpenCuratorEngines?.()}
+        />
+      ) : filter === 'clues' ? (
         <div className="space-y-3.5">
           {/* 线索列表 */}
           {visibleClues.length === 0 ? (
@@ -1201,9 +1237,9 @@ export function PendingView({
                         {isUndone ? (
                           <Badge tone="zinc">已撤回</Badge>
                         ) : isApproved && proposal.autoApplied ? (
-                          <Badge tone="emerald">自主生效</Badge>
+                          <Badge tone="emerald">自动完成</Badge>
                         ) : isApproved ? (
-                          <Badge tone="green">已采纳落盘</Badge>
+                          <Badge tone="green">已采纳</Badge>
                         ) : null}
                       </div>
                       <Subheading className="text-[15px]/6 text-zinc-900 dark:text-zinc-100">
@@ -1574,10 +1610,12 @@ export function PendingView({
         </div>
       )}
 
-      <Separator soft />
+      {filter !== 'runs' && (
+        <>
+          <Separator soft />
 
-      {/* 底部紧凑整理习惯卡片 */}
-      <section className="rounded-xl border border-border bg-card p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          {/* 底部紧凑整理习惯卡片 */}
+          <section className="rounded-xl border border-border bg-card p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <Subheading>整理习惯</Subheading>
@@ -1690,6 +1728,8 @@ export function PendingView({
           </ul>
         )}
       </section>
+        </>
+      )}
 
       {/* 忽略轻确认弹窗 */}
       <Dialog

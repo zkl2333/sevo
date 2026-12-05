@@ -2200,13 +2200,7 @@ pub fn run() {
                                     parts.push(format!("自主生效 {auto_applied_count} 项"));
                                 }
                                 if gate_held_count > 0 {
-                                    parts.push(format!("安全挂起 {gate_held_count} 条"));
-                                } else {
-                                    let remaining_created = proposals_created
-                                        .saturating_sub(auto_applied_count + gate_held_count);
-                                    if remaining_created > 0 {
-                                        parts.push(format!("生成 {remaining_created} 条待审提案"));
-                                    }
+                                    parts.push(format!("待确认 {gate_held_count} 条"));
                                 }
                             } else if proposals_created > 0 {
                                 parts.push(format!("生成 {proposals_created} 条待审提案"));

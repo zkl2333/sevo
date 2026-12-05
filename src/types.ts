@@ -9,6 +9,15 @@ export interface Overview {
   dataDir: string
   mcpBinaryPath: string
   syncedSkillCount: number
+  sourceCursorCount: number
+  totalClueCount: number
+  dismissedClueCount: number
+  activeHitNoteCount: number
+  totalHitCount: number
+  workflowSkillCount: number
+  approvedProposalCount: number
+  maintenanceCount: number
+  projectHitCounts: Record<string, number>
 }
 
 export interface ProposalSourceClue {
