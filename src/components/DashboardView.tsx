@@ -1281,7 +1281,7 @@ export function DashboardView({
                   </div>
 
                   {isDeleteCleanup ? (
-                    <div className="max-h-72 overflow-y-auto bg-red-500/10 px-3.5 py-2.5 font-mono text-xs leading-5 text-red-900 dark:bg-red-500/15 dark:text-red-300">
+                    <div className="bg-red-500/10 px-3.5 py-2.5 font-mono text-xs leading-5 text-red-900 dark:bg-red-500/15 dark:text-red-300">
                       {inspectProposal.beforeText.trim() ? (
                         inspectProposal.beforeText.split('\n').map((line, idx) => (
                           <div key={idx} className="whitespace-pre-wrap break-words">
@@ -1293,7 +1293,7 @@ export function DashboardView({
                       )}
                     </div>
                   ) : inspectViewMode === 'preview' ? (
-                    <div className="max-h-80 overflow-y-auto px-4 py-3.5">
+                    <div className="px-4 py-3.5">
                       <MarkdownViewer content={stripFm(inspectProposal.afterText)} />
                     </div>
                   ) : !diff.hasChanges ? (
@@ -1301,7 +1301,7 @@ export function DashboardView({
                       内容无逐行差异，可切换「排版预览」查看全文。
                     </div>
                   ) : (
-                    <div className="max-h-80 overflow-y-auto font-mono text-xs leading-5">
+                    <div className="font-mono text-xs leading-5">
                       {diff.lines.map((line, idx) =>
                         line.kind === 'hunk' ? (
                           <div
