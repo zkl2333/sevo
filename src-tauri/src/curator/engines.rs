@@ -977,6 +977,7 @@ async fn probe_http_api_engine(
                 None,
                 Duration::from_secs(20),
                 None,
+                None,
             )
             .await?;
             return Ok((discovered, format!("模型 `{m}` 实测连通正常")));
@@ -1002,12 +1003,444 @@ enum HttpStructuredMode {
     PlainText,
 }
 
+#[derive(Default)]
+struct SseToolCallAccum {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct OpenAiSseAccumulator {
+    byte_buf: Vec<u8>,
+    pending_data: String,
+    tool_calls: BTreeMap<usize, SseToolCallAccum>,
+    content: String,
+    saw_done: bool,
+}
+
+fn trim_leading_ws_and_bom(mut bytes: &[u8]) -> &[u8] {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        bytes = &bytes[3..];
+    }
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn extract_openai_text_value(val: &Value, join_array_with_newline: bool) -> String {
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(parts) = val.as_array() {
+        let collected: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| {
+                p.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| p.get("thinking").and_then(Value::as_str))
+                    .or_else(|| p.as_str())
+            })
+            .collect();
+        return if join_array_with_newline {
+            collected.join("\n")
+        } else {
+            collected.concat()
+        };
+    }
+    String::new()
+}
+
+fn parse_openai_sse_error(err_val: &Value) -> (u16, String) {
+    let status_u16 = err_val
+        .get("status")
+        .or_else(|| err_val.get("code"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .filter(|&c| (400..600).contains(&c))
+        .map(|c| c as u16)
+        .unwrap_or(502);
+
+    let msg = err_val
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| err_val.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let code_str = err_val
+        .get("code")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .filter(|s| !s.is_empty());
+
+    let type_str = err_val
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(m) = msg {
+        parts.push(m);
+    }
+    if let Some(c) = code_str {
+        if !parts.iter().any(|p| p.contains(&c)) {
+            parts.push(format!("code={c}"));
+        }
+    }
+    if let Some(t) = type_str {
+        if !parts.iter().any(|p| p.contains(&t)) {
+            parts.push(format!("type={t}"));
+        }
+    }
+    let detail = if parts.is_empty() {
+        serde_json::to_string(err_val).unwrap_or_else(|_| "未知错误".to_string())
+    } else {
+        parts.join(" | ")
+    };
+    (
+        status_u16,
+        format!(
+            "OpenAI 兼容 API 流式响应返回错误: {}",
+            truncate_chars(&detail, 300)
+        ),
+    )
+}
+
+fn parse_openai_non_streaming_json(text: &str) -> Result<String, (u16, String)> {
+    let parsed: Value = serde_json::from_str(text)
+        .map_err(|e| (500u16, format!("解析 OpenAI 兼容 API 响应 JSON 失败: {e}")))?;
+
+    if let Some(err_val) = parsed.get("error").filter(|v| !v.is_null()) {
+        return Err(parse_openai_sse_error(err_val));
+    }
+
+    let message_obj = parsed
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"));
+
+    if let Some(args_raw) = message_obj
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|tc| tc.get("function"))
+        .and_then(|f| f.get("arguments"))
+    {
+        if let Some(s) = args_raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(s.to_string());
+        }
+        if args_raw.is_object() {
+            if let Ok(s) = serde_json::to_string(args_raw) {
+                return Ok(s);
+            }
+        }
+    }
+
+    let content = message_obj
+        .and_then(|m| m.get("content"))
+        .map(|c| extract_openai_text_value(c, true))
+        .unwrap_or_default();
+    if content.trim().is_empty() {
+        return Err((500u16, "OpenAI 兼容 API 返回内容为空".to_string()));
+    }
+    Ok(content)
+}
+
+impl OpenAiSseAccumulator {
+    fn push_bytes(
+        &mut self,
+        chunk: &[u8],
+        on_chunk: Option<&StreamChunkCallback>,
+    ) -> Result<bool, (u16, String)> {
+        self.byte_buf.extend_from_slice(chunk);
+        while let Some(pos) = self.byte_buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = self.byte_buf.drain(..=pos).collect();
+            if line_bytes.last() == Some(&b'\n') {
+                line_bytes.pop();
+            }
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes);
+            self.process_line(&line, on_chunk)?;
+            if self.saw_done {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn finish(
+        &mut self,
+        on_chunk: Option<&StreamChunkCallback>,
+    ) -> Result<String, (u16, String)> {
+        if !self.byte_buf.is_empty() && !self.saw_done {
+            let mut tail = std::mem::take(&mut self.byte_buf);
+            if tail.last() == Some(&b'\r') {
+                tail.pop();
+            }
+            let line = String::from_utf8_lossy(&tail);
+            self.process_line(&line, on_chunk)?;
+        }
+        if !self.pending_data.is_empty() && !self.saw_done {
+            let payload = std::mem::take(&mut self.pending_data);
+            if let Ok(val) = serde_json::from_str::<Value>(payload.trim()) {
+                self.process_event_json(&val, on_chunk)?;
+            }
+        }
+
+        if let Some(submit_args) = self
+            .tool_calls
+            .values()
+            .find(|tc| tc.name.trim() == "submit_result" && !tc.arguments.trim().is_empty())
+            .or_else(|| {
+                self.tool_calls
+                    .values()
+                    .find(|tc| !tc.arguments.trim().is_empty())
+            })
+            .map(|tc| tc.arguments.trim().to_string())
+        {
+            return Ok(submit_args);
+        }
+
+        if self.content.trim().is_empty() {
+            return Err((500u16, "OpenAI 兼容 API 返回内容为空".to_string()));
+        }
+        Ok(std::mem::take(&mut self.content))
+    }
+
+    fn process_line(
+        &mut self,
+        line: &str,
+        on_chunk: Option<&StreamChunkCallback>,
+    ) -> Result<(), (u16, String)> {
+        let trimmed_end = line.trim_end_matches('\r');
+        if trimmed_end.trim().is_empty() {
+            if !self.pending_data.is_empty() {
+                let payload = std::mem::take(&mut self.pending_data);
+                if let Ok(val) = serde_json::from_str::<Value>(payload.trim()) {
+                    self.process_event_json(&val, on_chunk)?;
+                }
+            }
+            return Ok(());
+        }
+        if trimmed_end.starts_with(':') {
+            return Ok(());
+        }
+        if let Some(raw_data) = trimmed_end.strip_prefix("data:") {
+            let data = raw_data.strip_prefix(' ').unwrap_or(raw_data).trim();
+            if data.is_empty() {
+                return Ok(());
+            }
+            if data == "[DONE]" {
+                if !self.pending_data.is_empty() {
+                    let payload = std::mem::take(&mut self.pending_data);
+                    if let Ok(val) = serde_json::from_str::<Value>(payload.trim()) {
+                        self.process_event_json(&val, on_chunk)?;
+                    }
+                }
+                self.saw_done = true;
+                return Ok(());
+            }
+            if self.pending_data.is_empty() {
+                if let Ok(val) = serde_json::from_str::<Value>(data) {
+                    self.process_event_json(&val, on_chunk)?;
+                } else {
+                    self.pending_data.push_str(data);
+                }
+            } else {
+                self.pending_data.push('\n');
+                self.pending_data.push_str(data);
+                if let Ok(val) = serde_json::from_str::<Value>(self.pending_data.trim()) {
+                    self.pending_data.clear();
+                    self.process_event_json(&val, on_chunk)?;
+                }
+            }
+            return Ok(());
+        }
+        // Fallback: some proxies send a single-line JSON error without `data:` prefix
+        let trimmed = trimmed_end.trim();
+        if self.pending_data.is_empty() && trimmed.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                self.process_event_json(&val, on_chunk)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn process_event_json(
+        &mut self,
+        evt: &Value,
+        on_chunk: Option<&StreamChunkCallback>,
+    ) -> Result<(), (u16, String)> {
+        if let Some(err_val) = evt.get("error").filter(|v| !v.is_null()) {
+            return Err(parse_openai_sse_error(err_val));
+        }
+
+        let Some(delta) = evt
+            .get("choices")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("delta"))
+        else {
+            return Ok(());
+        };
+
+        // 消费思考链分片：不混入最终 JSON 结果，但刷新读活跃并可选推送心跳
+        let reasoning_val = delta
+            .get("reasoning_content")
+            .filter(|v| !v.is_null())
+            .or_else(|| delta.get("reasoning").filter(|v| !v.is_null()));
+        if let Some(r_val) = reasoning_val {
+            let r_text = extract_openai_text_value(r_val, false);
+            if !r_text.is_empty() {
+                if let Some(cb) = on_chunk {
+                    cb(&r_text);
+                }
+            }
+        }
+
+        if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+            for tc in tc_arr {
+                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let entry = self.tool_calls.entry(idx).or_default();
+                if let Some(func) = tc.get("function") {
+                    if let Some(name_part) = func.get("name").and_then(Value::as_str) {
+                        entry.name.push_str(name_part);
+                    }
+                    if let Some(args_val) = func.get("arguments").filter(|v| !v.is_null()) {
+                        let args_part = if let Some(s) = args_val.as_str() {
+                            s.to_string()
+                        } else if args_val.is_object() {
+                            serde_json::to_string(args_val).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        if !args_part.is_empty() {
+                            entry.arguments.push_str(&args_part);
+                            if let Some(cb) = on_chunk {
+                                cb(&args_part);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(c_val) = delta.get("content").filter(|v| !v.is_null()) {
+            let c_text = extract_openai_text_value(c_val, false);
+            if !c_text.is_empty() {
+                self.content.push_str(&c_text);
+                if let Some(cb) = on_chunk {
+                    cb(&c_text);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+async fn read_openai_response(
+    mut resp: reqwest::Response,
+    on_chunk: Option<StreamChunkCallback>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<String, (u16, String)> {
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut is_sse = content_type.contains("text/event-stream");
+    let mut decided_mode = is_sse;
+    let mut sse_acc = OpenAiSseAccumulator::default();
+    let mut raw_bytes: Vec<u8> = Vec::new();
+
+    loop {
+        if cancel_requested(&cancel) {
+            return Err((499u16, "已手动取消本次任务".to_string()));
+        }
+        let chunk_opt = resp.chunk().await.map_err(|e| {
+            if e.is_timeout() {
+                (
+                    0u16,
+                    format!("读取 OpenAI 兼容 API 流式响应超时（idle timeout）: {e}"),
+                )
+            } else {
+                (0u16, format!("请求 OpenAI 兼容 API 失败: {e}"))
+            }
+        })?;
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        if cancel_requested(&cancel) {
+            return Err((499u16, "已手动取消本次任务".to_string()));
+        }
+        if chunk.is_empty() {
+            continue;
+        }
+        if !decided_mode {
+            raw_bytes.extend_from_slice(&chunk);
+            let trimmed = trim_leading_ws_and_bom(&raw_bytes);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+                decided_mode = true;
+                is_sse = false;
+            } else {
+                decided_mode = true;
+                is_sse = true;
+                let buffered = std::mem::take(&mut raw_bytes);
+                if sse_acc.push_bytes(&buffered, on_chunk.as_ref())? {
+                    break;
+                }
+            }
+        } else if is_sse {
+            if sse_acc.push_bytes(&chunk, on_chunk.as_ref())? {
+                break;
+            }
+        } else {
+            raw_bytes.extend_from_slice(&chunk);
+        }
+    }
+
+    if is_sse {
+        sse_acc.finish(on_chunk.as_ref())
+    } else {
+        let text = String::from_utf8_lossy(&raw_bytes);
+        let content = parse_openai_non_streaming_json(&text)?;
+        if let Some(cb) = &on_chunk {
+            cb(&content);
+        }
+        Ok(content)
+    }
+}
+
 async fn invoke_http_api_async(
     engine: &CuratorEngineInfo,
     model_override: Option<&str>,
     prompt: &str,
     schema: Option<&Value>,
     idle_timeout: Duration,
+    on_chunk: Option<StreamChunkCallback>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, String> {
     let base = engine.base_url.trim().trim_end_matches('/');
@@ -1040,6 +1473,7 @@ async fn invoke_http_api_async(
     let effort = engine.reasoning_effort.trim().to_ascii_lowercase();
     let has_effort = matches!(effort.as_str(), "off" | "low" | "medium" | "high");
     let schema_cloned = schema.cloned();
+    let stream_enabled = Arc::new(AtomicBool::new(true));
 
     let send_once = |mode: HttpStructuredMode, use_reasoning: bool| {
         let client = client.clone();
@@ -1049,6 +1483,9 @@ async fn invoke_http_api_async(
         let prompt = prompt.to_string();
         let effort = effort.clone();
         let schema_opt = schema_cloned.clone();
+        let stream_enabled = stream_enabled.clone();
+        let on_chunk = on_chunk.clone();
+        let cancel = cancel.clone();
         async move {
             if is_anthropic {
                 let url = build_http_endpoint(&base, "v1/messages");
@@ -1162,6 +1599,9 @@ async fn invoke_http_api_async(
                 if content.trim().is_empty() {
                     return Err((500u16, "Anthropic API 返回内容为空".to_string()));
                 }
+                if let Some(cb) = &on_chunk {
+                    cb(&content);
+                }
                 Ok(content)
             } else {
                 let url = build_http_endpoint(&base, "chat/completions");
@@ -1216,25 +1656,40 @@ async fn invoke_http_api_async(
                         _ => {}
                     }
                 }
-                let mut req = client.post(&url).json(&body);
-                if !api_key.is_empty() {
-                    req = req.bearer_auth(api_key);
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| (0u16, format!("请求 OpenAI 兼容 API 失败: {e}")))?;
-                let status = resp.status();
-                let retry_after = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" [Retry-After: {s}]"))
-                    .unwrap_or_default();
-                let text = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
+                let mut retried_without_stream = false;
+                let resp = loop {
+                    let use_stream = stream_enabled.load(Ordering::SeqCst);
+                    body["stream"] = json!(use_stream);
+                    let mut req = client.post(&url).json(&body);
+                    if !api_key.is_empty() {
+                        req = req.bearer_auth(&api_key);
+                    }
+                    let resp = req
+                        .send()
+                        .await
+                        .map_err(|e| (0u16, format!("请求 OpenAI 兼容 API 失败: {e}")))?;
+                    let status = resp.status();
+                    if status.is_success() {
+                        break resp;
+                    }
+                    let retry_after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(" [Retry-After: {s}]"))
+                        .unwrap_or_default();
+                    let text = resp.text().await.unwrap_or_default();
+                    if use_stream
+                        && !retried_without_stream
+                        && matches!(status.as_u16(), 400 | 422)
+                        && text.to_ascii_lowercase().contains("stream")
+                    {
+                        stream_enabled.store(false, Ordering::SeqCst);
+                        retried_without_stream = true;
+                        continue;
+                    }
                     return Err((
                         status.as_u16(),
                         format!(
@@ -1242,54 +1697,8 @@ async fn invoke_http_api_async(
                             summarize_http_error_body(&text)
                         ),
                     ));
-                }
-                let parsed: Value = serde_json::from_str(&text)
-                    .map_err(|e| (500u16, format!("解析 OpenAI 兼容 API 响应 JSON 失败: {e}")))?;
-                let message_obj = parsed
-                    .get("choices")
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|c| c.get("message"));
-
-                if let Some(args_raw) = message_obj
-                    .and_then(|m| m.get("tool_calls"))
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|tc| tc.get("function"))
-                    .and_then(|f| f.get("arguments"))
-                {
-                    if let Some(s) = args_raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        return Ok(s.to_string());
-                    }
-                    if args_raw.is_object() {
-                        if let Ok(s) = serde_json::to_string(args_raw) {
-                            return Ok(s);
-                        }
-                    }
-                }
-
-                let content = message_obj
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| {
-                        if let Some(s) = c.as_str() {
-                            Some(s.to_string())
-                        } else if let Some(parts) = c.as_array() {
-                            Some(
-                                parts
-                                    .iter()
-                                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
-                            )
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default();
-                if content.trim().is_empty() {
-                    return Err((500u16, "OpenAI 兼容 API 返回内容为空".to_string()));
-                }
-                Ok(content)
+                };
+                read_openai_response(resp, on_chunk, cancel).await
             }
         }
     };
@@ -1630,10 +2039,10 @@ pub(super) fn invoke_curator_cli(
     schema_path: &Path,
     schema_compact: &str,
     prompt: &str,
+    idle_timeout: Duration,
     on_chunk: Option<StreamChunkCallback>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(String, String), String> {
-    let idle_timeout = Duration::from_secs(SILENT_DEADLOCK_WATCHDOG_SECS);
     let bin_path = Path::new(&engine.binary_path);
 
     match engine.protocol.as_str() {
@@ -1648,11 +2057,9 @@ pub(super) fn invoke_curator_cli(
                 &api_prompt,
                 schema_val.as_ref(),
                 idle_timeout,
+                on_chunk,
                 cancel,
             ))?;
-            if let Some(cb) = on_chunk {
-                cb(&content);
-            }
             Ok((content, String::new()))
         }
         "acp" => {

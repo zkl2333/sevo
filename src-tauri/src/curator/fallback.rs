@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 
@@ -24,6 +25,14 @@ const PROVIDER_ERROR_LADDER_SECS: [i64; 3] = [3 * 60, 10 * 60, 30 * 60];
 pub enum SlotRole {
     Quality,
     Fast,
+}
+
+/// 按模型槽位解析静默死锁超时：快模型初筛 120 秒熔断，高质量模型提炼/自愈保留 600 秒。
+pub(super) fn idle_timeout_for_role(role: SlotRole) -> Duration {
+    match role {
+        SlotRole::Fast => Duration::from_secs(super::FAST_IDLE_TIMEOUT_SECS),
+        SlotRole::Quality => Duration::from_secs(super::QUALITY_IDLE_TIMEOUT_SECS),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,7 +476,11 @@ pub fn classify_engine_failure(err: &str) -> EngineFailureClassification {
         || contains_token_number(&lower, "eof")
         || lower.contains("timed out")
         || lower.contains("timeout")
+        || lower.contains("idle timeout")
         || raw.contains("超时")
+        || raw.contains("静默死锁保护")
+        || raw.contains("秒无响应")
+        || raw.contains("无响应")
         || raw.contains("请求 OpenAI 兼容 API 失败")
         || raw.contains("请求 Anthropic API 失败")
         || raw.contains("执行失败 (exit")
@@ -932,6 +945,7 @@ pub(super) fn invoke_with_fallback(
     on_chunk: Option<FallbackChunkCallback>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<FallbackInvocationOutput, String> {
+    let idle_timeout = idle_timeout_for_role(role);
     invoke_with_fallback_at(
         data_dir,
         store,
@@ -947,6 +961,7 @@ pub(super) fn invoke_with_fallback(
                 schema_path,
                 schema_compact,
                 prompt,
+                idle_timeout,
                 chunk_cb,
                 cancel.clone(),
             )

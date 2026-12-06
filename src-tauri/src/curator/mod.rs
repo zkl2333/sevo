@@ -36,7 +36,9 @@ pub(super) const MAX_TRIAGE_CLUES_PER_BATCH: usize = 25;
 pub(super) const PROBE_TIMEOUT_SECS: u64 = 5;
 pub(super) const ACP_HANDSHAKE_TIMEOUT_SECS: u64 = 12;
 /// 仅在子进程或网络连接连续完全静默（0 字节输出且未断开退出）达到此阈值时触发死锁保护；正常流式输出无总时长上限。
-pub(super) const SILENT_DEADLOCK_WATCHDOG_SECS: u64 = 600;
+pub(super) const QUALITY_IDLE_TIMEOUT_SECS: u64 = 600;
+/// 快模型批量初筛静默死锁超时（秒）：正常 5–30 秒即完成，遇挂死 CLI 120 秒即熔断切换备用。
+pub(super) const FAST_IDLE_TIMEOUT_SECS: u64 = 120;
 
 static CURATING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_CURATOR_LABEL: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();

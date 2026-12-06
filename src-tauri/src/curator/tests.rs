@@ -2057,3 +2057,406 @@ while True:
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_classify_silent_deadlock_timeouts_and_slot_idle_timeouts() {
+        for msg in [
+            "ACP 调用 session/prompt 连续 600 秒无响应，已触发静默死锁保护",
+            "ACP 调用 session/prompt 连续 120 秒无响应，已触发静默死锁保护",
+            "ACP 调用 session/prompt 连续 120 秒无响应（stderr: hung socket）",
+            "本机 CLI 连续 120 秒无任何输出，已触发静默死锁保护",
+            "读取 OpenAI 兼容 API 流式响应超时（idle timeout）: operation timed out",
+        ] {
+            let c = classify_engine_failure(msg);
+            assert_eq!(c.kind, EngineFailureKind::ProviderOrNetwork, "failed on: {msg}");
+            assert!(c.should_fallback, "failed on: {msg}");
+            assert!(c.should_cooldown, "failed on: {msg}");
+            assert_eq!(c.cooldown_duration_secs(1), 3 * 60);
+        }
+
+        // SilentEmpty must remain unaffected by "无响应" match in ProviderOrNetwork
+        let c_silent = classify_engine_failure(
+            "ACP_SILENT_EMPTY: session/prompt 未返回文本或结构化结果，服务无响应",
+        );
+        assert_eq!(c_silent.kind, EngineFailureKind::SilentEmpty);
+
+        // Role-based idle timeout resolution
+        assert_eq!(
+            super::fallback::idle_timeout_for_role(SlotRole::Fast),
+            std::time::Duration::from_secs(120)
+        );
+        assert_eq!(
+            super::fallback::idle_timeout_for_role(SlotRole::Quality),
+            std::time::Duration::from_secs(600)
+        );
+    }
+
+    fn spawn_raw_mock_openai_server<F>(handler: F) -> (String, std::thread::JoinHandle<()>)
+    where
+        F: Fn(&str) -> (u16, &'static str, Vec<Vec<u8>>) + Send + Sync + 'static,
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock sse server");
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let handler = Arc::new(handler);
+
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(16) {
+                let Ok(mut stream) = stream else { break };
+                let handler = Arc::clone(&handler);
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk) else { return };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers_str.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if buf.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(end) = header_end else { return };
+                    let body = String::from_utf8_lossy(&buf[end..]).to_string();
+                    let (status, content_type, chunks) = handler(&body);
+                    let status_text = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        _ => "Error",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(head.as_bytes()).is_err() {
+                        return;
+                    }
+                    let _ = stream.flush();
+                    for part in chunks {
+                        if stream.write_all(&part).is_err() {
+                            return;
+                        }
+                        let _ = stream.flush();
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                });
+            }
+        });
+
+        (base_url, handle)
+    }
+
+    fn make_mock_openai_engine(base_url: String) -> crate::models::CuratorEngineInfo {
+        crate::models::CuratorEngineInfo {
+            id: "mock-openai-sse".to_string(),
+            label: "Mock OpenAI SSE".to_string(),
+            protocol: "openai_api".to_string(),
+            command: String::new(),
+            binary_path: String::new(),
+            base_url,
+            api_key: "sk-mock".to_string(),
+            args: vec![],
+            env: BTreeMap::new(),
+            model: "deepseek-v4-pro".to_string(),
+            reasoning_effort: String::new(),
+            note: String::new(),
+            enabled: true,
+            available: true,
+            preferred: false,
+            builtin: false,
+            customized: true,
+            available_models: vec![],
+        }
+    }
+
+    #[test]
+    fn test_openai_sse_content_and_reasoning_isolation() {
+        let saw_stream_true = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_stream_true);
+
+        let (base_url, _handle) = spawn_raw_mock_openai_server(move |body| {
+            let parsed: Value = serde_json::from_str(body).expect("valid request json");
+            if parsed.get("stream").and_then(Value::as_bool) == Some(true) {
+                saw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            // Split a multi-byte UTF-8 SSE line across chunks to verify UTF-8 boundary safety
+            let line_content_1 =
+                b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\xe6\x80\x9d\xe8\x80\x83\xe4\xb8\xad...\"}}]}\n\n"
+                    .to_vec();
+            let line_reasoning_2 =
+                b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"internal thought\"}}]}\n\n"
+                    .to_vec();
+            let full_content_line =
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":true,\"}}]}\n\n"
+                    .to_vec();
+            let split_idx = 44; // mid-JSON / safe split test
+            let chunk_a = full_content_line[..split_idx].to_vec();
+            let chunk_b = full_content_line[split_idx..].to_vec();
+            let line_content_2 =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\\\"msg\\\":\\\"完成\\\"}\"}}]}\n\ndata: [DONE]\n\n"
+                    .as_bytes()
+                    .to_vec();
+            let utf8_pos = line_content_2
+                .windows(3)
+                .position(|w| w == "完".as_bytes())
+                .expect("utf8 bytes present");
+            let chunk_2a = line_content_2[..utf8_pos + 1].to_vec();
+            let chunk_2b = line_content_2[utf8_pos + 1..].to_vec();
+            (
+                200,
+                "text/event-stream; charset=utf-8",
+                vec![line_content_1, line_reasoning_2, chunk_a, chunk_b, chunk_2a, chunk_2b],
+            )
+        });
+
+        let engine = make_mock_openai_engine(base_url);
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-sse-content-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let schema_path = dir.join("schema.json");
+        fs::write(&schema_path, "{}").unwrap();
+
+        let chunks_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let chunks_seen_cb = Arc::clone(&chunks_seen);
+        let cb: StreamChunkCallback = Arc::new(move |s: &str| {
+            chunks_seen_cb.lock().unwrap().push(s.to_string());
+        });
+
+        let (out, _) = invoke_curator_cli(
+            &engine,
+            &dir,
+            &schema_path,
+            r#"{"type":"object"}"#,
+            "return json",
+            std::time::Duration::from_secs(15),
+            Some(cb),
+            None,
+        )
+        .expect("SSE content stream should succeed");
+
+        assert!(saw_stream_true.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(out, r#"{"ok":true,"msg":"完成"}"#);
+        let parsed_out: Value = serde_json::from_str(&out).expect("pure JSON without reasoning");
+        assert_eq!(parsed_out["ok"], true);
+        assert_eq!(parsed_out["msg"], "完成");
+
+        let recorded = chunks_seen.lock().unwrap();
+        assert!(recorded.iter().any(|c| c.contains("思考中")));
+        assert!(recorded.iter().any(|c| c.contains("完成")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_openai_sse_tool_calls_multi_fragment_merge() {
+        let (base_url, _handle) = spawn_raw_mock_openai_server(move |_body| {
+            let e1 = json!({"choices":[{"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"submit_result","arguments":"{\"actions\":[{\"decision\":"}}]}}]});
+            let e2 = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"dismiss\",\"reason\":\""}}]}}]});
+            let e3 = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"测试合并\"}]}"}}]}}]});
+            let c1 = format!("data: {e1}\n\n").into_bytes();
+            let c2 = format!("data: {e2}\n\n").into_bytes();
+            let c3 = format!("data: {e3}\n\n").into_bytes();
+            let c4 = b"data: [DONE]\n\n".to_vec();
+            (200, "text/event-stream", vec![c1, c2, c3, c4])
+        });
+
+        let engine = make_mock_openai_engine(base_url);
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-sse-tools-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let schema_path = dir.join("schema.json");
+        fs::write(&schema_path, "{}").unwrap();
+
+        let (out, _) = invoke_curator_cli(
+            &engine,
+            &dir,
+            &schema_path,
+            r#"{"type":"object","properties":{"actions":{"type":"array"}}}"#,
+            "submit tool",
+            std::time::Duration::from_secs(15),
+            None,
+            None,
+        )
+        .expect("SSE tool_calls should succeed");
+
+        let parsed: Value = serde_json::from_str(&out).expect("merged tool_calls arguments JSON");
+        assert_eq!(parsed["actions"][0]["decision"], "dismiss");
+        assert_eq!(parsed["actions"][0]["reason"], "测试合并");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_openai_sse_midstream_error_event_propagates() {
+        let (base_url, _handle) = spawn_raw_mock_openai_server(move |_body| {
+            let c1 = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n".to_vec();
+            let c2 = b"data: {\"error\":{\"message\":\"upstream rate limit exceeded\",\"type\":\"rate_limit_error\",\"code\":429}}\n\n".to_vec();
+            (200, "text/event-stream", vec![c1, c2])
+        });
+
+        let engine = make_mock_openai_engine(base_url);
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-sse-err-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let schema_path = dir.join("schema.json");
+        fs::write(&schema_path, "{}").unwrap();
+
+        let err = invoke_curator_cli(
+            &engine,
+            &dir,
+            &schema_path,
+            r#"{"type":"object"}"#,
+            "prompt",
+            std::time::Duration::from_secs(15),
+            None,
+            None,
+        )
+        .expect_err("mid-stream SSE error must fail immediately");
+
+        assert!(err.contains("upstream rate limit exceeded"), "err={err}");
+        let cls = classify_engine_failure(&err);
+        assert_eq!(cls.kind, EngineFailureKind::RateLimited);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_openai_non_streaming_json_and_400_stream_fallback() {
+        let stream_true_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_false_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t_hits = Arc::clone(&stream_true_hits);
+        let f_hits = Arc::clone(&stream_false_hits);
+
+        // Case A: gateway rejects stream: true with HTTP 400 mentioning "stream", then accepts stream: false
+        let (base_url_fallback, _h1) = spawn_raw_mock_openai_server(move |body| {
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            if parsed.get("stream").and_then(Value::as_bool) == Some(true) {
+                t_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let err_json =
+                    br#"{"error":{"message":"Unsupported parameter: stream=true is not allowed"}}"#
+                        .to_vec();
+                return (400, "application/json", vec![err_json]);
+            }
+            f_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ok_json = br#"{"choices":[{"message":{"role":"assistant","content":"{\"fallback_ok\":true}"}}]}"#.to_vec();
+            (200, "application/json", vec![ok_json])
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-sse-fallback-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let schema_path = dir.join("schema.json");
+        fs::write(&schema_path, "{}").unwrap();
+
+        let engine1 = make_mock_openai_engine(base_url_fallback);
+        let (out1, _) = invoke_curator_cli(
+            &engine1,
+            &dir,
+            &schema_path,
+            r#"{"type":"object"}"#,
+            "prompt",
+            std::time::Duration::from_secs(15),
+            None,
+            None,
+        )
+        .expect("400 stream unsupported should fallback to stream=false");
+        assert_eq!(out1, r#"{"fallback_ok":true}"#);
+        assert_eq!(stream_true_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(stream_false_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Case B: gateway ignores stream: true and directly responds with application/json
+        let (base_url_ignore, _h2) = spawn_raw_mock_openai_server(move |_body| {
+            let ok_json = br#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"function":{"name":"submit_result","arguments":"{\"ignored_stream\":true}"}}]}}]}"#.to_vec();
+            (200, "application/json", vec![ok_json])
+        });
+        let engine2 = make_mock_openai_engine(base_url_ignore);
+        let (out2, _) = invoke_curator_cli(
+            &engine2,
+            &dir,
+            &schema_path,
+            r#"{"type":"object"}"#,
+            "prompt",
+            std::time::Duration::from_secs(15),
+            None,
+            None,
+        )
+        .expect("application/json response when stream=true sent must succeed seamlessly");
+        assert_eq!(out2, r#"{"ignored_stream":true}"#);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_openai_sse_cancel_aborts_immediately() {
+        let (base_url, _handle) = spawn_raw_mock_openai_server(move |_body| {
+            let c1 = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step1\"}}]}\n\n".to_vec();
+            (
+                200,
+                "text/event-stream",
+                vec![c1.clone(), c1.clone(), c1.clone(), c1],
+            )
+        });
+
+        let engine = make_mock_openai_engine(base_url);
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-sse-cancel-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let schema_path = dir.join("schema.json");
+        fs::write(&schema_path, "{}").unwrap();
+
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_for_cb = Arc::clone(&cancel_flag);
+        let cb: StreamChunkCallback = Arc::new(move |_| {
+            cancel_for_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let err = invoke_curator_cli(
+            &engine,
+            &dir,
+            &schema_path,
+            r#"{"type":"object"}"#,
+            "prompt",
+            std::time::Duration::from_secs(15),
+            Some(cb),
+            Some(cancel_flag),
+        )
+        .expect_err("cancelled SSE stream must abort");
+
+        assert!(err.contains("已手动取消"), "err={err}");
+        let cls = classify_engine_failure(&err);
+        assert_eq!(cls.kind, EngineFailureKind::Cancelled);
+        assert!(!cls.should_fallback);
+        assert!(!cls.should_cooldown);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
