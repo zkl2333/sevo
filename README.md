@@ -1,14 +1,15 @@
 # Sevo
 
-本地优先的 AI 经验采集、总编提炼与只读知识工作台（Tauri 2 + Rust + React 19 + TypeScript + Tailwind CSS v4）。
+本地优先的 **AI 编程自进化系统（Autonomous RSI）**，基于 Tauri 2、Rust、React 19、TypeScript 与 Tailwind CSS v4 构建。
+
+Sevo 连接本机各类编程 Harness（Claude Code、Codex、Antigravity、Cursor、OpenCode 等），在日常开发会话中自动采集踩坑与纠偏信号，对笔记与工作流 `Skills` 执行提炼、去重、效用验证与过时淘汰，通过分层按需注入与负反馈回滚形成零人工值守的经验进化闭环。工程与架构准则见 [AGENTS.md](./AGENTS.md)。
 
 ## 核心能力
 
-- **多源线索采集**：增量扫描 Antigravity、Codex、Claude Code、Cursor、TSpace 等本地 Harness 会话，提取用户纠正与踩坑排障信号，支持跨端 UUID 去重与防自吞机制。
-- **双模型分层提炼与体检**：支持 OpenAI / Anthropic 兼容 HTTP API 与本机 ACP / CLI（`agy` / `codex` / `claude`），由快模型初筛去噪、总编模型整篇归并提案，并自动执行知识健康体检与回归校验。
-- **项目目录归并**：支持多 Git 仓归并到同一逻辑项目、非 Git 目录前缀匹配及 Git worktree 主仓自动识别。
-- **本地 Markdown + SQLite FTS5**：笔记以标准 Markdown 同步落盘，搭配 SQLite FTS5 全文检索与版本快照回滚。
-- **标准 Stdio MCP Server（`sevo-mcp`）**：提供 `sevo_bootstrap`、`sevo_recall`、`sevo_search`、`sevo_read`、`sevo_prepare_change`、`sevo_submit_change`、`sevo_drop_clue`、`sevo_scan_sessions` 等工具。
+- **多源会话采集**：增量解析本机各 Harness 会话中的纠偏与排障转折信号，支持跨端去重，并自动隔离内部提炼进程防止循环采集。
+- **自主提炼与健康清理**：结合关联仓库的 `AGENTS.md`、`Skills` 与真实代码符号自动归并、精简或清理过时经验；所有自动变更均留存前序快照，支持一键撤回或负反馈回滚。
+- **分层按需注入与效用统计**：`SessionStart` 仅注入精简常驻底线与前置动作型按需目录，由模型按需调用 `sevo_read` / `sevo_recall` 读取全文，并按独立会话去重统计曝光与真实点阅。
+- **Skills 托管与加密直连同步**：统一托管工作流 `Skills` 并分发至本机各 Harness，支持多设备间端到端加密直连（E2EE）同步。
 
 ## 目录结构
 
