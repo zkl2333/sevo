@@ -296,6 +296,64 @@ fn build_acp_command(
     cmd
 }
 
+struct AgyBrainCleanupGuard {
+    home_dir: std::path::PathBuf,
+    binary_is_agy: bool,
+    session_id: Option<String>,
+}
+
+impl Drop for AgyBrainCleanupGuard {
+    fn drop(&mut self) {
+        if self.binary_is_agy {
+            if let Some(ref sid) = self.session_id {
+                cleanup_agy_brain_session_dir(&self.home_dir, sid);
+            }
+        }
+    }
+}
+
+fn is_agy_binary(binary: &Path) -> bool {
+    let raw = binary.to_string_lossy();
+    let file_name = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("agy"))
+        .unwrap_or(false)
+}
+
+fn is_valid_agy_session_uuid(session_id: &str) -> bool {
+    let sid = session_id.trim();
+    if sid.len() != 36 {
+        return false;
+    }
+    sid.bytes().enumerate().all(|(idx, b)| {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn cleanup_agy_brain_session_dir(home_dir: &Path, session_id: &str) {
+    let sid = session_id.trim();
+    if !is_valid_agy_session_uuid(sid) {
+        return;
+    }
+    if home_dir == Path::new(".") || !home_dir.is_dir() {
+        return;
+    }
+    let brain_dir = home_dir
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(sid);
+    if brain_dir.exists() {
+        let _ = std::fs::remove_dir_all(&brain_dir);
+    }
+}
+
 struct AcpSessionClient {
     guard: ChildKillGuard,
     stdin: std::process::ChildStdin,
@@ -313,6 +371,9 @@ impl AcpSessionClient {
         extra_path_dirs: &[std::path::PathBuf],
     ) -> Result<Self, String> {
         let mut cmd = build_acp_command(binary, args, extra_env, workdir, extra_path_dirs);
+        // Mark ACP child processes as internal Sevo runs so native hooks stay silent.
+        cmd.env("SEVO_INTERNAL_RUN", "1")
+            .env("SEVO_EDITOR_INTERNAL_RUN", "1");
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 ACP 进程失败 ({}): {e}", binary.display()))?;
@@ -812,6 +873,11 @@ pub fn probe_acp_handshake(
     extra_path_dirs: &[std::path::PathBuf],
     timeout: Duration,
 ) -> Result<AcpProbeInfo, String> {
+    let mut _brain_cleanup = AgyBrainCleanupGuard {
+        home_dir: crate::agent_hub::user_home_dir(),
+        binary_is_agy: is_agy_binary(binary),
+        session_id: None,
+    };
     let mut client = AcpSessionClient::spawn(binary, args, extra_env, workdir, extra_path_dirs)?;
     let init_res = client.call(
         "initialize",
@@ -871,6 +937,14 @@ pub fn probe_acp_handshake(
         None,
         None,
     ) {
+        if let Some(sid) = session_res
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            _brain_cleanup.session_id = Some(sid.to_string());
+        }
         let (cur, opts, _) = extract_models_from_session_new(&session_res);
         current_model = cur;
         available_models = opts;
@@ -899,7 +973,44 @@ pub fn run_acp_prompt(
     on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(String, String), String> {
+    let cleanup_home = crate::agent_hub::user_home_dir();
+    run_acp_prompt_with_cleanup_home(
+        binary,
+        args,
+        extra_env,
+        workdir,
+        extra_path_dirs,
+        model,
+        prompt,
+        structured_sink,
+        idle_timeout,
+        on_chunk,
+        cancel,
+        &cleanup_home,
+    )
+}
+
+fn run_acp_prompt_with_cleanup_home(
+    binary: &Path,
+    args: &[String],
+    extra_env: &BTreeMap<String, String>,
+    workdir: &Path,
+    extra_path_dirs: &[std::path::PathBuf],
+    model: Option<&str>,
+    prompt: &str,
+    structured_sink: Option<AcpStructuredSink<'_>>,
+    idle_timeout: Duration,
+    on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+    cancel: Option<&AtomicBool>,
+    cleanup_home: &Path,
+) -> Result<(String, String), String> {
     let ctrl_timeout = ACP_CONTROL_IDLE_TIMEOUT.min(idle_timeout.max(Duration::from_secs(5)));
+    // Declared before `client` so Drop runs AFTER `client` kills/waits for the ACP subprocess.
+    let mut brain_cleanup = AgyBrainCleanupGuard {
+        home_dir: cleanup_home.to_path_buf(),
+        binary_is_agy: is_agy_binary(binary),
+        session_id: None,
+    };
     let mut client = AcpSessionClient::spawn(binary, args, extra_env, workdir, extra_path_dirs)?;
 
     let _init_res = client.call(
@@ -928,7 +1039,9 @@ pub fn run_acp_prompt(
                 sink.schema_path.to_string_lossy(),
                 sink.output_path.to_string_lossy()
             ],
-            "env": []
+            "env": [
+                {"name": "SEVO_INTERNAL_RUN", "value": "1"}
+            ]
         }]),
         _ => json!([]),
     };
@@ -951,6 +1064,7 @@ pub fn run_acp_prompt(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "ACP session/new 未返回有效的 sessionId".to_string())?
         .to_string();
+    brain_cleanup.session_id = Some(session_id.clone());
 
     if let Some(target_model) = model.map(str::trim).filter(|s| !s.is_empty()) {
         let (current_model, _, config_id) = extract_models_from_session_new(&session_res);
@@ -1240,6 +1354,8 @@ import json, os, sys
 
 assert "SEVO_UNEXPECTED_HOST_POLLUTION_TEST" not in os.environ, "host pollution leaked!"
 assert os.environ.get("EXPLICIT_USER_KEY") == "kept_ok", "explicit extra_env missing!"
+assert os.environ.get("SEVO_INTERNAL_RUN") == "1", "SEVO_INTERNAL_RUN missing!"
+assert os.environ.get("SEVO_EDITOR_INTERNAL_RUN") == "1", "SEVO_EDITOR_INTERNAL_RUN missing!"
 
 for line in sys.stdin:
     line = line.strip()
@@ -1253,6 +1369,7 @@ for line in sys.stdin:
     elif method == "session/new":
         mcps = msg["params"].get("mcpServers", [])
         assert len(mcps) == 1 and mcps[0]["name"] == "sevo_submit"
+        assert {{"name": "SEVO_INTERNAL_RUN", "value": "1"}} in mcps[0].get("env", [])
         sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"sess-002"}}}}) + "\n")
         sys.stdout.flush()
     elif method == "session/prompt":
@@ -1317,6 +1434,118 @@ for line in sys.stdin:
         .expect("run acp prompt with structured sink");
         std::env::remove_var("SEVO_UNEXPECTED_HOST_POLLUTION_TEST");
         assert!(sink_text.contains(r#""clue_id":"c1""#));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_agy_brain_session_cleanup_runs_on_success_and_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(is_agy_binary(Path::new("/usr/local/bin/agy")));
+        assert!(is_agy_binary(Path::new(r"C:\tools\agy.cmd")));
+        assert!(!is_agy_binary(Path::new("/usr/local/bin/cursor-agent")));
+
+        let valid_uuid = "12345678-1234-4abc-8def-0123456789ab";
+        let valid_uuid_err = "abcdef01-2345-4678-9abc-def012345678";
+        assert!(is_valid_agy_session_uuid(valid_uuid));
+        assert!(!is_valid_agy_session_uuid("sess-002"));
+        assert!(!is_valid_agy_session_uuid("../12345678-1234-4abc-8def-0123456789ab"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-agy-brain-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fake_home = dir.join("home");
+        let brain_ok = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(valid_uuid);
+        let brain_err = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(valid_uuid_err);
+        let brain_other = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("real-user-session-id");
+        std::fs::create_dir_all(&brain_ok).unwrap();
+        std::fs::create_dir_all(&brain_err).unwrap();
+        std::fs::create_dir_all(&brain_other).unwrap();
+        std::fs::write(brain_ok.join("empty.txt"), "").unwrap();
+        std::fs::write(brain_err.join("empty.txt"), "").unwrap();
+
+        let agy_bin = dir.join("agy");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentInfo":{{"name":"agy","version":"1.0"}},"agentCapabilities":{{}}}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"{valid_uuid}"}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        if "FAIL" in prompt_text:
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32000,"message":"simulated failure"}}}}) + "\n")
+        else:
+            sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn","text":"{{}}"}}}}) + "\n")
+        sys.stdout.flush()
+"#
+        );
+        std::fs::write(&agy_bin, &script).unwrap();
+        std::fs::set_permissions(&agy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = BTreeMap::new();
+        let res_ok = run_acp_prompt_with_cleanup_home(
+            &agy_bin,
+            &[],
+            &env,
+            &dir,
+            &[],
+            None,
+            "SUCCESS",
+            None,
+            Duration::from_secs(5),
+            None,
+            None,
+            &fake_home,
+        );
+        assert!(res_ok.is_ok(), "expected ok: {res_ok:?}");
+        assert!(!brain_ok.exists(), "brain_ok must be cleaned up");
+        assert!(brain_other.exists(), "unrelated brain dir must stay intact");
+
+        let script_err = script.replace(valid_uuid, valid_uuid_err);
+        std::fs::write(&agy_bin, script_err).unwrap();
+        let res_err = run_acp_prompt_with_cleanup_home(
+            &agy_bin,
+            &[],
+            &env,
+            &dir,
+            &[],
+            None,
+            "FAIL",
+            None,
+            Duration::from_secs(5),
+            None,
+            None,
+            &fake_home,
+        );
+        assert!(res_err.is_err(), "expected err");
+        assert!(!brain_err.exists(), "brain_err must be cleaned up on error too");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

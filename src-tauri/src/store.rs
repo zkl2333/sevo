@@ -3027,6 +3027,102 @@ impl SevoStore {
 
             self.rebuild_all_notes_fts()?;
         }
+
+        if self.get_setting("migration_v073_clean_internal_curator_loop_v1", "")? != "1" {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启 v0.7.3 内部总编回环清理迁移事务失败: {e}"))?;
+
+            tx.execute(
+                "DELETE FROM note_session_usage
+                 WHERE LOWER(REPLACE(cwd, '\\', '/')) LIKE '%/.sevo/temp%'
+                    OR LOWER(REPLACE(cwd, '\\', '/')) LIKE '%/sevo-curator-%'
+                    OR LOWER(REPLACE(cwd, '\\', '/')) LIKE '%delegation_artifacts%'",
+                [],
+            )
+            .map_err(|e| format!("清理内部总编临时目录产生的会话计数记录失败: {e}"))?;
+
+            tx.execute(
+                "UPDATE notes SET
+                   exposed_count = CASE WHEN pinned = 0 THEN (
+                     SELECT COUNT(DISTINCT u.session_id) FROM note_session_usage u
+                     WHERE u.note_id = notes.id AND u.event_kind = 'expose'
+                   ) ELSE 0 END,
+                   hit_count = (
+                     SELECT COUNT(DISTINCT u.session_id) FROM note_session_usage u
+                     WHERE u.note_id = notes.id AND u.event_kind = 'read'
+                   )",
+                [],
+            )
+            .map_err(|e| format!("基于真实会话记录重算笔记曝光与点阅计数失败: {e}"))?;
+
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('migration_v073_clean_internal_curator_loop_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|e| format!("写入 v0.7.3 迁移标记失败: {e}"))?;
+
+            tx.commit()
+                .map_err(|e| format!("提交 v0.7.3 清理迁移事务失败: {e}"))?;
+
+            let (mut overrides, _) = self.get_curator_engine_overrides()?;
+            let mut engine_updated = false;
+            for item in &mut overrides {
+                if item.id == "antigravity"
+                    && item.args.len() == 1
+                    && item.args[0] == "acp"
+                {
+                    item.args = vec![
+                        "acp".to_string(),
+                        "--include-default-customizations=false".to_string(),
+                    ];
+                    engine_updated = true;
+                }
+            }
+            if engine_updated {
+                let encoded = serde_json::to_string(&overrides)
+                    .map_err(|e| format!("序列化更新后的引擎配置失败: {e}"))?;
+                self.set_setting("curator_engines_json", &encoded)?;
+            }
+
+            let logs = self.list_automation_run_logs()?;
+            let cleaned: Vec<AutomationRunLog> = logs
+                .iter()
+                .filter(|log| {
+                    !(!log.ok
+                        && (log
+                            .summary
+                            .contains("未能从本机 CLI 输出中解析出合法的 JSON 审编结果")
+                            || log
+                                .summary
+                                .contains("ACP 调用 session/new 连续 60 秒无响应")
+                            || log
+                                .error
+                                .contains("未能从本机 CLI 输出中解析出合法的 JSON 审编结果")
+                            || log
+                                .error
+                                .contains("ACP 调用 session/new 连续 60 秒无响应")))
+                })
+                .cloned()
+                .collect();
+            if cleaned.len() != logs.len() {
+                let raw = serde_json::to_string(&cleaned)
+                    .map_err(|e| format!("序列化清理后的运行日志失败: {e}"))?;
+                self.set_setting("automation_run_logs_json", &raw)?;
+            }
+
+            let mcp_cache_dir = self
+                .resolve_skill_hub_home()
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("mcp")
+                .join("sevo_submit");
+            if mcp_cache_dir.exists() {
+                let _ = fs::remove_dir_all(&mcp_cache_dir);
+            }
+        }
         Ok(())
     }
 
@@ -17241,5 +17337,217 @@ mod tests {
         let search_res = reopened.search_notes(Some("按需点阅"), Some("personal"), None).unwrap();
         assert_eq!(search_res.len(), 1);
         assert_eq!(search_res[0].id, normal.id);
+    }
+
+    #[test]
+    fn test_migration_v073_cleans_internal_curator_usage_recomputes_counts_and_updates_settings() {
+        let tmp = TempDirGuard::new("v073-clean-internal-loop");
+        let home_dir = tmp.path.join("home");
+        let data_dir = tmp.path.join("data");
+        let store = SevoStore::open_with_home(data_dir.clone(), home_dir.clone())
+            .expect("open store with home");
+
+        let pinned = store
+            .create_note("Sevo", "置顶规范", "# 置顶规范\n\n- 必守。\n")
+            .expect("create pinned");
+        store.toggle_note_pin(&pinned.id, true).unwrap();
+        let normal = store
+            .create_note("Sevo", "真实曝光笔记", "# 真实曝光笔记\n\n- 真实使用。\n")
+            .expect("create normal");
+
+        // Real user sessions (1 expose + 1 read)
+        store
+            .record_session_note_exposures("real-sess-1", "/Users/alice/workspace/sevo", &[normal.id.clone()])
+            .unwrap();
+        store
+            .record_session_note_read("real-sess-1", "/Users/alice/workspace/sevo", &normal.id)
+            .unwrap();
+
+        // Polluted internal curator temp cwds (Unix + Windows + sevo-curator + delegation_artifacts)
+        store
+            .record_session_note_exposures(
+                "curator-sess-1",
+                "/Users/alice/.sevo/temp/curator-123",
+                &[normal.id.clone()],
+            )
+            .unwrap();
+        store
+            .record_session_note_exposures(
+                "curator-sess-2",
+                r"C:\Users\alice\.sevo\temp\curator-456",
+                &[normal.id.clone()],
+            )
+            .unwrap();
+        store
+            .record_session_note_exposures(
+                "curator-sess-3",
+                "/tmp/sevo-curator-789",
+                &[normal.id.clone()],
+            )
+            .unwrap();
+        store
+            .record_session_note_read(
+                "curator-sess-4",
+                "/Users/alice/.canvas-dev/data/delegation_artifacts/chat-1",
+                &normal.id,
+            )
+            .unwrap();
+        // Also simulate pinned note polluted directly in DB
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 99 WHERE id = ?1",
+                params![pinned.id],
+            )
+            .unwrap();
+        assert_eq!(store.read_note(&normal.id).unwrap().exposed_count, 4);
+        assert_eq!(store.read_note(&normal.id).unwrap().hit_count, 2);
+
+        // Legacy antigravity engine override with args = ["acp"]
+        store
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "antigravity".to_string(),
+                label: "Antigravity (agy)".to_string(),
+                protocol: "acp".to_string(),
+                command: "agy".to_string(),
+                args: vec!["acp".to_string()],
+                env: BTreeMap::new(),
+                model: "gemini-4-hydrogen".to_string(),
+                base_url: String::new(),
+                api_key: String::new(),
+                enabled: true,
+                note: String::new(),
+            })
+            .unwrap();
+
+        // Legacy spam error logs vs legitimate error/ok logs
+        let seeded_logs = vec![
+            AutomationRunLog {
+                id: "spam-1".to_string(),
+                started_at: "2026-12-06 10:00:00".to_string(),
+                finished_at: "2026-12-06 10:00:02".to_string(),
+                trigger: "hook_event".to_string(),
+                ok: false,
+                summary: "高质量提炼失败：未能从本机 CLI 输出中解析出合法的 JSON 审编结果".to_string(),
+                scanned_added: 0,
+                triaged_kept: 0,
+                triaged_dismissed: 0,
+                proposals_created: 0,
+                auto_applied_count: 0,
+                gate_held_count: 0,
+                fast_engine_used: String::new(),
+                quality_engine_used: "antigravity".to_string(),
+                error: "未能从本机 CLI 输出中解析出合法的 JSON 审编结果".to_string(),
+            },
+            AutomationRunLog {
+                id: "spam-2".to_string(),
+                started_at: "2026-12-06 10:00:05".to_string(),
+                finished_at: "2026-12-06 10:01:05".to_string(),
+                trigger: "hook_event".to_string(),
+                ok: false,
+                summary: "ACP 调用 session/new 连续 60 秒无响应".to_string(),
+                scanned_added: 0,
+                triaged_kept: 0,
+                triaged_dismissed: 0,
+                proposals_created: 0,
+                auto_applied_count: 0,
+                gate_held_count: 0,
+                fast_engine_used: String::new(),
+                quality_engine_used: "antigravity".to_string(),
+                error: "ACP 调用 session/new 连续 60 秒无响应".to_string(),
+            },
+            AutomationRunLog {
+                id: "real-err".to_string(),
+                started_at: "2026-12-06 10:02:00".to_string(),
+                finished_at: "2026-12-06 10:02:03".to_string(),
+                trigger: "auto".to_string(),
+                ok: false,
+                summary: "网络连接超时".to_string(),
+                scanned_added: 0,
+                triaged_kept: 0,
+                triaged_dismissed: 0,
+                proposals_created: 0,
+                auto_applied_count: 0,
+                gate_held_count: 0,
+                fast_engine_used: String::new(),
+                quality_engine_used: String::new(),
+                error: "网络连接超时".to_string(),
+            },
+            AutomationRunLog {
+                id: "real-ok".to_string(),
+                started_at: "2026-12-06 10:03:00".to_string(),
+                finished_at: "2026-12-06 10:03:05".to_string(),
+                trigger: "manual".to_string(),
+                ok: true,
+                summary: "巡检完成".to_string(),
+                scanned_added: 1,
+                triaged_kept: 1,
+                triaged_dismissed: 0,
+                proposals_created: 1,
+                auto_applied_count: 0,
+                gate_held_count: 0,
+                fast_engine_used: "fast".to_string(),
+                quality_engine_used: "quality".to_string(),
+                error: String::new(),
+            },
+        ];
+        store
+            .set_setting(
+                "automation_run_logs_json",
+                &serde_json::to_string(&seeded_logs).unwrap(),
+            )
+            .unwrap();
+
+        let mcp_cache_dir = home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("mcp")
+            .join("sevo_submit");
+        fs::create_dir_all(&mcp_cache_dir).unwrap();
+        fs::write(mcp_cache_dir.join("schema.json"), "{}").unwrap();
+
+        store
+            .set_setting("migration_v073_clean_internal_curator_loop_v1", "")
+            .unwrap();
+        store.run_startup_data_migrations().expect("run v073 migration");
+
+        // 1. Polluted usage records deleted; real user expose & hit preserved!
+        let n_after = store.read_note(&normal.id).unwrap();
+        assert_eq!(n_after.exposed_count, 1);
+        assert_eq!(n_after.hit_count, 1);
+        assert_eq!(store.read_note(&pinned.id).unwrap().exposed_count, 0);
+
+        let remaining_usage: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM note_session_usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_usage, 2); // 1 real expose + 1 real read
+
+        // 2. Antigravity args updated in-place
+        let (overrides, _) = store.get_curator_engine_overrides().unwrap();
+        let agy = overrides.iter().find(|e| e.id == "antigravity").unwrap();
+        assert_eq!(
+            agy.args,
+            vec![
+                "acp".to_string(),
+                "--include-default-customizations=false".to_string()
+            ]
+        );
+        assert_eq!(agy.model, "gemini-4-hydrogen");
+
+        // 3. Spam logs cleaned while real error & ok logs preserved
+        let after_logs = store.list_automation_run_logs().unwrap();
+        assert_eq!(after_logs.len(), 2);
+        assert!(after_logs.iter().any(|l| l.id == "real-err"));
+        assert!(after_logs.iter().any(|l| l.id == "real-ok"));
+
+        // 4. Old MCP cache removed
+        assert!(!mcp_cache_dir.exists());
+        assert_eq!(
+            store
+                .get_setting("migration_v073_clean_internal_curator_loop_v1", "")
+                .unwrap(),
+            "1"
+        );
     }
 }

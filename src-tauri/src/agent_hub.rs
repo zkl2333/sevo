@@ -367,9 +367,46 @@ fn collect_account_slot_targets(home: &Path, agent_id: &str) -> Vec<AccountSlotT
 // Native Hook Runner (`sevo-mcp hook <agent> <event>`)
 // ============================================================================
 
+pub fn is_internal_curator_cwd(cwd: &str) -> bool {
+    let norm = cwd.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/.sevo/temp")
+        || norm.contains("/sevo-curator-")
+        || norm.contains("delegation_artifacts")
+}
+
+fn is_internal_run_env_with<F>(get_env: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    matches!(get_env("SEVO_INTERNAL_RUN").as_deref().map(str::trim), Some("1"))
+        || matches!(
+            get_env("SEVO_EDITOR_INTERNAL_RUN").as_deref().map(str::trim),
+            Some("1")
+        )
+}
+
 pub fn run_hook_command(data_dir: &Path, agent: &str, event: &str, stdin_raw: &str) -> Value {
+    run_hook_command_with_env(data_dir, agent, event, stdin_raw, |k| std::env::var(k).ok())
+}
+
+fn run_hook_command_with_env<F>(
+    data_dir: &Path,
+    agent: &str,
+    event: &str,
+    stdin_raw: &str,
+    get_env: F,
+) -> Value
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if is_internal_run_env_with(get_env) {
+        return json!({});
+    }
     let payload: Value = serde_json::from_str(stdin_raw.trim()).unwrap_or_else(|_| json!({}));
     let cwd = extract_hook_cwd(&payload);
+    if is_internal_curator_cwd(&cwd) {
+        return json!({});
+    }
     let transcript_path = extract_hook_transcript(&payload);
     let agent_norm = agent.trim().to_ascii_lowercase();
     let event_norm = event.trim().to_ascii_lowercase();
@@ -688,6 +725,9 @@ fn format_session_start_output(agent: &str, context_md: &str) -> Value {
 }
 
 pub fn append_hook_event(data_dir: &Path, event: HookEventRecord) -> Result<(), String> {
+    if is_internal_curator_cwd(&event.cwd) {
+        return Ok(());
+    }
     fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
     let path = data_dir.join(HOOK_EVENTS_FILE);
     let line = serde_json::to_string(&event).map_err(|e| format!("序列化 Hook 事件失败: {e}"))?;
@@ -3243,6 +3283,102 @@ mod tests {
 
         let by_cwd = lookup_injected_notes_for_session(&data_dir, None, Some(&repo_cwd));
         assert!(by_cwd.contains(&unpinned_ids[0]));
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn test_internal_curator_hook_interception_preserves_real_repos_with_brain_transcripts() {
+        let data_dir = temp_dir("hook-internal-guard");
+        let repo_dir = temp_dir("real-repo-guard");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+
+        let store = SevoStore::open(data_dir.clone()).unwrap();
+        store
+            .add_project_path("Demo", &repo_dir.to_string_lossy())
+            .unwrap();
+        let note = store
+            .create_note("Demo", "普通笔记", "# 普通笔记\n\n- 正常使用\n")
+            .unwrap();
+
+        // 1. Internal curator temp cwd must silently return {} on both session-start and stop,
+        //    without incrementing exposed_count or writing hook_events.jsonl.
+        for internal_cwd in [
+            "/Users/test/.sevo/temp/curator-123",
+            r"C:\Users\test\.sevo\temp\curator-456",
+            "/tmp/sevo-curator-abc",
+            "/Users/test/.canvas-dev/data/delegation_artifacts/chat-1",
+        ] {
+            assert!(is_internal_curator_cwd(internal_cwd));
+            let start_payload = json!({
+                "conversationId": "internal-conv-1",
+                "cwd": internal_cwd,
+            })
+            .to_string();
+            let start_out =
+                run_hook_command(&data_dir, "antigravity", "session-start", &start_payload);
+            assert_eq!(start_out, json!({}));
+
+            let stop_payload = json!({
+                "cwd": internal_cwd,
+                "transcriptPath": "/Users/test/.gemini/antigravity-cli/brain/sess/transcript.jsonl",
+            })
+            .to_string();
+            let stop_out = run_hook_command(&data_dir, "antigravity", "stop", &stop_payload);
+            assert_eq!(stop_out, json!({}));
+        }
+        assert_eq!(store.read_note(&note.id).unwrap().exposed_count, 0);
+        assert!(hook_events_fingerprint(&data_dir).is_none());
+
+        // Direct append_hook_event fallback must also ignore internal cwd
+        append_hook_event(
+            &data_dir,
+            HookEventRecord {
+                ts: "2026-12-06 12:00:00".to_string(),
+                agent: "antigravity".to_string(),
+                event: "stop".to_string(),
+                cwd: "/Users/test/.sevo/temp/curator-999".to_string(),
+                transcript_path: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(hook_events_fingerprint(&data_dir).is_none());
+
+        // 2. SEVO_INTERNAL_RUN=1 or SEVO_EDITOR_INTERNAL_RUN=1 must block even for a real repo cwd
+        let real_payload = json!({
+            "conversationId": "real-conv-env-blocked",
+            "cwd": repo_dir.to_string_lossy(),
+            "transcriptPath": "/Users/test/.gemini/antigravity-cli/brain/1234/transcript.jsonl",
+        })
+        .to_string();
+        let blocked_env = run_hook_command_with_env(
+            &data_dir,
+            "antigravity",
+            "session-start",
+            &real_payload,
+            |k| (k == "SEVO_INTERNAL_RUN").then(|| "1".to_string()),
+        );
+        assert_eq!(blocked_env, json!({}));
+        let blocked_stop =
+            run_hook_command_with_env(&data_dir, "antigravity", "stop", &real_payload, |k| {
+                (k == "SEVO_EDITOR_INTERNAL_RUN").then(|| "1".to_string())
+            });
+        assert_eq!(blocked_stop, json!({}));
+        assert_eq!(store.read_note(&note.id).unwrap().exposed_count, 0);
+        assert!(hook_events_fingerprint(&data_dir).is_none());
+
+        // 3. Real repo cwd with transcriptPath inside .gemini/antigravity-cli/brain/... MUST work!
+        let real_start = run_hook_command(&data_dir, "antigravity", "session-start", &real_payload);
+        let injected = real_start["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(injected.contains("普通笔记"));
+        assert_eq!(store.read_note(&note.id).unwrap().exposed_count, 1);
+
+        let real_stop = run_hook_command(&data_dir, "antigravity", "stop", &real_payload);
+        assert_eq!(real_stop, json!({}));
+        assert!(hook_events_fingerprint(&data_dir).is_some());
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&repo_dir);

@@ -189,6 +189,9 @@ fn configure_no_window(cmd: &mut Command, extra_env: &BTreeMap<String, String>) 
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     acp::apply_clean_subprocess_env(cmd, extra_env, &unix_common_bin_dirs());
+    // Ensure internal curator/probe subprocesses are always recognizable by native hooks.
+    cmd.env("SEVO_INTERNAL_RUN", "1")
+        .env("SEVO_EDITOR_INTERNAL_RUN", "1");
 }
 
 fn run_command_with_timeout(
@@ -325,7 +328,7 @@ const BUILTIN_ENGINE_PRESETS: &[BuiltinEnginePreset] = &[
         label: "Antigravity (agy)",
         protocol: "acp",
         command: "agy",
-        args: &["acp"],
+        args: &["acp", "--include-default-customizations=false"],
         extra_home_paths: &[".local/bin/agy"],
         note: "标准 ACP 协议（agy acp），只读沙盒执行",
     },
@@ -1572,7 +1575,7 @@ pub(crate) fn normalize_whole_note_merge_fields(
     (before_text, after_text)
 }
 
-fn build_curator_json_schema() -> Value {
+pub fn build_curator_json_schema() -> Value {
     json!({
         "type": "object",
         "required": ["actions"],
@@ -1609,7 +1612,7 @@ fn build_curator_json_schema() -> Value {
                         "reason": { "type": "string" },
                         "kind": {
                             "type": "string",
-                            "enum": ["修正", "新增", "清理", ""]
+                            "enum": ["修正", "新增", "清理", "不适用"]
                         },
                         "project": { "type": "string" },
                         "title": { "type": "string" },
@@ -1807,7 +1810,7 @@ fn build_curator_prompt_with_rsi_feedback(
     prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
     prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
     prompt.push_str("## 审编规则（四态整篇归并：ADD | UPDATE | DELETE | NOOP）\n");
-    prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 及其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
+    prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 填 `\"不适用\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
     prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如 Screeps 房间/孵化/市场、特定 iOS 页面或专有组件等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
     prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤450 字），`trigger_hint` 用一句简短的话（≤38 字）概括适用场景。\n");
     prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比。\n");
@@ -5571,6 +5574,51 @@ mod tests {
         assert_eq!(parsed2.actions[0].decision, "propose");
         assert_eq!(parsed2.actions[0].title, "测试提案");
         assert_eq!(parsed2.actions[0].trigger_hint, "排查总编解析异常时阅读");
+
+        // 3. `dismiss` with `kind: "不适用"` (schema-compliant) also parses cleanly
+        let dismiss_na = r#"{"actions":[{"decision":"dismiss","source_clue_ids":["clue-3"],"reason":"重复线索","kind":"不适用","project":"","title":"","scene":"","target_note_id":"","target_slug":"","before_text":"","after_text":"","trigger_hint":"","summary_points":[]}]}"#;
+        let parsed3 = parse_curator_output(dismiss_na).expect("parse dismiss 不适用");
+        assert_eq!(parsed3.actions.len(), 1);
+        assert_eq!(parsed3.actions[0].decision, "dismiss");
+        assert_eq!(parsed3.actions[0].kind, "不适用");
+    }
+
+    #[test]
+    fn test_curator_schema_has_no_empty_enums_and_prompt_matches() {
+        fn collect_enums(val: &Value, out: &mut Vec<String>) {
+            match val {
+                Value::Object(map) => {
+                    if let Some(arr) = map.get("enum").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                out.push(s.to_string());
+                            }
+                        }
+                    }
+                    for v in map.values() {
+                        collect_enums(v, out);
+                    }
+                }
+                Value::Array(arr) => {
+                    for v in arr {
+                        collect_enums(v, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let schema = build_curator_json_schema();
+        let mut enum_vals = Vec::new();
+        collect_enums(&schema, &mut enum_vals);
+        assert!(
+            enum_vals.iter().all(|s| !s.is_empty()),
+            "schema enum must not contain empty strings: {enum_vals:?}"
+        );
+        assert!(enum_vals.iter().any(|s| s == "不适用"));
+
+        let prompt = build_curator_prompt_with_rsi_feedback(&[], &[], &[], &[], &[], &[]);
+        assert!(prompt.contains("`dismiss` 时 `kind` 填 `\"不适用\"`"));
     }
 
     #[test]
@@ -5604,7 +5652,13 @@ mod tests {
         assert!(engines.len() >= 13);
         assert_eq!(engines[0].id, "antigravity");
         assert_eq!(engines[0].protocol, "acp");
-        assert_eq!(engines[0].args, vec!["acp".to_string()]);
+        assert_eq!(
+            engines[0].args,
+            vec![
+                "acp".to_string(),
+                "--include-default-customizations=false".to_string()
+            ]
+        );
         assert!(engines.iter().any(|e| e.id == "gemini" && e.args == vec!["--acp"]));
         assert!(engines.iter().any(|e| e.id == "kimi" && e.args == vec!["acp"]));
         assert!(engines.iter().any(|e| e.id == "opencode" && e.args == vec!["acp"]));

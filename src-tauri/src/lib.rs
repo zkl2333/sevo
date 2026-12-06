@@ -16,7 +16,7 @@ pub mod updater;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -37,11 +37,79 @@ use crate::p2p::P2pManager;
 use crate::store::normalize_dir_path;
 use crate::store::{resolve_data_dir, SevoStore};
 
+pub(crate) fn compute_automation_backoff_secs(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 => 0,
+        1 => 60,
+        2 => 300,
+        3 => 900,
+        _ => 1800,
+    }
+}
+
+#[derive(Debug)]
+struct AutomationBackoffState {
+    consecutive_failures: u32,
+    backoff_until: Option<std::time::Instant>,
+    seen_reset_epoch: u64,
+}
+
+impl AutomationBackoffState {
+    fn new(initial_epoch: u64) -> Self {
+        Self {
+            consecutive_failures: 0,
+            backoff_until: None,
+            seen_reset_epoch: initial_epoch,
+        }
+    }
+
+    fn sync_reset(&mut self, current_epoch: u64) {
+        if current_epoch != self.seen_reset_epoch {
+            self.seen_reset_epoch = current_epoch;
+            self.consecutive_failures = 0;
+            self.backoff_until = None;
+        }
+    }
+
+    fn should_skip(&self, trigger: &str, now: std::time::Instant) -> bool {
+        trigger != "manual"
+            && self
+                .backoff_until
+                .map(|until| now < until)
+                .unwrap_or(false)
+    }
+
+    fn remaining_secs(&self, now: std::time::Instant) -> u64 {
+        self.backoff_until
+            .and_then(|until| until.checked_duration_since(now))
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn record_outcome(
+        &mut self,
+        run_error: &str,
+        manual_cancelled: bool,
+        busy_yielded: bool,
+        now: std::time::Instant,
+    ) {
+        if !run_error.is_empty() && !manual_cancelled && !busy_yielded {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            let secs = compute_automation_backoff_secs(self.consecutive_failures);
+            self.backoff_until = Some(now + std::time::Duration::from_secs(secs));
+        } else if run_error.is_empty() && !busy_yielded {
+            self.consecutive_failures = 0;
+            self.backoff_until = None;
+        }
+    }
+}
+
 struct AutomationController {
     runtime: Mutex<AutomationRuntimeState>,
     cancel_flag: Arc<AtomicBool>,
     pending_trigger: Mutex<Option<String>>,
     wake_notify: tokio::sync::Notify,
+    backoff_reset_epoch: AtomicU64,
 }
 
 impl AutomationController {
@@ -71,10 +139,18 @@ impl AutomationController {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             pending_trigger: Mutex::new(None),
             wake_notify: tokio::sync::Notify::new(),
+            backoff_reset_epoch: AtomicU64::new(0),
         }
     }
 
+    fn reset_backoff(&self) {
+        self.backoff_reset_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn request_run(&self, trigger: &str) -> bool {
+        if trigger == "manual" {
+            self.reset_backoff();
+        }
         if let Ok(rt) = self.runtime.lock() {
             if rt.running {
                 return false;
@@ -538,6 +614,7 @@ fn save_automation_settings(
         store.save_automation_settings(&settings)?;
         store.get_automation_settings()?
     };
+    state.automation.reset_backoff();
     state.automation.wake_notify.notify_one();
     Ok(saved)
 }
@@ -771,13 +848,16 @@ async fn save_curator_engine(
     config: CuratorEngineConfigInput,
 ) -> Result<Vec<CuratorEngineInfo>, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let automation = state.automation.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let store = SevoStore::open(data_dir)?;
         store.save_curator_engine_override(&config)?;
         curator::list_curator_engines(&store)
     })
     .await
-    .map_err(|e| format!("保存提炼引擎配置异常: {e}"))?
+    .map_err(|e| format!("保存提炼引擎配置异常: {e}"))??;
+    automation.reset_backoff();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -786,13 +866,16 @@ async fn delete_curator_engine(
     engine_id: String,
 ) -> Result<Vec<CuratorEngineInfo>, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let automation = state.automation.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let store = SevoStore::open(data_dir)?;
         store.delete_curator_engine_override(&engine_id)?;
         curator::list_curator_engines(&store)
     })
     .await
-    .map_err(|e| format!("删除或重置提炼引擎异常: {e}"))?
+    .map_err(|e| format!("删除或重置提炼引擎异常: {e}"))??;
+    automation.reset_backoff();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -801,13 +884,16 @@ async fn set_default_curator_engine(
     engine_id: String,
 ) -> Result<Vec<CuratorEngineInfo>, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let automation = state.automation.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let store = SevoStore::open(data_dir)?;
         store.set_default_curator_engine(&engine_id)?;
         curator::list_curator_engines(&store)
     })
     .await
-    .map_err(|e| format!("设置默认提炼引擎异常: {e}"))?
+    .map_err(|e| format!("设置默认提炼引擎异常: {e}"))??;
+    automation.reset_backoff();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1783,7 +1869,11 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut last_pipeline = std::time::Instant::now();
                 let mut last_sync = std::time::Instant::now();
+                let mut backoff = AutomationBackoffState::new(
+                    automation_bg.backoff_reset_epoch.load(Ordering::SeqCst),
+                );
                 loop {
+                    backoff.sync_reset(automation_bg.backoff_reset_epoch.load(Ordering::SeqCst));
                     let settings_opt = store_auto
                         .lock()
                         .ok()
@@ -1798,7 +1888,9 @@ pub fn run() {
                         String::new()
                     } else {
                         let interval_secs = settings.scan_interval_mins as u64 * 60;
-                        let remain = interval_secs.saturating_sub(last_pipeline.elapsed().as_secs());
+                        let remain = interval_secs
+                            .saturating_sub(last_pipeline.elapsed().as_secs())
+                            .max(backoff.remaining_secs(std::time::Instant::now()));
                         (chrono::Local::now() + chrono::Duration::seconds(remain as i64))
                             .format("%H:%M")
                             .to_string()
@@ -1816,6 +1908,7 @@ pub fn run() {
                         Ok(guard) => guard.get_automation_settings().unwrap_or_default(),
                         Err(_) => continue,
                     };
+                    backoff.sync_reset(automation_bg.backoff_reset_epoch.load(Ordering::SeqCst));
 
                     let explicit_trigger = automation_bg
                         .pending_trigger
@@ -1838,7 +1931,11 @@ pub fn run() {
                     });
 
                     if let Some(trigger) = run_trigger {
-                        if !curator::is_curator_busy() && !automation_bg.is_running() {
+                        let now_check = std::time::Instant::now();
+                        if !backoff.should_skip(&trigger, now_check)
+                            && !curator::is_curator_busy()
+                            && !automation_bg.is_running()
+                        {
                             last_pipeline = std::time::Instant::now();
                             automation_bg.cancel_flag.store(false, Ordering::SeqCst);
                             let cancel_flag = automation_bg.cancel_flag.clone();
@@ -2276,14 +2373,25 @@ pub fn run() {
                                 }
                             }
 
+                            let manual_cancelled =
+                                cancel_flag.load(Ordering::SeqCst) || pause_note.contains("手动停止");
+                            backoff.record_outcome(
+                                &run_error,
+                                manual_cancelled,
+                                busy_yielded,
+                                std::time::Instant::now(),
+                            );
+
                             let next_phase = if !pause_note.is_empty() { "paused" } else { "idle" };
                             let next_run_after = if settings.mode == "manual" {
                                 String::new()
                             } else {
-                                (chrono::Local::now()
-                                    + chrono::Duration::minutes(settings.scan_interval_mins as i64))
-                                .format("%H:%M")
-                                .to_string()
+                                let base_secs = settings.scan_interval_mins as u64 * 60;
+                                let wait_secs = base_secs
+                                    .max(backoff.remaining_secs(std::time::Instant::now()));
+                                (chrono::Local::now() + chrono::Duration::seconds(wait_secs as i64))
+                                    .format("%H:%M")
+                                    .to_string()
                             };
                             automation_bg.update_and_emit(&auto_app, &store_auto, |rt| {
                                 rt.running = false;
@@ -2555,4 +2663,77 @@ pub fn run() {
             show_main_window(_app_handle);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_automation_backoff_secs_schedule() {
+        assert_eq!(compute_automation_backoff_secs(0), 0);
+        assert_eq!(compute_automation_backoff_secs(1), 60);
+        assert_eq!(compute_automation_backoff_secs(2), 300);
+        assert_eq!(compute_automation_backoff_secs(3), 900);
+        assert_eq!(compute_automation_backoff_secs(4), 1800);
+        assert_eq!(compute_automation_backoff_secs(99), 1800);
+    }
+
+    #[test]
+    fn test_automation_backoff_state_cooldown_skip_and_reset() {
+        let base = std::time::Instant::now();
+        let mut st = AutomationBackoffState::new(0);
+        assert!(!st.should_skip("auto", base));
+        assert!(!st.should_skip("hook_event", base));
+
+        // 1st failure -> 60s backoff
+        st.record_outcome("提炼失败", false, false, base);
+        assert_eq!(st.consecutive_failures, 1);
+        assert!(st.should_skip("auto", base + std::time::Duration::from_secs(30)));
+        assert!(st.should_skip("hook_event", base + std::time::Duration::from_secs(59)));
+        assert!(!st.should_skip("manual", base + std::time::Duration::from_secs(1)));
+        assert!(!st.should_skip("auto", base + std::time::Duration::from_secs(60)));
+
+        // 2nd failure -> 300s, 3rd -> 900s, 4th -> 1800s
+        st.record_outcome("err2", false, false, base + std::time::Duration::from_secs(60));
+        assert_eq!(st.consecutive_failures, 2);
+        assert_eq!(
+            st.remaining_secs(base + std::time::Duration::from_secs(60)),
+            300
+        );
+        st.record_outcome("err3", false, false, base + std::time::Duration::from_secs(360));
+        assert_eq!(st.consecutive_failures, 3);
+        assert_eq!(
+            st.remaining_secs(base + std::time::Duration::from_secs(360)),
+            900
+        );
+        st.record_outcome("err4", false, false, base + std::time::Duration::from_secs(1260));
+        assert_eq!(st.consecutive_failures, 4);
+        assert_eq!(
+            st.remaining_secs(base + std::time::Duration::from_secs(1260)),
+            1800
+        );
+
+        // Busy yield or manual cancellation must NOT escalate or trigger failure backoff
+        let prev_until = st.backoff_until;
+        st.record_outcome("busy", false, true, base + std::time::Duration::from_secs(1300));
+        assert_eq!(st.consecutive_failures, 4);
+        assert_eq!(st.backoff_until, prev_until);
+
+        st.record_outcome("stopped", true, false, base + std::time::Duration::from_secs(1300));
+        assert_eq!(st.consecutive_failures, 4);
+        assert_eq!(st.backoff_until, prev_until);
+
+        // Config/manual reset epoch clears cooldown immediately
+        st.sync_reset(1);
+        assert_eq!(st.consecutive_failures, 0);
+        assert!(!st.should_skip("hook_event", base + std::time::Duration::from_secs(1300)));
+
+        // Success clears failures too
+        st.record_outcome("err1", false, false, base + std::time::Duration::from_secs(1400));
+        assert_eq!(st.consecutive_failures, 1);
+        st.record_outcome("", false, false, base + std::time::Duration::from_secs(1460));
+        assert_eq!(st.consecutive_failures, 0);
+        assert_eq!(st.backoff_until, None);
+    }
 }

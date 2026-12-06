@@ -1660,4 +1660,70 @@ mod tests {
         }
         assert_eq!(store.read_note(&normal_note.id).unwrap().hit_count, 2);
     }
+
+    #[test]
+    fn test_submit_sink_accepts_dismiss_with_not_applicable_kind_and_no_empty_enums() {
+        fn assert_no_empty_enums(v: &Value, path: &str) {
+            match v {
+                Value::Object(map) => {
+                    if let Some(arr) = map.get("enum").and_then(Value::as_array) {
+                        assert!(
+                            arr.iter()
+                                .all(|item| item.as_str().map(|s| !s.is_empty()).unwrap_or(true)),
+                            "empty enum string found at {path}: {arr:?}"
+                        );
+                    }
+                    for (k, child) in map {
+                        assert_no_empty_enums(child, &format!("{path}.{k}"));
+                    }
+                }
+                Value::Array(arr) => {
+                    for (idx, child) in arr.iter().enumerate() {
+                        assert_no_empty_enums(child, &format!("{path}[{idx}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let schema = sevo_lib::curator::build_curator_json_schema();
+        assert_no_empty_enums(&schema, "$");
+
+        let payload = json!({
+            "actions": [{
+                "decision": "dismiss",
+                "source_clue_ids": ["clue-1"],
+                "reason": "已被现有笔记覆盖",
+                "kind": "不适用",
+                "project": "",
+                "title": "",
+                "scene": "",
+                "target_note_id": "",
+                "target_slug": "",
+                "before_text": "",
+                "after_text": "",
+                "trigger_hint": "",
+                "summary_points": []
+            }]
+        });
+        assert!(validate_schema_value(&schema, &payload, "$").is_ok());
+
+        let legacy_empty_kind = json!({
+            "actions": [{
+                "decision": "dismiss",
+                "source_clue_ids": ["clue-1"],
+                "reason": "旧枚举测试",
+                "kind": "",
+                "project": "",
+                "title": "",
+                "scene": "",
+                "target_note_id": "",
+                "target_slug": "",
+                "before_text": "",
+                "after_text": "",
+                "trigger_hint": ""
+            }]
+        });
+        assert!(validate_schema_value(&schema, &legacy_empty_kind, "$").is_err());
+    }
 }
