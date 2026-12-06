@@ -1,0 +1,2274 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+
+use chrono::Local;
+use rusqlite::{params, OptionalExtension};
+
+use crate::collector::{self, CollectorRoots};
+use crate::models::{
+    Clue, DismissalFeedbackItem,
+    DropClueInput, IngestState, NoteSummary, RsiDormantNoteItem, RsiHealthReport,
+    RsiRecurringItem, RsiSkillIssueItem, RsiStaleAnchorItem, SanitizeCluesResult, SourceCursor,
+};
+use crate::rsi;
+use super::*;
+use super::fts_and_text::{is_absolute_disk_path, is_path_like_anchor, normalize_anchor_path, normalize_fingerprint};
+use super::paths_and_git::{clue_project_needs_reclassify, is_current_os_username};
+
+impl SevoStore {
+    fn parse_clue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clue> {
+        let anchors_json: String = row.get(8)?;
+        let anchors: Vec<String> = serde_json::from_str(&anchors_json).unwrap_or_default();
+        Ok(Clue {
+            id: row.get(0)?,
+            source: row.get(1)?,
+            canonical_thread_id: row.get(2)?,
+            project_path: row.get(3)?,
+            project: row.get(4)?,
+            signal_kind: row.get(5)?,
+            title: row.get(6)?,
+            summary: row.get(7)?,
+            anchors,
+            snippet: row.get(9)?,
+            status: row.get(10)?,
+            proposal_id: row.get(11)?,
+            created_at: row.get(12)?,
+            triage_status: row.get::<_, String>(13).unwrap_or_default(),
+            triage_priority: row.get::<_, u8>(14).unwrap_or(0),
+            triage_reason: row.get::<_, String>(15).unwrap_or_default(),
+            related_note_id: row.get::<_, String>(16).unwrap_or_default(),
+            related_skill_slug: row.get::<_, String>(17).unwrap_or_default(),
+        })
+    }
+
+    fn normalize_overlap_anchor(raw: &str) -> Option<String> {
+        let clean = normalize_anchor_path(raw)
+            .replace('\\', "/")
+            .trim()
+            .to_ascii_lowercase();
+        if clean.chars().count() < 4 {
+            return None;
+        }
+        let leaf = clean.rsplit('/').next().unwrap_or(&clean);
+        if matches!(
+            leaf,
+            "package.json"
+                | "cargo.toml"
+                | "cargo.lock"
+                | "readme.md"
+                | "tsconfig.json"
+                | "index.ts"
+                | "index.tsx"
+                | "index.js"
+                | "main.rs"
+                | "lib.rs"
+                | "mod.rs"
+        ) {
+            return None;
+        }
+        Some(clean)
+    }
+
+    fn anchors_overlap(a: &[String], b: &[String]) -> bool {
+        let norm_a: Vec<String> = a
+            .iter()
+            .filter_map(|s| Self::normalize_overlap_anchor(s))
+            .collect();
+        let norm_b: Vec<String> = b
+            .iter()
+            .filter_map(|s| Self::normalize_overlap_anchor(s))
+            .collect();
+        for ca in &norm_a {
+            let leaf_a = ca.rsplit('/').next().unwrap_or(ca.as_str());
+            for cb in &norm_b {
+                if ca == cb {
+                    return true;
+                }
+                let leaf_b = cb.rsplit('/').next().unwrap_or(cb.as_str());
+                if leaf_a.chars().count() >= 4
+                    && leaf_a == leaf_b
+                    && (ca.ends_with(&format!("/{leaf_a}"))
+                        || cb.ends_with(&format!("/{leaf_b}"))
+                        || ca == leaf_b
+                        || cb == leaf_a)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_recent_overlapping_mcp_clue(
+        &self,
+        project: &str,
+        title: &str,
+        summary: &str,
+        anchors: &[String],
+        window_mins: i64,
+    ) -> Result<bool, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                 FROM clues
+                 WHERE source = 'mcp'
+                   AND status != 'dismissed'
+                   AND (project = ?1 OR project = '通用')
+                 ORDER BY rowid DESC
+                 LIMIT 30",
+            )
+            .map_err(|e| format!("查询近期 MCP 线索失败: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![project], Self::parse_clue_row)
+            .map_err(|e| format!("映射近期 MCP 线索失败: {e}"))?;
+
+        let cutoff = Local::now() - chrono::Duration::minutes(window_mins);
+        for row in rows {
+            let mcp_clue = row.map_err(|e| format!("读取近期 MCP 线索失败: {e}"))?;
+            let Some(created_dt) = parse_local_datetime(&mcp_clue.created_at) else {
+                continue;
+            };
+            if created_dt < cutoff {
+                continue;
+            }
+            if Self::anchors_overlap(anchors, &mcp_clue.anchors)
+                || text_highly_similar(&mcp_clue.title, title)
+                || text_highly_similar(&mcp_clue.summary, summary)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn find_duplicate_clue_in_project(
+        &self,
+        project: &str,
+        title: &str,
+        summary: &str,
+    ) -> Result<Option<Clue>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                 FROM clues
+                 WHERE project = ?1 AND status != 'dismissed'
+                 ORDER BY rowid DESC
+                 LIMIT 200",
+            )
+            .map_err(|e| format!("检查重复线索失败: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![project], Self::parse_clue_row)
+            .map_err(|e| format!("映射重复线索查询失败: {e}"))?;
+
+        let norm_title = normalize_fingerprint(title);
+        for row in rows {
+            let clue = row.map_err(|e| format!("读取线索行失败: {e}"))?;
+            if normalize_fingerprint(&clue.title) == norm_title
+                || text_highly_similar(&clue.summary, summary)
+            {
+                return Ok(Some(clue));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_duplicate_clue_in_thread(
+        &self,
+        canonical_thread_id: &str,
+        signal_kind: &str,
+        title: &str,
+        summary: &str,
+    ) -> Result<Option<Clue>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                 FROM clues
+                 WHERE canonical_thread_id = ?1
+                 ORDER BY rowid DESC
+                 LIMIT 100",
+            )
+            .map_err(|e| format!("按会话 ID 检查重复线索失败: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![canonical_thread_id], Self::parse_clue_row)
+            .map_err(|e| format!("映射会话重复线索失败: {e}"))?;
+
+        let norm_title = normalize_fingerprint(title);
+        for row in rows {
+            let clue = row.map_err(|e| format!("读取会话线索行失败: {e}"))?;
+            if clue.signal_kind == signal_kind
+                && (normalize_fingerprint(&clue.title) == norm_title
+                    || text_highly_similar(&clue.title, title)
+                    || text_highly_similar(&clue.summary, summary))
+            {
+                return Ok(Some(clue));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn drop_clue(&self, input: DropClueInput) -> Result<Clue, String> {
+        let title = input.title.trim();
+        let summary = input.summary.trim();
+        let snippet = input.snippet.as_deref().unwrap_or("").trim();
+        let project_path = input
+            .project_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_dir_path)
+            .filter(|s| !s.is_empty());
+        let signal_kind = match input.signal_kind.as_deref().map(str::trim) {
+            Some("用户纠正") => "用户纠正",
+            Some("踩坑排障") => "踩坑排障",
+            _ => "主动上报",
+        };
+
+        if title.is_empty() {
+            return Err("线索标题不能为空".to_string());
+        }
+        if summary.is_empty() {
+            return Err("线索摘要不能为空".to_string());
+        }
+
+        // 1. 整理去重证据锚点并确保至少包含 1 项非空证据锚点
+        let mut anchors_clean: Vec<String> = Vec::new();
+        for a in &input.anchors {
+            let trimmed = a.trim();
+            if !trimmed.is_empty() && !anchors_clean.iter().any(|x| x == trimmed) {
+                anchors_clean.push(trimmed.to_string());
+            }
+        }
+
+        if anchors_clean.is_empty() {
+            return Err("至少需要提供 1 项证据锚点（如文件路径、函数符号、日志索引或命令）".to_string());
+        }
+
+        let resolved_project = self.resolve_project_with_optional_path(
+            Some(input.project.as_str()),
+            project_path.as_deref(),
+            &anchors_clean,
+        );
+        let project = if resolved_project.trim().is_empty() {
+            "通用".to_string()
+        } else {
+            resolved_project
+        };
+
+        // 2. 确定性路径核验（防模型空口瞎编文件路径）
+        let project_path_exists = project_path
+            .as_deref()
+            .map(|p| Path::new(p).exists())
+            .unwrap_or(false);
+        let mut verifiable_paths: Vec<String> = Vec::new();
+        let mut verified_any = false;
+
+        for anchor in &anchors_clean {
+            if !is_path_like_anchor(anchor) {
+                continue;
+            }
+            let clean_path = normalize_anchor_path(anchor);
+            if is_absolute_disk_path(&clean_path) {
+                verifiable_paths.push(clean_path.clone());
+                if Path::new(&clean_path).exists() {
+                    verified_any = true;
+                }
+            } else if project_path_exists {
+                if let Some(ref base) = project_path {
+                    verifiable_paths.push(clean_path.clone());
+                    if Path::new(base).join(&clean_path).exists() {
+                        verified_any = true;
+                    }
+                }
+            }
+        }
+
+        if !verifiable_paths.is_empty() && !verified_any {
+            return Err(format!(
+                "锚点路径核验未通过：本地未找到 {}，请核实真实源码路径后再上报",
+                verifiable_paths[0]
+            ));
+        }
+
+        // 3. 指纹去重
+        if let Some(existing) = self.find_duplicate_clue_in_project(&project, title, summary)? {
+            return Ok(existing);
+        }
+
+        let seq = CLUE_SEQ.fetch_add(1, Ordering::SeqCst);
+        let id = format!("clue-mcp-{}-{seq}", Local::now().timestamp_millis());
+        let now = now_str();
+        let anchors_json =
+            serde_json::to_string(&anchors_clean).map_err(|e| format!("序列化锚点失败: {e}"))?;
+        let snippet_trimmed = truncate_chars(snippet, 1200);
+
+        self.conn
+            .execute(
+                "INSERT INTO clues (
+                    id, source, canonical_thread_id, project_path, project, signal_kind,
+                    title, summary, anchors_json, snippet, status, proposal_id, created_at
+                 ) VALUES (?1, 'mcp', NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', NULL, ?9)",
+                params![
+                    id,
+                    project_path,
+                    project,
+                    signal_kind,
+                    title,
+                    summary,
+                    anchors_json,
+                    snippet_trimmed,
+                    now
+                ],
+            )
+            .map_err(|e| format!("写入线索失败: {e}"))?;
+
+        let injected_note_ids = crate::agent_hub::lookup_injected_notes_for_session(
+            &self.data_dir,
+            None,
+            project_path.as_deref(),
+        );
+        if !injected_note_ids.is_empty() {
+            let _ = self.record_clue_injected_notes(&id, &injected_note_ids);
+        }
+
+        self.get_clue(&id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_collected_clue(
+        &self,
+        source: &str,
+        canonical_thread_id: Option<&str>,
+        project_path: Option<&str>,
+        project: &str,
+        signal_kind: &str,
+        title: &str,
+        summary: &str,
+        anchors: &[String],
+        snippet: &str,
+    ) -> Result<Option<Clue>, String> {
+        let clean_title = truncate_chars(title.trim(), 80);
+        let clean_summary = truncate_chars(summary.trim(), 320);
+        if clean_title.is_empty() || clean_summary.is_empty() {
+            return Ok(None);
+        }
+        let clean_project = if project.trim().is_empty() {
+            "通用"
+        } else {
+            project.trim()
+        };
+        let clean_snippet = truncate_chars(snippet.trim(), 1200);
+
+        let clean_anchors = rsi::clean_clue_anchors(anchors);
+
+        // 1. 跨源按 canonical_thread_id 去重
+        if let Some(tid) = canonical_thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if self
+                .find_duplicate_clue_in_thread(tid, signal_kind, &clean_title, &clean_summary)?
+                .is_some()
+            {
+                return Ok(None);
+            }
+        }
+
+        // 2. 同项目指纹去重
+        if self
+            .find_duplicate_clue_in_project(clean_project, &clean_title, &clean_summary)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+
+        // 3. 同项目近期 MCP 主动上报抑制（避免被动会话扫描重复制造回声线索）
+        if source != "mcp"
+            && matches!(signal_kind, "用户纠正" | "踩坑排障")
+            && self.has_recent_overlapping_mcp_clue(
+                clean_project,
+                &clean_title,
+                &clean_summary,
+                &clean_anchors,
+                60,
+            )?
+        {
+            return Ok(None);
+        }
+
+        let seq = CLUE_SEQ.fetch_add(1, Ordering::SeqCst);
+        let id = format!("clue-{source}-{}-{seq}", Local::now().timestamp_millis());
+        let now = now_str();
+        let anchors_json =
+            serde_json::to_string(&clean_anchors).map_err(|e| format!("序列化线索锚点失败: {e}"))?;
+
+        self.conn
+            .execute(
+                "INSERT INTO clues (
+                    id, source, canonical_thread_id, project_path, project, signal_kind,
+                    title, summary, anchors_json, snippet, status, proposal_id, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11)",
+                params![
+                    id,
+                    source,
+                    canonical_thread_id,
+                    project_path,
+                    clean_project,
+                    signal_kind,
+                    clean_title,
+                    clean_summary,
+                    anchors_json,
+                    clean_snippet,
+                    now
+                ],
+            )
+            .map_err(|e| format!("写入采集线索失败: {e}"))?;
+
+        if clean_project != "通用" {
+            if let Some(pp) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+                self.record_git_identity_for_path(clean_project, pp, false);
+            }
+        }
+
+        Ok(Some(self.get_clue(&id)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_memory_clue(
+        &self,
+        source: &str,
+        canonical_hash_id: &str,
+        project_path: Option<&str>,
+        project: &str,
+        signal_kind: &str,
+        title: &str,
+        summary: &str,
+        anchors: &[String],
+        snippet: &str,
+    ) -> Result<Option<Clue>, String> {
+        let clean_title = truncate_chars(title.trim(), 80);
+        let clean_summary = truncate_chars(summary.trim(), 320);
+        if clean_title.is_empty() || clean_summary.is_empty() {
+            return Ok(None);
+        }
+        let clean_project = if project.trim().is_empty() {
+            "通用"
+        } else {
+            project.trim()
+        };
+        let clean_snippet = truncate_chars(snippet.trim(), 1200);
+        let clean_hash_id = canonical_hash_id.trim();
+        if !clean_hash_id.is_empty() && self.has_clue_with_canonical_thread_id(clean_hash_id)? {
+            return Ok(None);
+        }
+
+        let clean_anchors = rsi::clean_clue_anchors(anchors);
+
+        let seq = CLUE_SEQ.fetch_add(1, Ordering::SeqCst);
+        let id = format!("clue-{source}-{}-{seq}", Local::now().timestamp_millis());
+        let now = now_str();
+        let anchors_json =
+            serde_json::to_string(&clean_anchors).map_err(|e| format!("序列化线索锚点失败: {e}"))?;
+
+        self.conn
+            .execute(
+                "INSERT INTO clues (
+                    id, source, canonical_thread_id, project_path, project, signal_kind,
+                    title, summary, anchors_json, snippet, status, proposal_id, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11)",
+                params![
+                    id,
+                    source,
+                    if clean_hash_id.is_empty() {
+                        None
+                    } else {
+                        Some(clean_hash_id)
+                    },
+                    project_path,
+                    clean_project,
+                    signal_kind,
+                    clean_title,
+                    clean_summary,
+                    anchors_json,
+                    clean_snippet,
+                    now
+                ],
+            )
+            .map_err(|e| format!("写入记忆采集线索失败: {e}"))?;
+
+        if clean_project != "通用" {
+            if let Some(pp) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+                self.record_git_identity_for_path(clean_project, pp, false);
+            }
+        }
+
+        Ok(Some(self.get_clue(&id)?))
+    }
+
+    pub fn retire_superseded_pending_memory_clues(
+        &self,
+        source: &str,
+        prev_thread_id: &str,
+        title: &str,
+        updated_title: &str,
+    ) -> Result<usize, String> {
+        let clean_source = source.trim();
+        let clean_prev_tid = prev_thread_id.trim();
+        let clean_title = truncate_chars(title.trim(), 80);
+        let clean_updated_title = truncate_chars(updated_title.trim(), 80);
+        if clean_source.is_empty() {
+            return Ok(0);
+        }
+        let affected = if !clean_prev_tid.is_empty() {
+            self.conn
+                .execute(
+                    "UPDATE clues
+                     SET status = 'dismissed',
+                         triage_status = 'dismissed',
+                         triage_priority = 0,
+                         triage_reason = '已被同章节最新记忆更新覆盖'
+                     WHERE source = ?1
+                       AND status = 'pending'
+                       AND canonical_thread_id = ?2",
+                    params![clean_source, clean_prev_tid],
+                )
+                .map_err(|e| format!("覆盖旧记忆线索失败: {e}"))?
+        } else if !clean_title.is_empty() || !clean_updated_title.is_empty() {
+            self.conn
+                .execute(
+                    "UPDATE clues
+                     SET status = 'dismissed',
+                         triage_status = 'dismissed',
+                         triage_priority = 0,
+                         triage_reason = '已被同章节最新记忆更新覆盖'
+                     WHERE source = ?1
+                       AND status = 'pending'
+                       AND (title = ?2 OR title = ?3)",
+                    params![clean_source, clean_title, clean_updated_title],
+                )
+                .map_err(|e| format!("按标题覆盖旧记忆线索失败: {e}"))?
+        } else {
+            0
+        };
+        Ok(affected)
+    }
+
+    pub fn has_clue_with_canonical_thread_id(
+        &self,
+        canonical_thread_id: &str,
+    ) -> Result<bool, String> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM clues WHERE canonical_thread_id = ?1",
+                params![canonical_thread_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("查询线索哈希去重失败: {e}"))?;
+        Ok(count > 0)
+    }
+
+    pub fn count_clues_by_source(&self) -> Result<HashMap<String, usize>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT source, COUNT(*) FROM clues GROUP BY source")
+            .map_err(|e| format!("统计各源线索数量失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| format!("映射各源线索统计失败: {e}"))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (src, cnt) = row.map_err(|e| format!("读取各源线索统计失败: {e}"))?;
+            map.insert(src, cnt.max(0) as usize);
+        }
+        Ok(map)
+    }
+
+    pub fn get_disabled_ingest_sources(&self) -> Result<HashSet<String>, String> {
+        let raw = self.get_setting("ingest_disabled_sources", "[]")?;
+        let parsed: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(parsed
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect())
+    }
+
+    pub fn set_ingest_source_enabled(
+        &self,
+        source_id: &str,
+        enabled: bool,
+    ) -> Result<HashSet<String>, String> {
+        let normalized = source_id.trim().to_ascii_lowercase();
+        if !collector::is_known_ingest_source(&normalized) {
+            return Err(format!("未知的输入采集源: {source_id}"));
+        }
+        let mut disabled = self.get_disabled_ingest_sources()?;
+        if enabled {
+            disabled.remove(&normalized);
+        } else {
+            disabled.insert(normalized);
+        }
+        let mut sorted: Vec<String> = disabled.iter().cloned().collect();
+        sorted.sort();
+        let json_str = serde_json::to_string(&sorted)
+            .map_err(|e| format!("序列化输入采集源开关失败: {e}"))?;
+        self.set_setting("ingest_disabled_sources", &json_str)?;
+        Ok(disabled)
+    }
+
+    pub fn get_last_ingest_scanned_at(&self) -> Result<String, String> {
+        self.get_setting("last_ingest_scanned_at", "")
+    }
+
+    pub fn set_last_ingest_scanned_at(&self, ts: &str) -> Result<(), String> {
+        self.set_setting("last_ingest_scanned_at", ts)
+    }
+
+    pub fn get_ingest_state(&self) -> Result<IngestState, String> {
+        collector::build_ingest_state(self, &CollectorRoots::from_env())
+    }
+
+    pub fn toggle_ingest_source(
+        &self,
+        source_id: &str,
+        enabled: bool,
+    ) -> Result<IngestState, String> {
+        collector::toggle_ingest_source_with_roots(
+            self,
+            &CollectorRoots::from_env(),
+            source_id,
+            enabled,
+        )
+    }
+
+    pub fn get_clue(&self, clue_id: &str) -> Result<Clue, String> {
+        self.conn
+            .query_row(
+                "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                 FROM clues WHERE id = ?1",
+                params![clue_id],
+                Self::parse_clue_row,
+            )
+            .optional()
+            .map_err(|e| format!("查询线索失败: {e}"))?
+            .ok_or_else(|| format!("未找到对应线索: {clue_id}"))
+    }
+
+    pub fn list_clues(&self, status: Option<&str>) -> Result<Vec<Clue>, String> {
+        let status_filter = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+
+        let mut list = Vec::new();
+        if let Some(st) = status_filter {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                            title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                            triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                     FROM clues
+                     WHERE status = ?1
+                     ORDER BY triage_priority DESC, rowid DESC",
+                )
+                .map_err(|e| format!("查询线索列表失败: {e}"))?;
+            let rows = stmt
+                .query_map(params![st], Self::parse_clue_row)
+                .map_err(|e| format!("映射线索列表失败: {e}"))?;
+            for r in rows {
+                list.push(r.map_err(|e| format!("读取线索失败: {e}"))?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                            title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                            triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                     FROM clues
+                     ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'curated' THEN 1 ELSE 2 END, triage_priority DESC, rowid DESC",
+                )
+                .map_err(|e| format!("查询全部线索列表失败: {e}"))?;
+            let rows = stmt
+                .query_map([], Self::parse_clue_row)
+                .map_err(|e| format!("映射全部线索列表失败: {e}"))?;
+            for r in rows {
+                list.push(r.map_err(|e| format!("读取线索失败: {e}"))?);
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn apply_clue_triage(
+        &self,
+        clue_id: &str,
+        keep: bool,
+        priority: u8,
+        reason: &str,
+    ) -> Result<bool, String> {
+        self.apply_clue_triage_with_relations(clue_id, keep, priority, reason, "", "")
+    }
+
+    pub fn apply_clue_triage_with_relations(
+        &self,
+        clue_id: &str,
+        keep: bool,
+        priority: u8,
+        reason: &str,
+        related_note_id: &str,
+        related_skill_slug: &str,
+    ) -> Result<bool, String> {
+        let clean_reason = truncate_chars(reason.trim(), 120);
+        let clean_note_id = truncate_chars(related_note_id.trim(), 80);
+        let clean_skill_slug = truncate_chars(related_skill_slug.trim(), 80);
+        let affected = if keep {
+            let prio = priority.clamp(1, 5) as i64;
+            self.conn
+                .execute(
+                    "UPDATE clues
+                     SET triage_status = 'keep',
+                         triage_priority = ?1,
+                         triage_reason = ?2,
+                         related_note_id = ?3,
+                         related_skill_slug = ?4
+                     WHERE id = ?5 AND status = 'pending'",
+                    params![prio, clean_reason, clean_note_id, clean_skill_slug, clue_id],
+                )
+                .map_err(|e| format!("标记线索初筛保留失败: {e}"))?
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE clues
+                     SET status = 'dismissed',
+                         triage_status = 'dismissed',
+                         triage_priority = 0,
+                         triage_reason = ?1,
+                         related_note_id = ?2,
+                         related_skill_slug = ?3
+                     WHERE id = ?4 AND status = 'pending'",
+                    params![clean_reason, clean_note_id, clean_skill_slug, clue_id],
+                )
+                .map_err(|e| format!("标记线索初筛归档失败: {e}"))?
+        };
+        Ok(affected > 0)
+    }
+
+    pub fn restore_clue(&self, clue_id: &str) -> Result<Clue, String> {
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE clues
+                 SET status = 'pending', triage_status = 'keep', triage_priority = CASE WHEN triage_priority > 0 THEN triage_priority ELSE 4 END
+                 WHERE id = ?1 AND status = 'dismissed'",
+                params![clue_id],
+            )
+            .map_err(|e| format!("恢复已忽略线索失败: {e}"))?;
+        if affected == 0 {
+            return Err(format!("未找到可恢复的已忽略线索: {clue_id}"));
+        }
+        self.get_clue(clue_id)
+    }
+
+    pub fn get_clues_by_ids(&self, clue_ids: &[String]) -> Result<Vec<Clue>, String> {
+        let mut out = Vec::new();
+        for id in clue_ids {
+            if let Ok(clue) = self.get_clue(id) {
+                out.push(clue);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn dismiss_clue(&self, clue_id: &str) -> Result<(), String> {
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE clues SET status = 'dismissed' WHERE id = ?1",
+                params![clue_id],
+            )
+            .map_err(|e| format!("忽略线索失败: {e}"))?;
+        if affected == 0 {
+            return Err(format!("未找到对应线索: {clue_id}"));
+        }
+        Ok(())
+    }
+
+    /// 用户在界面上手动忽略线索：除标记状态外，额外记录忽略偏好供总编反哺
+    pub fn dismiss_clue_by_user(&self, clue_id: &str) -> Result<(), String> {
+        let meta: Option<(String, String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT project, signal_kind, title, summary FROM clues WHERE id = ?1",
+                params![clue_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("查询线索失败: {e}"))?;
+        self.dismiss_clue(clue_id)?;
+        if let Some((project, signal_kind, title, summary)) = meta {
+            let _ = self.record_dismissal_feedback(
+                &project,
+                &format!("线索·{signal_kind}"),
+                &title,
+                &summary,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_dismissal_feedback(
+        &self,
+        project: &str,
+        kind: &str,
+        title: &str,
+        summary: &str,
+    ) -> Result<(), String> {
+        let clean_project = project.trim();
+        let clean_kind = kind.trim();
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Ok(());
+        }
+        let already_exists = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM dismissal_feedback WHERE project = ?1 AND kind = ?2 AND title = ?3 LIMIT 1",
+                params![clean_project, clean_kind, clean_title],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("查询忽略偏好失败: {e}"))?
+            .is_some();
+        if already_exists {
+            return Ok(());
+        }
+        let short_summary: String = summary.trim().chars().take(160).collect();
+        self.conn
+            .execute(
+                "INSERT INTO dismissal_feedback (project, kind, title, summary, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![clean_project, clean_kind, clean_title, short_summary, now_str()],
+            )
+            .map_err(|e| format!("记录忽略偏好失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn record_clue_injected_notes(&self, clue_id: &str, note_ids: &[String]) -> Result<(), String> {
+        let clean_cid = clue_id.trim();
+        if clean_cid.is_empty() || note_ids.is_empty() {
+            return Ok(());
+        }
+        let mut clean_ids: Vec<String> = Vec::new();
+        for nid in note_ids {
+            let t = nid.trim();
+            if !t.is_empty() && !clean_ids.iter().any(|x| x == t) {
+                clean_ids.push(t.to_string());
+            }
+        }
+        if clean_ids.is_empty() {
+            return Ok(());
+        }
+        let json_str = serde_json::to_string(&clean_ids)
+            .map_err(|e| format!("序列化会话注入笔记账本失败: {e}"))?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO clue_session_notes (clue_id, note_ids_json) VALUES (?1, ?2)",
+                params![clean_cid, json_str],
+            )
+            .map_err(|e| format!("写入线索因果账本失败: {e}"))?;
+        Ok(())
+    }
+
+    fn load_all_clue_injected_notes(&self) -> HashMap<String, Vec<String>> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT clue_id, note_ids_json FROM clue_session_notes")
+        else {
+            return HashMap::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) else {
+            return HashMap::new();
+        };
+        let mut map = HashMap::new();
+        for (cid, raw) in rows.flatten() {
+            if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+                if !ids.is_empty() {
+                    map.insert(cid, ids);
+                }
+            }
+        }
+        map
+    }
+
+    pub fn list_dismissal_feedback(&self, limit: usize) -> Result<Vec<DismissalFeedbackItem>, String> {
+        let capped = limit.clamp(1, 200) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, project, kind, title, summary, created_at
+                 FROM dismissal_feedback ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("准备忽略偏好查询失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![capped], |row| {
+                Ok(DismissalFeedbackItem {
+                    id: row.get(0)?,
+                    project: row.get(1)?,
+                    kind: row.get(2)?,
+                    title: row.get(3)?,
+                    summary: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| format!("查询忽略偏好失败: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("读取忽略偏好失败: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    fn trim_note_session_usage_if_needed(&self) -> Result<(), String> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM note_session_usage", [], |r| r.get(0))
+            .unwrap_or(0);
+        if total > 6000 {
+            let excess = total - 6000;
+            self.conn
+                .execute(
+                    "DELETE FROM note_session_usage
+                     WHERE rowid IN (
+                         SELECT rowid FROM note_session_usage ORDER BY rowid ASC LIMIT ?1
+                     )",
+                    params![excess],
+                )
+                .map_err(|e| format!("清理历史会话使用记录失败: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn next_synthetic_session_id(prefix: &str) -> String {
+        let seq = SESSION_USAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = Local::now().timestamp_nanos_opt().unwrap_or(0);
+        format!("{prefix}-{}-{nanos}-{seq}", std::process::id())
+    }
+
+    /// 记录会话开场置顶常驻笔记（不累加 hit_count / exposed_count，仅用于会话关联上下文）
+    pub fn record_session_note_pinned(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        note_ids: &[String],
+    ) -> Result<u32, String> {
+        let clean_sid = session_id.trim();
+        if clean_sid.is_empty() || note_ids.is_empty() {
+            return Ok(0);
+        }
+        let clean_cwd = normalize_dir_path(cwd);
+        let now = now_str();
+        let mut inserted = 0u32;
+        let mut seen = HashSet::new();
+        for raw in note_ids {
+            let id = raw.trim();
+            if id.is_empty() || !seen.insert(id) {
+                continue;
+            }
+            let affected = self
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                     VALUES (?1, ?2, 'pinned', ?3, ?4)",
+                    params![clean_sid, id, clean_cwd, now],
+                )
+                .map_err(|e| format!("记录置顶常驻会话关联失败: {e}"))?;
+            inserted += affected as u32;
+        }
+        if inserted > 0 {
+            self.trim_note_session_usage_if_needed()?;
+        }
+        Ok(inserted)
+    }
+
+    /// 按会话去重记录笔记在开局「按需查阅目录」中的曝光次数（仅未置顶笔记累计）
+    pub fn record_session_note_exposures(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        note_ids: &[String],
+    ) -> Result<u32, String> {
+        let clean_sid = session_id.trim();
+        if clean_sid.is_empty() || note_ids.is_empty() {
+            return Ok(0);
+        }
+        let clean_cwd = normalize_dir_path(cwd);
+        let now = now_str();
+        let mut updated = 0u32;
+        let mut inserted_any = false;
+        let mut seen = HashSet::new();
+        for raw in note_ids {
+            let id = raw.trim();
+            if id.is_empty() || !seen.insert(id) {
+                continue;
+            }
+            let is_unpinned = self
+                .conn
+                .query_row(
+                    "SELECT pinned FROM notes WHERE id = ?1",
+                    params![id],
+                    |r| Ok(r.get::<_, i64>(0)? == 0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false);
+            if !is_unpinned {
+                continue;
+            }
+            let inserted = self
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                     VALUES (?1, ?2, 'expose', ?3, ?4)",
+                    params![clean_sid, id, clean_cwd, now],
+                )
+                .map_err(|e| format!("记录会话目录曝光失败: {e}"))?;
+            if inserted == 1 {
+                inserted_any = true;
+                let affected = self
+                    .conn
+                    .execute(
+                        "UPDATE notes SET exposed_count = exposed_count + 1 WHERE id = ?1 AND pinned = 0",
+                        params![id],
+                    )
+                    .map_err(|e| format!("记录笔记曝光失败: {e}"))?;
+                updated += affected as u32;
+            }
+        }
+        if inserted_any {
+            self.trim_note_session_usage_if_needed()?;
+        }
+        Ok(updated)
+    }
+
+    /// 按会话去重记录模型实际点阅全文（sevo_read）：同一会话多次读取只记 1 次 hit_count
+    pub fn record_session_note_read(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        note_id: &str,
+    ) -> Result<bool, String> {
+        let clean_sid = session_id.trim();
+        let clean_id = note_id.trim();
+        if clean_sid.is_empty() || clean_id.is_empty() {
+            return Ok(false);
+        }
+        let exists = self
+            .conn
+            .query_row("SELECT 1 FROM notes WHERE id = ?1", params![clean_id], |_| Ok(true))
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(false);
+        if !exists {
+            return Ok(false);
+        }
+        let clean_cwd = normalize_dir_path(cwd);
+        let now = now_str();
+        let inserted = self
+            .conn
+            .execute(
+                "INSERT OR IGNORE INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                 VALUES (?1, ?2, 'read', ?3, ?4)",
+                params![clean_sid, clean_id, clean_cwd, now],
+            )
+            .map_err(|e| format!("记录会话点阅失败: {e}"))?;
+        if inserted == 1 {
+            let affected = self
+                .conn
+                .execute(
+                    "UPDATE notes SET hit_count = hit_count + 1, last_hit_at = ?2 WHERE id = ?1",
+                    params![clean_id, now],
+                )
+                .map_err(|e| format!("记录笔记命中失败: {e}"))?;
+            self.trim_note_session_usage_if_needed()?;
+            return Ok(affected > 0);
+        }
+        Ok(false)
+    }
+
+    /// 查询某会话活跃使用的笔记 ID（event_kind IN ('pinned', 'read')），供线索采集关联上下文
+    pub fn lookup_active_notes_for_session(
+        &self,
+        session_hint: Option<&str>,
+        cwd_hint: Option<&str>,
+    ) -> Vec<String> {
+        let sid_opt = session_hint.map(str::trim).filter(|s| !s.is_empty());
+        let cwd_norm_opt = cwd_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_path_for_compare)
+            .filter(|s| !s.is_empty());
+
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        let push_for_session = |target_sid: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT note_id FROM note_session_usage
+                 WHERE session_id = ?1 AND event_kind IN ('pinned', 'read')
+                 ORDER BY rowid ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![target_sid], |row| row.get::<_, String>(0)) {
+                    for row in rows.flatten() {
+                        let t = row.trim();
+                        if !t.is_empty() && seen.insert(t.to_string()) {
+                            out.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        };
+
+        let find_latest_session_for_cwd = |target_cwd_norm: &str, require_colon: bool| -> Option<String> {
+            let sql = if require_colon {
+                "SELECT session_id, cwd FROM note_session_usage
+                 WHERE session_id LIKE '%:%' AND event_kind IN ('pinned', 'read') AND TRIM(cwd) != ''
+                 ORDER BY rowid DESC"
+            } else {
+                "SELECT session_id, cwd FROM note_session_usage
+                 WHERE event_kind IN ('pinned', 'read') AND TRIM(cwd) != ''
+                 ORDER BY rowid DESC"
+            };
+            let mut stmt = self.conn.prepare(sql).ok()?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .ok()?;
+            for row in rows.flatten() {
+                if normalize_path_for_compare(&row.1) == target_cwd_norm {
+                    return Some(row.0);
+                }
+            }
+            None
+        };
+
+        if let Some(sid) = sid_opt {
+            push_for_session(sid, &mut out, &mut seen);
+            if let Some(ref cn) = cwd_norm_opt {
+                if let Some(agent_cwd_sid) = find_latest_session_for_cwd(cn, true) {
+                    push_for_session(&agent_cwd_sid, &mut out, &mut seen);
+                }
+            }
+        }
+
+        if out.is_empty() {
+            if let Some(ref cn) = cwd_norm_opt {
+                if let Some(latest_sid) = find_latest_session_for_cwd(cn, false) {
+                    push_for_session(&latest_sid, &mut out, &mut seen);
+                }
+            }
+        }
+
+        out
+    }
+
+    /// 记录笔记被 AI 实际点阅（sevo_read），每次调用生成唯一合成会话 ID（供单测及独立调用使用）
+    pub fn record_note_hits(&self, note_ids: &[String]) -> Result<u32, String> {
+        let sid = Self::next_synthetic_session_id("synthetic-hit");
+        let mut updated = 0u32;
+        for raw in note_ids {
+            if self.record_session_note_read(&sid, "", raw)? {
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    /// 记录笔记在真实开局「按需查阅目录」中的曝光次数（仅未置顶笔记累计，每次生成唯一合成会话 ID）
+    pub fn record_note_exposures(&self, note_ids: &[String]) -> Result<u32, String> {
+        let sid = Self::next_synthetic_session_id("synthetic-expose");
+        self.record_session_note_exposures(&sid, "", note_ids)
+    }
+
+
+    /// 规范清洗存量待处理线索中的脏锚点（Markdown 链接/目录/正则噪音）与伪项目名（UUID/BotID/已删 Worktree/已同步仓库指纹）
+    pub fn sanitize_existing_clues(&self) -> Result<SanitizeCluesResult, String> {
+        let mappings = self.list_project_mapping_records().unwrap_or_default();
+        let identities = self.list_project_identities().unwrap_or_default();
+        let pending = self.list_clues(Some("pending"))?;
+        let scanned_count = pending.len();
+        let mut cleaned_anchors_count = 0usize;
+        let mut reclassified_projects_count = 0usize;
+
+        let mut updates: Vec<(String, String, String, bool, bool)> = Vec::new();
+        for clue in pending {
+            let cleaned_anchors = rsi::clean_clue_anchors(&clue.anchors);
+            let anchors_changed = cleaned_anchors != clue.anchors;
+
+            let raw_project_path = clue.project_path.as_deref().unwrap_or("");
+            let remote_aligned = if !raw_project_path.trim().is_empty() {
+                find_git_root(Path::new(raw_project_path))
+                    .and_then(|root| match_git_remote_identity(&identities, &root))
+                    .filter(|proj| !proj.eq_ignore_ascii_case(&clue.project))
+            } else {
+                None
+            };
+            let need_reclassify = clue_project_needs_reclassify(&clue) || remote_aligned.is_some();
+
+            let mut next_project = clue.project.clone();
+            if let Some(by_remote) = remote_aligned {
+                next_project = by_remote;
+            } else if need_reclassify {
+                if let Some(repo) = rsi::extract_repo_from_worktree_path(raw_project_path) {
+                    next_project = repo;
+                } else if let Some(repo) = clue
+                    .anchors
+                    .iter()
+                    .find_map(|raw| rsi::extract_repo_from_worktree_path(raw))
+                {
+                    next_project = repo;
+                } else {
+                    next_project = collector::classify_project_with_context(
+                        &mappings,
+                        &identities,
+                        &clue.anchors,
+                        if raw_project_path.trim().is_empty() {
+                            None
+                        } else {
+                            Some(raw_project_path)
+                        },
+                    );
+                }
+                if rsi::is_ephemeral_or_bogus_project_name(&next_project)
+                    || is_current_os_username(&next_project)
+                {
+                    next_project = "通用".to_string();
+                }
+            }
+
+            let project_changed = next_project != clue.project;
+            if anchors_changed || project_changed {
+                let anchors_json = serde_json::to_string(&cleaned_anchors)
+                    .map_err(|e| format!("序列化清洗后锚点失败: {e}"))?;
+                updates.push((
+                    clue.id,
+                    next_project,
+                    anchors_json,
+                    anchors_changed,
+                    project_changed,
+                ));
+            }
+        }
+
+        if !updates.is_empty() {
+            let tx = self
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启线索清洗事务失败: {e}"))?;
+            {
+                let mut stmt = tx
+                    .prepare("UPDATE clues SET project = ?1, anchors_json = ?2 WHERE id = ?3")
+                    .map_err(|e| format!("准备线索清洗语句失败: {e}"))?;
+                for (id, next_project, anchors_json, anchors_changed, project_changed) in updates {
+                    stmt.execute(params![next_project, anchors_json, id])
+                        .map_err(|e| format!("更新清洗后线索失败: {e}"))?;
+                    if anchors_changed {
+                        cleaned_anchors_count += 1;
+                    }
+                    if project_changed {
+                        reclassified_projects_count += 1;
+                    }
+                }
+            }
+            tx.commit()
+                .map_err(|e| format!("提交线索清洗事务失败: {e}"))?;
+        }
+
+        Ok(SanitizeCluesResult {
+            scanned_count,
+            cleaned_anchors_count,
+            reclassified_projects_count,
+        })
+    }
+
+    fn list_dismissed_rsi_pairs(&self) -> HashSet<String> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT pair_key FROM rsi_dismissed_pairs")
+        else {
+            return HashSet::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+            return HashSet::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn list_dismissed_rsi_pairs_pub(&self) -> HashSet<String> {
+        self.list_dismissed_rsi_pairs()
+    }
+
+    pub fn list_recent_dismissed_rsi_pairs(&self, limit: usize) -> Vec<String> {
+        let capped = limit.clamp(1, 100) as i64;
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT pair_key FROM rsi_dismissed_pairs ORDER BY rowid DESC LIMIT ?1")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![capped], |row| row.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub(super) fn clear_stale_anchor_dismissal(&self, note_id: &str) {
+        let trimmed = note_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let pair_key = format!("stale_anchor:{}", trimmed.to_ascii_lowercase());
+        let _ = self.conn.execute(
+            "DELETE FROM rsi_dismissed_pairs WHERE pair_key = ?1",
+            params![pair_key],
+        );
+    }
+
+    pub fn has_auto_heal_fingerprint(&self, fp: &str) -> bool {
+        let trimmed = fp.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let raw = self
+            .get_setting("auto_self_heal_fingerprints_json", "[]")
+            .unwrap_or_else(|_| "[]".to_string());
+        let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        list.iter().any(|item| item == trimmed)
+    }
+
+    pub fn record_auto_heal_fingerprint(&self, fp: &str) {
+        let trimmed = fp.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let raw = self
+            .get_setting("auto_self_heal_fingerprints_json", "[]")
+            .unwrap_or_else(|_| "[]".to_string());
+        let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        list.retain(|item| item != trimmed);
+        list.push(trimmed.to_string());
+        if list.len() > 200 {
+            let excess = list.len() - 200;
+            list.drain(0..excess);
+        }
+        if let Ok(json) = serde_json::to_string(&list) {
+            let _ = self.set_setting("auto_self_heal_fingerprints_json", &json);
+        }
+    }
+
+    pub fn clear_auto_heal_fingerprints_for_prefix(&self, prefix: &str) {
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let raw = self
+            .get_setting("auto_self_heal_fingerprints_json", "[]")
+            .unwrap_or_else(|_| "[]".to_string());
+        let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        let before = list.len();
+        list.retain(|item| !item.starts_with(trimmed));
+        if list.len() != before {
+            if let Ok(json) = serde_json::to_string(&list) {
+                let _ = self.set_setting("auto_self_heal_fingerprints_json", &json);
+            }
+        }
+    }
+
+    pub(super) fn clear_note_auto_heal_fingerprints(&self, note_id: &str) {
+        let trimmed = note_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("stale:{trimmed}:"));
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("rec:{trimmed}:"));
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("dupsrc:{trimmed}:"));
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("compact:{trimmed}:"));
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("dupmerge:{trimmed}:"));
+        let needle = format!(":{trimmed}:");
+        let raw = self
+            .get_setting("auto_self_heal_fingerprints_json", "[]")
+            .unwrap_or_else(|_| "[]".to_string());
+        let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        let before = list.len();
+        list.retain(|item| !(item.starts_with("dupmerge:") && item.contains(&needle)));
+        if list.len() != before {
+            if let Ok(json) = serde_json::to_string(&list) {
+                let _ = self.set_setting("auto_self_heal_fingerprints_json", &json);
+            }
+        }
+    }
+
+    /// 持久化标记复发对照对为「判定无关」，不再在健康体检中重复提醒
+    pub fn dismiss_rsi_recurrence(&self, clue_id: &str, target_id: &str) -> Result<(), String> {
+        let clue_trimmed = clue_id.trim();
+        let target_trimmed = target_id.trim();
+        if clue_trimmed.is_empty() || target_trimmed.is_empty() {
+            return Err("clue_id 与 target_id 均不能为空".to_string());
+        }
+        let target_lower = target_trimmed.to_ascii_lowercase();
+        let pair_key = format!("{clue_trimmed}:{target_lower}");
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO rsi_dismissed_pairs (pair_key, created_at) VALUES (?1, ?2)",
+                params![pair_key, now_str()],
+            )
+            .map_err(|e| format!("记录判定无关复发对失败: {e}"))?;
+
+        self.conn
+            .execute(
+                "UPDATE clues SET related_note_id = '' WHERE id = ?1 AND related_note_id = ?2",
+                params![clue_trimmed, target_trimmed],
+            )
+            .map_err(|e| format!("清理线索关联笔记失败: {e}"))?;
+        self.conn
+            .execute(
+                "UPDATE clues SET related_skill_slug = '' WHERE id = ?1 AND LOWER(related_skill_slug) = ?2",
+                params![clue_trimmed, target_lower],
+            )
+            .map_err(|e| format!("清理线索关联 Skill 失败: {e}"))?;
+
+        Ok(())
+    }
+
+    fn resolve_home_dir(&self) -> PathBuf {
+        self.home_override
+            .clone()
+            .unwrap_or_else(crate::agent_hub::user_home_dir)
+    }
+
+    fn collect_pending_proposal_targets(&self) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
+        let mut pending_note_ids: HashSet<String> = HashSet::new();
+        let mut pending_skill_slugs: HashSet<String> = HashSet::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT target_note_id, target_slug, COALESCE(target_type, 'note')
+             FROM proposals
+             WHERE status = 'pending'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (note_id, slug, target_type) = row;
+                    if target_type == "skill" {
+                        let clean = slug.trim().to_ascii_lowercase();
+                        if !clean.is_empty() {
+                            pending_skill_slugs.insert(clean);
+                        }
+                    } else {
+                        let clean = note_id.trim();
+                        if !clean.is_empty() {
+                            pending_note_ids.insert(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut pending_clue_ids: HashSet<String> = HashSet::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT c.id
+             FROM clues c
+             JOIN proposals p ON p.id = c.proposal_id
+             WHERE p.status = 'pending'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                for cid in rows.flatten() {
+                    let clean = cid.trim();
+                    if !clean.is_empty() {
+                        pending_clue_ids.insert(clean.to_string());
+                    }
+                }
+            }
+        }
+        (pending_note_ids, pending_skill_slugs, pending_clue_ids)
+    }
+
+    /// 显式刷新知识库健康与自进化持久化诊断表 `rsi_diagnostics`（仅检查确定性路径锚点、复发线索与 Skill 非漂移问题）
+    pub fn refresh_rsi_diagnostics(&self) -> Result<RsiHealthReport, String> {
+        let summaries = self.search_notes(None, Some("personal"), None)?;
+        let note_meta: HashMap<String, &NoteSummary> = summaries
+            .iter()
+            .map(|n| (n.id.clone(), n))
+            .collect();
+
+        // 项目 → 已绑定且存在的本地目录
+        let mut project_dirs: HashMap<String, Vec<String>> = HashMap::new();
+        for group in self.list_project_mappings()? {
+            let dirs: Vec<String> = group
+                .paths
+                .iter()
+                .filter(|p| p.exists)
+                .map(|p| p.dir_path.clone())
+                .collect();
+            if !dirs.is_empty() {
+                project_dirs.insert(group.project, dirs);
+            }
+        }
+
+        let dismissed_pairs = self.list_dismissed_rsi_pairs();
+
+        // 统计每个项目关联的不同仓库指纹数，用于识别多仓归并项目
+        let mut project_repo_identities: HashMap<String, HashSet<String>> = HashMap::new();
+        for ident in self.list_project_identities().unwrap_or_default() {
+            let proj = ident.project.trim();
+            let repo_id = ident.repo_identity.trim();
+            if !proj.is_empty() && !repo_id.is_empty() {
+                project_repo_identities
+                    .entry(proj.to_string())
+                    .or_default()
+                    .insert(repo_id.to_ascii_lowercase());
+            }
+        }
+
+        struct DiagRow {
+            diag_key: String,
+            diag_kind: String,
+            project: String,
+            target_id: String,
+            target_version: u32,
+            related_clue_id: String,
+            payload_json: String,
+        }
+        let mut rows_to_persist: Vec<DiagRow> = Vec::new();
+
+        // 1. 仅检查确定性相对文件路径缺失（绝不把未经模型核实的反引号符号零命中塞入 UI 过时红字）
+        let empty_identities: HashSet<String> = HashSet::new();
+        let mut stale_count = 0usize;
+        for summary in &summaries {
+            if dismissed_pairs.contains(&format!("stale_anchor:{}", summary.id.to_ascii_lowercase()))
+            {
+                continue;
+            }
+            let Some(dirs) = project_dirs.get(&summary.project) else {
+                continue;
+            };
+            let Ok(detail) = self.read_note(&summary.id) else {
+                continue;
+            };
+            let repo_ids = project_repo_identities
+                .get(&summary.project)
+                .unwrap_or(&empty_identities);
+            let multi_repo_project = is_note_multi_repo_scoped(
+                &summary.project,
+                dirs,
+                repo_ids,
+                &detail.title,
+                &detail.content,
+            );
+            let missing =
+                rsi::find_missing_anchors_scoped(&detail.content, dirs, multi_repo_project);
+            if !missing.is_empty() {
+                let item = RsiStaleAnchorItem {
+                    note_id: summary.id.clone(),
+                    project: summary.project.clone(),
+                    title: summary.title.clone(),
+                    missing_anchors: missing,
+                };
+                if let Ok(payload_json) = serde_json::to_string(&item) {
+                    rows_to_persist.push(DiagRow {
+                        diag_key: format!("stale_anchor:{}", summary.id),
+                        diag_kind: "stale_anchor".to_string(),
+                        project: summary.project.clone(),
+                        target_id: summary.id.clone(),
+                        target_version: detail.version,
+                        related_clue_id: String::new(),
+                        payload_json,
+                    });
+                    stale_count += 1;
+                    if stale_count >= 60 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. 同类踩坑复发检测 + 命中后仍复发反向质检（先静默规范清洗存量待处理线索）
+        let clue_injected_map = self.load_all_clue_injected_notes();
+        let mut pending_clues = self.list_clues(Some("pending"))?;
+        if !pending_clues.is_empty() {
+            let has_dirty_clues = pending_clues.iter().any(|clue| {
+                rsi::clean_clue_anchors(&clue.anchors) != clue.anchors
+                    || clue_project_needs_reclassify(clue)
+            });
+            if has_dirty_clues {
+                let _ = self.sanitize_existing_clues();
+                pending_clues = self.list_clues(Some("pending"))?;
+            }
+
+            let mut note_cache: HashMap<String, Vec<(String, String, String, String)>> =
+                HashMap::new();
+            let load_notes = |project: &str,
+                              cache: &mut HashMap<String, Vec<(String, String, String, String)>>|
+             -> Vec<(String, String, String, String)> {
+                let mut out: Vec<(String, String, String, String)> = Vec::new();
+                for scope_project in [project, "通用"] {
+                    let entries = cache.entry(scope_project.to_string()).or_insert_with(|| {
+                        summaries
+                            .iter()
+                            .filter(|n| n.project == scope_project)
+                            .map(|n| {
+                                let content = self
+                                    .read_note(&n.id)
+                                    .map(|d| d.content)
+                                    .unwrap_or_else(|_| n.excerpt.clone());
+                                (
+                                    n.id.clone(),
+                                    n.title.clone(),
+                                    n.trigger_hint.clone(),
+                                    content,
+                                )
+                            })
+                            .collect()
+                    });
+                    out.extend(entries.iter().cloned());
+                }
+                out
+            };
+
+            let mut seen_pair: HashSet<(String, String)> = HashSet::new();
+            let mut rec_count = 0usize;
+            for clue in pending_clues.iter().take(400) {
+                if matches!(
+                    clue.signal_kind.as_str(),
+                    "外部记忆" | "仓库规则" | "全局规则" | "记忆规则"
+                ) || clue.title.starts_with("仓库规则(")
+                    || clue.title.starts_with("仓库规则更新(")
+                {
+                    continue;
+                }
+                let raw_project_path = clue.project_path.as_deref().unwrap_or("");
+                let effective_project = rsi::extract_repo_from_worktree_path(raw_project_path)
+                    .or_else(|| {
+                        clue.anchors
+                            .iter()
+                            .find_map(|a| rsi::extract_repo_from_worktree_path(a))
+                    })
+                    .unwrap_or_else(|| clue.project.clone());
+
+                let mut session_injected_ids: Vec<String> = clue_injected_map
+                    .get(&clue.id)
+                    .cloned()
+                    .unwrap_or_default();
+                for live_id in crate::agent_hub::lookup_injected_notes_for_session(
+                    &self.data_dir,
+                    clue.canonical_thread_id.as_deref(),
+                    clue.project_path.as_deref(),
+                ) {
+                    if !session_injected_ids.iter().any(|x| x == &live_id) {
+                        session_injected_ids.push(live_id);
+                    }
+                }
+
+                let matched_note = if !clue.triage_status.trim().is_empty() {
+                    let rel_id = clue.related_note_id.trim();
+                    if rel_id.is_empty() {
+                        continue;
+                    }
+                    note_meta.get(rel_id).map(|m| {
+                        let reason = if !clue.triage_reason.trim().is_empty() {
+                            format!("快模型识别：{}", clue.triage_reason.trim())
+                        } else {
+                            "快模型识别为同一机制踩坑复发".to_string()
+                        };
+                        (m.id.clone(), m.title.clone(), reason, true)
+                    })
+                } else {
+                    let notes = load_notes(&effective_project, &mut note_cache);
+                    let deterministic = if notes.is_empty() {
+                        None
+                    } else {
+                        rsi::detect_clue_note_recurrence(
+                            &clue.title,
+                            &clue.summary,
+                            &clue.anchors,
+                            &notes,
+                        )
+                    };
+                    if deterministic.is_some() {
+                        deterministic
+                    } else if !session_injected_ids.is_empty() {
+                        let core_anchors = rsi::filter_display_clue_anchors(&clue.anchors);
+                        let mut causal_match = None;
+                        if !core_anchors.is_empty() {
+                            'inj_outer: for inj_id in &session_injected_ids {
+                                if dismissed_pairs
+                                    .contains(&format!("{}:{}", clue.id, inj_id.to_ascii_lowercase()))
+                                {
+                                    continue;
+                                }
+                                let Ok(detail) = self.read_note(inj_id) else {
+                                    continue;
+                                };
+                                if detail.scope != "personal" {
+                                    continue;
+                                }
+                                let note_anchors: Vec<String> = rsi::extract_code_anchors(&detail.content)
+                                    .into_iter()
+                                    .map(|a| a.to_ascii_lowercase())
+                                    .collect();
+                                let content_lower = detail.content.to_ascii_lowercase();
+                                for anchor in &core_anchors {
+                                    let a_lower = anchor.to_ascii_lowercase();
+                                    let anchor_hit = note_anchors.iter().any(|na| {
+                                        na == &a_lower
+                                            || na.ends_with(&format!("/{a_lower}"))
+                                            || a_lower.ends_with(&format!("/{na}"))
+                                    }) || content_lower.contains(&a_lower);
+                                    if anchor_hit {
+                                        causal_match = Some((
+                                            detail.id,
+                                            detail.title,
+                                            format!(
+                                                "本场会话已注入该笔记但仍发生同类纠偏/踩坑（共享核心锚点：{anchor}）"
+                                            ),
+                                            true,
+                                        ));
+                                        break 'inj_outer;
+                                    }
+                                }
+                            }
+                        }
+                        causal_match
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some((note_id, note_title, mut reason, high_confidence_match)) = matched_note {
+                    if dismissed_pairs
+                        .contains(&format!("{}:{}", clue.id, note_id.to_ascii_lowercase()))
+                    {
+                        continue;
+                    }
+                    if !seen_pair.insert((clue.id.clone(), note_id.clone())) {
+                        continue;
+                    }
+                    let meta = note_meta.get(&note_id).copied();
+                    let note_hit_count = meta.map(|m| m.hit_count).unwrap_or(0);
+                    let note_pinned = meta.map(|m| m.pinned).unwrap_or(false);
+                    let target_version = meta.map(|m| m.version).unwrap_or(0);
+                    let causal_injected = session_injected_ids.iter().any(|id| id == &note_id);
+                    if causal_injected && !reason.contains("本场会话已注入该笔记") {
+                        reason = format!("本场会话已注入该笔记但仍发生同类纠偏/踩坑（{reason}）");
+                    }
+                    let post_hit = causal_injected
+                        || meta
+                            .map(|m| {
+                                let hit_then_recurred = m.hit_count > 0
+                                    && !m.last_hit_at.is_empty()
+                                    && clue.created_at.as_str() >= m.last_hit_at.as_str();
+                                let pinned_anchor_recurred = m.pinned
+                                    && high_confidence_match
+                                    && clue.created_at.as_str() >= m.updated_at.as_str();
+                                hit_then_recurred || pinned_anchor_recurred
+                            })
+                            .unwrap_or(false);
+                    let note_excerpt = self
+                        .read_note(&note_id)
+                        .ok()
+                        .map(|d| build_pinned_digest(&d.content, 220))
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| meta.map(|m| m.excerpt.clone()))
+                        .unwrap_or_default();
+
+                    let item = RsiRecurringItem {
+                        clue_id: clue.id.clone(),
+                        clue_title: clue.title.clone(),
+                        note_id: note_id.clone(),
+                        project: effective_project.clone(),
+                        note_title,
+                        reason,
+                        recurrence_kind: if post_hit {
+                            "post_hit_recurrence".to_string()
+                        } else {
+                            "recall_miss".to_string()
+                        },
+                        note_hit_count,
+                        note_pinned,
+                        clue_summary: clue.summary.clone(),
+                        clue_signal_kind: clue.signal_kind.clone(),
+                        clue_priority: clue.triage_priority,
+                        clue_created_at: clue.created_at.clone(),
+                        clue_anchors: rsi::filter_display_clue_anchors(&clue.anchors),
+                        note_trigger_hint: meta
+                            .map(|m| m.trigger_hint.clone())
+                            .unwrap_or_default(),
+                        note_excerpt,
+                    };
+                    if let Ok(payload_json) = serde_json::to_string(&item) {
+                        rows_to_persist.push(DiagRow {
+                            diag_key: format!("recurrence:{}:{}", clue.id, note_id),
+                            diag_kind: "recurrence".to_string(),
+                            project: effective_project,
+                            target_id: note_id,
+                            target_version,
+                            related_clue_id: clue.id.clone(),
+                            payload_json,
+                        });
+                        rec_count += 1;
+                        if rec_count >= 48 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 工作流 Skill 非 drift 诊断项（stale_anchor / post_use_correction / overlap）
+        let all_repo_dirs: Vec<String> = project_dirs
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        let home_dir = self.resolve_home_dir();
+        let skill_issues = crate::skill_hub::compute_skill_rsi_issues(
+            &self.data_dir,
+            &home_dir,
+            self,
+            &all_repo_dirs,
+            &pending_clues,
+        );
+        for item in skill_issues {
+            if item.issue_kind == "drift" {
+                continue;
+            }
+            let slug_lower = item.slug.trim().to_ascii_lowercase();
+            if item.issue_kind == "post_use_correction"
+                && !item.related_clue_id.trim().is_empty()
+                && dismissed_pairs.contains(&format!(
+                    "{}:{}",
+                    item.related_clue_id.trim(),
+                    slug_lower
+                ))
+            {
+                continue;
+            }
+            if let Ok(payload_json) = serde_json::to_string(&item) {
+                rows_to_persist.push(DiagRow {
+                    diag_key: format!(
+                        "skill_issue:{}:{}:{}:{}",
+                        item.issue_kind,
+                        slug_lower,
+                        item.related_clue_id.trim(),
+                        item.overlap_slug.trim().to_ascii_lowercase()
+                    ),
+                    diag_kind: "skill_issue".to_string(),
+                    project: String::new(),
+                    target_id: item.slug.clone(),
+                    target_version: 0,
+                    related_clue_id: item.related_clue_id.clone(),
+                    payload_json,
+                });
+            }
+        }
+
+        // 4. 事务落盘到 rsi_diagnostics 并更新 rsi_last_checked_at
+        let now = now_str();
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("开启刷新诊断事务失败: {e}"))?;
+        tx.execute("DELETE FROM rsi_diagnostics", [])
+            .map_err(|e| format!("清理旧诊断记录失败: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO rsi_diagnostics
+                     (diag_key, diag_kind, project, target_id, target_version, related_clue_id, payload_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(|e| format!("准备写入诊断记录失败: {e}"))?;
+            for row in rows_to_persist {
+                stmt.execute(params![
+                    row.diag_key,
+                    row.diag_kind,
+                    row.project,
+                    row.target_id,
+                    row.target_version,
+                    row.related_clue_id,
+                    row.payload_json,
+                    now
+                ])
+                .map_err(|e| format!("写入诊断记录失败: {e}"))?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('rsi_last_checked_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now],
+        )
+        .map_err(|e| format!("更新体检时间戳失败: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("提交刷新诊断事务失败: {e}"))?;
+
+        self.get_rsi_health_report()
+    }
+
+    /// 轻量读取知识库健康与自进化体检报告（O(1) SQLite 读取 + 实时动态失效过滤，绝不扫描仓库源码或遍历笔记正文）
+    pub fn get_rsi_health_report(&self) -> Result<RsiHealthReport, String> {
+        let last_checked_at = self.get_setting("rsi_last_checked_at", "")?;
+        if last_checked_at.trim().is_empty() {
+            return self.refresh_rsi_diagnostics();
+        }
+
+        let (total_notes, total_hits, global_note_count): (usize, u64, usize) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(hit_count), 0),
+                        COALESCE(SUM(CASE WHEN project = '通用' THEN 1 ELSE 0 END), 0)
+                 FROM notes
+                 WHERE scope = 'personal'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as usize,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                        row.get::<_, i64>(2)?.max(0) as usize,
+                    ))
+                },
+            )
+            .map_err(|e| format!("汇总个人笔记指标失败: {e}"))?;
+
+        let dismissal_feedback_count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM dismissal_feedback", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|v| v.max(0) as usize)
+            .unwrap_or(0);
+
+        let mut note_versions: HashMap<String, u32> = HashMap::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, version FROM notes WHERE scope = 'personal'")
+        {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            }) {
+                for (id, ver) in rows.flatten() {
+                    note_versions.insert(id, ver);
+                }
+            }
+        }
+
+        let mut active_pending_clues: HashSet<String> = HashSet::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id FROM clues WHERE status = 'pending'")
+        {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                for cid in rows.flatten() {
+                    active_pending_clues.insert(cid);
+                }
+            }
+        }
+
+        let dismissed_pairs = self.list_dismissed_rsi_pairs();
+        let (pending_note_ids, pending_skill_slugs, pending_clue_ids) =
+            self.collect_pending_proposal_targets();
+
+        // 从持久化表读取诊断项并做实时动态过滤
+        let mut stale_anchors: Vec<RsiStaleAnchorItem> = Vec::new();
+        let mut recurring_pitfalls: Vec<RsiRecurringItem> = Vec::new();
+        let mut skill_issues: Vec<RsiSkillIssueItem> = Vec::new();
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT diag_kind, target_id, target_version, related_clue_id, payload_json
+                     FROM rsi_diagnostics
+                     ORDER BY rowid ASC",
+                )
+                .map_err(|e| format!("读取持久化健康诊断失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, u32>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|e| format!("映射健康诊断记录失败: {e}"))?;
+
+            for row in rows.flatten() {
+                let (diag_kind, target_id, target_version, related_clue_id, payload_json) = row;
+                let clue_trimmed = related_clue_id.trim();
+                if !clue_trimmed.is_empty()
+                    && (!active_pending_clues.contains(clue_trimmed)
+                        || pending_clue_ids.contains(clue_trimmed))
+                {
+                    continue;
+                }
+                match diag_kind.as_str() {
+                    "stale_anchor" => {
+                        if stale_anchors.len() >= 30 {
+                            continue;
+                        }
+                        if note_versions.get(&target_id) != Some(&target_version) {
+                            continue;
+                        }
+                        if pending_note_ids.contains(&target_id) {
+                            continue;
+                        }
+                        if dismissed_pairs
+                            .contains(&format!("stale_anchor:{}", target_id.to_ascii_lowercase()))
+                        {
+                            continue;
+                        }
+                        if let Ok(item) = serde_json::from_str::<RsiStaleAnchorItem>(&payload_json) {
+                            stale_anchors.push(item);
+                        }
+                    }
+                    "recurrence" => {
+                        if recurring_pitfalls.len() >= 24 {
+                            continue;
+                        }
+                        if note_versions.get(&target_id) != Some(&target_version) {
+                            continue;
+                        }
+                        if pending_note_ids.contains(&target_id) {
+                            continue;
+                        }
+                        if dismissed_pairs
+                            .contains(&format!("{clue_trimmed}:{}", target_id.to_ascii_lowercase()))
+                        {
+                            continue;
+                        }
+                        if let Ok(item) = serde_json::from_str::<RsiRecurringItem>(&payload_json) {
+                            recurring_pitfalls.push(item);
+                        }
+                    }
+                    "skill_issue" => {
+                        let slug_lower = target_id.trim().to_ascii_lowercase();
+                        if pending_skill_slugs.contains(&slug_lower) {
+                            continue;
+                        }
+                        if !self
+                            .data_dir
+                            .join("skills")
+                            .join(&target_id)
+                            .join("SKILL.md")
+                            .is_file()
+                        {
+                            continue;
+                        }
+                        if let Ok(item) = serde_json::from_str::<RsiSkillIssueItem>(&payload_json) {
+                            if item.issue_kind == "drift" {
+                                continue;
+                            }
+                            if item.issue_kind == "post_use_correction"
+                                && !item.related_clue_id.trim().is_empty()
+                                && dismissed_pairs.contains(&format!(
+                                    "{}:{}",
+                                    item.related_clue_id.trim(),
+                                    slug_lower
+                                ))
+                            {
+                                continue;
+                            }
+                            skill_issues.push(item);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        recurring_pitfalls.sort_by(|a, b| {
+            let a_sev = if a.recurrence_kind == "post_hit_recurrence" { 0 } else { 1 };
+            let b_sev = if b.recurrence_kind == "post_hit_recurrence" { 0 } else { 1 };
+            a_sev.cmp(&b_sev).then_with(|| b.note_hit_count.cmp(&a.note_hit_count))
+        });
+
+        // 沉睡条目直接由 SQLite 实时过滤查询
+        let mut dormant_notes: Vec<RsiDormantNoteItem> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, project, title, updated_at, exposed_count
+                     FROM notes
+                     WHERE scope = 'personal'
+                       AND pinned = 0
+                       AND hit_count = 0
+                       AND exposed_count >= ?1
+                     ORDER BY exposed_count DESC, updated_at ASC",
+                )
+                .map_err(|e| format!("查询沉睡笔记失败: {e}"))?;
+            let rows = stmt
+                .query_map(params![DORMANT_EXPOSURE_THRESHOLD], |row| {
+                    Ok(RsiDormantNoteItem {
+                        note_id: row.get(0)?,
+                        project: row.get(1)?,
+                        title: row.get(2)?,
+                        updated_at: row.get(3)?,
+                        exposed_count: row.get(4)?,
+                    })
+                })
+                .map_err(|e| format!("映射沉睡笔记失败: {e}"))?;
+            for item in rows.flatten() {
+                if pending_note_ids.contains(&item.note_id)
+                    || dismissed_pairs
+                        .contains(&format!("dormant:{}", item.note_id.to_ascii_lowercase()))
+                {
+                    continue;
+                }
+                dormant_notes.push(item);
+                if dormant_notes.len() >= 30 {
+                    break;
+                }
+            }
+        }
+
+        // 合并轻量实时计算的托管 Skill 副本 drift 项
+        let home_dir = self.resolve_home_dir();
+        skill_issues.extend(crate::skill_hub::compute_skill_drift_issues(
+            &self.data_dir,
+            &home_dir,
+        ));
+
+        Ok(RsiHealthReport {
+            checked_at: last_checked_at,
+            total_notes,
+            total_hits,
+            global_note_count,
+            dismissal_feedback_count,
+            dirty_clue_count: 0,
+            stale_anchors,
+            recurring_pitfalls,
+            dormant_notes,
+            skill_issues,
+        })
+    }
+
+    pub fn mark_clues_curated(&self, clue_ids: &[String], proposal_id: &str) -> Result<usize, String> {
+        let mut updated = 0;
+        for clue_id in clue_ids {
+            let trimmed = clue_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let affected = self
+                .conn
+                .execute(
+                    "UPDATE clues SET status = 'curated', proposal_id = ?1 WHERE id = ?2",
+                    params![proposal_id, trimmed],
+                )
+                .map_err(|e| format!("更新线索提炼状态失败: {e}"))?;
+            updated += affected;
+        }
+        Ok(updated)
+    }
+
+    pub fn clear_processed_clues(&self) -> Result<usize, String> {
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM clues WHERE status IN ('curated', 'dismissed')",
+                [],
+            )
+            .map_err(|e| format!("清理已处理线索失败: {e}"))?;
+        Ok(affected)
+    }
+
+    pub fn count_source_cursors(&self, source: &str) -> Result<usize, String> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM source_cursors WHERE source = ?1",
+                params![source],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计源游标失败: {e}"))?;
+        Ok(count as usize)
+    }
+
+    pub fn get_source_cursor(
+        &self,
+        source: &str,
+        locator: &str,
+    ) -> Result<Option<SourceCursor>, String> {
+        self.conn
+            .query_row(
+                "SELECT source, locator, mtime_ms, byte_offset, last_seq, extra_json, updated_at
+                 FROM source_cursors WHERE source = ?1 AND locator = ?2",
+                params![source, locator],
+                |row| {
+                    Ok(SourceCursor {
+                        source: row.get(0)?,
+                        locator: row.get(1)?,
+                        mtime_ms: row.get(2)?,
+                        byte_offset: row.get(3)?,
+                        last_seq: row.get(4)?,
+                        extra_json: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("读取源游标失败: {e}"))
+    }
+
+    pub fn upsert_source_cursor(&self, cursor: &SourceCursor) -> Result<(), String> {
+        let updated_at = if cursor.updated_at.trim().is_empty() {
+            now_str()
+        } else {
+            cursor.updated_at.clone()
+        };
+        self.conn
+            .execute(
+                "INSERT INTO source_cursors (source, locator, mtime_ms, byte_offset, last_seq, extra_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(source, locator) DO UPDATE SET
+                    mtime_ms = excluded.mtime_ms,
+                    byte_offset = excluded.byte_offset,
+                    last_seq = excluded.last_seq,
+                    extra_json = excluded.extra_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    cursor.source,
+                    cursor.locator,
+                    cursor.mtime_ms,
+                    cursor.byte_offset,
+                    cursor.last_seq,
+                    cursor.extra_json,
+                    updated_at
+                ],
+            )
+            .map_err(|e| format!("保存源游标失败: {e}"))?;
+        Ok(())
+    }
+
+    // ==================== Project Mappings & Discovery ====================
+
+}
