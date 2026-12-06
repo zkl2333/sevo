@@ -1584,8 +1584,9 @@ pub(super) fn save_editor_error_log(data_dir: &Path, engine: &str, detail: &str)
     let log_dir = data_dir.join("logs");
     if fs::create_dir_all(&log_dir).is_ok() {
         let log_path = log_dir.join("editor_last_error.txt");
+        let redacted_detail = acp::redact_sensitive_text(detail);
         let content = format!(
-            "[{}] engine={engine}\n{detail}\n",
+            "[{}] engine={engine}\n{redacted_detail}\n",
             Local::now().format("%Y-%m-%d %H:%M:%S")
         );
         let _ = fs::write(log_path, content);
@@ -1650,6 +1651,10 @@ pub(super) fn invoke_curator_cli(
                 let m = engine.model.trim();
                 if m.is_empty() { None } else { Some(m) }
             };
+            let selected_effort = {
+                let e = engine.reasoning_effort.trim();
+                if e.is_empty() { None } else { Some(e) }
+            };
             acp::run_acp_prompt(
                 bin_path,
                 &engine.args,
@@ -1657,6 +1662,7 @@ pub(super) fn invoke_curator_cli(
                 workdir,
                 &extra_dirs,
                 selected_model,
+                selected_effort,
                 &acp_prompt,
                 structured_sink,
                 idle_timeout,
@@ -1678,9 +1684,28 @@ pub(super) fn invoke_curator_cli(
                 .arg("--sandbox")
                 .arg("--print-timeout")
                 .arg("0s");
-            let has_model_arg = engine.args.iter().any(|a| a == "--model" || a == "-m");
+            let has_model_arg = engine
+                .args
+                .iter()
+                .any(|a| a == "--model" || a == "-m" || a.starts_with("--model="));
             if !engine.model.trim().is_empty() && !has_model_arg {
                 cmd.arg("--model").arg(engine.model.trim());
+            }
+            let has_effort_arg = engine
+                .args
+                .iter()
+                .any(|a| a == "--effort" || a.starts_with("--effort="));
+            if !has_effort_arg {
+                match engine.reasoning_effort.trim().to_ascii_lowercase().as_str() {
+                    "low" | "medium" | "high" | "xhigh" | "max" => {
+                        cmd.arg("--effort")
+                            .arg(engine.reasoning_effort.trim().to_ascii_lowercase());
+                    }
+                    "off" | "none" => {
+                        cmd.arg("--effort").arg("low");
+                    }
+                    _ => {}
+                }
             }
             for arg in &engine.args {
                 cmd.arg(arg);
@@ -1695,7 +1720,11 @@ pub(super) fn invoke_curator_cli(
                 cancel.clone(),
             )?;
             if code != 0 && stdout.trim().is_empty() {
-                return Err(format!("agy 执行失败 (exit {code}): {}", truncate_chars(&stderr, 400)));
+                let safe_err = acp::redact_sensitive_text(&stderr);
+                return Err(format!(
+                    "agy 执行失败 (exit {code}): {}",
+                    truncate_chars(&safe_err, 400)
+                ));
             }
             Ok((stdout, stderr))
         }
@@ -1768,9 +1797,10 @@ pub(super) fn invoke_curator_cli(
                 }
             }
             if code != 0 {
+                let safe_err = acp::redact_sensitive_text(&stderr);
                 return Err(format!(
                     "codex 执行失败 (exit {code}): {}",
-                    truncate_chars(&stderr, 400)
+                    truncate_chars(&safe_err, 400)
                 ));
             }
             Ok((stdout, stderr))
@@ -1789,14 +1819,20 @@ pub(super) fn invoke_curator_cli(
                 .arg("--permission-mode")
                 .arg("dontAsk")
                 .arg("--disable-slash-commands");
-            let has_model_arg = engine.args.iter().any(|a| a == "--model");
+            let has_model_arg = engine
+                .args
+                .iter()
+                .any(|a| a == "--model" || a.starts_with("--model="));
             if !engine.model.trim().is_empty() && !has_model_arg {
                 cmd.arg("--model").arg(engine.model.trim());
             }
-            let has_effort_arg = engine.args.iter().any(|a| a == "--effort");
+            let has_effort_arg = engine
+                .args
+                .iter()
+                .any(|a| a == "--effort" || a.starts_with("--effort="));
             if !has_effort_arg {
                 match engine.reasoning_effort.trim().to_ascii_lowercase().as_str() {
-                    "low" | "medium" | "high" => {
+                    "low" | "medium" | "high" | "xhigh" | "max" => {
                         cmd.arg("--effort")
                             .arg(engine.reasoning_effort.trim().to_ascii_lowercase());
                     }
@@ -1816,9 +1852,10 @@ pub(super) fn invoke_curator_cli(
                 cancel.clone(),
             )?;
             if code != 0 && stdout.trim().is_empty() {
+                let safe_err = acp::redact_sensitive_text(&stderr);
                 return Err(format!(
                     "claude 执行失败 (exit {code}): {}",
-                    truncate_chars(&stderr, 400)
+                    truncate_chars(&safe_err, 400)
                 ));
             }
             Ok((stdout, stderr))

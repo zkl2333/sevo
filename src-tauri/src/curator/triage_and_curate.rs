@@ -1124,7 +1124,7 @@ pub fn curate_clues_with_cli(
     ) {
         Ok(out) => out,
         Err(err) => {
-            if !err.contains("取消") {
+            if !err.contains("已手动取消") {
                 save_editor_error_log(&data_dir, &chosen_engine.id, &err);
             }
             return Err(err);
