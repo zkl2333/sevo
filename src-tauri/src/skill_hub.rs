@@ -240,6 +240,10 @@ fn is_skipped_skill_subdir(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         ".git"
+            | ".github"
+            | ".claude-plugin"
+            | ".codex-plugin"
+            | ".agents"
             | "node_modules"
             | ".venv"
             | "venv"
@@ -2088,5 +2092,41 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_copy_skill_dir_contents_skips_scaffolding_hidden_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-skill-copy-skip-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(src.join("scripts")).unwrap();
+        fs::create_dir_all(src.join(".git")).unwrap();
+        fs::create_dir_all(src.join(".github/workflows")).unwrap();
+        fs::create_dir_all(src.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(src.join(".codex-plugin")).unwrap();
+        fs::create_dir_all(src.join(".agents")).unwrap();
+
+        fs::write(src.join("SKILL.md"), "---\nname: demo\ndescription: \"demo\"\n---\n").unwrap();
+        fs::write(src.join("scripts/run.sh"), "echo ok\n").unwrap();
+        fs::write(src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(src.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+        fs::write(src.join(".claude-plugin/plugin.json"), "{}").unwrap();
+        fs::write(src.join(".codex-plugin/plugin.json"), "{}").unwrap();
+        fs::write(src.join(".agents/config.json"), "{}").unwrap();
+
+        copy_skill_dir_contents(&src, &dst).unwrap();
+        assert!(dst.join("SKILL.md").is_file());
+        assert!(dst.join("scripts/run.sh").is_file());
+        assert!(!dst.join(".git").exists());
+        assert!(!dst.join(".github").exists());
+        assert!(!dst.join(".claude-plugin").exists());
+        assert!(!dst.join(".codex-plugin").exists());
+        assert!(!dst.join(".agents").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

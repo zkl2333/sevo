@@ -1,6 +1,6 @@
 [package]
 name = "sevo"
-version = "0.7.4"
+version = "0.7.5"
 description = "Sevo 桌面知识工作台"
 authors = ["zkl <i@zkl2333.com>"]
 edition = "2021"

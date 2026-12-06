@@ -692,10 +692,12 @@ async fn self_heal_rsi_note(
     engine: Option<String>,
 ) -> Result<SelfHealResult, String> {
     let data_dir = state.data_dir.clone();
-    let detail = if kind.trim() == "stale_anchor" {
-        "正在核查笔记代码…"
-    } else {
-        "正在合并复发笔记…"
+    let detail = match kind.trim() {
+        "stale_anchor" => "正在核查笔记代码…",
+        "repo_or_skill_dup" => "正在核查文档与 Skill 重复…",
+        "duplicate_merge" => "正在归并同项目重复笔记…",
+        "bloat_compact" => "正在精简超长笔记…",
+        _ => "正在合并复发笔记…",
     };
     let claimed = state
         .automation
@@ -2257,7 +2259,9 @@ pub fn run() {
 
                             let mut auto_healed_silent = 0usize;
                             if !busy_yielded
-                                && (settings.mode == "full_pipeline" || settings.mode == "autonomous")
+                                && (settings.mode == "full_pipeline"
+                                    || settings.mode == "autonomous"
+                                    || trigger == "manual")
                                 && run_error.is_empty()
                                 && !cancel_flag.load(Ordering::SeqCst)
                             {
@@ -2270,10 +2274,16 @@ pub fn run() {
                                     })
                                     .unwrap_or(settings.max_pending_proposals as usize);
                                 if pending_props < settings.max_pending_proposals as usize {
+                                    let (heal_max_items, heal_idle_secs, heal_detail) =
+                                        if trigger == "manual" {
+                                            (10usize, 0u64, "正在自动精简与核查知识库…")
+                                        } else {
+                                            (3usize, 15 * 60u64, "后台核查知识库健康与代码变动…")
+                                        };
                                     automation_bg.update_and_emit(&auto_app, &store_auto, |rt| {
                                         rt.running = true;
                                         rt.phase = "curating".to_string();
-                                        rt.detail = "后台核查知识库健康与代码变动…".to_string();
+                                        rt.detail = heal_detail.to_string();
                                     });
                                     let heal_dir = data_dir_auto.clone();
                                     let flag_for_heal = cancel_flag.clone();
@@ -2281,8 +2291,8 @@ pub fn run() {
                                         tauri::async_runtime::spawn_blocking(move || {
                                             curator::run_autonomous_rsi_self_heal_pass(
                                                 heal_dir,
-                                                2,
-                                                15 * 60,
+                                                heal_max_items,
+                                                heal_idle_secs,
                                                 Some(flag_for_heal),
                                             )
                                         })

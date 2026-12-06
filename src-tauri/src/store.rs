@@ -4635,8 +4635,8 @@ impl SevoStore {
                 )
             };
             let char_count = final_content.chars().count();
-            if char_count > 12_000 {
-                return Err("笔记正文超出长度上限".to_string());
+            if char_count > 550 {
+                return Err("新增笔记超出 550 字精炼上限".to_string());
             }
             let non_empty_lines = final_content
                 .lines()
@@ -4664,8 +4664,19 @@ impl SevoStore {
         };
         let before_chars = note.content.chars().count();
         let after_chars = updated_content.chars().count();
-        if before_chars >= 200 && after_chars * 100 < before_chars * 55 {
+        let is_structured_refinement = after_chars >= 120
+            && updated_content.trim_start().starts_with("# ")
+            && updated_content
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+                >= 3;
+        if before_chars >= 200 && after_chars * 100 < before_chars * 55 && !is_structured_refinement
+        {
             return Err("笔记正文缩减超过安全阈值，已挂起防误删".to_string());
+        }
+        if after_chars > 650 && !(before_chars > 650 && after_chars < before_chars) {
+            return Err("修订后笔记超出 650 字精炼上限".to_string());
         }
         if after_chars > 12_000 {
             return Err("笔记正文超出长度上限".to_string());
@@ -8574,6 +8585,21 @@ impl SevoStore {
         }
         self.clear_auto_heal_fingerprints_for_prefix(&format!("stale:{trimmed}:"));
         self.clear_auto_heal_fingerprints_for_prefix(&format!("rec:{trimmed}:"));
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("dupsrc:{trimmed}:"));
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("compact:{trimmed}:"));
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("dupmerge:{trimmed}:"));
+        let needle = format!(":{trimmed}:");
+        let raw = self
+            .get_setting("auto_self_heal_fingerprints_json", "[]")
+            .unwrap_or_else(|_| "[]".to_string());
+        let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        let before = list.len();
+        list.retain(|item| !(item.starts_with("dupmerge:") && item.contains(&needle)));
+        if list.len() != before {
+            if let Ok(json) = serde_json::to_string(&list) {
+                let _ = self.set_setting("auto_self_heal_fingerprints_json", &json);
+            }
+        }
     }
 
     /// 持久化标记复发对照对为「判定无关」，不再在健康体检中重复提醒
@@ -8703,8 +8729,9 @@ impl SevoStore {
             }
         }
 
-        // 1. 引用路径变动体检（仅检查已绑定目录的项目，支持持久忽略与多仓/远端防误报）
+        // 1. 引用路径变动与专有符号消亡体检（仅检查已绑定目录的项目，支持持久忽略与多仓/远端防误报）
         let mut stale_anchors: Vec<RsiStaleAnchorItem> = Vec::new();
+        let mut project_corpus_cache: HashMap<String, rsi::RepoSourceCorpus> = HashMap::new();
         for summary in &summaries {
             if pending_note_ids.contains(&summary.id) {
                 continue;
@@ -8723,8 +8750,22 @@ impl SevoStore {
                 .get(&summary.project)
                 .map(|ids| ids.len() > 1 && ids.len() > dirs.len())
                 .unwrap_or(false);
-            let missing =
+            let mut missing =
                 rsi::find_missing_anchors_scoped(&detail.content, dirs, multi_repo_project);
+            if !multi_repo_project {
+                let corpus = project_corpus_cache
+                    .entry(summary.project.clone())
+                    .or_insert_with(|| rsi::RepoSourceCorpus::from_repo_dirs(dirs));
+                for sym in rsi::find_missing_code_symbols_with_corpus(
+                    &detail.title,
+                    &detail.content,
+                    corpus,
+                ) {
+                    if !missing.iter().any(|m| m.eq_ignore_ascii_case(&sym)) {
+                        missing.push(sym);
+                    }
+                }
+            }
             if !missing.is_empty() {
                 stale_anchors.push(RsiStaleAnchorItem {
                     note_id: summary.id.clone(),
@@ -10153,9 +10194,25 @@ impl SevoStore {
         let mut note_map: Vec<BootstrapIndexItem> = Vec::new();
         let mut seen_note_ids: HashSet<String> = HashSet::new();
 
-        // 收集当前仓库目录用于探测技术栈（兼顾显式传入的 project_path 与已绑定的项目目录）
+        // 收集当前仓库目录用于探测技术栈与对外隔离失效笔记（兼顾显式传入的 project_path 与已绑定的项目目录）
         let probe_dirs = self.collect_probe_dirs(&resolved_project, project_path);
         let detected_tech_tags = rsi::detect_repo_tech_tags(&probe_dirs);
+        let multi_repo_project = if !resolved_project.is_empty() && resolved_project != "通用" {
+            let repo_ids: HashSet<String> = self
+                .list_project_identities()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|ident| {
+                    ident.project.trim() == resolved_project
+                        && !ident.repo_identity.trim().is_empty()
+                })
+                .map(|ident| ident.repo_identity.trim().to_ascii_lowercase())
+                .collect();
+            repo_ids.len() > 1 && repo_ids.len() > probe_dirs.len()
+        } else {
+            false
+        };
+        let mut repo_corpus_cache: Option<rsi::RepoSourceCorpus> = None;
 
         if !resolved_project.is_empty() {
             let mut stmt = self
@@ -10164,7 +10221,11 @@ impl SevoStore {
                     "SELECT id, scope, title, content, file_path, updated_at, trigger_hint, pinned
                      FROM notes
                      WHERE project = ?1
-                     ORDER BY pinned DESC, updated_at DESC, rowid ASC",
+                     ORDER BY pinned DESC,
+                              CASE WHEN exposed_count >= 15 AND hit_count = 0 THEN 1 ELSE 0 END ASC,
+                              hit_count DESC,
+                              updated_at DESC,
+                              rowid ASC",
                 )
                 .map_err(|e| format!("查询项目引导地图失败: {e}"))?;
 
@@ -10186,8 +10247,22 @@ impl SevoStore {
             for row in rows {
                 let (note_id, scope, title, db_content, file_path, updated_at, raw_hint, pinned) =
                     row.map_err(|e| format!("读取项目引导条目失败: {e}"))?;
-                seen_note_ids.insert(note_id.clone());
                 let content = fs::read_to_string(&file_path).unwrap_or(db_content);
+                if !pinned && !probe_dirs.is_empty() && !multi_repo_project {
+                    let missing_paths =
+                        rsi::find_missing_anchors_scoped(&content, &probe_dirs, false);
+                    if !missing_paths.is_empty() {
+                        continue;
+                    }
+                    let corpus = repo_corpus_cache
+                        .get_or_insert_with(|| rsi::RepoSourceCorpus::from_repo_dirs(&probe_dirs));
+                    let missing_syms =
+                        rsi::find_missing_code_symbols_with_corpus(&title, &content, corpus);
+                    if !missing_syms.is_empty() {
+                        continue;
+                    }
+                }
+                seen_note_ids.insert(note_id.clone());
                 let trigger_hint = effective_trigger_hint(&raw_hint, &title, &content);
 
                 if pinned {
@@ -10227,7 +10302,12 @@ impl SevoStore {
                     "SELECT id, scope, title, content, file_path, updated_at, trigger_hint, pinned
                      FROM notes
                      WHERE project = '通用'
-                     ORDER BY CASE WHEN scope = 'personal' THEN 0 ELSE 1 END, pinned DESC, hit_count DESC, updated_at DESC, rowid ASC",
+                     ORDER BY CASE WHEN scope = 'personal' THEN 0 ELSE 1 END,
+                              pinned DESC,
+                              CASE WHEN exposed_count >= 15 AND hit_count = 0 THEN 1 ELSE 0 END ASC,
+                              hit_count DESC,
+                              updated_at DESC,
+                              rowid ASC",
                 )
                 .map_err(|e| format!("查询通用跨项目经验失败: {e}"))?;
 
@@ -10312,6 +10392,12 @@ impl SevoStore {
             let p = Path::new(pp);
             if p.is_dir() {
                 probe_dirs.push(pp.to_string());
+                if let Some(git_root) = find_git_root(p) {
+                    let gr = normalize_dir_path(&git_root.to_string_lossy());
+                    if !gr.is_empty() && !probe_dirs.iter().any(|d| d == &gr) {
+                        probe_dirs.push(gr);
+                    }
+                }
             } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
                 probe_dirs.push(parent.to_string_lossy().to_string());
             }
@@ -17611,6 +17697,200 @@ mod tests {
                 .get_setting("migration_v073_clean_internal_curator_loop_v1", "")
                 .unwrap(),
             "1"
+        );
+    }
+
+    #[test]
+    fn test_v075_strict_admission_slim_refinement_and_bootstrap_isolation_ranking() {
+        let tmp = TempDirGuard::new("v075-admission-bootstrap");
+        let repo_dir = tmp.path.join("demo-app");
+        fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+        fs::write(
+            repo_dir.join("src/live.ts"),
+            "export const activeRunnerHook = () => 1;\n",
+        )
+        .expect("write live.ts");
+
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        store
+            .add_project_path("demo-app", &repo_dir.to_string_lossy())
+            .expect("bind repo");
+
+        // 1. New note > 550 chars must be rejected by evaluate_autonomous_admission
+        let overlong_new = format!("# 超长新增笔记\n\n{}\n", "这是一段凑字数的冗长背景描述。".repeat(45));
+        assert!(overlong_new.chars().count() > 550);
+        let prop_overlong = store
+            .submit_change(SubmitChangeInput {
+                project: "demo-app".to_string(),
+                kind: "新增".to_string(),
+                title: "超长新增笔记".to_string(),
+                scene: "测试新增字数闸门".to_string(),
+                note_id: None,
+                target_slug: Some("overlong-new".to_string()),
+                before_text: None,
+                after_text: overlong_new,
+                trigger_hint: Some("测试新增闸门".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit overlong new")
+            .proposal;
+        let err_new = store
+            .evaluate_autonomous_admission(&prop_overlong)
+            .expect_err("new note > 550 chars must be rejected");
+        assert!(err_new.contains("550"));
+
+        // 2. 1200-char bloated note compacted to 240-char structured refinement must PASS admission
+        let bloated_body = format!(
+            "# 臃肿历史笔记\n\n{}\n",
+            "这是冗长且重复的旧版本过程记录和无效日志摘录，需要自动脱水瘦身为精炼卡片。".repeat(32)
+        );
+        assert!(bloated_body.chars().count() > 1100);
+        let bloated_note = store
+            .create_note("demo-app", "臃肿历史笔记", &bloated_body)
+            .expect("create bloated note");
+        let compact_body = format!(
+            "# 臃肿历史笔记\n\n- 核心边界：高密度规则约束与真实源码路径校验保持一致，避免跨模块重复定义与过期参数残留。\n- 验证门禁：提交前运行 `cargo test` 与 `pnpm build` 检查。\n- 交付要求：仅保留跨会话真实暗坑与路径锚点，不抄录源码签名。\n"
+        );
+        let compact_len = compact_body.chars().count();
+        assert!(
+            (120..=300).contains(&compact_len),
+            "compact_len={compact_len}"
+        );
+        let prop_compact = store
+            .submit_change(SubmitChangeInput {
+                project: "demo-app".to_string(),
+                kind: "修正".to_string(),
+                title: "脱水瘦身《臃肿历史笔记》".to_string(),
+                scene: "自动精简超长笔记".to_string(),
+                note_id: Some(bloated_note.id.clone()),
+                target_slug: None,
+                before_text: Some(bloated_body),
+                after_text: compact_body,
+                trigger_hint: Some("精简超长规则时查阅".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit compact")
+            .proposal;
+        store
+            .evaluate_autonomous_admission(&prop_compact)
+            .expect("structured slim refinement >= 120 chars must pass autonomous admission");
+
+        // 2b. Normal note growing > 650 chars must be rejected, while > 650 note slimming down (e.g. 1100 -> 700) is allowed
+        let small_note = store
+            .create_note(
+                "demo-app",
+                "普通短笔记",
+                "# 普通短笔记\n\n- 原始简短条目一\n- 原始简短条目二\n",
+            )
+            .expect("create small note");
+        let over_650 = format!("# 普通短笔记\n\n{}\n", "扩展内容超出六百五十字限制。".repeat(55));
+        assert!(over_650.chars().count() > 650);
+        let prop_over_650 = store
+            .submit_change(SubmitChangeInput {
+                project: "demo-app".to_string(),
+                kind: "修正".to_string(),
+                title: "扩写超限".to_string(),
+                scene: "测试修订上限".to_string(),
+                note_id: Some(small_note.id.clone()),
+                target_slug: None,
+                before_text: Some(small_note.content.clone()),
+                after_text: over_650,
+                trigger_hint: None,
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit over 650")
+            .proposal;
+        let err_650 = store
+            .evaluate_autonomous_admission(&prop_over_650)
+            .expect_err("edit growing past 650 chars must be rejected");
+        assert!(err_650.contains("650"));
+
+        // 3. bootstrap_project isolates non-pinned notes with missing path or missing symbol,
+        //    keeps pinned notes, and ranks hit notes ahead of dormant zero-hit notes
+        let n_stale_path = store
+            .create_note(
+                "demo-app",
+                "失效路径笔记",
+                "# 失效路径笔记\n\n- 修改 `src/removed_file.ts` 前先核对。\n",
+            )
+            .expect("create stale path note");
+        let n_stale_sym = store
+            .create_note(
+                "demo-app",
+                "消亡符号笔记",
+                "# 消亡符号笔记\n\n- 调用 `shareCardStyleKey` 和 `cupStickerBuilder`。\n",
+            )
+            .expect("create stale sym note");
+        let n_pinned_stale = store
+            .create_note(
+                "demo-app",
+                "置顶保留笔记",
+                "# 置顶保留笔记\n\n- 旧脚本 `src/legacy_only.ts` 保留提醒。\n",
+            )
+            .expect("create pinned stale note");
+        store
+            .toggle_note_pin(&n_pinned_stale.id, true)
+            .expect("pin note");
+
+        let n_dormant_newer = store
+            .create_note(
+                "demo-app",
+                "长期曝光零点阅笔记",
+                "# 长期曝光零点阅笔记\n\n- `activeRunnerHook` 基础说明。\n",
+            )
+            .expect("create dormant note");
+        let n_useful = store
+            .create_note(
+                "demo-app",
+                "高频实效笔记",
+                "# 高频实效笔记\n\n- 调用 `activeRunnerHook` 时必须校验超时。\n",
+            )
+            .expect("create useful note");
+
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 20, hit_count = 0, updated_at = '2099-01-02 00:00:00' WHERE id = ?1",
+                params![n_dormant_newer.id],
+            )
+            .expect("set dormant stats");
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 10, hit_count = 5, updated_at = '2026-01-01 00:00:00' WHERE id = ?1",
+                params![n_useful.id],
+            )
+            .expect("set useful stats");
+
+        let pack = store
+            .bootstrap_project(Some("demo-app"), Some(&repo_dir.to_string_lossy()))
+            .expect("bootstrap demo-app");
+        let map_ids: Vec<&str> = pack.note_map.iter().map(|n| n.note_id.as_str()).collect();
+        assert!(!map_ids.contains(&n_stale_path.id.as_str()));
+        assert!(!map_ids.contains(&n_stale_sym.id.as_str()));
+        assert!(map_ids.contains(&n_pinned_stale.id.as_str()));
+        assert!(map_ids.contains(&n_useful.id.as_str()));
+        assert!(map_ids.contains(&n_dormant_newer.id.as_str()));
+
+        let pos_pinned = map_ids
+            .iter()
+            .position(|id| *id == n_pinned_stale.id)
+            .unwrap();
+        let pos_useful = map_ids.iter().position(|id| *id == n_useful.id).unwrap();
+        let pos_dormant = map_ids
+            .iter()
+            .position(|id| *id == n_dormant_newer.id)
+            .unwrap();
+        assert!(pos_pinned < pos_useful);
+        assert!(
+            pos_useful < pos_dormant,
+            "high hit_count note must rank before dormant zero-hit note: {map_ids:?}"
         );
     }
 }

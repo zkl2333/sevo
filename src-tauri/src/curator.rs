@@ -1986,6 +1986,223 @@ fn collect_curator_context_notes(
     (existing_notes, other_note_catalog, valid_note_ids)
 }
 
+const AGENT_DOC_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".worktrees",
+];
+
+fn scan_repo_agent_docs(repo_root: &Path, max_files: usize) -> Vec<(String, String)> {
+    if !repo_root.is_dir() || max_files == 0 {
+        return Vec::new();
+    }
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
+    queue.push_back((repo_root.to_path_buf(), 0));
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if out.len() >= max_files {
+            break;
+        }
+        let canon_dir = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited_dirs.insert(canon_dir) {
+            continue;
+        }
+
+        for doc_name in ["AGENTS.md", "CLAUDE.md"] {
+            if out.len() >= max_files {
+                break;
+            }
+            let doc_path = dir.join(doc_name);
+            if doc_path.is_file() {
+                if let Ok(bytes) = fs::read(&doc_path) {
+                    if !bytes.is_empty() && bytes.len() <= 128 * 1024 {
+                        let rel = doc_path
+                            .strip_prefix(repo_root)
+                            .unwrap_or(&doc_path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        out.push((rel, String::from_utf8_lossy(&bytes).into_owned()));
+                    }
+                }
+            }
+        }
+
+        if depth >= 3 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.path();
+                if !p.is_dir() {
+                    return None;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if AGENT_DOC_SKIP_DIRS.contains(&name.as_str()) || name.ends_with(".worktrees") {
+                    return None;
+                }
+                Some(p)
+            })
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            queue.push_back((sub, depth + 1));
+        }
+    }
+
+    out
+}
+
+fn summarize_agent_doc_markdown(content: &str, max_chars: usize) -> (String, String) {
+    let mut title = String::new();
+    let mut bullets: Vec<String> = Vec::new();
+    let mut in_fence = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() || trimmed.starts_with("<!--") {
+            continue;
+        }
+        if title.is_empty() {
+            if let Some(h1) = trimmed.strip_prefix("# ") {
+                title = h1.trim().to_string();
+                continue;
+            }
+            title = trimmed.trim_start_matches('#').trim().to_string();
+            continue;
+        }
+        if trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            let heading = trimmed.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                bullets.push(heading.to_string());
+            }
+        } else if let Some(b) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            let clean = b.trim();
+            if !clean.is_empty() {
+                bullets.push(truncate_chars(clean, 80));
+            }
+        } else if bullets.len() < 4 {
+            bullets.push(truncate_chars(trimmed, 80));
+        }
+        if bullets.len() >= 8 {
+            break;
+        }
+    }
+
+    let summary = truncate_chars(&bullets.join("；"), max_chars);
+    (truncate_chars(&title, 60), summary)
+}
+
+pub(crate) fn collect_repo_agent_docs_digest(
+    store: &SevoStore,
+    projects: &[String],
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 || projects.is_empty() {
+        return String::new();
+    }
+    let target_projects: Vec<String> = projects
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "通用")
+        .collect();
+    if target_projects.is_empty() {
+        return String::new();
+    }
+
+    let Ok(mappings) = store.list_project_mappings() else {
+        return String::new();
+    };
+    let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut total_files = 0usize;
+    const MAX_FILES_TOTAL: usize = 14;
+
+    for group in mappings {
+        if !target_projects.iter().any(|p| p == &group.project) {
+            continue;
+        }
+        for p in group.paths {
+            if total_files >= MAX_FILES_TOTAL {
+                break;
+            }
+            if !p.exists {
+                continue;
+            }
+            let root = PathBuf::from(&p.dir_path);
+            let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            if !seen_roots.insert(canon) {
+                continue;
+            }
+            let docs = scan_repo_agent_docs(&root, MAX_FILES_TOTAL - total_files);
+            for (rel_path, content) in docs {
+                total_files += 1;
+                let (title, summary) = summarize_agent_doc_markdown(&content, 200);
+                let title_part = if title.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({title})")
+                };
+                if summary.is_empty() {
+                    lines.push(format!("- [{}] `{rel_path}`{title_part}", group.project));
+                } else {
+                    lines.push(format!(
+                        "- [{}] `{rel_path}`{title_part}: {summary}",
+                        group.project
+                    ));
+                }
+                if total_files >= MAX_FILES_TOTAL {
+                    break;
+                }
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        String::new()
+    } else {
+        truncate_chars(&lines.join("\n"), max_chars)
+    }
+}
+
+pub(crate) fn collect_managed_skills_digest(data_dir: &Path, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let summaries = skill_hub::list_managed_skill_summaries(data_dir);
+    if summaries.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = summaries
+        .into_iter()
+        .map(|(slug, name, desc)| {
+            let clean_desc = truncate_chars(desc.trim(), 120);
+            if clean_desc.is_empty() {
+                format!("- `{slug}` · {name}")
+            } else {
+                format!("- `{slug}` · {name}: {clean_desc}")
+            }
+        })
+        .collect();
+    truncate_chars(&lines.join("\n"), max_chars)
+}
+
 #[allow(dead_code)]
 fn build_curator_prompt(
     clues: &[Clue],
@@ -2012,11 +2229,34 @@ fn build_curator_prompt_with_rsi_feedback(
     dismissal_feedback: &[DismissalFeedbackItem],
     dismissed_rsi_pairs: &[String],
 ) -> String {
+    build_curator_prompt_with_context(
+        clues,
+        habits,
+        existing_notes,
+        other_note_catalog,
+        dismissal_feedback,
+        dismissed_rsi_pairs,
+        "",
+        "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_curator_prompt_with_context(
+    clues: &[Clue],
+    habits: &[Habit],
+    existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
+    other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
+    dismissal_feedback: &[DismissalFeedbackItem],
+    dismissed_rsi_pairs: &[String],
+    repo_docs_digest: &str,
+    managed_skills_digest: &str,
+) -> String {
     let mut prompt = String::with_capacity(8192);
     prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
     prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
     prompt.push_str("## 审编规则（四态整篇归并：ADD | UPDATE | DELETE | NOOP）\n");
-    prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！凡仅复述当前仓库函数签名、结构体字段、目录树或配置默认值（读代码即知且无隐蔽陷阱），以及可由编译器、类型检查或单测直接拦截且不涉跨会话外部环境陷阱的局部规则，也一律 `decision: \"dismiss\"`。若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 填 `\"不适用\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
+    prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！凡仅复述当前仓库函数签名、结构体字段、目录树或配置默认值（读代码即知且无隐蔽陷阱），以及可由编译器、类型检查或单测直接拦截且不涉跨会话外部环境陷阱的局部规则，也一律 `decision: \"dismiss\"`。**凡已被绑定仓库 `AGENTS.md / CLAUDE.md` 或本机已托管 `Skill` 明确涵盖的模块职责、流程或规范，一律判 `decision: \"dismiss\"`（修订已有笔记时同步删去已被仓库文档覆盖的重复段落），严禁把仓库自带文档重复抄入笔记库。**若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 填 `\"不适用\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
     prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如 Screeps 房间/孵化/市场、特定 iOS 页面或专有组件等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
     prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤450 字），`trigger_hint` 用一句简短的话（≤38 字）概括适用场景。\n");
     prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比；遇到复发坑点或规则修订时，保持整篇精炼高密度，优先点明根因边界而非叠加感叹号、重复警告或长篇叮嘱。\n");
@@ -2058,6 +2298,18 @@ fn build_curator_prompt_with_rsi_feedback(
         for pair in dismissed_rsi_pairs {
             prompt.push_str(&format!("- `{pair}`\n"));
         }
+    }
+
+    if !repo_docs_digest.trim().is_empty() {
+        prompt.push_str("\n## 绑定仓库 AGENTS.md / CLAUDE.md 摘要（已被仓库文档涵盖的内容必须判 dismiss，禁止重复入库）\n");
+        prompt.push_str(repo_docs_digest.trim());
+        prompt.push('\n');
+    }
+
+    if !managed_skills_digest.trim().is_empty() {
+        prompt.push_str("\n## 本机已托管工作流 Skills 摘要（已被 Skill 涵盖的流程请勿重复新建笔记）\n");
+        prompt.push_str(managed_skills_digest.trim());
+        prompt.push('\n');
     }
 
     prompt.push_str("\n## 相关项目现有个人笔记全文 (Existing Notes)\n");
@@ -2659,13 +2911,25 @@ pub fn curate_clues_with_cli(
     let (existing_notes, other_note_catalog, valid_note_ids) =
         collect_curator_context_notes(&store, &batch);
 
-    let prompt = build_curator_prompt_with_rsi_feedback(
+    let mut target_projects: Vec<String> = Vec::new();
+    for clue in &batch {
+        let p = clue.project.trim();
+        if !p.is_empty() && p != "通用" && !target_projects.iter().any(|x| x == p) {
+            target_projects.push(p.to_string());
+        }
+    }
+    let repo_docs_digest = collect_repo_agent_docs_digest(&store, &target_projects, 2400);
+    let managed_skills_digest = collect_managed_skills_digest(&data_dir, 1000);
+
+    let prompt = build_curator_prompt_with_context(
         &batch,
         &habits,
         &existing_notes,
         &other_note_catalog,
         &dismissal_feedback,
         &dismissed_rsi_pairs,
+        &repo_docs_digest,
+        &managed_skills_digest,
     );
     let schema = build_curator_json_schema();
     let schema_pretty =
@@ -3040,6 +3304,32 @@ fn run_git_log_for_path(repo_dir: &Path, rel_path: &str) -> Option<String> {
     }
 }
 
+fn run_git_log_for_symbol(repo_dir: &Path, symbol: &str) -> Option<String> {
+    let clean = symbol.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .args(["log", "-n", "3", "--oneline", "-S", clean]);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.stdin(Stdio::null());
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 fn resolve_nearest_existing_parent(repo_dir: &Path, rel_path: &str) -> Option<PathBuf> {
     let normalized = rel_path.trim().replace('\\', "/");
     let mut candidates = Vec::new();
@@ -3297,9 +3587,22 @@ pub fn gather_stale_anchor_repo_evidence(
 
     let mut sections: Vec<String> = Vec::new();
 
-    // 1. 消失路径的 Git 提交历史（前 3 个路径，每路径最多 600 字符）
+    let mut missing_paths: Vec<&str> = Vec::new();
+    let mut missing_symbols: Vec<&str> = Vec::new();
+    for item in missing {
+        if let Some(sym) = item.strip_prefix("symbol:") {
+            let clean = sym.trim();
+            if !clean.is_empty() {
+                missing_symbols.push(clean);
+            }
+        } else {
+            missing_paths.push(item.as_str());
+        }
+    }
+
+    // 1. 消失路径与消亡符号的 Git 提交历史（每类最多 3 项，每项最多 600 字符）
     let mut git_blocks = Vec::new();
-    for path in missing.iter().take(3) {
+    for path in missing_paths.iter().take(3) {
         let mut found_log: Option<String> = None;
         for root in &existing_roots {
             if let Some(log) = run_git_log_for_path(root, path) {
@@ -3321,9 +3624,24 @@ pub fn gather_stale_anchor_repo_evidence(
             ));
         }
     }
+    for sym in missing_symbols.iter().take(3) {
+        let mut found_log: Option<String> = None;
+        for root in &existing_roots {
+            if let Some(log) = run_git_log_for_symbol(root, sym) {
+                found_log = Some(log);
+                break;
+            }
+        }
+        if let Some(log) = found_log {
+            git_blocks.push(format!(
+                "#### 符号 `{sym}` (git -S)\n```\n{}\n```",
+                truncate_chars(&log, 600)
+            ));
+        }
+    }
     if !git_blocks.is_empty() {
         sections.push(format!(
-            "### 消失路径的 Git 历史\n{}",
+            "### 消失路径与符号的 Git 历史\n{}",
             git_blocks.join("\n")
         ));
     }
@@ -3331,7 +3649,7 @@ pub fn gather_stale_anchor_repo_evidence(
     // 2. 所在目录现存文件列表（每个缺失路径最近的现存父目录，最多 25 项）
     let mut dir_seen: HashSet<(PathBuf, PathBuf)> = HashSet::new();
     let mut dir_blocks = Vec::new();
-    for path in missing.iter().take(4) {
+    for path in missing_paths.iter().take(4) {
         for root in &existing_roots {
             if let Some(rel_parent) = resolve_nearest_existing_parent(root, path) {
                 let key = ((*root).to_path_buf(), rel_parent.clone());
@@ -3364,7 +3682,22 @@ pub fn gather_stale_anchor_repo_evidence(
     }
 
     // 3. 现存关联源码与核心符号检索
-    let identifiers = extract_backtick_identifiers(note_content, 3);
+    let mut identifiers: Vec<String> = missing_symbols
+        .iter()
+        .take(3)
+        .map(|s| (*s).to_string())
+        .collect();
+    for extra in extract_backtick_identifiers(note_content, 3) {
+        if identifiers.len() >= 4 {
+            break;
+        }
+        if !identifiers
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&extra))
+        {
+            identifiers.push(extra);
+        }
+    }
     let mut code_blocks = Vec::new();
     let all_anchors = rsi::extract_code_anchors(note_content);
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
@@ -3412,7 +3745,584 @@ pub fn gather_stale_anchor_repo_evidence(
     }
 }
 
-/// RSI 体检闭环自愈：针对失效锚点或同类复发笔记，调用本机总编引擎核实源码/复发线索，生成局部「修正」提案等待人工确认
+#[derive(Debug, Clone)]
+pub(crate) struct RepoOrSkillDupCandidate {
+    pub note_id: String,
+    pub note_version: u32,
+    pub source_ref: String,
+    pub matched_doc: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DuplicateNotePairCandidate {
+    pub primary_id: String,
+    pub primary_version: u32,
+    pub secondary_id: String,
+    pub secondary_version: u32,
+    #[allow(dead_code)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BloatNoteCandidate {
+    pub note_id: String,
+    pub note_version: u32,
+    pub char_count: usize,
+}
+
+fn is_cjk_content_char(ch: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+}
+
+fn is_cjk_stop_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了' | '在' | '是' | '和' | '与' | '及' | '或' | '为' | '以' | '对' | '把'
+            | '被' | '将' | '向' | '从' | '到' | '中' | '内' | '外' | '上' | '下' | '前'
+            | '后' | '时' | '等' | '可' | '能' | '会' | '要' | '应' | '须' | '需' | '请'
+            | '勿' | '禁' | '不' | '无' | '有' | '按' | '照' | '如' | '果' | '若' | '则'
+            | '但' | '而' | '并' | '且' | '这' | '那' | '此' | '其' | '该' | '各' | '每'
+    )
+}
+
+fn is_generic_hygiene_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the" | "and" | "for" | "with" | "from" | "this" | "that" | "into" | "when" | "where"
+            | "must" | "only" | "should" | "never" | "always" | "using" | "used" | "use"
+            | "true" | "false" | "null" | "none" | "json" | "toml" | "yaml" | "http" | "https"
+            | "file" | "files" | "path" | "paths" | "code" | "note" | "notes" | "test" | "tests"
+            | "src" | "app" | "mod" | "lib" | "pub" | "let" | "async" | "await" | "default"
+            | "skill" | "skills" | "guide" | "readme" | "agents" | "claude" | "markdown"
+            | "规范" | "约定" | "注意" | "事项" | "说明" | "文档" | "问题" | "方法" | "步骤"
+            | "流程" | "配置" | "开发" | "代码" | "仓库" | "模块" | "文件" | "目录" | "项目"
+            | "默认" | "自动" | "手动" | "禁止" | "必须" | "应该" | "建议" | "使用" | "进行"
+            | "处理" | "检查" | "确保" | "避免" | "防止" | "查阅" | "相关" | "实现" | "规则"
+            | "经验" | "红线" | "记录" | "总结" | "排查"
+    )
+}
+
+fn extract_hygiene_tokens(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_tok = |tok: String| {
+        if !is_generic_hygiene_token(&tok) && seen.insert(tok.clone()) {
+            out.push(tok);
+        }
+    };
+
+    let mut ascii_buf = String::new();
+    let flush_ascii = |buf: &mut String, push: &mut dyn FnMut(String)| {
+        let trimmed = buf.trim_matches(|c: char| c == '.' || c == '-' || c == '_');
+        if trimmed.len() >= 3 && trimmed.bytes().any(|b| b.is_ascii_alphabetic()) {
+            let lower = trimmed.to_ascii_lowercase();
+            push(lower.clone());
+            for part in lower.split(['.', '-', '_']) {
+                if part.len() >= 3 && part.bytes().any(|b| b.is_ascii_alphabetic()) {
+                    push(part.to_string());
+                }
+            }
+        }
+        buf.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            ascii_buf.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut push_tok);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut push_tok);
+
+    let mut cjk_run: Vec<char> = Vec::new();
+    let flush_cjk = |run: &mut Vec<char>, push: &mut dyn FnMut(String)| {
+        if run.len() >= 2 {
+            for win in run.windows(2) {
+                if is_cjk_stop_char(win[0]) || is_cjk_stop_char(win[1]) {
+                    continue;
+                }
+                let gram: String = win.iter().collect();
+                push(gram);
+            }
+        }
+        run.clear();
+    };
+    for ch in text.chars() {
+        if is_cjk_content_char(ch) {
+            cjk_run.push(ch);
+        } else {
+            flush_cjk(&mut cjk_run, &mut push_tok);
+        }
+    }
+    flush_cjk(&mut cjk_run, &mut push_tok);
+
+    out
+}
+
+fn is_generic_english_topic_word(tok: &str) -> bool {
+    matches!(
+        tok,
+        "react" | "tauri" | "sqlite" | "github" | "gitlab" | "claude" | "codex" | "macos"
+            | "windows" | "linux" | "scripts" | "script" | "config" | "build" | "debug"
+            | "error" | "index" | "table" | "store" | "async" | "tokio" | "serde" | "swift"
+            | "cargo" | "apple" | "local" | "remote" | "server" | "client" | "worker" | "state"
+            | "props" | "hooks" | "token" | "cache" | "model" | "agent" | "style" | "theme"
+            | "panel" | "modal" | "input" | "click" | "check" | "merge" | "clean" | "patch"
+            | "fetch" | "query" | "route" | "match" | "order" | "limit" | "count" | "title"
+            | "value" | "items" | "lines" | "chars" | "python" | "golang" | "rust" | "node"
+            | "nodejs" | "typescript" | "javascript" | "package" | "readme" | "workflow"
+            | "docker" | "nginx" | "vercel" | "release" | "update" | "setup" | "start" | "finish"
+            | "status" | "health" | "report" | "notes" | "files" | "rules" | "common"
+    )
+}
+
+fn extract_proprietary_english_topic_terms(text: &str) -> HashSet<String> {
+    let mut terms = HashSet::new();
+    let mut buf = String::new();
+    let flush = |b: &mut String, out: &mut HashSet<String>| {
+        let trimmed = b.trim_matches(|c: char| c == '-' || c == '_' || c == '.');
+        if trimmed.len() >= 5 && trimmed.bytes().any(|x| x.is_ascii_alphabetic()) {
+            let lower = trimmed.to_ascii_lowercase();
+            if !is_generic_english_topic_word(&lower) && !is_generic_hygiene_token(&lower) {
+                out.insert(lower.clone());
+            }
+            for part in lower.split(['-', '_', '.']) {
+                if part.len() >= 5
+                    && part.bytes().any(|x| x.is_ascii_alphabetic())
+                    && !is_generic_english_topic_word(part)
+                    && !is_generic_hygiene_token(part)
+                {
+                    out.insert(part.to_string());
+                }
+            }
+        }
+        b.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            buf.push(ch);
+        } else {
+            flush(&mut buf, &mut terms);
+        }
+    }
+    flush(&mut buf, &mut terms);
+    terms
+}
+
+fn title_char_bigrams(title: &str) -> HashSet<String> {
+    let chars: Vec<char> = title
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || is_cjk_content_char(*c))
+        .collect();
+    let mut grams = HashSet::new();
+    if chars.len() >= 2 {
+        for w in chars.windows(2) {
+            grams.insert(w.iter().collect());
+        }
+    }
+    grams
+}
+
+fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.iter().filter(|x| b.contains(*x)).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+fn load_pending_note_ids(store: &SevoStore) -> HashSet<String> {
+    store
+        .list_proposals()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.status == "pending" && !p.target_note_id.trim().is_empty())
+        .map(|p| p.target_note_id.trim().to_string())
+        .collect()
+}
+
+pub(crate) fn find_repo_doc_or_skill_duplicate_candidates(
+    store: &SevoStore,
+    project_dirs: &HashMap<String, Vec<String>>,
+) -> Vec<RepoOrSkillDupCandidate> {
+    let Ok(summaries) = store.search_notes(None, Some("personal"), None) else {
+        return Vec::new();
+    };
+    let pending_note_ids = load_pending_note_ids(store);
+    let dismissed_pairs = store.list_dismissed_rsi_pairs_pub();
+
+    let skill_summaries = skill_hub::list_managed_skill_summaries(store.data_dir());
+    struct SkillEntry {
+        slug: String,
+        content: String,
+        slug_name_tokens: HashSet<String>,
+        distinctive_tokens: HashSet<String>,
+        all_tokens: HashSet<String>,
+    }
+    let mut skills: Vec<SkillEntry> = Vec::new();
+    for (slug, name, desc) in skill_summaries {
+        let skill_md = store.data_dir().join("skills").join(&slug).join("SKILL.md");
+        let Ok(content) = fs::read_to_string(&skill_md) else {
+            continue;
+        };
+        if content.trim().is_empty() {
+            continue;
+        }
+        let slug_name_tokens = extract_proprietary_english_topic_terms(&format!("{slug} {name}"));
+        let mut distinctive = slug_name_tokens.clone();
+        let preview = truncate_chars(&content, 1600);
+        for tok in extract_proprietary_english_topic_terms(&format!("{desc}\n{preview}")) {
+            distinctive.insert(tok);
+        }
+        for tok in extract_hygiene_tokens(&format!("{slug} {name} {desc}")) {
+            if tok.len() >= 4 || tok.chars().any(is_cjk_content_char) {
+                distinctive.insert(tok);
+            }
+        }
+        let all_tokens: HashSet<String> =
+            extract_hygiene_tokens(&format!("{slug} {name} {desc}\n{content}"))
+                .into_iter()
+                .collect();
+        skills.push(SkillEntry {
+            slug,
+            content,
+            slug_name_tokens,
+            distinctive_tokens: distinctive,
+            all_tokens,
+        });
+    }
+
+    struct RepoDocEntry {
+        rel_path: String,
+        content: String,
+        tokens: HashSet<String>,
+    }
+    let mut project_docs_cache: HashMap<String, Vec<RepoDocEntry>> = HashMap::new();
+    for (proj, dirs) in project_dirs {
+        let mut docs = Vec::new();
+        let mut seen_rel = HashSet::new();
+        for d in dirs {
+            for (rel_path, content) in scan_repo_agent_docs(Path::new(d), 14) {
+                if seen_rel.insert(rel_path.clone()) {
+                    let tokens: HashSet<String> =
+                        extract_hygiene_tokens(&content).into_iter().collect();
+                    docs.push(RepoDocEntry {
+                        rel_path,
+                        content,
+                        tokens,
+                    });
+                }
+            }
+        }
+        project_docs_cache.insert(proj.clone(), docs);
+    }
+
+    let mut candidates = Vec::new();
+    for summary in summaries {
+        if summary.scope != "personal" || summary.pinned || pending_note_ids.contains(&summary.id) {
+            continue;
+        }
+        let Ok(note) = store.read_note(&summary.id) else {
+            continue;
+        };
+        if note.pinned || note.scope != "personal" {
+            continue;
+        }
+        let note_title_tokens = extract_hygiene_tokens(&note.title);
+        let note_body_tokens = extract_hygiene_tokens(&note.content);
+        let note_all_text = format!("{}\n{}", note.title, note.content);
+        let note_all_prop = extract_proprietary_english_topic_terms(&note_all_text);
+        let note_all_tokens: HashSet<String> =
+            extract_hygiene_tokens(&note_all_text).into_iter().collect();
+
+        let mut best_match: Option<(f64, String, String)> = None;
+        for sk in &skills {
+            let source_ref = format!("skill:{}", sk.slug);
+            let fp = build_repo_or_skill_dup_fingerprint(&note.id, note.version, &source_ref);
+            if store.has_auto_heal_fingerprint(&fp)
+                || dismissed_pairs
+                    .contains(&format!("{}:{}", note.id, source_ref.to_ascii_lowercase()))
+            {
+                continue;
+            }
+            let slug_or_name_hit = sk
+                .slug_name_tokens
+                .iter()
+                .any(|t| note_all_prop.contains(t) || note_all_tokens.contains(t))
+                || (sk.slug.len() >= 5 && note_all_text.to_ascii_lowercase().contains(&sk.slug));
+            let distinctive_hits = sk
+                .distinctive_tokens
+                .iter()
+                .filter(|t| note_all_prop.contains(*t) || note_all_tokens.contains(*t))
+                .count();
+            let body_overlap = if note_body_tokens.is_empty() {
+                0.0
+            } else {
+                note_body_tokens
+                    .iter()
+                    .filter(|t| sk.all_tokens.contains(*t))
+                    .count() as f64
+                    / note_body_tokens.len() as f64
+            };
+            let title_distinctive_hit = note_title_tokens
+                .iter()
+                .filter(|t| sk.distinctive_tokens.contains(*t))
+                .count();
+
+            let matched = (distinctive_hits >= 2 && slug_or_name_hit)
+                || (distinctive_hits >= 2 && body_overlap >= 0.30)
+                || (title_distinctive_hit >= 2 && body_overlap >= 0.40);
+            if matched {
+                let score = distinctive_hits as f64 + body_overlap * 2.0;
+                if best_match
+                    .as_ref()
+                    .map(|(best_s, _, _)| score > *best_s)
+                    .unwrap_or(true)
+                {
+                    best_match = Some((score, source_ref, sk.content.clone()));
+                }
+            }
+        }
+
+        if let Some(docs) = project_docs_cache.get(&note.project) {
+            if note_title_tokens.len() >= 2 && note_body_tokens.len() >= 6 {
+                for doc in docs {
+                    let source_ref = format!("repo:{}", doc.rel_path);
+                    let fp =
+                        build_repo_or_skill_dup_fingerprint(&note.id, note.version, &source_ref);
+                    if store.has_auto_heal_fingerprint(&fp)
+                        || dismissed_pairs
+                            .contains(&format!("{}:{}", note.id, source_ref.to_ascii_lowercase()))
+                    {
+                        continue;
+                    }
+                    let title_hits = note_title_tokens
+                        .iter()
+                        .filter(|t| doc.tokens.contains(*t))
+                        .count();
+                    if title_hits < 2 {
+                        continue;
+                    }
+                    let body_hits = note_body_tokens
+                        .iter()
+                        .filter(|t| doc.tokens.contains(*t))
+                        .count();
+                    let body_coverage = body_hits as f64 / note_body_tokens.len() as f64;
+                    if body_coverage >= 0.55 {
+                        let score = 2.0 + body_coverage * 3.0;
+                        if best_match
+                            .as_ref()
+                            .map(|(best_s, _, _)| score > *best_s)
+                            .unwrap_or(true)
+                        {
+                            best_match = Some((score, source_ref, doc.content.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((_, source_ref, matched_doc)) = best_match {
+            candidates.push(RepoOrSkillDupCandidate {
+                note_id: note.id,
+                note_version: note.version,
+                source_ref,
+                matched_doc,
+            });
+        }
+    }
+
+    candidates
+}
+
+pub(crate) fn find_duplicate_note_pair_candidates(
+    store: &SevoStore,
+) -> Vec<DuplicateNotePairCandidate> {
+    let Ok(summaries) = store.search_notes(None, Some("personal"), None) else {
+        return Vec::new();
+    };
+    let pending_note_ids = load_pending_note_ids(store);
+    let dismissed_pairs = store.list_dismissed_rsi_pairs_pub();
+
+    struct NoteInfo {
+        id: String,
+        project: String,
+        title: String,
+        pinned: bool,
+        version: u32,
+        hit_count: u32,
+        updated_at: String,
+        content_len: usize,
+        title_bigrams: HashSet<String>,
+        prop_terms: HashSet<String>,
+        title_hint_tokens: HashSet<String>,
+    }
+
+    let mut by_project: HashMap<String, Vec<NoteInfo>> = HashMap::new();
+    for s in summaries {
+        if s.scope != "personal" || pending_note_ids.contains(&s.id) {
+            continue;
+        }
+        let Ok(detail) = store.read_note(&s.id) else {
+            continue;
+        };
+        let title_bigrams = title_char_bigrams(&detail.title);
+        let prop_terms = extract_proprietary_english_topic_terms(&detail.title);
+        let title_hint_tokens: HashSet<String> =
+            extract_hygiene_tokens(&format!("{} {}", detail.title, detail.trigger_hint))
+                .into_iter()
+                .collect();
+        by_project
+            .entry(detail.project.clone())
+            .or_default()
+            .push(NoteInfo {
+                id: detail.id,
+                project: detail.project,
+                title: detail.title,
+                pinned: detail.pinned,
+                version: detail.version,
+                hit_count: detail.hit_count,
+                updated_at: detail.updated_at,
+                content_len: detail.content.chars().count(),
+                title_bigrams,
+                prop_terms,
+                title_hint_tokens,
+            });
+    }
+
+    let mut out = Vec::new();
+    for (_proj, mut notes) in by_project {
+        if notes.len() < 2 {
+            continue;
+        }
+        notes.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.hit_count.cmp(&a.hit_count))
+                .then_with(|| b.content_len.cmp(&a.content_len))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        for i in 0..notes.len() {
+            for j in (i + 1)..notes.len() {
+                let primary = &notes[i];
+                let secondary = &notes[j];
+                if secondary.pinned {
+                    continue;
+                }
+                let fp = build_duplicate_merge_fingerprint(
+                    &primary.id,
+                    primary.version,
+                    &secondary.id,
+                    secondary.version,
+                );
+                if store.has_auto_heal_fingerprint(&fp)
+                    || dismissed_pairs.contains(&format!(
+                        "{}:{}",
+                        primary.id.to_ascii_lowercase(),
+                        secondary.id.to_ascii_lowercase()
+                    ))
+                {
+                    continue;
+                }
+
+                let bigram_jacc =
+                    if primary.title_bigrams.len() >= 3 && secondary.title_bigrams.len() >= 3 {
+                        jaccard_similarity(&primary.title_bigrams, &secondary.title_bigrams)
+                    } else {
+                        0.0
+                    };
+
+                let shared_prop: Vec<&String> = primary
+                    .prop_terms
+                    .iter()
+                    .filter(|t| secondary.prop_terms.contains(*t))
+                    .collect();
+                let title_hint_jacc =
+                    jaccard_similarity(&primary.title_hint_tokens, &secondary.title_hint_tokens);
+                let shared_th_tokens = primary
+                    .title_hint_tokens
+                    .iter()
+                    .filter(|t| secondary.title_hint_tokens.contains(*t))
+                    .count();
+
+                let prop_match = !shared_prop.is_empty()
+                    && (title_hint_jacc >= 0.30 || shared_th_tokens >= 2);
+                if bigram_jacc >= 0.45 || prop_match {
+                    let reason = if !shared_prop.is_empty() && prop_match {
+                        format!(
+                            "同项目[{}]共享专有主题词({})且标题/场景高度重合",
+                            primary.project,
+                            shared_prop
+                                .iter()
+                                .take(2)
+                                .map(|s| s.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    } else {
+                        format!(
+                            "同项目[{}]标题相似度 {:.2}（{} vs {}）",
+                            primary.project, bigram_jacc, primary.title, secondary.title
+                        )
+                    };
+                    out.push(DuplicateNotePairCandidate {
+                        primary_id: primary.id.clone(),
+                        primary_version: primary.version,
+                        secondary_id: secondary.id.clone(),
+                        secondary_version: secondary.version,
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub(crate) fn find_bloat_note_candidates(store: &SevoStore) -> Vec<BloatNoteCandidate> {
+    let Ok(summaries) = store.search_notes(None, Some("personal"), None) else {
+        return Vec::new();
+    };
+    let pending_note_ids = load_pending_note_ids(store);
+    let mut out = Vec::new();
+
+    for s in summaries {
+        if s.scope != "personal" || pending_note_ids.contains(&s.id) {
+            continue;
+        }
+        let Ok(detail) = store.read_note(&s.id) else {
+            continue;
+        };
+        let char_count = detail.content.chars().count();
+        if char_count <= 480 {
+            continue;
+        }
+        let fp = build_bloat_compact_fingerprint(&detail.id, detail.version);
+        if store.has_auto_heal_fingerprint(&fp) {
+            continue;
+        }
+        out.push(BloatNoteCandidate {
+            note_id: detail.id,
+            note_version: detail.version,
+            char_count,
+        });
+    }
+
+    out.sort_by(|a, b| b.char_count.cmp(&a.char_count));
+    out
+}
+
+/// RSI 体检闭环自愈：针对失效锚点、复发笔记、文档/Skill重复、同项目重复合并与超长脱水，调用本机总编引擎核实并生成提案
 pub fn self_heal_rsi_note(
     data_dir: PathBuf,
     kind: &str,
@@ -3420,10 +4330,12 @@ pub fn self_heal_rsi_note(
     clue_id: Option<&str>,
     preferred_engine: Option<&str>,
 ) -> Result<SelfHealResult, String> {
-    let label = if kind.trim() == "stale_anchor" {
-        "核查笔记代码"
-    } else {
-        "合并复发笔记"
+    let label = match kind.trim() {
+        "stale_anchor" => "核查笔记代码",
+        "repo_or_skill_dup" => "核查重复笔记",
+        "duplicate_merge" => "归并重复笔记",
+        "bloat_compact" => "精简超长笔记",
+        _ => "合并复发笔记",
     };
     let _guard = SingleFlightGuard::acquire_labeled(label)?;
     let store = SevoStore::open(data_dir.clone())?;
@@ -3453,6 +4365,8 @@ pub fn self_heal_rsi_note(
     let mut context_block = String::new();
     let mut linked_clue_ids: Vec<String> = Vec::new();
     let mut stale_missing_anchors: Vec<String> = Vec::new();
+    let mut dup_source_ref: Option<String> = None;
+    let mut secondary_note_opt: Option<crate::models::NoteDetail> = None;
 
     match heal_kind {
         "stale_anchor" => {
@@ -3467,14 +4381,21 @@ pub fn self_heal_rsi_note(
             }
             let multi_repo_project = project_repo_identities.len() > 1
                 && project_repo_identities.len() > repo_dirs.len();
-            let missing =
+            let mut missing =
                 rsi::find_missing_anchors_scoped(&note.content, &repo_dirs, multi_repo_project);
+            if !multi_repo_project {
+                for sym in rsi::find_missing_code_symbols(&note.title, &note.content, &repo_dirs) {
+                    if !missing.iter().any(|m| m.eq_ignore_ascii_case(&sym)) {
+                        missing.push(sym);
+                    }
+                }
+            }
             stale_missing_anchors = missing.clone();
-            context_block.push_str("## 体检问题类型：引用路径变动与代码核查\n");
+            context_block.push_str("## 体检问题类型：引用路径或代码符号变动核查\n");
             if missing.is_empty() {
-                context_block.push_str("请对照当前仓库真实代码核查笔记中的路径与结论，判断应重写更新、整篇清理或保留解除提醒。\n");
+                context_block.push_str("请对照当前仓库真实代码核查笔记中的路径、符号与结论，判断应重写更新、整篇清理或保留解除提醒。\n");
             } else {
-                context_block.push_str("以下源码路径在绑定目录中已不存在：\n");
+                context_block.push_str("以下源码路径或专有符号在绑定目录中未命中：\n");
                 for m in &missing {
                     context_block.push_str(&format!("- `{m}`\n"));
                 }
@@ -3510,21 +4431,139 @@ pub fn self_heal_rsi_note(
                 }
             }
         }
+        "repo_or_skill_dup" => {
+            let mut matched_doc_text = String::new();
+            let requested_ref = clue_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if let Some(ref sref) = requested_ref {
+                if let Some(slug) = sref.strip_prefix("skill:") {
+                    let skill_md = data_dir.join("skills").join(slug).join("SKILL.md");
+                    if let Ok(raw) = fs::read_to_string(&skill_md) {
+                        dup_source_ref = Some(sref.clone());
+                        matched_doc_text = raw;
+                    }
+                } else if let Some(rel) = sref.strip_prefix("repo:") {
+                    for d in &repo_dirs {
+                        let candidate_path = Path::new(d).join(rel);
+                        if candidate_path.is_file() {
+                            if let Ok(raw) = fs::read_to_string(&candidate_path) {
+                                dup_source_ref = Some(sref.clone());
+                                matched_doc_text = raw;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if dup_source_ref.is_none() {
+                let mut pdirs = HashMap::new();
+                if !repo_dirs.is_empty() {
+                    pdirs.insert(note.project.clone(), repo_dirs.clone());
+                }
+                if let Some(found) = find_repo_doc_or_skill_duplicate_candidates(&store, &pdirs)
+                    .into_iter()
+                    .find(|c| c.note_id == note.id)
+                {
+                    dup_source_ref = Some(found.source_ref);
+                    matched_doc_text = found.matched_doc;
+                }
+            }
+            if matched_doc_text.trim().is_empty() {
+                return Err("未找到对应的仓库文档或托管 Skill 对照内容".to_string());
+            }
+            let ref_label = dup_source_ref.as_deref().unwrap_or("未知来源");
+            context_block.push_str(&format!(
+                "## 体检问题类型：与仓库文档/托管 Skill 内容重复核查（对照源：`{ref_label}`）\n"
+            ));
+            context_block.push_str(&format!(
+                "### 对照原文（`{ref_label}`）\n```markdown\n{}\n```\n",
+                truncate_chars(&matched_doc_text, 3200)
+            ));
+        }
+        "duplicate_merge" => {
+            let partner_id = if let Some(sid) = clue_id.map(str::trim).filter(|s| !s.is_empty()) {
+                sid.to_string()
+            } else {
+                find_duplicate_note_pair_candidates(&store)
+                    .into_iter()
+                    .find(|c| c.primary_id == note.id)
+                    .map(|c| c.secondary_id)
+                    .ok_or_else(|| "未找到可归并的同项目重复笔记".to_string())?
+            };
+            let sec = store.read_note(&partner_id)?;
+            if sec.scope != "personal" || sec.pinned {
+                return Err("待归并的次要笔记不存在或受置顶保护".to_string());
+            }
+            context_block.push_str("## 体检问题类型：同项目近义重复笔记归并\n");
+            context_block.push_str(&format!(
+                "- 待归并次要笔记 ID：`{}`\n- 标题：{}\n- 当前 trigger_hint：{}\n- 命中次数：{}\n",
+                sec.id, sec.title, sec.trigger_hint, sec.hit_count
+            ));
+            context_block.push_str(&format!(
+                "\n### 待归并次要笔记正文\n```markdown\n{}\n```\n",
+                truncate_chars(&sec.content, 2400)
+            ));
+            secondary_note_opt = Some(sec);
+        }
+        "bloat_compact" => {
+            let char_count = note.content.chars().count();
+            context_block.push_str(&format!(
+                "## 体检问题类型：超长臃肿笔记脱水瘦身（当前 {char_count} 字，目标 ≤ 380 字）\n"
+            ));
+            let repo_docs_digest = collect_repo_agent_docs_digest(
+                &store,
+                std::slice::from_ref(&note.project),
+                2000,
+            );
+            if !repo_docs_digest.is_empty() {
+                context_block.push_str("\n### 该项目仓库 AGENTS.md / CLAUDE.md 摘要（重复段落请直接剔除）\n");
+                context_block.push_str(&repo_docs_digest);
+                context_block.push('\n');
+            }
+        }
         other => {
-            return Err(format!("不支持的自愈类型: {other}（仅支持 stale_anchor / recurrence）"));
+            return Err(format!(
+                "不支持的自愈类型: {other}（仅支持 stale_anchor / recurrence / repo_or_skill_dup / duplicate_merge / bloat_compact）"
+            ));
         }
     }
 
     let mut prompt = String::new();
-    if heal_kind == "stale_anchor" {
-        prompt.push_str(&format!(
-            "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库代码核查总编。请结合上方缺失路径、Git 重构历史与当前仓库真实源码，对这篇笔记做三态裁决并仅输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"update\" — 文件已搬家/拆分，或底层逻辑已重构但该避坑主题仍有价值：按当前真实路径与真实代码逻辑整篇重写 `after_text`（≤550字，严禁仅机械改文件名而保留与现存代码矛盾的旧结论！）；\n2. \"decision\": \"delete\" — 旧机制已随重构彻底废弃或根除，整篇笔记已过时且继续保留会误导后续开发：设 `after_text` 为 `\"\"`，`title` 填简短清理标题（如 `清理过时笔记：《{}》`），`scene` 写明代码重构/废弃依据；\n3. \"decision\": \"keep\" — 缺失路径仅系无碍大局的顺带提及或外部参考，核心结论与现存代码完全吻合无需修改：设 `after_text` 为 `\"\"`，`scene` 写明核查确认仍有效的理由。\n\n",
-            note.title
-        ));
-    } else {
-        prompt.push_str(&format!(
-            "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库自愈总编。请根据以下体检问题与现有笔记全文，设置 `\"decision\": \"update\"`，输出**整篇归并重写后的完整新版 Markdown JSON**（合并重复项、优先点明根因边界并保持精炼 ≤550 字，不叠加感叹号或长篇叮嘱），严禁返回 JSON 以外的解释文字。\n\n"
-        ));
+    match heal_kind {
+        "stale_anchor" => {
+            prompt.push_str(&format!(
+                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库代码核查总编。请结合上方缺失路径/消亡符号、Git 重构历史与当前仓库真实源码，对这篇笔记做三态裁决并仅输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"update\" — 文件已搬家/拆分，或底层逻辑已重构但该避坑主题仍有价值：按当前真实路径与真实代码逻辑整篇重写 `after_text`（≤450字，严禁仅机械改文件名而保留与现存代码矛盾的旧结论！）；\n2. \"decision\": \"delete\" — 旧机制或关键符号已随重构彻底废弃/删除，整篇笔记已过时且继续保留会误导后续开发：设 `after_text` 为 `\"\"`，`title` 填简短清理标题（如 `清理过时笔记：《{}》`），`scene` 写明代码重构/废弃依据；\n3. \"decision\": \"keep\" — 缺失项仅系无碍大局的顺带提及或外部参考，核心结论与现存代码完全吻合无需修改：设 `after_text` 为 `\"\"`，`scene` 写明核查确认仍有效的理由。\n\n",
+                note.title
+            ));
+        }
+        "repo_or_skill_dup" => {
+            prompt.push_str(&format!(
+                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库去重审编。请将「目标笔记」与上方「仓库 AGENTS.md / CLAUDE.md 或托管 Skill 原文」逐条对照，输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"delete\" — 笔记核心规则/流程已被对照源完全覆盖，或旧笔记含过时行号/旧路径已无独立保留价值：设 `after_text` 为 `\"\"`，`title` 填 `清理重复笔记：《{}》`，`scene` 写明已被哪份文档或 Skill 覆盖；\n2. \"decision\": \"update\" — 仍有少量对照源未收录的独立跨模块暗坑：删掉所有与对照源重复的段落，将纯增量避坑浓缩为 `≤260` 字卡片（含 `# 标题`）写入 `after_text`；\n3. \"decision\": \"keep\" — 实为完全不同的独立外部经验且无重复：设 `after_text` 为 `\"\"`，`scene` 写明保留理由。\n\n",
+                note.title
+            ));
+        }
+        "duplicate_merge" => {
+            prompt.push_str(&format!(
+                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库同主题归并总编。请对照主笔记与待归并次要笔记全文，输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"update\" — 两篇确属同主题重复或可自然合一：在 `after_text` 中输出融合两篇精华后的主笔记精炼新版 Markdown（含 `# 标题`，≤400 字），系统将同步清理冗余次要笔记；\n2. \"decision\": \"delete\" — 次要笔记内容完全是主笔记的子集，主笔记无需改动即可直接清理次要笔记：设 `after_text` 为 `\"\"`，`scene` 写明次要笔记已被主笔记完全覆盖；\n3. \"decision\": \"keep\" — 两篇实为不同主题、各有独立上下文价值不应合并：设 `after_text` 为 `\"\"`，`scene` 写明差异理由。\n\n"
+            ));
+        }
+        "bloat_compact" => {
+            let pinned_rule = if note.pinned {
+                "由于该笔记为**置顶笔记**，必须把最关键的硬红线放在正文前 180 字内防止开场摘要截断，且置顶笔记严禁输出 `decision: \"delete\"`；"
+            } else {
+                "若经核实全部内容已被仓库 `AGENTS.md` 完全覆盖且无独立增量，可输出 `decision: \"delete\"`；"
+            };
+            prompt.push_str(&format!(
+                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库精炼总编。请将这篇超长笔记脱水瘦身并输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"update\" — 剔除与仓库 `AGENTS.md` 重复的段落、读源码即知的目录/签名复述、一次性坐标/Tick/通过率案例以及已由仓内单测保障的冗长禁词枚举，将整篇压缩至 **≤380 字**高密度要点（含 `# 标题`，非空行数 ≥3，总字数 ≥120 字）。{pinned_rule}若原 `# 标题` 与正文当前技术栈明显不符（如正文已是 1Panel+R2 标题却写 Vercel），请同步修正 `# 标题`；\n2. \"decision\": \"delete\" — （仅限非置顶笔记）确认无任何独立有效信息可留存；\n3. \"decision\": \"keep\" — 所有内容确系不可压缩的必要硬规范。\n\n"
+            ));
+        }
+        _ => {
+            prompt.push_str(&format!(
+                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库自愈总编。请根据以下体检问题与现有笔记全文，设置 `\"decision\": \"update\"`，输出**整篇归并重写后的完整新版 Markdown JSON**（合并重复项、优先点明根因边界并保持精炼 ≤450 字，不叠加感叹号或长篇叮嘱），严禁返回 JSON 以外的解释文字。\n\n"
+            ));
+        }
     }
     prompt.push_str(&format!(
         "## 目标笔记\n- note_id: `{}`\n- project: `{}`\n- title: {}\n- 当前 trigger_hint: {}\n- 命中次数: {} · 置顶: {}\n",
@@ -3535,7 +4574,7 @@ pub fn self_heal_rsi_note(
     }
     prompt.push_str(&format!(
         "\n### 现有笔记正文\n```markdown\n{}\n```\n\n",
-        truncate_chars(&note.content, 3200)
+        truncate_chars(&note.content, 3600)
     ));
     prompt.push_str(&context_block);
     if !habits.is_empty() {
@@ -3544,13 +4583,16 @@ pub fn self_heal_rsi_note(
             prompt.push_str(&format!("- {}\n", h.rule_text));
         }
     }
-    if heal_kind == "stale_anchor" {
+    if matches!(
+        heal_kind,
+        "stale_anchor" | "repo_or_skill_dup" | "duplicate_merge" | "bloat_compact"
+    ) {
         prompt.push_str(
-            "\n## 输出要求\n修订已有中文笔记时，未涉及本次问题的段落尽量逐字保留原文，避免制造整篇冗余 Diff。\n返回严格 JSON：`{\"decision\":\"update|delete|keep\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇适用场景（≤38字，delete/keep 时可留空）\",\"scene\":\"本次核查结论与依据（1句话）\",\"summary_points\":[\"2~3条简明中文改动要点（每条≤40字）\"],\"before_text\":\"\",\"after_text\":\"decision=update 时填整篇完整新版 Markdown（含 # 标题，≤550字）；decision=delete 或 keep 时填 \\\"\\\"\"}`\n",
+            "\n## 输出要求\n返回严格 JSON：`{\"decision\":\"update|delete|keep\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇适用场景（≤38字，delete/keep 时可留空）\",\"scene\":\"本次核查结论与依据（1句话）\",\"summary_points\":[\"2~3条简明中文改动要点（每条≤40字）\"],\"before_text\":\"\",\"after_text\":\"decision=update 时填整篇完整新版 Markdown（含 # 标题）；decision=delete 或 keep 时填 \\\"\\\"\"}`\n",
         );
     } else {
         prompt.push_str(
-            "\n## 输出要求\n修订已有中文笔记时，未涉及本次问题的段落尽量逐字保留原文，避免制造整篇冗余 Diff。\n返回严格 JSON：`{\"decision\":\"update\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇适用场景（≤38字）\",\"scene\":\"本次修订背景（1句话）\",\"summary_points\":[\"2~3条简明中文改动要点（每条≤40字）\"],\"before_text\":\"\",\"after_text\":\"融入修订后的整篇完整新版 Markdown（含 # 标题，≤550字）\"}`\n",
+            "\n## 输出要求\n修订已有中文笔记时，未涉及本次问题的段落尽量逐字保留原文，避免制造整篇冗余 Diff。\n返回严格 JSON：`{\"decision\":\"update\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇适用场景（≤38字）\",\"scene\":\"本次修订背景（1句话）\",\"summary_points\":[\"2~3条简明中文改动要点（每条≤40字）\"],\"before_text\":\"\",\"after_text\":\"融入修订后的整篇完整新版 Markdown（含 # 标题，≤450字）\"}`\n",
         );
     }
 
@@ -3599,11 +4641,12 @@ pub fn self_heal_rsi_note(
         format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
     };
     let decision = parsed.decision.trim().to_ascii_lowercase();
-    let record_fingerprint = || {
-        if heal_kind == "stale_anchor" {
+    let record_fingerprint = || match heal_kind {
+        "stale_anchor" => {
             let fp = build_stale_anchor_fingerprint(&note.id, &stale_missing_anchors);
             store.record_auto_heal_fingerprint(&fp);
-        } else if heal_kind == "recurrence" {
+        }
+        "recurrence" => {
             if let Some(cid) = linked_clue_ids
                 .first()
                 .map(|s| s.trim())
@@ -3614,13 +4657,41 @@ pub fn self_heal_rsi_note(
                 store.record_auto_heal_fingerprint(&fp);
             }
         }
+        "repo_or_skill_dup" => {
+            if let Some(ref sref) = dup_source_ref {
+                let fp = build_repo_or_skill_dup_fingerprint(&note.id, note.version, sref);
+                store.record_auto_heal_fingerprint(&fp);
+            }
+        }
+        "duplicate_merge" => {
+            if let Some(ref sec) = secondary_note_opt {
+                let fp = build_duplicate_merge_fingerprint(
+                    &note.id,
+                    note.version,
+                    &sec.id,
+                    sec.version,
+                );
+                store.record_auto_heal_fingerprint(&fp);
+            }
+        }
+        "bloat_compact" => {
+            let fp = build_bloat_compact_fingerprint(&note.id, note.version);
+            store.record_auto_heal_fingerprint(&fp);
+        }
+        _ => {}
     };
 
-    if heal_kind == "stale_anchor" && decision == "keep" {
-        store.dismiss_rsi_recurrence("stale_anchor", &note.id)?;
+    if matches!(
+        heal_kind,
+        "stale_anchor" | "repo_or_skill_dup" | "duplicate_merge" | "bloat_compact"
+    ) && decision == "keep"
+    {
+        if heal_kind == "stale_anchor" {
+            store.dismiss_rsi_recurrence("stale_anchor", &note.id)?;
+        }
         record_fingerprint();
         let summary = if parsed.scene.trim().is_empty() {
-            "核查确认该笔记核心结论与当前仓库代码仍吻合，已解除过时提醒".to_string()
+            "核查确认该笔记仍具有独立有效价值，已记录指纹跳过".to_string()
         } else {
             parsed.scene.trim().to_string()
         };
@@ -3634,14 +4705,74 @@ pub fn self_heal_rsi_note(
         });
     }
 
-    if heal_kind == "stale_anchor" && decision == "delete" {
+    if heal_kind == "duplicate_merge" && decision == "delete" {
+        let sec = secondary_note_opt
+            .as_ref()
+            .ok_or_else(|| "缺少待清理的次要笔记信息".to_string())?;
+        let title = if parsed.title.trim().is_empty() {
+            format!("清理重复笔记：《{}》", sec.title)
+        } else {
+            parsed.title.trim().to_string()
+        };
+        let scene = if parsed.scene.trim().is_empty() {
+            format!("内容已完全被《{}》覆盖，自动归档冗余副本", note.title)
+        } else {
+            parsed.scene.trim().to_string()
+        };
+        let (before_text, after_text) =
+            normalize_whole_note_merge_fields(&store, "清理", &sec.id, "", "");
+        let make_sec_input = |force_draft: bool| SubmitChangeInput {
+            project: sec.project.clone(),
+            kind: "清理".to_string(),
+            title: title.clone(),
+            scene: scene.clone(),
+            note_id: Some(sec.id.clone()),
+            target_slug: None,
+            before_text: if before_text.is_empty() {
+                None
+            } else {
+                Some(before_text.clone())
+            },
+            after_text: after_text.clone(),
+            trigger_hint: None,
+            force_draft: Some(force_draft),
+            source_clue_ids: None,
+            summary_points: if parsed.summary_points.is_empty() {
+                None
+            } else {
+                Some(parsed.summary_points.clone())
+            },
+        };
+        let submit_res = match store.submit_change(make_sec_input(false)) {
+            Ok(res) => res,
+            Err(_) => store.submit_change(make_sec_input(true))?,
+        };
+        record_fingerprint();
+        return Ok(SelfHealResult {
+            proposal_id: submit_res.proposal.id,
+            title: submit_res.proposal.title,
+            project: sec.project.clone(),
+            engine_used,
+            action: "delete_proposed".to_string(),
+            summary: scene,
+        });
+    }
+
+    if matches!(
+        heal_kind,
+        "stale_anchor" | "repo_or_skill_dup" | "bloat_compact"
+    ) && decision == "delete"
+    {
+        if note.pinned {
+            return Err("置顶笔记受保护，不支持自动生成清理提案".to_string());
+        }
         let title = if parsed.title.trim().is_empty() {
             format!("清理过时笔记：《{}》", note.title)
         } else {
             parsed.title.trim().to_string()
         };
         let scene = if parsed.scene.trim().is_empty() {
-            "核查仓库重构与 Git 历史后确认该机制已废弃，建议清理整篇笔记".to_string()
+            "核查确认该笔记已过时或被仓库文档/Skill 完全覆盖，建议清理整篇笔记".to_string()
         } else {
             parsed.scene.trim().to_string()
         };
@@ -3698,10 +4829,12 @@ pub fn self_heal_rsi_note(
         parsed.title.trim().to_string()
     };
     let scene = if parsed.scene.trim().is_empty() {
-        if heal_kind == "stale_anchor" {
-            "RSI 源码锚点失效自愈修订".to_string()
-        } else {
-            "RSI 同类踩坑复发强化修订".to_string()
+        match heal_kind {
+            "stale_anchor" => "RSI 源码锚点/符号失效自愈修订".to_string(),
+            "repo_or_skill_dup" => "剔除与仓库文档或托管 Skill 重复段落".to_string(),
+            "duplicate_merge" => "同项目重复笔记融合精炼".to_string(),
+            "bloat_compact" => "超长笔记自动脱水瘦身".to_string(),
+            _ => "RSI 同类踩坑复发强化修订".to_string(),
         }
     } else {
         parsed.scene.trim().to_string()
@@ -3754,6 +4887,38 @@ pub fn self_heal_rsi_note(
         Ok(res) => res,
         Err(_) => store.submit_change(make_input(true))?,
     };
+
+    if heal_kind == "duplicate_merge" {
+        if let Some(ref sec) = secondary_note_opt {
+            let (sec_before, sec_after) =
+                normalize_whole_note_merge_fields(&store, "清理", &sec.id, "", "");
+            let sec_title = format!("清理重复笔记：《{}》", sec.title);
+            let sec_scene = format!("已与《{}》融合精炼，自动归档冗余副本", note.title);
+            let make_sec_clean = |force_draft: bool| SubmitChangeInput {
+                project: sec.project.clone(),
+                kind: "清理".to_string(),
+                title: sec_title.clone(),
+                scene: sec_scene.clone(),
+                note_id: Some(sec.id.clone()),
+                target_slug: None,
+                before_text: if sec_before.is_empty() {
+                    None
+                } else {
+                    Some(sec_before.clone())
+                },
+                after_text: sec_after.clone(),
+                trigger_hint: None,
+                force_draft: Some(force_draft),
+                source_clue_ids: None,
+                summary_points: Some(vec![format!("内容已合并入《{}》", note.title)]),
+            };
+            let _ = match store.submit_change(make_sec_clean(false)) {
+                Ok(res) => Ok(res),
+                Err(_) => store.submit_change(make_sec_clean(true)),
+            };
+        }
+    }
+
     record_fingerprint();
 
     Ok(SelfHealResult {
@@ -3788,6 +4953,38 @@ pub fn build_stale_anchor_fingerprint(note_id: &str, missing_anchors: &[String])
 
 pub fn build_recurrence_fingerprint(note_id: &str, clue_id: &str) -> String {
     format!("rec:{}:{}", note_id.trim(), clue_id.trim())
+}
+
+pub fn build_repo_or_skill_dup_fingerprint(
+    note_id: &str,
+    version: u32,
+    source_ref: &str,
+) -> String {
+    format!(
+        "dupsrc:{}:v{}:{}",
+        note_id.trim(),
+        version,
+        fnv1a_64_hex(source_ref.trim())
+    )
+}
+
+pub fn build_duplicate_merge_fingerprint(
+    primary_id: &str,
+    primary_version: u32,
+    secondary_id: &str,
+    secondary_version: u32,
+) -> String {
+    format!(
+        "dupmerge:{}:v{}:{}:v{}",
+        primary_id.trim(),
+        primary_version,
+        secondary_id.trim(),
+        secondary_version
+    )
+}
+
+pub fn build_bloat_compact_fingerprint(note_id: &str, version: u32) -> String {
+    format!("compact:{}:v{}", note_id.trim(), version)
 }
 
 pub fn build_skill_issue_fingerprint(
@@ -4057,6 +5254,72 @@ pub fn run_autonomous_rsi_self_heal_pass(
                     .then(|| item.related_clue_id.clone()),
                 overlap_slug: (!item.overlap_slug.trim().is_empty())
                     .then(|| item.overlap_slug.clone()),
+            });
+        }
+
+        // Priority 4: 与仓库 AGENTS.md / CLAUDE.md 或本机已托管 Skill 重复的非置顶笔记
+        for dup in find_repo_doc_or_skill_duplicate_candidates(&store, &project_dirs) {
+            if seen_note_ids.contains(&dup.note_id) {
+                continue;
+            }
+            let fp = build_repo_or_skill_dup_fingerprint(
+                &dup.note_id,
+                dup.note_version,
+                &dup.source_ref,
+            );
+            if store.has_auto_heal_fingerprint(&fp) {
+                continue;
+            }
+            seen_note_ids.insert(dup.note_id.clone());
+            candidates.push(AutoHealCandidate::Note {
+                fp,
+                kind: "repo_or_skill_dup".to_string(),
+                note_id: dup.note_id,
+                clue_id: Some(dup.source_ref),
+            });
+        }
+
+        // Priority 5: 同项目近义重复笔记自动归并
+        for pair in find_duplicate_note_pair_candidates(&store) {
+            if seen_note_ids.contains(&pair.primary_id)
+                || seen_note_ids.contains(&pair.secondary_id)
+            {
+                continue;
+            }
+            let fp = build_duplicate_merge_fingerprint(
+                &pair.primary_id,
+                pair.primary_version,
+                &pair.secondary_id,
+                pair.secondary_version,
+            );
+            if store.has_auto_heal_fingerprint(&fp) {
+                continue;
+            }
+            seen_note_ids.insert(pair.primary_id.clone());
+            seen_note_ids.insert(pair.secondary_id.clone());
+            candidates.push(AutoHealCandidate::Note {
+                fp,
+                kind: "duplicate_merge".to_string(),
+                note_id: pair.primary_id,
+                clue_id: Some(pair.secondary_id),
+            });
+        }
+
+        // Priority 6: 超长臃肿笔记（> 480 字，含置顶与非置顶）自动脱水瘦身
+        for bloat in find_bloat_note_candidates(&store) {
+            if seen_note_ids.contains(&bloat.note_id) {
+                continue;
+            }
+            let fp = build_bloat_compact_fingerprint(&bloat.note_id, bloat.note_version);
+            if store.has_auto_heal_fingerprint(&fp) {
+                continue;
+            }
+            seen_note_ids.insert(bloat.note_id.clone());
+            candidates.push(AutoHealCandidate::Note {
+                fp,
+                kind: "bloat_compact".to_string(),
+                note_id: bloat.note_id,
+                clue_id: None,
             });
         }
     }
@@ -5328,6 +6591,7 @@ fn build_triage_prompt(payload: &Value) -> String {
    - 当次任务派工单、功能需求规格书或单次发版抬号指令（如「任务：将版本号升至 x.y.z…」「某某功能规格说明」），这类属于一次性任务指令而非跨会话长期规则；\n\
    - 一次性迁移待办清单、偶发环境命令、缺乏跨会话长期复用价值的琐事；\n\
    - 与 `existing_notes_index` 中已有笔记结论完全一致且没有任何新信息（非踩坑复发）；\n\
+   - 已被绑定仓库 `AGENTS.md / CLAUDE.md`（见 `repo_agent_docs_digest`）或本机已托管 `Skill`（见 `managed_skills_index`）明确涵盖的模块职责、流程或规范（除非暴露了文档未覆盖的新增暗坑或流程漏步）；\n\
    - 明显命中 `user_dismissal_preferences` 中用户反复忽略过的同类噪音。\n\
 2. 必须 `keep`（并打 1~5 分，5 分最高）：\n\
    - 代码本身无法自解释且跨会话仍易重犯的架构契约、环境陷阱、工具边界或稳定可复用解决方案（通常 3~5 分）；\n\
@@ -5556,10 +6820,12 @@ pub fn triage_pending_clues_with_progress(
         })
         .collect();
 
+    let repo_docs_digest = collect_repo_agent_docs_digest(&store, &projects_in_batch, 1800);
     let payload = json!({
         "clues": clues_json,
         "existing_notes_index": existing_index,
         "managed_skills_index": skills_index,
+        "repo_agent_docs_digest": repo_docs_digest,
         "user_dismissal_preferences": feedback_json,
         "dismissed_recurrence_pairs": dismissed_rsi_pairs_vec,
     });
@@ -6700,5 +7966,256 @@ mod tests {
         // 6. Auto trigger with 1 old + 1 recent (< 30 min since latest) -> false
         let mixed = vec![mk_clue("c1", &old_ts), mk_clue("c2", &recent_ts)];
         assert!(!should_flush_kept_clues(&mixed, 3, "auto", now));
+    }
+
+    #[test]
+    fn test_collect_repo_agent_docs_and_managed_skills_digest_and_prompts() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-v075-docs-digest-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let repo_dir = base.join("repo-alpha");
+        fs::create_dir_all(repo_dir.join("src-tauri")).unwrap();
+        fs::create_dir_all(repo_dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(repo_dir.join(".worktrees/wt-1")).unwrap();
+        fs::create_dir_all(repo_dir.join("a/b/c/d")).unwrap();
+
+        fs::write(
+            repo_dir.join("AGENTS.md"),
+            "# Alpha 架构文档\n\n- 核心状态机由 `src/state.rs` 维护\n- 提交前运行 cargo test\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join("src-tauri/CLAUDE.md"),
+            "# Rust 后端约定\n\n- 所有 SQLite 查询走 `store.rs` 连接锁\n",
+        )
+        .unwrap();
+        // Should be skipped
+        fs::write(repo_dir.join("node_modules/pkg/AGENTS.md"), "# 忽略依赖文档\n").unwrap();
+        fs::write(repo_dir.join(".worktrees/wt-1/AGENTS.md"), "# 忽略工作树\n").unwrap();
+        fs::write(repo_dir.join("a/b/c/d/AGENTS.md"), "# 忽略深层文档\n").unwrap();
+
+        let store = SevoStore::open(data_dir.clone()).unwrap();
+        store
+            .add_project_path("alpha", &repo_dir.to_string_lossy())
+            .unwrap();
+
+        let skill_dir = data_dir.join("skills/edgedrop-share");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: edgedrop-share\ndescription: \"使用 EdgeDrop 与 go.vme 生成临时文件短链\"\n---\n\n# EdgeDrop\n",
+        )
+        .unwrap();
+
+        let docs_digest = collect_repo_agent_docs_digest(&store, &["alpha".to_string()], 2400);
+        assert!(docs_digest.contains("AGENTS.md"));
+        assert!(docs_digest.contains("src-tauri/CLAUDE.md"));
+        assert!(!docs_digest.contains("忽略依赖文档"));
+        assert!(!docs_digest.contains("忽略工作树"));
+        assert!(!docs_digest.contains("忽略深层文档"));
+
+        let skills_digest = collect_managed_skills_digest(&data_dir, 1000);
+        assert!(skills_digest.contains("edgedrop-share"));
+        assert!(skills_digest.contains("go.vme"));
+
+        let prompt = build_curator_prompt_with_context(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &docs_digest,
+            &skills_digest,
+        );
+        assert!(prompt.contains("AGENTS.md / CLAUDE.md"));
+        assert!(prompt.contains("已托管工作流 Skills"));
+        assert!(prompt.contains("严禁把仓库自带文档重复抄入笔记库"));
+
+        let triage = build_triage_prompt(&json!({"clues": [], "repo_agent_docs_digest": docs_digest}));
+        assert!(triage.contains("repo_agent_docs_digest"));
+        assert!(triage.contains("AGENTS.md / CLAUDE.md"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_gather_stale_anchor_repo_evidence_handles_missing_symbol_git_history() {
+        let repo_dir = std::env::temp_dir().join(format!(
+            "sevo-stale-sym-evidence-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&repo_dir);
+        fs::create_dir_all(repo_dir.join("src")).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(output.status.success());
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "Sevo Test"]);
+        run_git(&["config", "user.email", "sevo-test@example.com"]);
+
+        fs::write(
+            repo_dir.join("src/share.ts"),
+            "export const shareCardStyleKey = 'classic';\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "feat: add shareCardStyleKey"]);
+
+        fs::write(
+            repo_dir.join("src/share.ts"),
+            "export const modernCardTheme = 'glass';\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "refactor: drop shareCardStyleKey"]);
+
+        let evidence = gather_stale_anchor_repo_evidence(
+            "# 分享样式\n\n- 读取 `shareCardStyleKey`。\n",
+            &["symbol:shareCardStyleKey".to_string()],
+            &[repo_dir.to_string_lossy().to_string()],
+        );
+        assert!(
+            evidence.contains("shareCardStyleKey")
+                && evidence.contains("drop shareCardStyleKey"),
+            "missing git -S symbol history:\n{evidence}"
+        );
+
+        let _ = fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn test_v075_hygiene_probes_repo_skill_dup_duplicate_merge_and_bloat() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-v075-probes-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let repo_dir = base.join("my-proj");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::write(
+            repo_dir.join("AGENTS.md"),
+            "# 支付回调架构\n\n- 回调幂等校验必须使用 `biz_order_no + channel` 复合唯一键，禁止自增主键。\n- 订单状态流转集中在 `OrderStateMachine`，超时退款由定时扫描器补偿。\n",
+        )
+        .unwrap();
+
+        let skill_dir = data_dir.join("skills/edgedrop-share");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: edgedrop-share\ndescription: \"EdgeDrop 传输与 go.vme 短链\"\n---\n\n# EdgeDrop\n\n1. 上传至 `go.vme` 并生成 `edgedrop` 短链。\n",
+        )
+        .unwrap();
+
+        let store = SevoStore::open(data_dir).unwrap();
+        store
+            .add_project_path("my-proj", &repo_dir.to_string_lossy())
+            .unwrap();
+
+        // 1. Repo AGENTS.md duplicate note (unpinned)
+        let n_repo_dup = store
+            .create_note(
+                "my-proj",
+                "支付回调幂等校验与订单状态流转",
+                "# 支付回调幂等校验与订单状态流转\n\n- 回调幂等校验使用 `biz_order_no + channel` 复合唯一键，禁止自增主键。\n- 订单状态流转集中在 `OrderStateMachine`，超时退款由定时扫描器补偿。\n",
+            )
+            .unwrap();
+        // 2. Managed Skill duplicate note (unpinned)
+        let n_skill_dup = store
+            .create_note(
+                "my-proj",
+                "EdgeDrop 短链工具说明",
+                "# EdgeDrop 短链工具说明\n\n- 通过 `edgedrop` 上传文件并生成 `go.vme` 临时短链。\n",
+            )
+            .unwrap();
+        // 3. Pinned note matching AGENTS.md must NOT be flagged as repo_or_skill_dup
+        let n_pinned_doc = store
+            .create_note(
+                "my-proj",
+                "支付回调幂等校验硬规范",
+                "# 支付回调幂等校验硬规范\n\n- 回调幂等校验必须使用 `biz_order_no + channel` 复合唯一键，禁止自增主键。\n- 订单状态流转集中在 `OrderStateMachine`，超时退款由定时扫描器补偿。\n",
+            )
+            .unwrap();
+        store.toggle_note_pin(&n_pinned_doc.id, true).unwrap();
+
+        let mut pdirs = HashMap::new();
+        pdirs.insert(
+            "my-proj".to_string(),
+            vec![repo_dir.to_string_lossy().to_string()],
+        );
+        let dups = find_repo_doc_or_skill_duplicate_candidates(&store, &pdirs);
+        assert!(
+            dups.iter()
+                .any(|d| d.note_id == n_repo_dup.id && d.source_ref == "repo:AGENTS.md"),
+            "expected repo:AGENTS.md dup: {dups:?}"
+        );
+        assert!(
+            dups.iter()
+                .any(|d| d.note_id == n_skill_dup.id && d.source_ref == "skill:edgedrop-share"),
+            "expected skill:edgedrop-share dup: {dups:?}"
+        );
+        assert!(!dups.iter().any(|d| d.note_id == n_pinned_doc.id));
+
+        // 4. Duplicate note pair in same project (proprietary English topic word `modeldial`)
+        let n_md_primary = store
+            .create_note(
+                "my-proj",
+                "ModelDial 评分权重与基准接口",
+                "# ModelDial 评分权重与基准接口\n\n- 评分权重来自 `modeldial_weights`。\n",
+            )
+            .unwrap();
+        store.toggle_note_pin(&n_md_primary.id, true).unwrap();
+        store
+            .update_note_trigger(&n_md_primary.id, "查询 ModelDial 评分权重与数据接口时查阅")
+            .unwrap();
+        let n_md_secondary = store
+            .create_note(
+                "my-proj",
+                "ModelDial 评分接口入口",
+                "# ModelDial 评分接口入口\n\n- 补充记录 ModelDial 数据接口路径。\n",
+            )
+            .unwrap();
+        store
+            .update_note_trigger(&n_md_secondary.id, "查询 ModelDial 评分数据接口时查阅")
+            .unwrap();
+
+        let pairs = find_duplicate_note_pair_candidates(&store);
+        assert!(
+            pairs
+                .iter()
+                .any(|p| p.primary_id == n_md_primary.id && p.secondary_id == n_md_secondary.id),
+            "expected duplicate pair for modeldial: {pairs:?}"
+        );
+
+        // 5. Bloat > 480 chars candidate (including pinned!)
+        let bloated_text = format!(
+            "# 臃肿置顶红线\n\n{}\n",
+            "这是一段超长且可进一步脱水精炼的规则细节说明。".repeat(25)
+        );
+        assert!(bloated_text.chars().count() > 480);
+        let n_bloat = store
+            .create_note("my-proj", "臃肿置顶红线", &bloated_text)
+            .unwrap();
+        store.toggle_note_pin(&n_bloat.id, true).unwrap();
+
+        let bloats = find_bloat_note_candidates(&store);
+        assert!(
+            bloats.iter().any(|b| b.note_id == n_bloat.id && b.char_count > 480),
+            "expected bloated pinned note candidate: {bloats:?}"
+        );
+        assert!(!bloats.iter().any(|b| b.note_id == n_skill_dup.id));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1041,6 +1041,391 @@ pub fn find_missing_anchors(markdown: &str, repo_roots: &[String]) -> Vec<String
     find_missing_anchors_scoped(markdown, repo_roots, false)
 }
 
+const EXTERNAL_SYMBOL_WHITELIST: &[&str] = &[
+    "javascriptcore",
+    "jscontext",
+    "userdefaults",
+    "cloudflare",
+    "testflight",
+    "tailwind",
+    "tailwindcss",
+    "typescript",
+    "javascript",
+    "antigravity",
+    "opencode",
+    "modeldial",
+    "costmatrix",
+    "pathfinder",
+    "roomposition",
+    "rawmemory",
+    "powercreep",
+    "structuretower",
+    "structurespawn",
+    "structureextension",
+    "structurelink",
+    "structurestorage",
+    "structureterminal",
+    "structurelab",
+    "structurefactory",
+    "structurenuker",
+    "structureobserver",
+    "structurepowerspawn",
+    "structurecontroller",
+    "structurerampart",
+    "structurewall",
+    "structureroad",
+    "structurecontainer",
+    "structureextractor",
+    "constructionsite",
+    "intershardmemory",
+    "roomvisual",
+    "roomterrain",
+    "roomobject",
+    "postgresql",
+    "websocket",
+    "localstorage",
+    "sessionstorage",
+    "indexeddb",
+    "notificationcenter",
+    "dispatchqueue",
+    "urlsession",
+    "wkwebview",
+    "appstore",
+    "storekit",
+    "cloudkit",
+    "coredata",
+    "swiftui",
+    "playwright",
+    "puppeteer",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+    "content_type",
+    "access_token",
+    "refresh_token",
+    "user_agent",
+];
+
+fn subclause_marks_legacy_symbol(subclause: &str) -> bool {
+    ["原 ", "原`", "旧 ", "旧`", "废弃", "移除", "删除"]
+        .iter()
+        .any(|m| subclause.contains(m))
+}
+
+fn is_high_signal_code_symbol(ident: &str) -> bool {
+    let len = ident.len();
+    if !(8..=64).contains(&len) {
+        return false;
+    }
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !ident
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+
+    let has_lower = ident.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = ident.bytes().any(|b| b.is_ascii_uppercase());
+    let alpha_count = ident.bytes().filter(|b| b.is_ascii_alphabetic()).count();
+    if alpha_count < 5 {
+        return false;
+    }
+
+    // 严格排除全大写环境变量（如 MATCH_PASSWORD、TAURI_SIGNING_PRIVATE_KEY）
+    if !has_lower {
+        return false;
+    }
+
+    let is_camel_or_pascal = has_lower && has_upper;
+    let is_snake_case = has_lower && ident.contains('_') && len >= 10;
+    if !is_camel_or_pascal && !is_snake_case {
+        return false;
+    }
+
+    let lower = ident.to_ascii_lowercase();
+    !EXTERNAL_SYMBOL_WHITELIST.contains(&lower.as_str())
+}
+
+/// 从 Markdown 非代码块、非否定历史子句的行内反引号中提取高区分度专有代码符号
+pub fn extract_active_code_symbols(markdown: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut in_fence = false;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        let outer_line = strip_negative_parenthetical_spans(line);
+        for sentence in outer_line.split(['。', '；', ';']) {
+            let sentence_has_removed = contains_historical_removed_marker(sentence, true);
+            for subclause in sentence.split(['，', ',']) {
+                if contains_historical_removed_marker(subclause, true)
+                    || subclause_marks_legacy_symbol(subclause)
+                    || (sentence_has_removed && subclause_marks_legacy_path(subclause))
+                {
+                    continue;
+                }
+                let mut inside = false;
+                for seg in subclause.split('`') {
+                    if inside {
+                        let clean = seg.trim();
+                        let ident = clean.strip_suffix("()").unwrap_or(clean).trim();
+                        if is_high_signal_code_symbol(ident)
+                            && seen.insert(ident.to_ascii_lowercase())
+                        {
+                            out.push(ident.to_string());
+                            if out.len() >= 24 {
+                                return out;
+                            }
+                        }
+                    }
+                    inside = !inside;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// 轻量仓库源码文本缓存（跳过产物与工作树目录，过滤二进制与 >512KB 文件）
+#[derive(Debug, Default)]
+pub struct RepoSourceCorpus {
+    pub file_count: usize,
+    files: Vec<String>,
+}
+
+impl RepoSourceCorpus {
+    pub fn from_repo_dirs(repo_dirs: &[String]) -> Self {
+        const SKIP_DIRS: &[&str] = &[
+            ".git",
+            "node_modules",
+            "target",
+            "dist",
+            "build",
+            ".next",
+            ".worktrees",
+            ".venv",
+            "venv",
+            "__pycache__",
+            ".turbo",
+            ".cache",
+            "coverage",
+            "pods",
+        ];
+        const SKIP_EXTS: &[&str] = &[
+            "md", "markdown", "log", "lock", "svg", "png", "jpg", "jpeg", "gif", "ico", "icns",
+            "woff", "woff2", "ttf", "pdf", "zip", "db", "sqlite", "sqlite3",
+        ];
+        const MAX_FILE_BYTES: u64 = 512 * 1024;
+        const MAX_FILES_SCANNED: usize = 4000;
+
+        let existing_roots: Vec<&Path> = repo_dirs
+            .iter()
+            .map(|s| Path::new(s.trim()))
+            .filter(|p| p.is_dir())
+            .collect();
+        if existing_roots.is_empty() {
+            return Self::default();
+        }
+
+        let mut corpus = Self::default();
+        let mut seen_files: HashSet<std::path::PathBuf> = HashSet::new();
+
+        for root in existing_roots {
+            let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+            while let Some((dir, depth)) = stack.pop() {
+                if corpus.file_count >= MAX_FILES_SCANNED {
+                    break;
+                }
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut children: Vec<std::path::PathBuf> =
+                    entries.flatten().map(|e| e.path()).collect();
+                children.sort();
+                for path in children {
+                    if corpus.file_count >= MAX_FILES_SCANNED {
+                        break;
+                    }
+                    if path.is_dir() {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if depth < 10
+                            && !SKIP_DIRS.contains(&name.as_str())
+                            && !name.ends_with(".worktrees")
+                            && !name.starts_with('.')
+                        {
+                            stack.push((path, depth + 1));
+                        }
+                        continue;
+                    }
+                    if !path.is_file() {
+                        continue;
+                    }
+                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                        if SKIP_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+                            continue;
+                        }
+                    }
+                    let Ok(meta) = fs::metadata(&path) else {
+                        continue;
+                    };
+                    if meta.len() == 0 || meta.len() >= MAX_FILE_BYTES {
+                        continue;
+                    }
+                    let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if !seen_files.insert(canonical) {
+                        continue;
+                    }
+                    let Ok(bytes) = fs::read(&path) else {
+                        continue;
+                    };
+                    let probe = &bytes[..bytes.len().min(512)];
+                    if probe.contains(&0) {
+                        continue;
+                    }
+                    corpus.files.push(String::from_utf8_lossy(&bytes).into_owned());
+                    corpus.file_count += 1;
+                }
+            }
+            if corpus.file_count >= MAX_FILES_SCANNED {
+                break;
+            }
+        }
+
+        corpus
+    }
+
+    pub fn contains_symbol(&self, ident: &str) -> bool {
+        if ident.is_empty() {
+            return false;
+        }
+        self.files
+            .iter()
+            .any(|text| contains_ascii_ident(text, ident))
+    }
+}
+
+fn contains_ascii_ident(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok =
+            abs == 0 || (!bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_');
+        let after_idx = abs + nlen;
+        let after_ok = after_idx >= bytes.len()
+            || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// 基于已构建的源码语料缓存检测笔记中已消亡的专有代码符号（返回格式如 `symbol:shareCardStyleKey`）
+pub fn find_missing_code_symbols_with_corpus(
+    title: &str,
+    markdown: &str,
+    corpus: &RepoSourceCorpus,
+) -> Vec<String> {
+    if corpus.file_count == 0 || detect_remote_host_marker(markdown) {
+        return Vec::new();
+    }
+
+    let first_heading = markdown
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .filter(|l| l.trim_start().starts_with("# "))
+        .unwrap_or("");
+    let mut title_symbols = extract_active_code_symbols(title);
+    for h_sym in extract_active_code_symbols(first_heading) {
+        if !title_symbols
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&h_sym))
+        {
+            title_symbols.push(h_sym);
+        }
+    }
+    let body_symbols = extract_active_code_symbols(markdown);
+    if title_symbols.is_empty() && body_symbols.is_empty() {
+        return Vec::new();
+    }
+
+    let mut missing = Vec::new();
+    let mut seen_missing = HashSet::new();
+    let mut push_missing = |sym: &str| -> bool {
+        let key = sym.to_ascii_lowercase();
+        if seen_missing.insert(key) {
+            missing.push(format!("symbol:{sym}"));
+        }
+        missing.len() >= 6
+    };
+
+    for sym in &title_symbols {
+        if !corpus.contains_symbol(sym) {
+            push_missing(sym);
+        }
+    }
+
+    if !body_symbols.is_empty() {
+        let missing_body: Vec<&String> = body_symbols
+            .iter()
+            .filter(|sym| !corpus.contains_symbol(sym))
+            .collect();
+        if missing_body.len() == body_symbols.len() {
+            for sym in missing_body {
+                if push_missing(sym) {
+                    break;
+                }
+            }
+        }
+    }
+
+    missing
+}
+
+/// 检测笔记中已从绑定本地仓库彻底消亡的反引号专有代码符号
+pub fn find_missing_code_symbols(
+    title: &str,
+    markdown: &str,
+    repo_dirs: &[String],
+) -> Vec<String> {
+    let existing_roots: Vec<&Path> = repo_dirs
+        .iter()
+        .map(|s| Path::new(s.trim()))
+        .filter(|p| p.is_dir())
+        .collect();
+    if existing_roots.is_empty() || detect_remote_host_marker(markdown) {
+        return Vec::new();
+    }
+    let corpus = RepoSourceCorpus::from_repo_dirs(repo_dirs);
+    find_missing_code_symbols_with_corpus(title, markdown, &corpus)
+}
+
 fn is_generic_anchor_leaf(anchor: &str) -> bool {
     let leaf = anchor.rsplit('/').next().unwrap_or(anchor).to_ascii_lowercase();
     GENERIC_BASENAMES.contains(&leaf.as_str())
@@ -1399,6 +1784,82 @@ mod tests {
             find_missing_anchors_scoped(case_b, &roots, false),
             vec!["src/utils/missing-active.ts"]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_extract_active_code_symbols_and_missing_detection() {
+        let md = concat!(
+            "# 分享卡样式 `shareCardStyleKey` 迁移\n\n",
+            "- 现用 `originPlannerPending` 与 `_rampartBackoff` 与 `lab_reaction_policy`。\n",
+            "- 环境变量 `MATCH_PASSWORD` 与 `TAURI_SIGNING_PRIVATE_KEY` 不可入库。\n",
+            "- 外部类型 `JSContext`、`JavaScriptCore`、`UserDefaults`、`ModelDial`、`StructureTower` 不应误报。\n",
+            "- 已删除旧函数 `legacyRemovedHelper` 不应提取（原 `formerDeadMethod` 也应跳过）。\n",
+            "```ts\n",
+            "const codeFenceOnlySymbol = 1;\n",
+            "```\n"
+        );
+        let symbols = extract_active_code_symbols(md);
+        assert!(symbols.contains(&"shareCardStyleKey".to_string()));
+        assert!(symbols.contains(&"originPlannerPending".to_string()));
+        assert!(symbols.contains(&"_rampartBackoff".to_string()));
+        assert!(symbols.contains(&"lab_reaction_policy".to_string()));
+        assert!(!symbols.iter().any(|s| s == "MATCH_PASSWORD"));
+        assert!(!symbols.iter().any(|s| s == "TAURI_SIGNING_PRIVATE_KEY"));
+        assert!(!symbols.iter().any(|s| s == "JSContext"));
+        assert!(!symbols.iter().any(|s| s == "JavaScriptCore"));
+        assert!(!symbols.iter().any(|s| s == "UserDefaults"));
+        assert!(!symbols.iter().any(|s| s == "ModelDial"));
+        assert!(!symbols.iter().any(|s| s == "StructureTower"));
+        assert!(!symbols.iter().any(|s| s == "legacyRemovedHelper"));
+        assert!(!symbols.iter().any(|s| s == "formerDeadMethod"));
+        assert!(!symbols.iter().any(|s| s == "codeFenceOnlySymbol"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-rsi-missing-symbols-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/live.ts"),
+            "export const activeSymbolName = 1;\nexport const lab_reaction_policy = {};\n",
+        )
+        .unwrap();
+        // Also ensure deleted symbol appearing only in CHANGELOG.md does NOT keep it alive
+        fs::write(
+            dir.join("CHANGELOG.md"),
+            "- removed `shareCardStyleKey` in v0.2\n",
+        )
+        .unwrap();
+        let roots = vec![dir.to_string_lossy().to_string()];
+
+        // 1. Deleted title symbol & deleted multi-body symbols trigger `symbol:<ident>`
+        let missing = find_missing_code_symbols(
+            "修复 `shareCardStyleKey` 读取",
+            "# 修复 `shareCardStyleKey` 读取\n\n- 调用 `testListTabSwipeDeletes` 和 `CupStickerExtractor`\n",
+            &roots,
+        );
+        assert!(missing.contains(&"symbol:shareCardStyleKey".to_string()));
+        assert!(missing.contains(&"symbol:testListTabSwipeDeletes".to_string()));
+        assert!(missing.contains(&"symbol:CupStickerExtractor".to_string()));
+
+        // 2. Live symbol in repo does NOT trigger false positive
+        let live_missing = find_missing_code_symbols(
+            "保留策略",
+            "# 保留策略\n\n- 现行规则依赖 `activeSymbolName` 与 `lab_reaction_policy`。\n",
+            &roots,
+        );
+        assert!(live_missing.is_empty(), "unexpected missing: {live_missing:?}");
+
+        // 3. Env var / system class whitelist does NOT trigger false positive even when absent from repo
+        let whitelist_only = find_missing_code_symbols(
+            "签名与桥接规范",
+            "# 签名与桥接规范\n\n- 依赖 `MATCH_PASSWORD`、`JSContext`、`UserDefaults` 与 `StructureTower`。\n",
+            &roots,
+        );
+        assert!(whitelist_only.is_empty(), "whitelist triggered: {whitelist_only:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }
