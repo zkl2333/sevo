@@ -2092,7 +2092,364 @@ pub fn is_repo_clean_and_settled_on_default_branch(
 pub struct AutoSelfHealPassResult {
     pub proposals_created: usize,
     pub silent_resolved_count: usize,
+    pub auto_rolled_back_count: usize,
+    pub verified_count: usize,
     pub engine_used: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ObservationAuditPassResult {
+    pub verified_count: usize,
+    pub rolled_back_count: usize,
+    pub refined_count: usize,
+    pub ignored_count: usize,
+    pub engine_used: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawObservationAuditOutput {
+    #[serde(default)]
+    verdict: String,
+    #[serde(default, alias = "clueDisposition")]
+    clue_disposition: String,
+    #[serde(default)]
+    reason: String,
+}
+
+fn observation_audit_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["verdict", "clue_disposition", "reason"],
+        "properties": {
+            "verdict": {
+                "type": "string",
+                "enum": ["rollback", "refine", "unrelated"]
+            },
+            "clue_disposition": {
+                "type": "string",
+                "enum": ["re_curate", "resolved_by_rollback"]
+            },
+            "reason": { "type": "string" }
+        }
+    })
+}
+
+fn is_valid_observation_audit_output(parsed: &RawObservationAuditOutput) -> bool {
+    matches!(
+        parsed.verdict.trim().to_ascii_lowercase().as_str(),
+        "rollback" | "refine" | "unrelated"
+    )
+}
+
+fn parse_observation_audit_output(raw: &str) -> Result<RawObservationAuditOutput, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("AI 引擎返回为空".to_string());
+    }
+    if let Ok(parsed) = serde_json::from_str::<RawObservationAuditOutput>(trimmed) {
+        if is_valid_observation_audit_output(&parsed) {
+            return Ok(parsed);
+        }
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        for key in ["result", "text", "content", "output", "message"] {
+            if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+                if let Ok(parsed) = parse_observation_audit_output(s) {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+    if let Some(slice) = extract_json_object_slice(trimmed) {
+        if slice != trimmed {
+            if let Ok(parsed) = parse_observation_audit_output(slice) {
+                return Ok(parsed);
+            }
+        }
+    }
+    Err("未能从 AI 输出中解析出合法的观察期复核裁决 JSON".to_string())
+}
+
+fn build_observation_audit_prompt(cand: &crate::models::ObservationRegressionCandidate) -> String {
+    let prop = &cand.proposal;
+    let clue = &cand.suspect_clue;
+    let target_desc = if prop.target_type == "skill" {
+        format!("工作流 Skill `{}`", prop.target_skill_slug)
+    } else {
+        format!("笔记 `{}`（项目 `{}`）", prop.target_note_id, prop.project)
+    };
+    let mut meta_notes = Vec::new();
+    if let Some(pinned) = prop.target_pinned {
+        meta_notes.push(format!("target_pinned={pinned}"));
+    }
+    if !prop.target_project.trim().is_empty() {
+        meta_notes.push(format!("target_project={}", prop.target_project.trim()));
+    }
+    if !prop.split_target_project.trim().is_empty() {
+        meta_notes.push(format!(
+            "split_target_project={} ({})",
+            prop.split_target_project.trim(),
+            prop.split_target_title.trim()
+        ));
+    }
+    let meta_line = if meta_notes.is_empty() {
+        "无".to_string()
+    } else {
+        meta_notes.join(" · ")
+    };
+
+    let mut prompt = format!(
+        "{INTERNAL_RUN_MARKER}\n你是 Sevo 自主进化观察期复核裁决员。某项自动生效变更处于改后观察期内，后续编程会话出现了新的负反馈候选线索。请严格判断该新问题是否由本次自动变更直接引入，并仅输出严格 JSON。\n\n\
+        ## 裁决准则\n\
+        1. `verdict = \"rollback\"`：若正是该次自动变更引入了死板规则、副作用、错误结论或作用域污染，直接导致了新线索中的踩坑或用户纠偏，请果断回退。\n\
+           - `clue_disposition = \"resolved_by_rollback\"`：仅回退本次自动变更即可彻底消除问题，无需再针对该线索重新提炼提案。\n\
+           - `clue_disposition = \"re_curate\"`：回退本次错误变更后，新线索中还包含需要基于原干净基线重新提炼的新边界或正确规范。\n\
+        2. `verdict = \"refine\"`：若本次自动变更本身方向正确值得保留，新线索只是需要在此基础上进一步补充边界或升格为 Skill（`clue_disposition` 填 `\"re_curate\"`）。\n\
+        3. `verdict = \"unrelated\"`：若该变更只是碰巧作为置顶笔记同场出现，与新线索毫无因果关系（`clue_disposition` 填 `\"re_curate\"`）。\n\
+        4. `reason` 字段请用简明平实的中文一句话说明原因（不超过 50 字），严禁输出任何全角括号。\n\n\
+        ## 待复核自动变更\n\
+        - 提案 ID：`{}`\n\
+        - 类型：`{}` · 目标：{target_desc}\n\
+        - 标题：{}\n\
+        - 生效时间：{}\n\
+        - 附加元数据变化：{meta_line}\n\
+        - 原触发依据：{}\n\
+        ### 变更前原文（节选）\n```markdown\n{}\n```\n\
+        ### 变更后内容（节选）\n```markdown\n{}\n```\n\n\
+        ## 改后负反馈候选线索\n\
+        - 线索 ID：`{}`\n\
+        - 接触层级：`{}`\n\
+        - 信号类型：`{}` · 所属项目：`{}`\n\
+        - 标题：{}\n\
+        - 摘要：{}\n\
+        - 锚点：{}\n",
+        prop.id,
+        prop.kind,
+        prop.title,
+        prop.applied_at,
+        prop.source_context,
+        truncate_chars(&prop.before_text, 1200),
+        truncate_chars(&prop.after_text, 1400),
+        clue.id,
+        cand.contact_tier,
+        clue.signal_kind,
+        clue.project,
+        clue.title,
+        clue.summary,
+        rsi::clean_clue_anchors(&clue.anchors).join(", "),
+    );
+    if !clue.snippet.trim().is_empty() {
+        prompt.push_str(&format!(
+            "- 现场片段：\n```\n{}\n```\n",
+            truncate_chars(&clue.snippet, 800)
+        ));
+    }
+    prompt.push_str(
+        "\n## 输出要求\n返回严格 JSON：`{\"verdict\":\"rollback|refine|unrelated\",\"clue_disposition\":\"re_curate|resolved_by_rollback\",\"reason\":\"不超过50字的简明中文原因，不含全角括号\"}`\n",
+    );
+    prompt
+}
+
+fn run_observation_audit_pass_with_store(
+    data_dir: &Path,
+    store: &SevoStore,
+    max_audits: usize,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<ObservationAuditPassResult, String> {
+    let mut out = ObservationAuditPassResult::default();
+    let (refresh_summary, candidates) = store.refresh_proposal_observations()?;
+    out.verified_count = refresh_summary.verified_count;
+
+    if candidates.is_empty() || max_audits == 0 || cancel_requested(&cancel) {
+        return Ok(out);
+    }
+
+    if let Ok(chosen_engine) = resolve_quality_engine(store, None) {
+        let _guard = SingleFlightGuard::acquire_labeled("复核近期自动变更")?;
+        let schema = observation_audit_schema();
+        let schema_pretty = serde_json::to_string_pretty(&schema)
+            .map_err(|e| format!("序列化观察复核 Schema 失败: {e}"))?;
+        let schema_compact = serde_json::to_string(&schema)
+            .map_err(|e| format!("序列化观察复核紧凑 Schema 失败: {e}"))?;
+
+        let temp_dir = data_dir
+            .join("temp")
+            .join(format!("obs-audit-{}", Local::now().timestamp_millis()));
+        fs::create_dir_all(&temp_dir).map_err(|e| format!("创建观察复核临时目录失败: {e}"))?;
+        let _temp_guard = TempDirGuard {
+            path: temp_dir.clone(),
+        };
+        let schema_path = temp_dir.join("observation_audit_schema.json");
+        fs::write(&schema_path, &schema_pretty)
+            .map_err(|e| format!("写入观察复核 Schema 文件失败: {e}"))?;
+
+        out.engine_used = if chosen_engine.model.trim().is_empty() {
+            chosen_engine.id.clone()
+        } else {
+            format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
+        };
+
+        let mut rolled_back_proposals: HashSet<String> = HashSet::new();
+        let mut audited = 0usize;
+
+        for cand in candidates {
+            if audited >= max_audits || cancel_requested(&cancel) {
+                break;
+            }
+            if rolled_back_proposals.contains(&cand.proposal.id) {
+                continue;
+            }
+
+            let prompt = build_observation_audit_prompt(&cand);
+            let (raw_stdout, raw_stderr) = match invoke_curator_cli(
+                &chosen_engine,
+                &temp_dir,
+                &schema_path,
+                &schema_compact,
+                &prompt,
+                None,
+                cancel.clone(),
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    save_editor_error_log(data_dir, &chosen_engine.id, &err);
+                    if audited == 0 {
+                        return Err(err);
+                    }
+                    break;
+                }
+            };
+
+            let parsed = match parse_observation_audit_output(&raw_stdout) {
+                Ok(p) => p,
+                Err(err) => {
+                    save_editor_error_log(
+                        data_dir,
+                        &chosen_engine.id,
+                        &format!(
+                            "OBS-AUDIT ERR: {err}\n--- STDOUT ---\n{raw_stdout}\n--- STDERR ---\n{raw_stderr}"
+                        ),
+                    );
+                    if audited == 0 {
+                        return Err(err);
+                    }
+                    break;
+                }
+            };
+            audited += 1;
+
+            let verdict = parsed.verdict.trim().to_ascii_lowercase();
+            match verdict.as_str() {
+                "rollback" => {
+                    let disposition = if parsed
+                        .clue_disposition
+                        .trim()
+                        .eq_ignore_ascii_case("resolved_by_rollback")
+                    {
+                        "resolved_by_rollback"
+                    } else {
+                        "re_curate"
+                    };
+                    let reason = if parsed.reason.trim().is_empty() {
+                        "自动变更引发改后负反馈，已自动回退"
+                    } else {
+                        parsed.reason.trim()
+                    };
+                    if store
+                        .auto_rollback_proposal(
+                            &cand.proposal.id,
+                            reason,
+                            Some((&cand.suspect_clue.id, disposition)),
+                        )
+                        .is_ok()
+                    {
+                        rolled_back_proposals.insert(cand.proposal.id.clone());
+                        out.rolled_back_count += 1;
+                    }
+                }
+                "refine" => {
+                    let pair_key = format!("obs_refine:{}:{}", cand.proposal.id, cand.suspect_clue.id);
+                    let _ = store.record_dismissed_rsi_pair(&pair_key);
+                    out.refined_count += 1;
+                }
+                _ => {
+                    let pair_key = format!("obs_ignore:{}:{}", cand.proposal.id, cand.suspect_clue.id);
+                    let _ = store.record_dismissed_rsi_pair(&pair_key);
+                    out.ignored_count += 1;
+                }
+            }
+        }
+    } else {
+        // 无可用高质量模型时的确定性熔断兜底（仅限显式目标复发条件 A + post_hit_recurrence 在 >=2 个不同会话中命中）
+        let mut by_proposal: HashMap<String, (HashSet<String>, Option<String>)> = HashMap::new();
+        for cand in &candidates {
+            if cand.contact_tier != "post_hit_recurrence" || cand.proposal.target_type != "note" {
+                continue;
+            }
+            let target_note = cand.proposal.target_note_id.trim();
+            if target_note.is_empty() {
+                continue;
+            }
+            let cond_a_explicit = cand.suspect_clue.related_note_id.trim() == target_note
+                || store.has_recurrence_diagnostic(&cand.suspect_clue.id, target_note);
+            if !cond_a_explicit {
+                continue;
+            }
+            let session_key = cand
+                .suspect_clue
+                .canonical_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cand.suspect_clue.id)
+                .to_string();
+            let entry = by_proposal
+                .entry(cand.proposal.id.clone())
+                .or_insert_with(|| (HashSet::new(), None));
+            entry.0.insert(session_key);
+            entry.1 = Some(cand.suspect_clue.id.clone());
+        }
+
+        for (proposal_id, (sessions, latest_clue_id)) in by_proposal {
+            if out.rolled_back_count >= max_audits || cancel_requested(&cancel) {
+                break;
+            }
+            if sessions.len() >= 2 {
+                if let Some(ref cid) = latest_clue_id {
+                    if store
+                        .auto_rollback_proposal(
+                            &proposal_id,
+                            "生效后连续多场会话触发同类踩坑，已自动回退",
+                            Some((cid.as_str(), "re_curate")),
+                        )
+                        .is_ok()
+                    {
+                        out.rolled_back_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if out.rolled_back_count > 0 {
+        let _ = store.refresh_rsi_diagnostics();
+    } else if out.refined_count > 0 || out.ignored_count > 0 {
+        if let Ok((after_refresh, _)) = store.refresh_proposal_observations() {
+            out.verified_count += after_refresh.verified_count;
+        }
+    }
+
+    Ok(out)
+}
+
+pub fn run_observation_audit_pass(
+    data_dir: PathBuf,
+    max_audits: usize,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<ObservationAuditPassResult, String> {
+    let store = SevoStore::open(data_dir.clone())?;
+    run_observation_audit_pass_with_store(&data_dir, &store, max_audits, cancel)
 }
 
 enum AutoHealCandidate {
@@ -2124,9 +2481,26 @@ pub fn run_autonomous_rsi_self_heal_pass(
 
     let store = SevoStore::open(data_dir.clone())?;
     let settings = store.get_automation_settings()?;
+
+    let mut obs_rolled_back = 0usize;
+    let mut obs_verified = 0usize;
+    let mut obs_engine_used = String::new();
+    if let Ok(audit_res) =
+        run_observation_audit_pass_with_store(&data_dir, &store, max_items.max(4), cancel.clone())
+    {
+        obs_rolled_back = audit_res.rolled_back_count;
+        obs_verified = audit_res.verified_count;
+        obs_engine_used = audit_res.engine_used;
+    }
+
     let has_quality_engine = resolve_quality_engine(&store, None).is_ok();
     if !has_quality_engine && settings.mode != "autonomous" {
-        return Ok(AutoSelfHealPassResult::default());
+        return Ok(AutoSelfHealPassResult {
+            auto_rolled_back_count: obs_rolled_back,
+            verified_count: obs_verified,
+            engine_used: obs_engine_used,
+            ..Default::default()
+        });
     }
     let initial_pending = store
         .list_proposals()?
@@ -2134,7 +2508,12 @@ pub fn run_autonomous_rsi_self_heal_pass(
         .filter(|p| p.status == "pending")
         .count();
     if initial_pending >= settings.max_pending_proposals as usize {
-        return Ok(AutoSelfHealPassResult::default());
+        return Ok(AutoSelfHealPassResult {
+            auto_rolled_back_count: obs_rolled_back,
+            verified_count: obs_verified,
+            engine_used: obs_engine_used,
+            ..Default::default()
+        });
     }
 
     let report = store.refresh_rsi_diagnostics()?;
@@ -2426,7 +2805,12 @@ pub fn run_autonomous_rsi_self_heal_pass(
         }
     }
 
-    let mut out = AutoSelfHealPassResult::default();
+    let mut out = AutoSelfHealPassResult {
+        auto_rolled_back_count: obs_rolled_back,
+        verified_count: obs_verified,
+        engine_used: obs_engine_used,
+        ..Default::default()
+    };
     let mut processed = 0usize;
 
     for cand in candidates {

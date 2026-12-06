@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use sevo_lib::curator::{
-    curate_clues_with_cli, run_autonomous_rsi_self_heal_pass, self_heal_rsi_note,
-    test_curator_engine, test_model_slot, triage_pending_clues,
+    curate_clues_with_cli, run_autonomous_rsi_self_heal_pass, run_observation_audit_pass,
+    self_heal_rsi_note, test_curator_engine, test_model_slot, triage_pending_clues,
 };
 
 static CURATOR_E2E_LOCK: Mutex<()> = Mutex::new(());
@@ -967,6 +967,361 @@ fn test_autonomous_rsi_self_heal_pass_dedups_note_across_recurrence_and_dormant(
     let proposals = store.list_proposals().unwrap();
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].kind, "修正");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_e2e_observation_regression_auto_rollback_and_unrelated_promotion() {
+    let _curator_guard = CURATOR_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sevo-obs-rollback-e2e-{}-{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_millis()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let store = SevoStore::open(temp_dir.clone()).unwrap();
+
+    // 1. Seed a note that will be auto-mutated (pinned + split_scope), and a second unrelated pinned note
+    let bad_orig_content = "# 通用构建基线\n\n- 通用规范：构建前确认环境变量。\n";
+    let bad_note = store
+        .create_note("通用", "通用构建基线", bad_orig_content)
+        .unwrap();
+    store
+        .update_note_trigger(&bad_note.id, "构建任意项目前查阅")
+        .unwrap();
+
+    let innocent_note = store
+        .create_note(
+            "通用",
+            "无辜置顶规范",
+            "# 无辜置顶规范\n\n- 提交代码前跑单测。\n",
+        )
+        .unwrap();
+
+    // Auto-apply Proposal A: sets target_pinned = true AND creates split_scope note (introduces side effect)
+    let bad_prop = store
+        .submit_change(sevo_lib::models::SubmitChangeInput {
+            project: "通用".to_string(),
+            kind: "修正".to_string(),
+            title: "误加置顶与错误拆分".to_string(),
+            scene: "自动整理误判".to_string(),
+            note_id: Some(bad_note.id.clone()),
+            target_slug: None,
+            before_text: Some(bad_orig_content.to_string()),
+            after_text: "# 通用构建基线\n\n- 通用规范：构建前必须清空缓存。\n".to_string(),
+            trigger_hint: Some("构建出错后查阅".to_string()),
+            force_draft: Some(true),
+            target_pinned: Some(true),
+            split_note: Some(sevo_lib::models::SplitNotePayload {
+                project: "Sevo".to_string(),
+                title: "Sevo 错误拆分规则".to_string(),
+                trigger_hint: "构建 Sevo 前查阅".to_string(),
+                content: "# Sevo 错误拆分规则\n\n- 错误的构建命令。\n".to_string(),
+            }),
+            ..Default::default()
+        })
+        .unwrap()
+        .proposal;
+    store.approve_proposal_internal(&bad_prop.id, true).unwrap();
+
+    // Auto-apply Proposal B on innocent_note (sets pinned = true)
+    let innocent_prop = store
+        .submit_change(sevo_lib::models::SubmitChangeInput {
+            project: "通用".to_string(),
+            kind: "修正".to_string(),
+            title: "置顶无辜规范".to_string(),
+            scene: "置顶高频规范".to_string(),
+            note_id: Some(innocent_note.id.clone()),
+            target_slug: None,
+            before_text: None,
+            after_text: "- 提交前跑 cargo test。".to_string(),
+            trigger_hint: Some("提交代码前查阅".to_string()),
+            force_draft: Some(true),
+            target_pinned: Some(true),
+            ..Default::default()
+        })
+        .unwrap()
+        .proposal;
+    store.approve_proposal_internal(&innocent_prop.id, true).unwrap();
+
+    // Verify Proposal A mutated bad_note and created the split note
+    let mutated_bad = store.read_note(&bad_note.id).unwrap();
+    assert!(mutated_bad.pinned);
+    assert!(mutated_bad.content.contains("清空缓存"));
+    let split_created = store
+        .search_notes(None, Some("personal"), Some("Sevo"))
+        .unwrap()
+        .into_iter()
+        .find(|n| n.title == "Sevo 错误拆分规则")
+        .expect("split note should exist after apply");
+
+    // 2. Next coding session injects BOTH notes as pinned and hits a user correction clue caused by Proposal A
+    store
+        .record_session_note_pinned(
+            "session-regression-1",
+            "/ws/Sevo",
+            &[bad_note.id.clone(), innocent_note.id.clone()],
+        )
+        .unwrap();
+    let regression_clue = store
+        .drop_clue(DropClueInput {
+            project: "Sevo".to_string(),
+            project_path: Some("/ws/Sevo".to_string()),
+            signal_kind: Some("用户纠正".to_string()),
+            title: "别再建议清空缓存了，导致全量重编极慢".to_string(),
+            summary: "刚被注入的通用构建基线要求清空缓存，完全错误且拖慢编译。".to_string(),
+            anchors: vec!["src-tauri/Cargo.toml".to_string()],
+            snippet: None,
+            session_id: Some("session-regression-1".to_string()),
+        })
+        .unwrap();
+
+    // Seed pending proposals up to max_pending_proposals=1 to prove run_autonomous_rsi_self_heal_pass
+    // STILL executes observation rollback BEFORE early-returning on full pending queue!
+    let blocker_prop = store
+        .submit_change(sevo_lib::models::SubmitChangeInput {
+            project: "Sevo".to_string(),
+            kind: "新增".to_string(),
+            title: "占满待审队列的提案".to_string(),
+            scene: "测试满队列仍能先执行回退".to_string(),
+            note_id: None,
+            target_slug: None,
+            before_text: None,
+            after_text: "# 占满待审队列的提案\n\n- 占位。\n".to_string(),
+            trigger_hint: Some("占位测试时查阅".to_string()),
+            force_draft: Some(true),
+            ..Default::default()
+        })
+        .unwrap()
+        .proposal;
+
+    let bad_prop_id_for_mock = bad_prop.id.clone();
+    let innocent_prop_id_for_mock = innocent_prop.id.clone();
+    let (mock_base, _handle) = spawn_mock_http_server(move |_method, _head, body| {
+        let tool_input = if body.contains(&bad_prop_id_for_mock) {
+            serde_json::json!({
+                "verdict": "rollback",
+                "clue_disposition": "resolved_by_rollback",
+                "reason": "误加清空缓存要求（引发编译变慢）"
+            })
+        } else if body.contains(&innocent_prop_id_for_mock) {
+            serde_json::json!({
+                "verdict": "unrelated",
+                "clue_disposition": "re_curate",
+                "reason": "仅作为置顶规范同场出现，与本次纠偏无关"
+            })
+        } else {
+            serde_json::json!({
+                "verdict": "unrelated",
+                "clue_disposition": "re_curate",
+                "reason": "无关"
+            })
+        };
+        (
+            200,
+            serde_json::json!({
+                "id": "msg_obs_audit",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_obs_audit",
+                    "name": "submit_result",
+                    "input": tool_input
+                }]
+            })
+            .to_string(),
+        )
+    });
+
+    store
+        .save_curator_engine_override(&CuratorEngineConfigInput {
+            id: "api-anthropic-obs-e2e".to_string(),
+            label: "Anthropic Obs E2E".to_string(),
+            protocol: "anthropic_api".to_string(),
+            command: String::new(),
+            base_url: mock_base,
+            api_key: "sk-ant-obs-e2e".to_string(),
+            args: vec![],
+            env: Default::default(),
+            model: "claude-sonnet-4-6".to_string(),
+            note: String::new(),
+            enabled: true,
+        })
+        .unwrap();
+    store
+        .save_automation_settings(&AutomationSettings {
+            mode: "autonomous".to_string(),
+            quality_engine_id: "api-anthropic-obs-e2e".to_string(),
+            quality_model: "claude-sonnet-4-6".to_string(),
+            max_pending_proposals: 1,
+            ..AutomationSettings::default()
+        })
+        .unwrap();
+
+    let heal_res = run_autonomous_rsi_self_heal_pass(temp_dir.clone(), 4, 0, None).unwrap();
+    assert_eq!(heal_res.auto_rolled_back_count, 1);
+    assert_eq!(heal_res.proposals_created, 0, "pending queue is full so no new self-heal proposals");
+
+    // Verify bad_note was 100% restored (content, pinned=false, trigger_hint, split note removed)
+    let restored_bad = store.read_note(&bad_note.id).unwrap();
+    assert_eq!(restored_bad.content, bad_orig_content);
+    assert!(!restored_bad.pinned);
+    assert_eq!(restored_bad.trigger_hint, "构建任意项目前查阅");
+    assert!(
+        store.read_note(&split_created.id).is_err(),
+        "split derivative note must be deleted on auto-rollback"
+    );
+
+    // Verify proposal status, cleaned rollback_reason (no fullwidth parens), dismissal_feedback, and clue status
+    let bad_after = store
+        .list_proposals()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == bad_prop.id)
+        .unwrap();
+    assert_eq!(bad_after.status, "undone");
+    assert_eq!(bad_after.observation_status, "auto_rolled_back");
+    assert_eq!(bad_after.rollback_reason, "误加清空缓存要求 引发编译变慢");
+    assert!(!bad_after.rollback_reason.contains('（'));
+
+    let feedbacks = store.list_dismissal_feedback(10).unwrap();
+    assert!(
+        feedbacks.iter().any(|f| f.kind == "自动回退·修正" && f.title == bad_prop.title),
+        "auto-rollback must write dismissal_feedback"
+    );
+
+    let updated_clue = store.get_clue(&regression_clue.id).unwrap();
+    assert_eq!(updated_clue.status, "resolved");
+
+    // Verify innocent_prop received obs_ignore pair, remains observing, and promotes to verified after 2 more sessions
+    let dismissed = store.list_dismissed_rsi_pairs_pub();
+    assert!(dismissed.contains(&format!("obs_ignore:{}:{}", innocent_prop.id, regression_clue.id)));
+    let innocent_mid = store
+        .list_proposals()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == innocent_prop.id)
+        .unwrap();
+    assert_eq!(innocent_mid.observation_status, "observing");
+    assert_eq!(innocent_mid.observed_sessions, 1);
+
+    store
+        .record_session_note_read("session-obs-2", "/ws/Sevo", &innocent_note.id)
+        .unwrap();
+    store
+        .record_session_note_pinned("session-obs-3", "/ws/Sevo", &[innocent_note.id.clone()])
+        .unwrap();
+    let (sum_final, _) = store.refresh_proposal_observations().unwrap();
+    assert_eq!(sum_final.verified_count, 1);
+    let innocent_final = store
+        .list_proposals()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == innocent_prop.id)
+        .unwrap();
+    assert_eq!(innocent_final.observation_status, "verified");
+    assert_eq!(innocent_final.observed_sessions, 3);
+
+    store.dismiss_proposal(&blocker_prop.id).unwrap();
+
+    // 3. Deterministic circuit-breaker fallback when NO quality engine is available:
+    // Disable all available engines, require >= 2 distinct sessions with Condition A + post_hit_recurrence
+    store.delete_curator_engine_override("api-anthropic-obs-e2e").unwrap();
+    for eng in sevo_lib::curator::list_curator_engines(&store).unwrap() {
+        if eng.available {
+            store
+                .save_curator_engine_override(&CuratorEngineConfigInput {
+                    id: eng.id,
+                    label: eng.label,
+                    protocol: eng.protocol,
+                    command: eng.command,
+                    args: eng.args,
+                    env: eng.env,
+                    model: eng.model,
+                    base_url: eng.base_url,
+                    api_key: eng.api_key,
+                    enabled: false,
+                    note: eng.note,
+                })
+                .unwrap();
+        }
+    }
+    assert!(sevo_lib::curator::resolve_quality_engine(&store, None).is_err());
+    let cb_orig = "# 熔断测试笔记\n\n- 原始稳定规则。\n";
+    let cb_note = store.create_note("Sevo", "熔断测试笔记", cb_orig).unwrap();
+    let cb_prop = store
+        .submit_change(sevo_lib::models::SubmitChangeInput {
+            project: "Sevo".to_string(),
+            kind: "修正".to_string(),
+            title: "引入故障的自动修订".to_string(),
+            scene: "测试无模型确定性熔断".to_string(),
+            note_id: Some(cb_note.id.clone()),
+            target_slug: None,
+            before_text: Some(cb_orig.to_string()),
+            after_text: "# 熔断测试笔记\n\n- 错误的强制规则。\n".to_string(),
+            trigger_hint: None,
+            force_draft: Some(true),
+            ..Default::default()
+        })
+        .unwrap()
+        .proposal;
+    store.approve_proposal_internal(&cb_prop.id, true).unwrap();
+
+    // Session 1 recurrence alone must NOT trigger deterministic fallback
+    store
+        .record_session_note_read("cb-sess-1", "/ws/Sevo", &cb_note.id)
+        .unwrap();
+    let cb_clue_1 = store
+        .drop_clue(DropClueInput {
+            project: "Sevo".to_string(),
+            project_path: Some("/ws/Sevo".to_string()),
+            signal_kind: Some("用户纠正".to_string()),
+            title: "熔断复发1".to_string(),
+            summary: "规则有误".to_string(),
+            anchors: vec!["src-tauri/src/lib.rs".to_string()],
+            snippet: None,
+            session_id: Some("cb-sess-1".to_string()),
+        })
+        .unwrap();
+    store
+        .apply_clue_triage_with_relations(&cb_clue_1.id, true, 5, "复发", &cb_note.id, "")
+        .unwrap();
+    let audit_one = run_observation_audit_pass(temp_dir.clone(), 4, None).unwrap();
+    assert_eq!(audit_one.rolled_back_count, 0);
+
+    // Session 2 explicit recurrence triggers deterministic circuit-breaker rollback with re_curate
+    store
+        .record_session_note_read("cb-sess-2", "/ws/Sevo", &cb_note.id)
+        .unwrap();
+    let cb_clue_2 = store
+        .drop_clue(DropClueInput {
+            project: "Sevo".to_string(),
+            project_path: Some("/ws/Sevo".to_string()),
+            signal_kind: Some("用户纠正".to_string()),
+            title: "熔断复发2".to_string(),
+            summary: "再次踩坑，必须先回退再重提炼".to_string(),
+            anchors: vec!["src-tauri/src/lib.rs".to_string()],
+            snippet: None,
+            session_id: Some("cb-sess-2".to_string()),
+        })
+        .unwrap();
+    store
+        .apply_clue_triage_with_relations(&cb_clue_2.id, true, 5, "再次复发", &cb_note.id, "")
+        .unwrap();
+
+    let audit_two = run_observation_audit_pass(temp_dir.clone(), 4, None).unwrap();
+    assert_eq!(audit_two.rolled_back_count, 1);
+    let cb_note_restored = store.read_note(&cb_note.id).unwrap();
+    assert_eq!(cb_note_restored.content, cb_orig);
+    let cb_prop_after = store
+        .list_proposals()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == cb_prop.id)
+        .unwrap();
+    assert_eq!(cb_prop_after.observation_status, "auto_rolled_back");
+    assert_eq!(store.get_clue(&cb_clue_2.id).unwrap().status, "pending");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

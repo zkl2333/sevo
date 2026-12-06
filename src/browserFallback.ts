@@ -1124,6 +1124,9 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       p.appliedAt = '刚刚'
       p.gateHoldReason = ''
       p.undoneAt = ''
+      p.observationStatus = ''
+      p.observedSessions = 0
+      p.rollbackReason = ''
       if (n && p.kind === '清理' && !p.afterText.trim()) {
         const snapshot = { ...n, version: n.version + 1, content: `已清理移除过时笔记《${n.title}》` }
         revisionsDb.unshift({
@@ -1211,6 +1214,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       }
       p.status = 'undone'
       p.undoneAt = '刚刚'
+      p.observationStatus = 'manual_undone'
+      p.rollbackReason = ''
       return { ...p }
     }
     case 'dismiss_proposal': {

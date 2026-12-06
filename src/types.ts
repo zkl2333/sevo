@@ -61,6 +61,9 @@ export interface Proposal {
   targetProject?: string
   splitTargetProject?: string
   splitTargetTitle?: string
+  observationStatus?: '' | 'observing' | 'verified' | 'auto_rolled_back' | 'manual_undone' | 'superseded' | string
+  observedSessions?: number
+  rollbackReason?: string
 }
 
 export interface SelfCheckItem {

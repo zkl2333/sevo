@@ -985,9 +985,23 @@ export function PendingView({
                           </Badge>
                         )}
                         {isUndone ? (
-                          <Badge tone="zinc">已撤回</Badge>
+                          proposal.observationStatus === 'auto_rolled_back' ? (
+                            <Badge tone="amber">已自动回退</Badge>
+                          ) : (
+                            <Badge tone="zinc">已撤回</Badge>
+                          )
                         ) : isApproved && proposal.autoApplied ? (
-                          <Badge tone="emerald">自动完成</Badge>
+                          <>
+                            <Badge tone="emerald">自动完成</Badge>
+                            {proposal.observationStatus === 'observing' && (
+                              <Badge tone="sky">
+                                观察中 · {proposal.observedSessions ?? 0}/3 场
+                              </Badge>
+                            )}
+                            {proposal.observationStatus === 'verified' && (
+                              <Badge tone="emerald">已验证留存</Badge>
+                            )}
+                          </>
                         ) : isApproved ? (
                           <Badge tone="green">已采纳</Badge>
                         ) : null}
@@ -1020,6 +1034,19 @@ export function PendingView({
                   </div>
 
                   <div className="mt-3.5 space-y-3">
+                    {proposal.observationStatus === 'auto_rolled_back' &&
+                      proposal.rollbackReason?.trim() && (
+                        <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/[0.10] dark:text-amber-200">
+                          <RotateCcw
+                            className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+                            strokeWidth={1.9}
+                          />
+                          <div className="min-w-0 flex-1 font-medium">
+                            回退原因：{proposal.rollbackReason.trim()}
+                          </div>
+                        </div>
+                      )}
+
                     {/* 1. 改动要点 */}
                     {proposal.summaryPoints && proposal.summaryPoints.length > 0 && (
                       <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04] px-3.5 py-2.5 dark:border-emerald-400/20 dark:bg-emerald-500/[0.06]">
@@ -1271,7 +1298,9 @@ export function PendingView({
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/55 dark:border-zinc-800/55 pt-3.5">
                     <div className="text-xs text-zinc-500 dark:text-zinc-400">
                       {isUndone
-                        ? `已于 ${proposal.undoneAt || proposal.createdAt} 撤回此项变更并恢复上一版本。`
+                        ? proposal.observationStatus === 'auto_rolled_back'
+                          ? `已于 ${proposal.undoneAt || proposal.createdAt} 自动回退此项变更并恢复上一版本。`
+                          : `已于 ${proposal.undoneAt || proposal.createdAt} 撤回此项变更并恢复上一版本。`
                         : isApproved
                           ? `${proposal.autoApplied ? '自主生效' : '已采纳'}于 ${
                               proposal.appliedAt || proposal.createdAt
@@ -1310,7 +1339,11 @@ export function PendingView({
                         </Button>
                       )}
                       {isUndone ? (
-                        <Badge tone="zinc">已撤回</Badge>
+                        proposal.observationStatus === 'auto_rolled_back' ? (
+                          <Badge tone="amber">已自动回退</Badge>
+                        ) : (
+                          <Badge tone="zinc">已撤回</Badge>
+                        )
                       ) : isApproved ? (
                         <>
                           {!isDeleteCleanup &&

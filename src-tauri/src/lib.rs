@@ -1953,6 +1953,7 @@ pub fn run() {
                             let mut proposals_created = 0usize;
                             let mut auto_applied_count = 0usize;
                             let mut gate_held_count = 0usize;
+                            let mut auto_rolled_back_count = 0usize;
                             let mut fast_engine_used = String::new();
                             let mut quality_engine_used = String::new();
                             let mut pause_note = String::new();
@@ -2099,6 +2100,45 @@ pub fn run() {
                                     &mut auto_applied_count,
                                     &mut gate_held_count,
                                 );
+                            }
+
+                            // 阶段 2.5：近期自动变更实战复核（先于提炼阶段，杜绝在错误变更上叠补丁）
+                            if !busy_yielded
+                                && run_error.is_empty()
+                                && !cancel_flag.load(Ordering::SeqCst)
+                                && (settings.mode == "full_pipeline"
+                                    || settings.mode == "autonomous"
+                                    || trigger == "manual")
+                            {
+                                automation_bg.update_and_emit(&auto_app, &store_auto, |rt| {
+                                    rt.running = true;
+                                    rt.phase = "curating".to_string();
+                                    rt.detail = "正在复核近期自动变更实战效果…".to_string();
+                                });
+                                let audit_dir = data_dir_auto.clone();
+                                let flag_for_audit = cancel_flag.clone();
+                                if let Ok(Ok(audit_res)) =
+                                    tauri::async_runtime::spawn_blocking(move || {
+                                        curator::run_observation_audit_pass(
+                                            audit_dir,
+                                            4,
+                                            Some(flag_for_audit),
+                                        )
+                                    })
+                                    .await
+                                {
+                                    auto_rolled_back_count += audit_res.rolled_back_count;
+                                    if !audit_res.engine_used.is_empty()
+                                        && quality_engine_used.is_empty()
+                                    {
+                                        quality_engine_used = audit_res.engine_used;
+                                    }
+                                    if audit_res.rolled_back_count > 0
+                                        || audit_res.verified_count > 0
+                                    {
+                                        let _ = auto_app.emit("sevo:refresh", "auto");
+                                    }
+                                }
                             }
 
                             // 阶段 3：高质量模型提炼成提案（full_pipeline / autonomous 或手动模式下手动跑一轮）
@@ -2291,6 +2331,7 @@ pub fn run() {
                                     {
                                         proposals_created += heal_res.proposals_created;
                                         auto_healed_silent += heal_res.silent_resolved_count;
+                                        auto_rolled_back_count += heal_res.auto_rolled_back_count;
                                         if !heal_res.engine_used.is_empty()
                                             && quality_engine_used.is_empty()
                                         {
@@ -2306,6 +2347,8 @@ pub fn run() {
                                         }
                                         if heal_res.proposals_created > 0
                                             || heal_res.silent_resolved_count > 0
+                                            || heal_res.auto_rolled_back_count > 0
+                                            || heal_res.verified_count > 0
                                         {
                                             let _ = auto_app.emit("sevo:refresh", "auto");
                                         }
@@ -2338,6 +2381,9 @@ pub fn run() {
                             if auto_healed_silent > 0 {
                                 parts.push(format!("核查消警 {auto_healed_silent} 项"));
                             }
+                            if auto_rolled_back_count > 0 {
+                                parts.push(format!("自动回退 {auto_rolled_back_count} 项"));
+                            }
                             if !pause_note.is_empty() {
                                 parts.push(pause_note.clone());
                             }
@@ -2358,6 +2404,7 @@ pub fn run() {
                                 || auto_applied_count > 0
                                 || gate_held_count > 0
                                 || auto_healed_silent > 0
+                                || auto_rolled_back_count > 0
                                 || !pause_note.is_empty();
 
                             let mut updated_logs = None;

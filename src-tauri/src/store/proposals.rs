@@ -1,16 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use chrono::Local;
 use rusqlite::{params, OptionalExtension};
 
 use crate::models::{
-    ApproveResult, NoteDetail, PrepareChangeNote, PrepareChangeResult, Proposal,
-    ProposalPreApplyMeta, ProposalSourceClue, RejectedProposalHint, ResubmitRejectedResult,
-    SelfCheckItem, SelfCheckResult, SplitNotePayload, SubmitChangeInput, SubmitChangeResult,
+    ApproveResult, Clue, NoteDetail, ObservationRefreshSummary, ObservationRegressionCandidate,
+    PrepareChangeNote, PrepareChangeResult, Proposal, ProposalPreApplyMeta, ProposalSourceClue,
+    RejectedProposalHint, ResubmitRejectedResult, SelfCheckItem, SelfCheckResult,
+    SplitNotePayload, SubmitChangeInput, SubmitChangeResult, OBSERVATION_TARGET_SESSIONS,
 };
 use crate::rsi;
 use super::*;
@@ -83,7 +84,9 @@ impl SevoStore {
                         p.created_at, COALESCE(p.target_type, 'note'), COALESCE(p.summary_json, '[]'),
                         COALESCE(p.auto_applied, 0), COALESCE(p.applied_at, ''),
                         COALESCE(p.gate_hold_reason, ''), COALESCE(p.undone_at, ''),
-                        p.target_pinned, COALESCE(p.target_project, ''), COALESCE(p.split_payload_json, '')
+                        p.target_pinned, COALESCE(p.target_project, ''), COALESCE(p.split_payload_json, ''),
+                        COALESCE(p.observation_status, ''), COALESCE(p.observed_sessions, 0),
+                        COALESCE(p.rollback_reason, '')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.status != 'dismissed'
@@ -117,6 +120,9 @@ impl SevoStore {
                 let target_pinned: Option<bool> = row.get::<_, Option<i64>>(21)?.map(|v| v != 0);
                 let target_project: String = row.get(22)?;
                 let split_payload_json: String = row.get(23)?;
+                let observation_status: String = row.get(24)?;
+                let observed_sessions: u32 = row.get::<_, i64>(25)?.max(0) as u32;
+                let rollback_reason: String = row.get(26)?;
                 let split_spec = Self::parse_split_payload(&split_payload_json);
                 let split_target_project = split_spec
                     .as_ref()
@@ -189,6 +195,9 @@ impl SevoStore {
                     target_project,
                     split_target_project,
                     split_target_title,
+                    observation_status,
+                    observed_sessions,
+                    rollback_reason,
                 })
             })
             .map_err(|e| format!("映射建议列表失败: {e}"))?;
@@ -308,7 +317,9 @@ impl SevoStore {
                         COALESCE(p.summary_json, '[]'), COALESCE(p.auto_applied, 0),
                         COALESCE(p.applied_at, ''), COALESCE(p.gate_hold_reason, ''),
                         COALESCE(p.undone_at, ''), p.target_pinned, COALESCE(p.target_project, ''),
-                        COALESCE(p.split_payload_json, '')
+                        COALESCE(p.split_payload_json, ''),
+                        COALESCE(p.observation_status, ''), COALESCE(p.observed_sessions, 0),
+                        COALESCE(p.rollback_reason, '')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.id = ?1",
@@ -335,6 +346,9 @@ impl SevoStore {
                         row.get::<_, Option<i64>>(22)?.map(|v| v != 0);
                     let target_project: String = row.get(23)?;
                     let split_payload_json: String = row.get(24)?;
+                    let observation_status: String = row.get(25)?;
+                    let observed_sessions: u32 = row.get::<_, i64>(26)?.max(0) as u32;
+                    let rollback_reason: String = row.get(27)?;
                     let split_spec = Self::parse_split_payload(&split_payload_json);
                     let split_target_project = split_spec
                         .as_ref()
@@ -412,6 +426,9 @@ impl SevoStore {
                             target_project,
                             split_target_project,
                             split_target_title,
+                            observation_status,
+                            observed_sessions,
+                            rollback_reason,
                         },
                         row.get::<_, String>(15)?,
                         target_slug,
@@ -735,6 +752,114 @@ impl SevoStore {
         }
     }
 
+    fn current_observation_watermarks(&self) -> (i64, i64) {
+        let max_usage_rowid: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM note_session_usage",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let max_clue_rowid: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(rowid), 0) FROM clues", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0);
+        (max_usage_rowid, max_clue_rowid)
+    }
+
+    fn mark_prior_observing_superseded(
+        &self,
+        target_type: &str,
+        target_key: &str,
+        exclude_proposal_id: &str,
+    ) {
+        let clean_key = target_key.trim();
+        if clean_key.is_empty() {
+            return;
+        }
+        if target_type == "skill" {
+            let _ = self.conn.execute(
+                "UPDATE proposals
+                 SET observation_status = 'superseded'
+                 WHERE status = 'approved'
+                   AND auto_applied = 1
+                   AND COALESCE(undone_at, '') = ''
+                   AND observation_status = 'observing'
+                   AND target_type = 'skill'
+                   AND LOWER(target_slug) = LOWER(?1)
+                   AND id != ?2",
+                params![clean_key, exclude_proposal_id],
+            );
+        } else {
+            let _ = self.conn.execute(
+                "UPDATE proposals
+                 SET observation_status = 'superseded'
+                 WHERE status = 'approved'
+                   AND auto_applied = 1
+                   AND COALESCE(undone_at, '') = ''
+                   AND observation_status = 'observing'
+                   AND COALESCE(target_type, 'note') = 'note'
+                   AND target_note_id = ?1
+                   AND id != ?2",
+                params![clean_key, exclude_proposal_id],
+            );
+        }
+    }
+
+    fn clean_rollback_reason(raw: &str) -> String {
+        let replaced: String = raw
+            .chars()
+            .map(|ch| match ch {
+                '\r' | '\n' => ' ',
+                '（' | '）' => ' ',
+                _ => ch,
+            })
+            .collect();
+        let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed = collapsed.trim();
+        if trimmed.is_empty() {
+            "触发改后负反馈，已自动回退".to_string()
+        } else {
+            truncate_chars(trimmed, 80)
+        }
+    }
+
+    fn cleanup_proposal_matches_clue(before_text: &str, clue_anchors: &[String]) -> bool {
+        let clean_clue_anchors = rsi::filter_display_clue_anchors(clue_anchors);
+        if clean_clue_anchors.is_empty() || before_text.trim().is_empty() {
+            return false;
+        }
+        let before_anchors: Vec<String> = rsi::extract_code_anchors(before_text)
+            .into_iter()
+            .map(|a| a.to_ascii_lowercase())
+            .collect();
+        let before_lower = before_text.to_ascii_lowercase();
+        for anchor in &clean_clue_anchors {
+            let a_lower = anchor.trim().to_ascii_lowercase();
+            if a_lower.is_empty() {
+                continue;
+            }
+            if before_anchors.iter().any(|ba| {
+                ba == &a_lower
+                    || ba.ends_with(&format!("/{a_lower}"))
+                    || a_lower.ends_with(&format!("/{ba}"))
+            }) {
+                return true;
+            }
+            if !a_lower.contains('/')
+                && !a_lower.contains('.')
+                && a_lower.len() >= 6
+                && before_lower.contains(&a_lower)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn approve_proposal(&self, proposal_id: &str) -> Result<ApproveResult, String> {
         self.approve_proposal_internal(proposal_id, false)
     }
@@ -746,6 +871,7 @@ impl SevoStore {
     ) -> Result<ApproveResult, String> {
         let (proposal, _, target_slug) = self.get_proposal_raw(proposal_id)?;
         let auto_flag: i64 = if auto_applied { 1 } else { 0 };
+        let obs_status = if auto_applied { "observing" } else { "" };
         if proposal.target_type == "skill" {
             let slug = if !proposal.target_skill_slug.trim().is_empty() {
                 proposal.target_skill_slug.clone()
@@ -771,6 +897,17 @@ impl SevoStore {
                     &proposal.trigger_hint,
                     &proposal.after_text,
                 )?;
+                let applied_text =
+                    fs::read_to_string(&p).unwrap_or_else(|_| proposal.after_text.clone());
+                let (max_usage_rowid, max_clue_rowid) = self.current_observation_watermarks();
+                let pre_meta = ProposalPreApplyMeta {
+                    applied_max_usage_rowid: max_usage_rowid,
+                    applied_max_clue_rowid: max_clue_rowid,
+                    applied_content_hash: content_hash(&applied_text),
+                    ..Default::default()
+                };
+                let pre_meta_json = serde_json::to_string(&pre_meta)
+                    .map_err(|e| format!("序列化 Skill 观察基线元数据失败: {e}"))?;
                 let now = now_str();
                 self.conn
                     .execute(
@@ -781,11 +918,24 @@ impl SevoStore {
                              applied_at = ?2,
                              gate_hold_reason = '',
                              undone_at = '',
-                             pre_apply_text = ?3
-                         WHERE id = ?4",
-                        params![auto_flag, now, pre_apply_text, proposal.id],
+                             pre_apply_text = ?3,
+                             pre_apply_meta_json = ?4,
+                             applied_note_version = 0,
+                             observation_status = ?5,
+                             observed_sessions = 0,
+                             rollback_reason = ''
+                         WHERE id = ?6",
+                        params![
+                            auto_flag,
+                            now,
+                            pre_apply_text,
+                            pre_meta_json,
+                            obs_status,
+                            proposal.id
+                        ],
                     )
                     .map_err(|e| format!("更新 Skill 提案状态失败: {e}"))?;
+                self.mark_prior_observing_superseded("skill", &slug, &proposal.id);
                 let _ = self.conn.execute(
                     "DELETE FROM proposals
                      WHERE status = 'pending'
@@ -900,6 +1050,14 @@ impl SevoStore {
                     .map_err(|e| format!("设置新增笔记置顶失败: {e}"))?;
             }
             let created_note = self.read_note(&created_note.id)?;
+            let (max_usage_rowid, max_clue_rowid) = self.current_observation_watermarks();
+            let pre_meta = ProposalPreApplyMeta {
+                applied_max_usage_rowid: max_usage_rowid,
+                applied_max_clue_rowid: max_clue_rowid,
+                ..Default::default()
+            };
+            let pre_meta_json = serde_json::to_string(&pre_meta)
+                .map_err(|e| format!("序列化新增提案观察基线元数据失败: {e}"))?;
             let now = now_str();
             self.conn
                 .execute(
@@ -912,9 +1070,21 @@ impl SevoStore {
                          gate_hold_reason = '',
                          undone_at = '',
                          pre_apply_text = '',
-                         pre_apply_meta_json = ''
-                     WHERE id = ?4",
-                    params![created_note.id, auto_flag, now, proposal.id],
+                         pre_apply_meta_json = ?4,
+                         applied_note_version = ?5,
+                         observation_status = ?6,
+                         observed_sessions = 0,
+                         rollback_reason = ''
+                     WHERE id = ?7",
+                    params![
+                        created_note.id,
+                        auto_flag,
+                        now,
+                        pre_meta_json,
+                        created_note.version as i64,
+                        obs_status,
+                        proposal.id
+                    ],
                 )
                 .map_err(|e| format!("更新建议状态失败: {e}"))?;
 
@@ -967,6 +1137,18 @@ impl SevoStore {
                 .execute("DELETE FROM notes WHERE id = ?1", params![note.id])
                 .map_err(|e| format!("删除笔记记录失败: {e}"))?;
 
+            let (max_usage_rowid, max_clue_rowid) = self.current_observation_watermarks();
+            let cleanup_meta = ProposalPreApplyMeta {
+                prev_pinned: note.pinned,
+                prev_project: note.project.clone(),
+                prev_trigger_hint: note.trigger_hint.clone(),
+                prev_title: note.title.clone(),
+                applied_max_usage_rowid: max_usage_rowid,
+                applied_max_clue_rowid: max_clue_rowid,
+                ..Default::default()
+            };
+            let cleanup_meta_json = serde_json::to_string(&cleanup_meta)
+                .map_err(|e| format!("序列化清理提案观察基线元数据失败: {e}"))?;
             self.conn
                 .execute(
                     "UPDATE proposals
@@ -976,11 +1158,24 @@ impl SevoStore {
                          applied_at = ?2,
                          gate_hold_reason = '',
                          undone_at = '',
-                         pre_apply_text = ?3
-                     WHERE id = ?4",
-                    params![auto_flag, now, pre_apply_text, proposal.id],
+                         pre_apply_text = ?3,
+                         pre_apply_meta_json = ?4,
+                         applied_note_version = 0,
+                         observation_status = ?5,
+                         observed_sessions = 0,
+                         rollback_reason = ''
+                     WHERE id = ?6",
+                    params![
+                        auto_flag,
+                        now,
+                        pre_apply_text,
+                        cleanup_meta_json,
+                        obs_status,
+                        proposal.id
+                    ],
                 )
                 .map_err(|e| format!("更新建议状态失败: {e}"))?;
+            self.mark_prior_observing_superseded("note", &note.id, &proposal.id);
 
             let tomb_slug = if note.slug.trim().is_empty() {
                 slugify(&note.title)
@@ -1070,9 +1265,7 @@ impl SevoStore {
             prev_project: note.project.clone(),
             prev_trigger_hint: raw_db_hint.clone(),
             prev_title: note.title.clone(),
-            created_split_note_id: String::new(),
-            merged_split_note_id: String::new(),
-            merged_split_prev_content: String::new(),
+            ..Default::default()
         };
 
         let trimmed_raw_hint = clean_inline_trigger_text(&raw_db_hint);
@@ -1233,9 +1426,15 @@ impl SevoStore {
                     &format!("从《{}》拆分剥离", note.title),
                     (!sp_hint.is_empty()).then_some(sp_hint.as_str()),
                 )?;
+                pre_apply_meta.created_split_note_version = created_split.version;
                 pre_apply_meta.created_split_note_id = created_split.id;
             }
         }
+
+        let final_note = self.read_note(&final_note_id)?;
+        let (max_usage_rowid, max_clue_rowid) = self.current_observation_watermarks();
+        pre_apply_meta.applied_max_usage_rowid = max_usage_rowid;
+        pre_apply_meta.applied_max_clue_rowid = max_clue_rowid;
 
         let pre_apply_meta_json = serde_json::to_string(&pre_apply_meta)
             .map_err(|e| format!("序列化提案前序元数据快照失败: {e}"))?;
@@ -1251,20 +1450,29 @@ impl SevoStore {
                      gate_hold_reason = '',
                      undone_at = '',
                      pre_apply_text = ?4,
-                     pre_apply_meta_json = ?5
-                 WHERE id = ?6",
+                     pre_apply_meta_json = ?5,
+                     applied_note_version = ?6,
+                     observation_status = ?7,
+                     observed_sessions = 0,
+                     rollback_reason = ''
+                 WHERE id = ?8",
                 params![
                     final_note_id,
                     auto_flag,
                     now,
                     pre_apply_text,
                     pre_apply_meta_json,
+                    final_note.version as i64,
+                    obs_status,
                     proposal.id
                 ],
             )
             .map_err(|e| format!("更新建议状态失败: {e}"))?;
+        self.mark_prior_observing_superseded("note", &final_note_id, &proposal.id);
+        if final_note_id != note.id {
+            self.mark_prior_observing_superseded("note", &note.id, &proposal.id);
+        }
 
-        let final_note = self.read_note(&final_note_id)?;
         self.clear_personal_note_tombstone(&final_note.project, &final_note.slug)?;
         self.clear_stale_anchor_dismissal(&final_note_id);
         let sibling_pending: Vec<(String, String)> = self
@@ -1585,6 +1793,102 @@ impl SevoStore {
     }
 
     pub fn undo_proposal(&self, proposal_id: &str) -> Result<Proposal, String> {
+        self.undo_proposal_core(proposal_id, None)
+    }
+
+    pub fn auto_rollback_proposal(
+        &self,
+        proposal_id: &str,
+        reason: &str,
+        trigger_clue_disposition: Option<(&str, &str)>,
+    ) -> Result<Proposal, String> {
+        let (proposal, _, target_slug) = self.get_proposal_raw(proposal_id)?;
+        if proposal.status != "approved"
+            || !proposal.undone_at.trim().is_empty()
+            || !proposal.auto_applied
+        {
+            return Err("仅支持对自动生效且尚未撤回的提案执行自动回退".to_string());
+        }
+
+        let (applied_note_version, stored_pre_meta_json): (u32, String) = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(applied_note_version, 0), COALESCE(pre_apply_meta_json, '')
+                 FROM proposals WHERE id = ?1",
+                params![proposal_id],
+                |row| Ok((row.get::<_, i64>(0)?.max(0) as u32, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("查询提案观察锁失败: {e}"))?
+            .unwrap_or_default();
+        let pre_apply_meta: Option<ProposalPreApplyMeta> =
+            if stored_pre_meta_json.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str(&stored_pre_meta_json).ok()
+            };
+
+        let mark_superseded = |msg: &str| -> Result<Proposal, String> {
+            let _ = self.conn.execute(
+                "UPDATE proposals SET observation_status = 'superseded' WHERE id = ?1",
+                params![proposal.id],
+            );
+            Err(msg.to_string())
+        };
+
+        if proposal.target_type == "note" && proposal.kind != "清理" {
+            match self.read_note(&proposal.target_note_id) {
+                Ok(current_note) => {
+                    if applied_note_version > 0 && current_note.version != applied_note_version {
+                        return mark_superseded(
+                            "目标笔记已被后续人工编辑或新提案覆盖，已转为 superseded 并中止自动回退",
+                        );
+                    }
+                }
+                Err(_) => {
+                    return mark_superseded(
+                        "目标笔记已不存在，已转为 superseded 并中止自动回退",
+                    );
+                }
+            }
+        } else if proposal.kind == "清理" {
+            if self.read_note(&proposal.target_note_id).is_ok() {
+                return mark_superseded(
+                    "被清理笔记已被重新创建，已转为 superseded 并中止自动回退",
+                );
+            }
+        } else if proposal.target_type == "skill" {
+            let slug = if !proposal.target_skill_slug.trim().is_empty() {
+                proposal.target_skill_slug.trim().to_ascii_lowercase()
+            } else {
+                target_slug.trim().to_ascii_lowercase()
+            };
+            let applied_hash = pre_apply_meta
+                .as_ref()
+                .map(|m| m.applied_content_hash.trim())
+                .unwrap_or("");
+            if !applied_hash.is_empty() {
+                let skill_md = self.data_dir.join("skills").join(&slug).join("SKILL.md");
+                let current_matches = fs::read_to_string(&skill_md)
+                    .ok()
+                    .is_some_and(|raw| content_hash(&raw) == applied_hash);
+                if !current_matches {
+                    return mark_superseded(
+                        "目标 Skill 已被后续编辑或覆盖，已转为 superseded 并中止自动回退",
+                    );
+                }
+            }
+        }
+
+        let clean_reason = Self::clean_rollback_reason(reason);
+        self.undo_proposal_core(proposal_id, Some((&clean_reason, trigger_clue_disposition)))
+    }
+
+    fn undo_proposal_core(
+        &self,
+        proposal_id: &str,
+        auto_rollback: Option<(&str, Option<(&str, &str)>)>,
+    ) -> Result<Proposal, String> {
         let (proposal, _, target_slug) = self.get_proposal_raw(proposal_id)?;
         if proposal.status != "approved" || !proposal.undone_at.trim().is_empty() {
             return Err("仅支持撤回已生效且尚未撤回的提案".to_string());
@@ -1612,6 +1916,20 @@ impl SevoStore {
         };
 
         let now = now_str();
+        let is_auto_rollback = auto_rollback.is_some();
+        let trigger_disposition = auto_rollback.and_then(|(_, disp)| disp);
+        let skip_new_tombstone = matches!(trigger_disposition, Some((_, "re_curate")));
+        let feedback_kind = if is_auto_rollback {
+            format!("自动回退·{}", proposal.kind)
+        } else {
+            format!("撤回·{}", proposal.kind)
+        };
+        let feedback_summary = match auto_rollback {
+            Some((clean_reason, _)) => {
+                format!("回退原因：{clean_reason}；原说明：{}", proposal.source_context)
+            }
+            None => proposal.source_context.clone(),
+        };
 
         if proposal.target_type == "skill" {
             let slug = if !proposal.target_skill_slug.trim().is_empty() {
@@ -1665,9 +1983,9 @@ impl SevoStore {
 
             let _ = self.record_dismissal_feedback(
                 "工作流Skill",
-                &format!("撤回·{}", proposal.kind),
+                &feedback_kind,
                 &proposal.title,
-                &proposal.source_context,
+                &feedback_summary,
             );
             let linked_clue_ids: Vec<String> = self
                 .conn
@@ -1714,36 +2032,44 @@ impl SevoStore {
                         self.conn
                             .execute("DELETE FROM notes WHERE id = ?1", params![note.id])
                             .map_err(|e| format!("删除新增笔记记录失败: {e}"))?;
-                        let tomb_slug = if note.slug.trim().is_empty() {
-                            slugify(&note.title)
-                        } else {
-                            note.slug.clone()
-                        };
-                        self.record_personal_note_tombstone(
-                            &note.project,
-                            &tomb_slug,
-                            &content_hash(&note.content),
-                            &now,
-                        )?;
+                        if !skip_new_tombstone {
+                            let tomb_slug = if note.slug.trim().is_empty() {
+                                slugify(&note.title)
+                            } else {
+                                note.slug.clone()
+                            };
+                            self.record_personal_note_tombstone(
+                                &note.project,
+                                &tomb_slug,
+                                &content_hash(&note.content),
+                                &now,
+                            )?;
+                        }
                         self.maybe_auto_sync_skills();
                     }
                 }
             }
             let _ = self.record_dismissal_feedback(
                 &proposal.project,
-                &format!("撤回·{}", proposal.kind),
+                &feedback_kind,
                 &proposal.title,
-                &proposal.source_context,
+                &feedback_summary,
             );
         } else if proposal.kind == "清理" {
             if snapshot_text.trim().is_empty() {
                 return Err("缺少清理前原文快照，无法自动恢复该笔记".to_string());
             }
-            let project = if proposal.project.trim().is_empty() {
-                "通用"
-            } else {
-                proposal.project.trim()
-            };
+            let project = pre_apply_meta
+                .as_ref()
+                .map(|m| m.prev_project.trim())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| {
+                    if proposal.project.trim().is_empty() {
+                        "通用"
+                    } else {
+                        proposal.project.trim()
+                    }
+                });
             let note_id = proposal.target_note_id.trim();
             if note_id.is_empty() {
                 return Err("清理提案缺少目标笔记标识，无法恢复".to_string());
@@ -1759,25 +2085,42 @@ impl SevoStore {
             };
             let disk_path = self.note_disk_path("personal", project, &slug);
             self.write_note_file(&disk_path, &snapshot_text)?;
-            let restored_title = extract_leading_markdown_h1(&snapshot_text).unwrap_or_else(|| {
-                let cleaned = proposal
-                    .title
-                    .trim()
-                    .trim_start_matches("清理过时笔记：《")
-                    .trim_start_matches("清理沉睡笔记：《")
-                    .trim_end_matches('》')
-                    .trim();
-                if cleaned.is_empty() {
-                    slug.clone()
-                } else {
-                    cleaned.to_string()
-                }
-            });
-            let restored_hint = if !proposal.trigger_hint.trim().is_empty() {
-                clean_inline_trigger_text(&proposal.trigger_hint)
-            } else {
-                derive_default_trigger_hint(&restored_title, &snapshot_text)
-            };
+            let restored_title = pre_apply_meta
+                .as_ref()
+                .map(|m| m.prev_title.trim())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_string())
+                .or_else(|| extract_leading_markdown_h1(&snapshot_text))
+                .unwrap_or_else(|| {
+                    let cleaned = proposal
+                        .title
+                        .trim()
+                        .trim_start_matches("清理过时笔记：《")
+                        .trim_start_matches("清理沉睡笔记：《")
+                        .trim_end_matches('》')
+                        .trim();
+                    if cleaned.is_empty() {
+                        slug.clone()
+                    } else {
+                        cleaned.to_string()
+                    }
+                });
+            let restored_hint = pre_apply_meta
+                .as_ref()
+                .map(|m| m.prev_trigger_hint.trim())
+                .filter(|h| !h.is_empty())
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| {
+                    if !proposal.trigger_hint.trim().is_empty() {
+                        clean_inline_trigger_text(&proposal.trigger_hint)
+                    } else {
+                        derive_default_trigger_hint(&restored_title, &snapshot_text)
+                    }
+                });
+            let restored_pinned: i64 = pre_apply_meta
+                .as_ref()
+                .map(|m| if m.prev_pinned { 1 } else { 0 })
+                .unwrap_or(0);
             let max_rev: u32 = self
                 .conn
                 .query_row(
@@ -1793,7 +2136,7 @@ impl SevoStore {
                     "INSERT OR REPLACE INTO notes (
                         id, scope, project, slug, title, content, file_path,
                         version, updated_at, trigger_hint, pinned, hit_count, exposed_count, last_hit_at
-                     ) VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, '')",
+                     ) VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, '')",
                     params![
                         note_id,
                         project,
@@ -1803,7 +2146,8 @@ impl SevoStore {
                         path_str,
                         next_version,
                         now,
-                        restored_hint
+                        restored_hint,
+                        restored_pinned
                     ],
                 )
                 .map_err(|e| format!("恢复已清理笔记记录失败: {e}"))?;
@@ -1822,6 +2166,14 @@ impl SevoStore {
                 let _ = self.conn.execute(
                     "INSERT OR REPLACE INTO rsi_dismissed_pairs (pair_key, created_at) VALUES (?1, ?2)",
                     params![pair_key, now],
+                );
+            }
+            if is_auto_rollback {
+                let _ = self.record_dismissal_feedback(
+                    project,
+                    &feedback_kind,
+                    &proposal.title,
+                    &feedback_summary,
                 );
             }
             self.maybe_auto_sync_skills();
@@ -1986,7 +2338,10 @@ impl SevoStore {
                 let split_created_id = meta.created_split_note_id.trim();
                 if !split_created_id.is_empty() {
                     if let Ok(split_note) = self.read_note(split_created_id) {
-                        if split_note.scope == "personal" {
+                        let split_version_ok = !is_auto_rollback
+                            || meta.created_split_note_version == 0
+                            || split_note.version == meta.created_split_note_version;
+                        if split_note.scope == "personal" && split_version_ok {
                             match fs::remove_file(Path::new(&split_note.file_path)) {
                                 Ok(()) => {}
                                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -2037,22 +2392,489 @@ impl SevoStore {
             }
             let _ = self.record_dismissal_feedback(
                 &proposal.project,
-                &format!("撤回·{}", proposal.kind),
+                &feedback_kind,
                 &proposal.title,
-                &proposal.source_context,
+                &feedback_summary,
             );
             self.maybe_auto_sync_skills();
         }
 
-        self.conn
-            .execute(
-                "UPDATE proposals SET status = 'undone', undone_at = ?1 WHERE id = ?2",
-                params![now, proposal.id],
-            )
-            .map_err(|e| format!("更新提案撤回状态失败: {e}"))?;
+        if let Some((clean_reason, disp_opt)) = auto_rollback {
+            self.conn
+                .execute(
+                    "UPDATE proposals
+                     SET status = 'undone',
+                         undone_at = ?1,
+                         observation_status = 'auto_rolled_back',
+                         rollback_reason = ?2
+                     WHERE id = ?3",
+                    params![now, clean_reason, proposal.id],
+                )
+                .map_err(|e| format!("更新提案自动回退状态失败: {e}"))?;
+
+            if let Some((clue_id, action)) = disp_opt {
+                let clean_clue_id = clue_id.trim();
+                if !clean_clue_id.is_empty() {
+                    if action == "resolved_by_rollback" {
+                        let _ = self.conn.execute(
+                            "UPDATE clues
+                             SET status = 'resolved',
+                                 triage_reason = '已通过自动回退问题变更消除'
+                             WHERE id = ?1",
+                            params![clean_clue_id],
+                        );
+                    } else if action == "re_curate" {
+                        let _ = self.conn.execute(
+                            "UPDATE clues
+                             SET status = 'pending',
+                                 proposal_id = NULL
+                             WHERE id = ?1",
+                            params![clean_clue_id],
+                        );
+                        if proposal.target_type == "skill" {
+                            let slug = if !proposal.target_skill_slug.trim().is_empty() {
+                                proposal.target_skill_slug.trim().to_ascii_lowercase()
+                            } else {
+                                target_slug.trim().to_ascii_lowercase()
+                            };
+                            if !slug.is_empty() {
+                                self.clear_auto_heal_fingerprints_for_prefix(&format!(
+                                    "skill:{slug}:"
+                                ));
+                            }
+                        } else {
+                            self.clear_note_auto_heal_fingerprints(&proposal.target_note_id);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE proposals
+                     SET status = 'undone',
+                         undone_at = ?1,
+                         observation_status = 'manual_undone',
+                         rollback_reason = ''
+                     WHERE id = ?2",
+                    params![now, proposal.id],
+                )
+                .map_err(|e| format!("更新提案撤回状态失败: {e}"))?;
+        }
 
         let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
         Ok(updated_proposal)
+    }
+
+    pub fn refresh_proposal_observations(
+        &self,
+    ) -> Result<(ObservationRefreshSummary, Vec<ObservationRegressionCandidate>), String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, target_slug, COALESCE(applied_note_version, 0), COALESCE(pre_apply_meta_json, ''), COALESCE(pre_apply_text, '')
+                 FROM proposals
+                 WHERE status = 'approved'
+                   AND auto_applied = 1
+                   AND COALESCE(undone_at, '') = ''
+                   AND COALESCE(observation_status, '') = 'observing'
+                 ORDER BY COALESCE(NULLIF(applied_at, ''), created_at) ASC, rowid ASC",
+            )
+            .map_err(|e| format!("查询观察中提案失败: {e}"))?;
+        let observing_rows: Vec<(String, String, u32, String, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?.max(0) as u32,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| format!("读取观察中提案失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("收集观察中提案失败: {e}"))?;
+
+        let mut summary = ObservationRefreshSummary::default();
+        let mut regression_candidates = Vec::new();
+        if observing_rows.is_empty() {
+            return Ok((summary, regression_candidates));
+        }
+
+        let dismissed_pairs = self.list_dismissed_rsi_pairs_pub();
+        let mut project_dirs_norm: HashMap<String, Vec<String>> = HashMap::new();
+        if let Ok(groups) = self.list_project_mappings() {
+            for g in groups {
+                let norm_dirs: Vec<String> = g
+                    .paths
+                    .into_iter()
+                    .map(|p| normalize_path_for_compare(&p.dir_path))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !norm_dirs.is_empty() {
+                    project_dirs_norm.insert(g.project, norm_dirs);
+                }
+            }
+        }
+
+        let mut recurrence_diag_pairs: HashSet<(String, String)> = HashSet::new();
+        if let Ok(mut dstmt) = self.conn.prepare(
+            "SELECT related_clue_id, target_id FROM rsi_diagnostics WHERE diag_kind = 'recurrence'",
+        ) {
+            if let Ok(rows) = dstmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for (cid, nid) in rows.flatten() {
+                    let c = cid.trim();
+                    let n = nid.trim();
+                    if !c.is_empty() && !n.is_empty() {
+                        recurrence_diag_pairs.insert((c.to_string(), n.to_string()));
+                    }
+                }
+            }
+        }
+
+        let clue_contacts_map = self.load_all_clue_session_contacts();
+        let pending_clues: Vec<(i64, Clue)> = {
+            let mut cstmt = self
+                .conn
+                .prepare(
+                    "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                            title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                            triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug,
+                            rowid
+                     FROM clues
+                     WHERE status = 'pending'
+                       AND COALESCE(triage_status, '') != 'dismissed'
+                     ORDER BY rowid ASC",
+                )
+                .map_err(|e| format!("查询观察期候选线索失败: {e}"))?;
+            let rows = cstmt
+                .query_map([], |row| {
+                    let clue = Self::parse_clue_row(row)?;
+                    let rowid: i64 = row.get(18)?;
+                    Ok((rowid, clue))
+                })
+                .map_err(|e| format!("映射观察期候选线索失败: {e}"))?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (rowid, clue) = item.map_err(|e| format!("读取观察期候选线索失败: {e}"))?;
+                if matches!(
+                    clue.signal_kind.as_str(),
+                    "外部记忆" | "仓库规则" | "全局规则" | "记忆规则"
+                ) || clue.title.starts_with("仓库规则(")
+                    || clue.title.starts_with("仓库规则更新(")
+                {
+                    continue;
+                }
+                out.push((rowid, clue));
+            }
+            out
+        };
+
+        let mut merged_contacts_cache: HashMap<String, SessionNoteContacts> = HashMap::new();
+        for (_, clue) in &pending_clues {
+            let mut merged = clue_contacts_map.get(&clue.id).cloned().unwrap_or_default();
+            let live = self.lookup_session_note_contacts(
+                clue.canonical_thread_id.as_deref(),
+                clue.project_path.as_deref(),
+            );
+            for id in live.pinned_ids {
+                if !merged.pinned_ids.iter().any(|x| x == &id) {
+                    merged.pinned_ids.push(id);
+                }
+            }
+            for id in live.read_ids {
+                if !merged.read_ids.iter().any(|x| x == &id) {
+                    merged.read_ids.push(id);
+                }
+            }
+            for id in live.exposed_unread_ids {
+                if !merged.exposed_unread_ids.iter().any(|x| x == &id) {
+                    merged.exposed_unread_ids.push(id);
+                }
+            }
+            let active_set: HashSet<&str> = merged
+                .pinned_ids
+                .iter()
+                .chain(merged.read_ids.iter())
+                .map(|s| s.as_str())
+                .collect();
+            merged
+                .exposed_unread_ids
+                .retain(|id| !active_set.contains(id.as_str()));
+            merged_contacts_cache.insert(clue.id.clone(), merged);
+        }
+
+        for (proposal_id, target_slug, applied_note_version, pre_meta_json, pre_apply_text) in observing_rows {
+            let Ok((mut prop, _, _)) = self.get_proposal_raw(&proposal_id) else {
+                continue;
+            };
+            let pre_meta: ProposalPreApplyMeta = if pre_meta_json.trim().is_empty() {
+                ProposalPreApplyMeta::default()
+            } else {
+                serde_json::from_str(&pre_meta_json).unwrap_or_default()
+            };
+
+            // 1. 覆盖检查（防误伤后续人工编辑或更新提案）
+            let superseded = if prop.target_type == "note" && prop.kind != "清理" {
+                match self.read_note(&prop.target_note_id) {
+                    Ok(cur) => applied_note_version > 0 && cur.version != applied_note_version,
+                    Err(_) => true,
+                }
+            } else if prop.kind == "清理" {
+                self.read_note(&prop.target_note_id).is_ok()
+            } else if prop.target_type == "skill" {
+                let slug = if !prop.target_skill_slug.trim().is_empty() {
+                    prop.target_skill_slug.trim().to_ascii_lowercase()
+                } else {
+                    target_slug.trim().to_ascii_lowercase()
+                };
+                let applied_hash = pre_meta.applied_content_hash.trim();
+                if applied_hash.is_empty() {
+                    false
+                } else {
+                    let skill_md = self.data_dir.join("skills").join(&slug).join("SKILL.md");
+                    !fs::read_to_string(&skill_md)
+                        .ok()
+                        .is_some_and(|raw| content_hash(&raw) == applied_hash)
+                }
+            } else {
+                false
+            };
+
+            if superseded {
+                let _ = self.conn.execute(
+                    "UPDATE proposals SET observation_status = 'superseded' WHERE id = ?1",
+                    params![prop.id],
+                );
+                summary.superseded_count += 1;
+                continue;
+            }
+
+            // 2. 统计改后独立接触会话数（observed_sessions）
+            let mut watch_note_ids: Vec<String> = Vec::new();
+            if !prop.target_note_id.trim().is_empty() {
+                watch_note_ids.push(prop.target_note_id.trim().to_string());
+            }
+            let split_id = pre_meta.created_split_note_id.trim();
+            if !split_id.is_empty() && !watch_note_ids.iter().any(|id| id == split_id) {
+                watch_note_ids.push(split_id.to_string());
+            }
+            let watch_set: HashSet<&str> = watch_note_ids.iter().map(|s| s.as_str()).collect();
+
+            let has_usage_watermark = pre_meta.applied_max_usage_rowid > 0
+                || pre_meta_json.contains("appliedMaxUsageRowid");
+            let observed_sessions: u32 = if prop.target_type == "note" && prop.kind != "清理" {
+                if watch_set.is_empty() {
+                    0
+                } else {
+                    let mut sessions = HashSet::new();
+                    let (sql, use_rowid) = if has_usage_watermark {
+                        (
+                            "SELECT session_id, note_id
+                             FROM note_session_usage
+                             WHERE rowid > ?1 AND event_kind IN ('pinned', 'read')",
+                            true,
+                        )
+                    } else {
+                        (
+                            "SELECT session_id, note_id
+                             FROM note_session_usage
+                             WHERE created_at > ?1 AND event_kind IN ('pinned', 'read')",
+                            false,
+                        )
+                    };
+                    if let Ok(mut ustmt) = self.conn.prepare(sql) {
+                        let row_mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String)> {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        };
+                        let mapped = if use_rowid {
+                            ustmt.query_map(params![pre_meta.applied_max_usage_rowid], row_mapper)
+                        } else {
+                            ustmt.query_map(params![prop.applied_at], row_mapper)
+                        };
+                        if let Ok(rows) = mapped {
+                            for (sid, nid) in rows.flatten() {
+                                if watch_set.contains(nid.trim()) {
+                                    sessions.insert(sid);
+                                }
+                            }
+                        }
+                    }
+                    sessions.len() as u32
+                }
+            } else {
+                let bound_dirs = if prop.project != "通用" {
+                    project_dirs_norm.get(&prop.project)
+                } else {
+                    None
+                };
+                let mut sessions = HashSet::new();
+                let (sql, use_rowid) = if has_usage_watermark {
+                    (
+                        "SELECT session_id, cwd FROM note_session_usage WHERE rowid > ?1",
+                        true,
+                    )
+                } else {
+                    (
+                        "SELECT session_id, cwd FROM note_session_usage WHERE created_at > ?1",
+                        false,
+                    )
+                };
+                if let Ok(mut ustmt) = self.conn.prepare(sql) {
+                    let row_mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String)> {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    };
+                    let mapped = if use_rowid {
+                        ustmt.query_map(params![pre_meta.applied_max_usage_rowid], row_mapper)
+                    } else {
+                        ustmt.query_map(params![prop.applied_at], row_mapper)
+                    };
+                    if let Ok(rows) = mapped {
+                        for (sid, row_cwd) in rows.flatten() {
+                            let matched_dir = match bound_dirs {
+                                Some(dirs) if !dirs.is_empty() => {
+                                    let cwd_norm = normalize_path_for_compare(&row_cwd);
+                                    !cwd_norm.is_empty()
+                                        && dirs.iter().any(|bd| {
+                                            cwd_norm == *bd
+                                                || cwd_norm.starts_with(&format!("{bd}/"))
+                                        })
+                                }
+                                _ => true,
+                            };
+                            if matched_dir {
+                                sessions.insert(sid);
+                            }
+                        }
+                    }
+                }
+                sessions.len() as u32
+            };
+
+            if observed_sessions != prop.observed_sessions {
+                let _ = self.conn.execute(
+                    "UPDATE proposals SET observed_sessions = ?1 WHERE id = ?2",
+                    params![observed_sessions as i64, prop.id],
+                );
+                prop.observed_sessions = observed_sessions;
+            }
+
+            // 3. 检索改后负反馈候选线索
+            let eff_skill_slug = if !prop.target_skill_slug.trim().is_empty() {
+                prop.target_skill_slug.trim().to_string()
+            } else {
+                target_slug.trim().to_string()
+            };
+            let has_clue_watermark = pre_meta.applied_max_clue_rowid > 0
+                || pre_meta_json.contains("appliedMaxClueRowid");
+            let mut has_pending_candidate = false;
+            for (clue_rowid, clue) in &pending_clues {
+                let after_watermark = if has_clue_watermark {
+                    *clue_rowid > pre_meta.applied_max_clue_rowid
+                } else {
+                    clue.created_at.as_str() > prop.applied_at.as_str()
+                };
+                if !after_watermark {
+                    continue;
+                }
+                if dismissed_pairs.contains(&format!("obs_ignore:{}:{}", prop.id, clue.id))
+                    || dismissed_pairs.contains(&format!("obs_refine:{}:{}", prop.id, clue.id))
+                {
+                    continue;
+                }
+
+                let contacts = merged_contacts_cache
+                    .get(&clue.id)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let cond_a = if prop.target_type == "note" {
+                    let rel_id = clue.related_note_id.trim();
+                    let related_hit = !rel_id.is_empty() && watch_set.contains(rel_id);
+                    let diag_hit = watch_note_ids
+                        .iter()
+                        .any(|wid| recurrence_diag_pairs.contains(&(clue.id.clone(), wid.clone())));
+                    let cleanup_hit = prop.kind == "清理"
+                        && (Self::cleanup_proposal_matches_clue(&prop.before_text, &clue.anchors)
+                            || Self::cleanup_proposal_matches_clue(&pre_apply_text, &clue.anchors));
+                    related_hit || diag_hit || cleanup_hit
+                } else if prop.target_type == "skill" {
+                    !eff_skill_slug.is_empty()
+                        && clue
+                            .related_skill_slug
+                            .trim()
+                            .eq_ignore_ascii_case(&eff_skill_slug)
+                } else {
+                    false
+                };
+
+                let in_pinned_or_read = !watch_set.is_empty()
+                    && (contacts
+                        .pinned_ids
+                        .iter()
+                        .any(|id| watch_set.contains(id.trim()))
+                        || contacts
+                            .read_ids
+                            .iter()
+                            .any(|id| watch_set.contains(id.trim())));
+                let in_exposed_unread = !watch_set.is_empty()
+                    && !in_pinned_or_read
+                    && contacts
+                        .exposed_unread_ids
+                        .iter()
+                        .any(|id| watch_set.contains(id.trim()));
+
+                let cond_b = if prop.target_type == "note" && prop.kind != "清理" {
+                    let is_correction = matches!(clue.signal_kind.as_str(), "用户纠正" | "纠偏")
+                        || (clue.source == "mcp"
+                            && matches!(
+                                clue.signal_kind.as_str(),
+                                "用户纠正" | "纠偏" | "主动上报"
+                            ));
+                    let scope_intersects = prop.project == "通用"
+                        || clue.project == prop.project
+                        || (!prop.split_target_project.trim().is_empty()
+                            && prop.split_target_project.trim() == clue.project)
+                        || (!prop.target_project.trim().is_empty()
+                            && prop.target_project.trim() == clue.project);
+                    in_pinned_or_read && is_correction && scope_intersects
+                } else {
+                    false
+                };
+
+                if cond_a || cond_b {
+                    let contact_tier = if in_pinned_or_read {
+                        "post_hit_recurrence".to_string()
+                    } else if in_exposed_unread {
+                        "exposed_unread".to_string()
+                    } else {
+                        "target_linked".to_string()
+                    };
+                    has_pending_candidate = true;
+                    regression_candidates.push(ObservationRegressionCandidate {
+                        proposal: prop.clone(),
+                        applied_note_version,
+                        suspect_clue: clue.clone(),
+                        contact_tier,
+                    });
+                }
+            }
+
+            // 4. 达标晋升（verified）
+            if !has_pending_candidate && observed_sessions >= OBSERVATION_TARGET_SESSIONS {
+                let _ = self.conn.execute(
+                    "UPDATE proposals SET observation_status = 'verified' WHERE id = ?1",
+                    params![prop.id],
+                );
+                summary.verified_count += 1;
+            } else {
+                summary.active_observing_count += 1;
+            }
+        }
+
+        Ok((summary, regression_candidates))
     }
 
 

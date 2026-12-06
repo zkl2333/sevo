@@ -18,7 +18,7 @@ use super::fts_and_text::{is_absolute_disk_path, is_path_like_anchor, normalize_
 use super::paths_and_git::{clue_project_needs_reclassify, is_current_os_username};
 
 impl SevoStore {
-    fn parse_clue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clue> {
+    pub(super) fn parse_clue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clue> {
         let anchors_json: String = row.get(8)?;
         let anchors: Vec<String> = serde_json::from_str(&anchors_json).unwrap_or_default();
         Ok(Clue {
@@ -1503,6 +1503,39 @@ impl SevoStore {
         self.list_dismissed_rsi_pairs()
     }
 
+    pub fn record_dismissed_rsi_pair(&self, pair_key: &str) -> Result<(), String> {
+        let clean = pair_key.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO rsi_dismissed_pairs (pair_key, created_at) VALUES (?1, ?2)",
+                params![clean, now_str()],
+            )
+            .map_err(|e| format!("记录观察审计抑制对失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn has_recurrence_diagnostic(&self, clue_id: &str, note_id: &str) -> bool {
+        let cid = clue_id.trim();
+        let nid = note_id.trim();
+        if cid.is_empty() || nid.is_empty() {
+            return false;
+        }
+        self.conn
+            .query_row(
+                "SELECT 1 FROM rsi_diagnostics
+                 WHERE diag_kind = 'recurrence' AND related_clue_id = ?1 AND target_id = ?2
+                 LIMIT 1",
+                params![cid, nid],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap_or(None)
+            .is_some()
+    }
+
     pub fn list_recent_dismissed_rsi_pairs(&self, limit: usize) -> Vec<String> {
         let capped = limit.clamp(1, 100) as i64;
         let Ok(mut stmt) = self
@@ -2162,6 +2195,7 @@ impl SevoStore {
         tx.commit()
             .map_err(|e| format!("提交刷新诊断事务失败: {e}"))?;
 
+        let _ = self.refresh_proposal_observations();
         self.get_rsi_health_report()
     }
 

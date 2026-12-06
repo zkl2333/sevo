@@ -67,6 +67,8 @@ pub struct SplitNotePayload {
     pub content: String,
 }
 
+pub const OBSERVATION_TARGET_SESSIONS: u32 = 3;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProposalPreApplyMeta {
@@ -81,9 +83,33 @@ pub struct ProposalPreApplyMeta {
     #[serde(default)]
     pub created_split_note_id: String,
     #[serde(default)]
+    pub created_split_note_version: u32,
+    #[serde(default)]
     pub merged_split_note_id: String,
     #[serde(default)]
     pub merged_split_prev_content: String,
+    #[serde(default)]
+    pub applied_max_usage_rowid: i64,
+    #[serde(default)]
+    pub applied_max_clue_rowid: i64,
+    #[serde(default)]
+    pub applied_content_hash: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservationRefreshSummary {
+    pub verified_count: usize,
+    pub superseded_count: usize,
+    pub active_observing_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObservationRegressionCandidate {
+    pub proposal: Proposal,
+    pub applied_note_version: u32,
+    pub suspect_clue: Clue,
+    pub contact_tier: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -140,6 +166,12 @@ pub struct Proposal {
     pub split_target_project: String,
     #[serde(default)]
     pub split_target_title: String,
+    #[serde(default)]
+    pub observation_status: String,
+    #[serde(default)]
+    pub observed_sessions: u32,
+    #[serde(default)]
+    pub rollback_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4927,3 +4927,310 @@
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_observation_window_promotion_after_three_sessions_with_watermarks() {
+        let tmp = TempDirGuard::new("obs-window-promote");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let note = store
+            .create_note(
+                "sevo",
+                "异步锁边界规范",
+                "# 异步锁边界规范\n\n- 禁止跨 await 持锁。\n",
+            )
+            .unwrap();
+
+        // Pre-apply session usage before proposal is applied must NOT count toward post-apply observation
+        store
+            .record_session_note_read("pre-session-1", "/repo/sevo", &note.id)
+            .unwrap();
+        store
+            .record_session_note_pinned("pre-session-2", "/repo/sevo", &[note.id.clone()])
+            .unwrap();
+
+        // 1. Auto-applied proposal starts in `observing` with observed_sessions == 0
+        let prop = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "补充异步锁超时约束".to_string(),
+                scene: "实战踩坑补充".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: None,
+                after_text: "- 使用 try_lock 或作用域块提前释放锁。".to_string(),
+                trigger_hint: Some("编写异步锁逻辑前查阅".to_string()),
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        store.approve_proposal_internal(&prop.id, true).unwrap();
+
+        let observing = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == prop.id)
+            .unwrap();
+        assert_eq!(observing.observation_status, "observing");
+        assert_eq!(observing.observed_sessions, 0);
+
+        // `expose` alone must NOT advance observed_sessions
+        store
+            .record_session_note_exposures("obs-expose-only", "/repo/sevo", &[note.id.clone()])
+            .unwrap();
+        let (sum0, cands0) = store.refresh_proposal_observations().unwrap();
+        assert_eq!(sum0.verified_count, 0);
+        assert_eq!(sum0.active_observing_count, 1);
+        assert!(cands0.is_empty());
+
+        // Session 1: both pinned and read in same session still count as 1 session
+        store
+            .record_session_note_pinned("obs-sess-1", "/repo/sevo", &[note.id.clone()])
+            .unwrap();
+        store
+            .record_session_note_read("obs-sess-1", "/repo/sevo", &note.id)
+            .unwrap();
+        // Session 2: read
+        store
+            .record_session_note_read("obs-sess-2", "/repo/sevo", &note.id)
+            .unwrap();
+        let (sum2, _) = store.refresh_proposal_observations().unwrap();
+        assert_eq!(sum2.verified_count, 0);
+        assert_eq!(sum2.active_observing_count, 1);
+        let p2 = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == prop.id)
+            .unwrap();
+        assert_eq!(p2.observation_status, "observing");
+        assert_eq!(p2.observed_sessions, 2);
+
+        // Session 3: pinned -> reaches OBSERVATION_TARGET_SESSIONS (3) -> promotes to `verified`
+        store
+            .record_session_note_pinned("obs-sess-3", "/repo/sevo", &[note.id.clone()])
+            .unwrap();
+        let (sum3, _) = store.refresh_proposal_observations().unwrap();
+        assert_eq!(sum3.verified_count, 1);
+        assert_eq!(sum3.active_observing_count, 0);
+        let p3 = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == prop.id)
+            .unwrap();
+        assert_eq!(p3.observation_status, "verified");
+        assert_eq!(p3.observed_sessions, 3);
+
+        // 2. Manual approval leaves observation_status empty
+        let manual_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "手动采纳新增笔记".to_string(),
+                scene: "测试人工采纳".to_string(),
+                note_id: None,
+                target_slug: None,
+                before_text: None,
+                after_text: "# 手动采纳新增笔记\n\n- 测试内容。\n".to_string(),
+                trigger_hint: Some("测试场景前查阅".to_string()),
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        store.approve_proposal(&manual_prop.id).unwrap();
+        let m_after = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == manual_prop.id)
+            .unwrap();
+        assert_eq!(m_after.observation_status, "");
+    }
+
+    #[test]
+    fn test_observation_manual_edit_lock_prevents_overwrite_and_marks_superseded() {
+        let tmp = TempDirGuard::new("obs-manual-lock");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        // 1. Note version lock: manual edit via save_note marks proposal superseded and refuses auto_rollback
+        let note = store
+            .create_note(
+                "sevo",
+                "版本锁测试笔记",
+                "# 版本锁测试笔记\n\n- 原始基线。\n",
+            )
+            .unwrap();
+        let prop = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "自动补丁".to_string(),
+                scene: "自动修订测试".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: None,
+                after_text: "- 自动新增的条目。".to_string(),
+                trigger_hint: None,
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        store.approve_proposal_internal(&prop.id, true).unwrap();
+
+        let user_content = "# 版本锁测试笔记\n\n- 用户手动改写后的最终结论。\n";
+        store
+            .save_note(&note.id, "版本锁测试笔记", user_content, Some("人工手改"))
+            .unwrap();
+
+        // auto_rollback_proposal must refuse and mark superseded
+        let rollback_err = store
+            .auto_rollback_proposal(&prop.id, "尝试回退已手改笔记", None)
+            .expect_err("manual edit must block auto rollback");
+        assert!(rollback_err.contains("superseded"));
+        let current_note = store.read_note(&note.id).unwrap();
+        assert_eq!(current_note.content, user_content);
+        let p_after = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == prop.id)
+            .unwrap();
+        assert_eq!(p_after.status, "approved");
+        assert_eq!(p_after.observation_status, "superseded");
+
+        // refresh_proposal_observations also transitions observing -> superseded on manual edit
+        let note2 = store
+            .create_note("sevo", "刷新锁测试", "# 刷新锁测试\n\n- 初始内容。\n")
+            .unwrap();
+        let prop2 = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "自动补丁2".to_string(),
+                scene: "测试 refresh superseded".to_string(),
+                note_id: Some(note2.id.clone()),
+                target_slug: None,
+                before_text: None,
+                after_text: "- 自动条目2。".to_string(),
+                trigger_hint: None,
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        store.approve_proposal_internal(&prop2.id, true).unwrap();
+        store
+            .save_note(
+                &note2.id,
+                "刷新锁测试",
+                "# 刷新锁测试\n\n- 人工修改。\n",
+                Some("人工编辑"),
+            )
+            .unwrap();
+        let (sum, cands) = store.refresh_proposal_observations().unwrap();
+        assert_eq!(sum.superseded_count, 1);
+        assert!(cands.is_empty());
+        let p2_after = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == prop2.id)
+            .unwrap();
+        assert_eq!(p2_after.observation_status, "superseded");
+
+        // 2. Skill content hash lock: manual edit to SKILL.md marks superseded and blocks auto rollback
+        let skill_prop = store
+            .submit_skill_proposal(
+                "obs-hash-lock-skill",
+                "新增",
+                "哈希锁测试 Skill",
+                "工作流Skill",
+                "测试 Skill 内容哈希锁",
+                "",
+                "---\nname: obs-hash-lock-skill\ndescription: \"测试 Skill 哈希锁\"\n---\n# Test\n\n1. Step one\n",
+                "测试前运行",
+                None,
+                None,
+            )
+            .unwrap();
+        store.approve_proposal_internal(&skill_prop.id, true).unwrap();
+        let skill_md = tmp
+            .path
+            .join("sevo-data")
+            .join("skills")
+            .join("obs-hash-lock-skill")
+            .join("SKILL.md");
+        fs::write(
+            &skill_md,
+            "---\nname: obs-hash-lock-skill\ndescription: \"测试 Skill 哈希锁\"\n---\n# Test\n\n1. 人工修改步骤\n",
+        )
+        .unwrap();
+        let skill_err = store
+            .auto_rollback_proposal(&skill_prop.id, "尝试回退手改 Skill", None)
+            .expect_err("manual SKILL.md edit must block auto rollback");
+        assert!(skill_err.contains("superseded"));
+        assert!(fs::read_to_string(&skill_md)
+            .unwrap()
+            .contains("人工修改步骤"));
+
+        // 3. Split derivative note edited manually is preserved when rolling back primary note
+        let polluted = store
+            .create_note(
+                "通用",
+                "拆分衍生锁测试",
+                "# 拆分衍生锁测试\n\n- 通用条款。\n- sevo 专属。\n",
+            )
+            .unwrap();
+        let split_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "通用".to_string(),
+                kind: "修正".to_string(),
+                title: "拆分衍生锁".to_string(),
+                scene: "测试衍生笔记防误删".to_string(),
+                note_id: Some(polluted.id.clone()),
+                target_slug: None,
+                before_text: Some("# 拆分衍生锁测试\n\n- 通用条款。\n- sevo 专属。\n".to_string()),
+                after_text: "# 拆分衍生锁测试\n\n- 通用条款。\n".to_string(),
+                trigger_hint: Some("准备开发前查阅".to_string()),
+                force_draft: Some(true),
+                split_note: Some(crate::models::SplitNotePayload {
+                    project: "sevo".to_string(),
+                    title: "sevo 衍生锁子笔记".to_string(),
+                    trigger_hint: "开发 sevo 前查阅".to_string(),
+                    content: "# sevo 衍生锁子笔记\n\n- sevo 专属。\n".to_string(),
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        store.approve_proposal_internal(&split_prop.id, true).unwrap();
+        let split_note = store
+            .search_notes(None, Some("personal"), Some("sevo"))
+            .unwrap()
+            .into_iter()
+            .find(|n| n.title == "sevo 衍生锁子笔记")
+            .unwrap();
+        store
+            .save_note(
+                &split_note.id,
+                "sevo 衍生锁子笔记",
+                "# sevo 衍生锁子笔记\n\n- 用户手动扩写了该子笔记。\n",
+                Some("用户编辑衍生笔记"),
+            )
+            .unwrap();
+        let rolled = store
+            .auto_rollback_proposal(&split_prop.id, "通用主笔记回退（含括号）", None)
+            .unwrap();
+        assert_eq!(rolled.observation_status, "auto_rolled_back");
+        assert_eq!(rolled.rollback_reason, "通用主笔记回退 含括号");
+        assert!(
+            store.read_note(&split_note.id).is_ok(),
+            "manually edited split derivative note must NOT be deleted on auto-rollback"
+        );
+    }

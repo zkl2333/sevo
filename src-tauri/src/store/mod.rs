@@ -182,7 +182,10 @@ mod tests;
 
 pub use paths_and_git::*;
 pub use fts_and_text::*;
-pub use crate::models::SessionNoteContacts;
+pub use crate::models::{
+    ObservationRefreshSummary, ObservationRegressionCandidate, SessionNoteContacts,
+    OBSERVATION_TARGET_SESSIONS,
+};
 use fts_and_text::build_search_tokens;
 use sync_and_spaces::default_device_name;
 
@@ -351,7 +354,11 @@ impl SevoStore {
                     target_pinned INTEGER,
                     target_project TEXT NOT NULL DEFAULT '',
                     split_payload_json TEXT NOT NULL DEFAULT '',
-                    pre_apply_meta_json TEXT NOT NULL DEFAULT ''
+                    pre_apply_meta_json TEXT NOT NULL DEFAULT '',
+                    applied_note_version INTEGER NOT NULL DEFAULT 0,
+                    observation_status TEXT NOT NULL DEFAULT '',
+                    observed_sessions INTEGER NOT NULL DEFAULT 0,
+                    rollback_reason TEXT NOT NULL DEFAULT ''
                 );
 
                 DROP TABLE IF EXISTS habits;
@@ -781,6 +788,38 @@ impl SevoStore {
                 )
                 .map_err(|e| format!("迁移 proposals.pre_apply_meta_json 失败: {e}"))?;
         }
+        if !cols.iter().any(|c| c == "applied_note_version") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN applied_note_version INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.applied_note_version 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "observation_status") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN observation_status TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.observation_status 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "observed_sessions") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN observed_sessions INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.observed_sessions 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "rollback_reason") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN rollback_reason TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.rollback_reason 失败: {e}"))?;
+        }
         Ok(())
     }
 
@@ -1042,6 +1081,7 @@ impl SevoStore {
     }
 
     pub fn get_overview(&self) -> Result<Overview, String> {
+        let _ = self.refresh_proposal_observations();
         let pending_count: i64 = self
             .conn
             .query_row(

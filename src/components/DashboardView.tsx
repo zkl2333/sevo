@@ -681,8 +681,13 @@ export function DashboardView({
                 <ul className="divide-y divide-border/60 rounded-lg bg-zinc-900/[0.025] dark:bg-white/[0.04]">
                   {evolutionFeed.map((item) => {
                     const isUndone = item.status === 'undone'
+                    const isAutoRolledBack =
+                      isUndone && item.observationStatus === 'auto_rolled_back'
                     const isUndoing = undoingProposalId === item.id
                     const summaryText = item.summaryPoints?.[0] || item.sourceContext
+                    const subtitleText = isAutoRolledBack
+                      ? item.rollbackReason?.trim() || summaryText
+                      : summaryText
                     const timeText = (item.undoneAt || item.appliedAt || item.createdAt).slice(5, 16)
                     const kindLabel = displayProposalKind(item)
                     const kindTone =
@@ -705,9 +710,21 @@ export function DashboardView({
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             {isUndone ? (
-                              <Badge tone="zinc">已撤回</Badge>
+                              isAutoRolledBack ? (
+                                <Badge tone="amber">已自动回退</Badge>
+                              ) : (
+                                <Badge tone="zinc">已撤回</Badge>
+                              )
                             ) : item.autoApplied ? (
-                              <Badge tone="emerald">自动完成</Badge>
+                              <>
+                                <Badge tone="emerald">自动完成</Badge>
+                                {item.observationStatus === 'observing' && (
+                                  <Badge tone="sky">观察 {item.observedSessions ?? 0}/3</Badge>
+                                )}
+                                {item.observationStatus === 'verified' && (
+                                  <Badge tone="emerald">已验证</Badge>
+                                )}
+                              </>
                             ) : (
                               <Badge tone="green">已采纳</Badge>
                             )}
@@ -718,7 +735,7 @@ export function DashboardView({
                             </span>
                           </div>
                           <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                            <span className="min-w-0 truncate">{summaryText}</span>
+                            <span className="min-w-0 truncate">{subtitleText}</span>
                             {item.originLabel && (
                               <span className="hidden shrink-0 text-[11px] sm:inline">
                                 · {item.originLabel}
@@ -1020,9 +1037,23 @@ export function DashboardView({
               <div className="shrink-0 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {isUndone ? (
-                    <Badge tone="zinc">已撤回</Badge>
+                    inspectProposal.observationStatus === 'auto_rolled_back' ? (
+                      <Badge tone="amber">已自动回退</Badge>
+                    ) : (
+                      <Badge tone="zinc">已撤回</Badge>
+                    )
                   ) : inspectProposal.autoApplied ? (
-                    <Badge tone="emerald">自动完成</Badge>
+                    <>
+                      <Badge tone="emerald">自动完成</Badge>
+                      {inspectProposal.observationStatus === 'observing' && (
+                        <Badge tone="sky">
+                          观察 {inspectProposal.observedSessions ?? 0}/3
+                        </Badge>
+                      )}
+                      {inspectProposal.observationStatus === 'verified' && (
+                        <Badge tone="emerald">已验证</Badge>
+                      )}
+                    </>
                   ) : (
                     <Badge tone="green">已采纳</Badge>
                   )}
@@ -1059,6 +1090,19 @@ export function DashboardView({
               </div>
 
               <DialogBody className="space-y-3">
+                {inspectProposal.observationStatus === 'auto_rolled_back' &&
+                  inspectProposal.rollbackReason?.trim() && (
+                    <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/[0.10] dark:text-amber-200">
+                      <RotateCcw
+                        className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+                        strokeWidth={1.9}
+                      />
+                      <div className="min-w-0 flex-1 font-medium">
+                        回退原因：{inspectProposal.rollbackReason.trim()}
+                      </div>
+                    </div>
+                  )}
+
                 {inspectProposal.summaryPoints && inspectProposal.summaryPoints.length > 0 && (
                   <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04] px-3.5 py-2.5 dark:border-emerald-400/20 dark:bg-emerald-500/[0.06]">
                     <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">

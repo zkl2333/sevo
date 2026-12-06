@@ -237,7 +237,8 @@ pub use self_heal::{
     build_repo_or_skill_dup_fingerprint, build_skill_issue_fingerprint,
     build_stale_anchor_fingerprint, gather_stale_anchor_repo_evidence,
     is_repo_clean_and_settled_on_default_branch, run_autonomous_rsi_self_heal_pass,
-    self_heal_rsi_note, AutoSelfHealPassResult,
+    run_observation_audit_pass, self_heal_rsi_note, AutoSelfHealPassResult,
+    ObservationAuditPassResult,
 };
 pub use skills_and_projects::{
     self_heal_rsi_skill, suggest_project_organization, synthesize_workflow_skill,
