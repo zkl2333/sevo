@@ -12,7 +12,6 @@ import type {
   CuratorEngineInfo,
   CuratorEngineTestResult,
   CuratorModelOption,
-  Habit,
   IngestState,
   Overview,
   P2pState,
@@ -46,7 +45,6 @@ function formatPeerSyncMessage(
   const hasDelta =
     res.pulledNotes > 0 ||
     res.pushedNotes > 0 ||
-    res.syncedHabits > 0 ||
     res.deliveredInboxItems > 0
   const detail = hasDelta
     ? `拉取 ${res.pulledNotes} 篇、推送 ${res.pushedNotes} 篇`
@@ -70,7 +68,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [refreshingEngines, setRefreshingEngines] = useState(false)
   const [savingEngine, setSavingEngine] = useState(false)
   const [testingEngineId, setTestingEngineId] = useState<string | null>(null)
-  const [habits, setHabits] = useState<Habit[]>([])
   const [teamState, setTeamState] = useState<TeamState | null>(null)
   const [projects, setProjects] = useState<string[]>([])
   const [projectMappings, setProjectMappings] = useState<ProjectRuleGroup[]>([])
@@ -163,11 +160,10 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     )
 
   const applySnapshot = useCallback(
-    (ov: Overview, props: Proposal[], habs: Habit[], team: TeamState, clueList: Clue[]) => {
+    (ov: Overview, props: Proposal[], team: TeamState, clueList: Clue[]) => {
       setOverview((prev) => (JSON.stringify(prev) === JSON.stringify(ov) ? prev : ov))
       setProposals((prev) => (JSON.stringify(prev) === JSON.stringify(props) ? prev : props))
       setClues((prev) => (JSON.stringify(prev) === JSON.stringify(clueList) ? prev : clueList))
-      setHabits((prev) => (JSON.stringify(prev) === JSON.stringify(habs) ? prev : habs))
       setTeamState((prev) => (JSON.stringify(prev) === JSON.stringify(team) ? prev : team))
 
       const queuedMap: Record<string, boolean> = {}
@@ -194,7 +190,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
         const [
           ov,
           props,
-          habs,
           team,
           clueList,
           skillState,
@@ -206,7 +201,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
         ] = await Promise.all([
           api.getOverview(),
           api.listProposals(),
-          api.listHabits(),
           api.getTeamState(),
           api.listClues(),
           api.getSkillSyncState().catch(() => null),
@@ -217,7 +211,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
           api.searchNotes('', 'personal', '全部').catch(() => []),
         ])
         setLoadError(null)
-        applySnapshot(ov, props, habs, team, clueList)
+        applySnapshot(ov, props, team, clueList)
         const nextVersions: Record<string, number> = {}
         for (const n of personalNotes) {
           nextVersions[n.id] = n.version
@@ -262,7 +256,9 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     async (silent = false) => {
       if (!silent) setRsiLoading(true)
       try {
-        const report = await api.getRsiHealthReport()
+        const report = silent
+          ? await api.getRsiHealthReport()
+          : await api.refreshRsiHealthReport()
         setRsiReport(report)
       } catch (err) {
         if (!silent) {
@@ -723,7 +719,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
         `已将「${slug}」等工作流 Skill 对齐真源并同步至 ${res.syncedDirs.length} 个 Agent 目录`,
         'success'
       )
-      await refreshRsiReport()
+      await refreshRsiReport(true)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       if (isBusyConflictError(message)) {
@@ -901,38 +897,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       return false
     } finally {
       setSynthesizingSkillKey(null)
-    }
-  }
-
-  const handleAddHabit = async (ruleText: string) => {
-    try {
-      await api.addHabit(ruleText)
-      showToast('已添加整理习惯', 'success')
-      await refreshAll()
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
-      throw err
-    }
-  }
-
-  const handleUpdateHabit = async (id: number, ruleText: string) => {
-    try {
-      await api.updateHabit(id, ruleText)
-      showToast('已更新整理习惯', 'success')
-      await refreshAll()
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
-      throw err
-    }
-  }
-
-  const handleDeleteHabit = async (id: number) => {
-    try {
-      await api.deleteHabit(id)
-      showToast('已删除整理习惯', 'info')
-      await refreshAll()
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
     }
   }
 
@@ -1161,7 +1125,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
                   pulledNotes: 0,
                   pushedNotes: 0,
                   conflictProposals: 0,
-                  syncedHabits: 0,
                   deliveredInboxItems: 0,
                   syncedAt: '',
                 })
@@ -1399,7 +1362,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     refreshingEngines,
     savingEngine,
     testingEngineId,
-    habits,
     teamState,
     projects,
     projectMappings,
@@ -1474,9 +1436,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handleRestoreClue,
     handleClearProcessedClues,
     handlePromoteToTeam,
-    handleAddHabit,
-    handleUpdateHabit,
-    handleDeleteHabit,
     handleUpsertProjectSpace,
     handleRemoveProjectSpace,
     handleDismissTeamInboxItem,

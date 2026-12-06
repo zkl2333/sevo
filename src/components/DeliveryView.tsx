@@ -717,7 +717,7 @@ export function DeliveryView({
                   <div className="space-y-0.5">
                     <Subheading className="text-[14px]">绑定我的另一台设备</Subheading>
                     <p className="text-xs leading-5 text-pretty text-muted-foreground">
-                      用于同步你自己的全部个人笔记与整理习惯；如需邀请他人共享单个项目，请前往「项目共享」。
+                      用于同步你自己的全部个人笔记；如需邀请他人共享单个项目，请前往「项目共享」。
                     </p>
                   </div>
                 </div>

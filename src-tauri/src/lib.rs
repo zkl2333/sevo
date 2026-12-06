@@ -26,7 +26,7 @@ use tauri::{Emitter, Manager, State};
 use crate::models::{
     ApproveResult, AutomationRunLog, AutomationRuntimeState, AutomationSettings, BootstrapPack,
     Clue, CurateProgressEvent, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
-    CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DropClueInput, Habit, ImportFileInput, IngestState,
+    CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DropClueInput, ImportFileInput, IngestState,
     NoteDetail, NoteRevision, NoteSummary, Overview, P2pState, PairingTicketInfo,
     ProjectOrganizePlan, ProjectRuleGroup, Proposal, PublishResult, RsiHealthReport,
     SanitizeCluesResult, ScanSessionsResult, SelfCheckResult, SelfHealResult, SkillSyncState,
@@ -351,21 +351,6 @@ async fn undo_proposal(
 }
 
 #[tauri::command]
-fn list_habits(state: State<AppState>) -> Result<Vec<Habit>, String> {
-    lock_store(&state)?.list_habits()
-}
-
-#[tauri::command]
-fn add_habit(state: State<AppState>, rule_text: String) -> Result<Habit, String> {
-    lock_store(&state)?.add_habit(&rule_text)
-}
-
-#[tauri::command]
-fn delete_habit(state: State<AppState>, id: i64) -> Result<(), String> {
-    lock_store(&state)?.delete_habit(id)
-}
-
-#[tauri::command]
 fn search_notes(
     state: State<AppState>,
     query: Option<String>,
@@ -560,11 +545,6 @@ fn clear_approved_proposals(state: State<AppState>) -> Result<usize, String> {
 }
 
 #[tauri::command]
-fn update_habit(state: State<AppState>, id: i64, rule_text: String) -> Result<Habit, String> {
-    lock_store(&state)?.update_habit(id, &rule_text)
-}
-
-#[tauri::command]
 fn list_clues(state: State<AppState>, status: Option<String>) -> Result<Vec<Clue>, String> {
     lock_store(&state)?.list_clues(status.as_deref())
 }
@@ -588,6 +568,17 @@ async fn get_rsi_health_report(state: State<'_, AppState>) -> Result<RsiHealthRe
     })
     .await
     .map_err(|e| format!("后台体检任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn refresh_rsi_health_report(state: State<'_, AppState>) -> Result<RsiHealthReport, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.refresh_rsi_diagnostics()
+    })
+    .await
+    .map_err(|e| format!("后台刷新体检任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -2446,7 +2437,6 @@ pub fn run() {
                             if results.iter().any(|r| {
                                 r.ok && (r.pulled_notes > 0
                                     || r.pushed_notes > 0
-                                    || r.synced_habits > 0
                                     || r.delivered_inbox_items > 0)
                             }) {
                                 let _ = auto_app.emit("sevo:refresh", "auto");
@@ -2580,9 +2570,6 @@ pub fn run() {
             run_self_check,
             approve_proposal,
             undo_proposal,
-            list_habits,
-            add_habit,
-            delete_habit,
             search_notes,
             read_note,
             toggle_note_pin,
@@ -2609,7 +2596,6 @@ pub fn run() {
             reveal_in_explorer,
             dismiss_proposal,
             clear_approved_proposals,
-            update_habit,
             list_clues,
             drop_clue,
             dismiss_clue,
@@ -2629,6 +2615,7 @@ pub fn run() {
             curate_clues,
             cancel_curate,
             get_rsi_health_report,
+            refresh_rsi_health_report,
             dismiss_rsi_recurrence,
             sanitize_existing_clues,
             self_heal_rsi_note,

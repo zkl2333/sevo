@@ -16,7 +16,7 @@ use crate::acp;
 use crate::collector::{is_task_delegation_or_spec_prompt, INTERNAL_RUN_MARKER};
 use crate::models::{
     Clue, CurateProgressEvent, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
-    CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DismissalFeedbackItem, Habit,
+    CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DismissalFeedbackItem,
     ProjectOrganizePlan, ProjectOrganizeSuggestion, SelfHealResult, SubmitChangeInput,
     TriageProgressEvent, TriageResult,
 };
@@ -2206,14 +2206,12 @@ pub(crate) fn collect_managed_skills_digest(data_dir: &Path, max_chars: usize) -
 #[allow(dead_code)]
 fn build_curator_prompt(
     clues: &[Clue],
-    habits: &[Habit],
     existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
     other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
     dismissal_feedback: &[DismissalFeedbackItem],
 ) -> String {
     build_curator_prompt_with_rsi_feedback(
         clues,
-        habits,
         existing_notes,
         other_note_catalog,
         dismissal_feedback,
@@ -2223,7 +2221,6 @@ fn build_curator_prompt(
 
 fn build_curator_prompt_with_rsi_feedback(
     clues: &[Clue],
-    habits: &[Habit],
     existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
     other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
     dismissal_feedback: &[DismissalFeedbackItem],
@@ -2231,7 +2228,6 @@ fn build_curator_prompt_with_rsi_feedback(
 ) -> String {
     build_curator_prompt_with_context(
         clues,
-        habits,
         existing_notes,
         other_note_catalog,
         dismissal_feedback,
@@ -2244,7 +2240,6 @@ fn build_curator_prompt_with_rsi_feedback(
 #[allow(clippy::too_many_arguments)]
 fn build_curator_prompt_with_context(
     clues: &[Clue],
-    habits: &[Habit],
     existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
     other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
     dismissal_feedback: &[DismissalFeedbackItem],
@@ -2257,23 +2252,14 @@ fn build_curator_prompt_with_context(
     prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
     prompt.push_str("## 审编规则（四态整篇归并：ADD | UPDATE | DELETE | NOOP）\n");
     prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！凡仅复述当前仓库函数签名、结构体字段、目录树或配置默认值（读代码即知且无隐蔽陷阱），以及可由编译器、类型检查或单测直接拦截且不涉跨会话外部环境陷阱的局部规则，也一律 `decision: \"dismiss\"`。**凡已被绑定仓库 `AGENTS.md / CLAUDE.md` 或本机已托管 `Skill` 明确涵盖的模块职责、流程或规范，一律判 `decision: \"dismiss\"`（修订已有笔记时同步删去已被仓库文档覆盖的重复段落），严禁把仓库自带文档重复抄入笔记库。**若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 填 `\"不适用\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
-    prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如 Screeps 房间/孵化/市场、特定 iOS 页面或专有组件等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
+    prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如特定业务模块、专有页面组件或特定仓库内部约定等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
     prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤450 字），`trigger_hint` 用一句简短的话（≤38 字）概括适用场景。\n");
     prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比；遇到复发坑点或规则修订时，保持整篇精炼高密度，优先点明根因边界而非叠加感叹号、重复警告或长篇叮嘱。\n");
     prompt.push_str("5. **DELETE（`decision: \"propose\"`, `kind: \"清理\"`）**：当新事实证明某篇旧笔记已完全过时、错误或已被新机制彻底取代应当移除时，指定 `target_note_id`，`before_text` 传 `\"\"`，`after_text` 传 `\"\"`，生成整篇清理归档提案！\n");
     prompt.push_str("6. **Note → Skill 升维提示**：若某篇规范包含明确可执行命令或多步核查清单且适合跨会话固定执行，可在 `scene` 中简要注明“可考虑进一步提炼为工作流 Skill”。\n");
-    prompt.push_str("7. 严守用户整理习惯：结论先行、保留真实源码路径/字段名/日志索引；每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n");
+    prompt.push_str("7. **写作规范**：结论先行、保留真实源码路径/字段名/日志索引；每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n");
     prompt.push_str("8. 对照下方「用户近期忽略记录」与「用户标记无关对照对」：若线索命中同类噪音则直接 `dismiss`；被用户标记无关的对照对严禁再强行关联。\n");
-    prompt.push_str("9. **改动要点（`summary_points`）**：每条 `propose` 动作均应附带 2~3 条简明中文 `summary_points`（每条 ≤40 字），直接点明新增、修订或删除的核心内容（`dismiss` 时传 `[]`）。\n\n");
-
-    prompt.push_str("## 用户整理习惯 (Habits)\n");
-    if habits.is_empty() {
-        prompt.push_str("- （暂无自定义习惯，默认保持简洁、结论先行、附带源码或日志锚点）\n");
-    } else {
-        for h in habits {
-            prompt.push_str(&format!("- {}\n", h.rule_text));
-        }
-    }
+    prompt.push_str("9. **改动要点（`summary_points`）**：每条 `propose` 动作均应附带 2~3 条简明中文 `summary_points`（每条 ≤40 字），直接点明新增、修订或删除的核心内容（`dismiss` 时传 `[]`）。\n");
 
     if !dismissal_feedback.is_empty() {
         prompt.push_str("\n## 用户近期忽略记录（同类内容请勿再提议案）\n");
@@ -2903,7 +2889,6 @@ pub fn curate_clues_with_cli(
         0,
     );
 
-    let habits = store.list_habits()?;
     let dismissal_feedback = store.list_dismissal_feedback(12).unwrap_or_default();
     let dismissed_rsi_pairs = store.list_recent_dismissed_rsi_pairs(12);
 
@@ -2923,7 +2908,6 @@ pub fn curate_clues_with_cli(
 
     let prompt = build_curator_prompt_with_context(
         &batch,
-        &habits,
         &existing_notes,
         &other_note_catalog,
         &dismissal_feedback,
@@ -3770,220 +3754,6 @@ pub(crate) struct BloatNoteCandidate {
     pub char_count: usize,
 }
 
-fn is_cjk_content_char(ch: char) -> bool {
-    ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3400}'..='\u{4DBF}').contains(&ch)
-}
-
-fn is_cjk_stop_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '的' | '了' | '在' | '是' | '和' | '与' | '及' | '或' | '为' | '以' | '对' | '把'
-            | '被' | '将' | '向' | '从' | '到' | '中' | '内' | '外' | '上' | '下' | '前'
-            | '后' | '时' | '等' | '可' | '能' | '会' | '要' | '应' | '须' | '需' | '请'
-            | '勿' | '禁' | '不' | '无' | '有' | '按' | '照' | '如' | '果' | '若' | '则'
-            | '但' | '而' | '并' | '且' | '这' | '那' | '此' | '其' | '该' | '各' | '每'
-    )
-}
-
-fn is_generic_hygiene_token(tok: &str) -> bool {
-    matches!(
-        tok,
-        "the" | "and" | "for" | "with" | "from" | "this" | "that" | "into" | "when" | "where"
-            | "must" | "only" | "should" | "never" | "always" | "using" | "used" | "use"
-            | "true" | "false" | "null" | "none" | "json" | "toml" | "yaml" | "http" | "https"
-            | "file" | "files" | "path" | "paths" | "code" | "note" | "notes" | "test" | "tests"
-            | "src" | "app" | "mod" | "lib" | "pub" | "let" | "async" | "await" | "default"
-            | "skill" | "skills" | "guide" | "readme" | "agents" | "claude" | "markdown"
-            | "规范" | "约定" | "注意" | "事项" | "说明" | "文档" | "问题" | "方法" | "步骤"
-            | "流程" | "配置" | "开发" | "代码" | "仓库" | "模块" | "文件" | "目录" | "项目"
-            | "默认" | "自动" | "手动" | "禁止" | "必须" | "应该" | "建议" | "使用" | "进行"
-            | "处理" | "检查" | "确保" | "避免" | "防止" | "查阅" | "相关" | "实现" | "规则"
-            | "经验" | "红线" | "记录" | "总结" | "排查"
-    )
-}
-
-fn extract_hygiene_tokens(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut push_tok = |tok: String| {
-        if !is_generic_hygiene_token(&tok) && seen.insert(tok.clone()) {
-            out.push(tok);
-        }
-    };
-
-    let mut ascii_buf = String::new();
-    let flush_ascii = |buf: &mut String, push: &mut dyn FnMut(String)| {
-        let trimmed = buf.trim_matches(|c: char| c == '.' || c == '-' || c == '_');
-        if trimmed.len() >= 3 && trimmed.bytes().any(|b| b.is_ascii_alphabetic()) {
-            let lower = trimmed.to_ascii_lowercase();
-            push(lower.clone());
-            for part in lower.split(['.', '-', '_']) {
-                if part.len() >= 3 && part.bytes().any(|b| b.is_ascii_alphabetic()) {
-                    push(part.to_string());
-                }
-            }
-        }
-        buf.clear();
-    };
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
-            ascii_buf.push(ch);
-        } else {
-            flush_ascii(&mut ascii_buf, &mut push_tok);
-        }
-    }
-    flush_ascii(&mut ascii_buf, &mut push_tok);
-
-    let mut cjk_run: Vec<char> = Vec::new();
-    let flush_cjk = |run: &mut Vec<char>, push: &mut dyn FnMut(String)| {
-        if run.len() >= 2 {
-            for win in run.windows(2) {
-                if is_cjk_stop_char(win[0]) || is_cjk_stop_char(win[1]) {
-                    continue;
-                }
-                let gram: String = win.iter().collect();
-                push(gram);
-            }
-        }
-        run.clear();
-    };
-    for ch in text.chars() {
-        if is_cjk_content_char(ch) {
-            cjk_run.push(ch);
-        } else {
-            flush_cjk(&mut cjk_run, &mut push_tok);
-        }
-    }
-    flush_cjk(&mut cjk_run, &mut push_tok);
-
-    out
-}
-
-fn is_generic_english_topic_word(tok: &str) -> bool {
-    matches!(
-        tok,
-        "react" | "tauri" | "sqlite" | "github" | "gitlab" | "claude" | "codex" | "macos"
-            | "windows" | "linux" | "scripts" | "script" | "config" | "build" | "debug"
-            | "error" | "index" | "table" | "store" | "async" | "tokio" | "serde" | "swift"
-            | "cargo" | "apple" | "local" | "remote" | "server" | "client" | "worker" | "state"
-            | "props" | "hooks" | "token" | "cache" | "model" | "agent" | "style" | "theme"
-            | "panel" | "modal" | "input" | "click" | "check" | "merge" | "clean" | "patch"
-            | "fetch" | "query" | "route" | "match" | "order" | "limit" | "count" | "title"
-            | "value" | "items" | "lines" | "chars" | "python" | "golang" | "rust" | "node"
-            | "nodejs" | "typescript" | "javascript" | "package" | "readme" | "workflow"
-            | "docker" | "nginx" | "vercel" | "release" | "update" | "setup" | "start" | "finish"
-            | "status" | "health" | "report" | "notes" | "files" | "rules" | "common"
-    )
-}
-
-fn extract_proprietary_english_topic_terms(text: &str) -> HashSet<String> {
-    let mut terms = HashSet::new();
-    let mut buf = String::new();
-    let flush = |b: &mut String, out: &mut HashSet<String>| {
-        let trimmed = b.trim_matches(|c: char| c == '-' || c == '_' || c == '.');
-        if trimmed.len() >= 5 && trimmed.bytes().any(|x| x.is_ascii_alphabetic()) {
-            let lower = trimmed.to_ascii_lowercase();
-            if !is_generic_english_topic_word(&lower) && !is_generic_hygiene_token(&lower) {
-                out.insert(lower.clone());
-            }
-            for part in lower.split(['-', '_', '.']) {
-                if part.len() >= 5
-                    && part.bytes().any(|x| x.is_ascii_alphabetic())
-                    && !is_generic_english_topic_word(part)
-                    && !is_generic_hygiene_token(part)
-                {
-                    out.insert(part.to_string());
-                }
-            }
-        }
-        b.clear();
-    };
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
-            buf.push(ch);
-        } else {
-            flush(&mut buf, &mut terms);
-        }
-    }
-    flush(&mut buf, &mut terms);
-    terms
-}
-
-fn title_char_bigrams(title: &str) -> HashSet<String> {
-    let chars: Vec<char> = title
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric() || is_cjk_content_char(*c))
-        .collect();
-    let mut grams = HashSet::new();
-    if chars.len() >= 2 {
-        for w in chars.windows(2) {
-            grams.insert(w.iter().collect());
-        }
-    }
-    grams
-}
-
-fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let inter = a.iter().filter(|x| b.contains(*x)).count();
-    let union = a.len() + b.len() - inter;
-    if union == 0 {
-        0.0
-    } else {
-        inter as f64 / union as f64
-    }
-}
-
-fn is_generic_skill_slug_word(tok: &str) -> bool {
-    matches!(
-        tok,
-        "cli" | "open" | "skill" | "skills" | "tool" | "tools" | "guide"
-    ) || is_generic_hygiene_token(tok)
-        || is_generic_english_topic_word(tok)
-}
-
-fn extract_skill_slug_name_tokens(slug: &str, name: &str) -> HashSet<String> {
-    let mut tokens = HashSet::new();
-    let combined = format!("{slug} {name}");
-    for part in combined
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-    {
-        if part.len() >= 4
-            && part.bytes().any(|b| b.is_ascii_alphabetic())
-            && !is_generic_skill_slug_word(part)
-        {
-            tokens.insert(part.to_string());
-        }
-    }
-    for tok in extract_hygiene_tokens(&combined) {
-        if tok.chars().any(is_cjk_content_char) {
-            tokens.insert(tok);
-        }
-    }
-    tokens
-}
-
-fn extract_project_self_terms(project: &str) -> HashSet<String> {
-    let mut terms = HashSet::new();
-    let lower = project.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return terms;
-    }
-    terms.insert(lower.clone());
-    for part in lower.split(['-', '_', '.', ' ', '/']) {
-        let p = part.trim();
-        if p.len() >= 3 {
-            terms.insert(p.to_string());
-        }
-    }
-    terms
-}
-
 fn load_pending_note_ids(store: &SevoStore) -> HashSet<String> {
     store
         .list_proposals()
@@ -3994,26 +3764,63 @@ fn load_pending_note_ids(store: &SevoStore) -> HashSet<String> {
         .collect()
 }
 
+fn extract_markdown_headings(markdown: &str) -> String {
+    markdown
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                let text = trimmed.trim_start_matches('#').trim();
+                (!text.is_empty()).then(|| text.to_string())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(crate) fn find_repo_doc_or_skill_duplicate_candidates(
     store: &SevoStore,
     project_dirs: &HashMap<String, Vec<String>>,
 ) -> Vec<RepoOrSkillDupCandidate> {
-    let Ok(summaries) = store.search_notes(None, Some("personal"), None) else {
-        return Vec::new();
-    };
     let pending_note_ids = load_pending_note_ids(store);
     let dismissed_pairs = store.list_dismissed_rsi_pairs_pub();
+    let mut best_per_note: HashMap<String, (f64, RepoOrSkillDupCandidate)> = HashMap::new();
 
-    let skill_summaries = skill_hub::list_managed_skill_summaries(store.data_dir());
-    struct SkillEntry {
-        slug: String,
-        content: String,
-        slug_name_tokens: HashSet<String>,
-        distinctive_tokens: HashSet<String>,
-        all_tokens: HashSet<String>,
-    }
-    let mut skills: Vec<SkillEntry> = Vec::new();
-    for (slug, name, desc) in skill_summaries {
+    let mut consider_candidate =
+        |cand: crate::store::HygieneNoteCandidate,
+         source_ref: &str,
+         matched_doc: &str,
+         bonus: f64| {
+            if cand.pinned || pending_note_ids.contains(&cand.note_id) {
+                return;
+            }
+            let fp = build_repo_or_skill_dup_fingerprint(&cand.note_id, cand.version, source_ref);
+            if store.has_auto_heal_fingerprint(&fp)
+                || dismissed_pairs
+                    .contains(&format!("{}:{}", cand.note_id, source_ref.to_ascii_lowercase()))
+            {
+                return;
+            }
+            let rank_score = cand.score + bonus;
+            let cand_out = RepoOrSkillDupCandidate {
+                note_id: cand.note_id.clone(),
+                note_version: cand.version,
+                source_ref: source_ref.to_string(),
+                matched_doc: matched_doc.to_string(),
+            };
+            let replace = best_per_note
+                .get(&cand.note_id)
+                .map(|(best_s, _)| rank_score > *best_s)
+                .unwrap_or(true);
+            if replace {
+                best_per_note.insert(cand.note_id, (rank_score, cand_out));
+            }
+        };
+
+    // 1. 托管 Skills 召回全库非置顶个人笔记候选
+    for (slug, name, desc) in skill_hub::list_managed_skill_summaries(store.data_dir()) {
         let skill_md = store.data_dir().join("skills").join(&slug).join("SKILL.md");
         let Ok(content) = fs::read_to_string(&skill_md) else {
             continue;
@@ -4021,164 +3828,54 @@ pub(crate) fn find_repo_doc_or_skill_duplicate_candidates(
         if content.trim().is_empty() {
             continue;
         }
-        let slug_name_tokens = extract_skill_slug_name_tokens(&slug, &name);
-        let mut distinctive = slug_name_tokens.clone();
-        let preview = truncate_chars(&content, 1600);
-        for tok in extract_proprietary_english_topic_terms(&format!("{desc}\n{preview}")) {
-            distinctive.insert(tok);
-        }
-        for tok in extract_hygiene_tokens(&format!("{slug} {name} {desc}")) {
-            if tok.len() >= 4 || tok.chars().any(is_cjk_content_char) {
-                distinctive.insert(tok);
+        let query = format!("{slug} {name} {desc}");
+        let Ok(hits) = store.recall_similar_personal_notes_for_hygiene(None, &query, None, 8) else {
+            continue;
+        };
+        let source_ref = format!("skill:{slug}");
+        for cand in hits {
+            if cand.matched_tokens >= 2
+                && (cand.matched_ascii >= 1 || (cand.title_hits >= 2 && cand.score >= 0.55))
+            {
+                consider_candidate(cand, &source_ref, &content, 0.05);
             }
         }
-        let all_tokens: HashSet<String> =
-            extract_hygiene_tokens(&format!("{slug} {name} {desc}\n{content}"))
-                .into_iter()
-                .collect();
-        skills.push(SkillEntry {
-            slug,
-            content,
-            slug_name_tokens,
-            distinctive_tokens: distinctive,
-            all_tokens,
-        });
     }
 
-    struct RepoDocEntry {
-        rel_path: String,
-        content: String,
-        tokens: HashSet<String>,
-    }
-    let mut project_docs_cache: HashMap<String, Vec<RepoDocEntry>> = HashMap::new();
+    // 2. 项目仓库 AGENTS.md / CLAUDE.md 召回同项目非置顶个人笔记候选
     for (proj, dirs) in project_dirs {
-        let mut docs = Vec::new();
         let mut seen_rel = HashSet::new();
         for d in dirs {
             for (rel_path, content) in scan_repo_agent_docs(Path::new(d), 14) {
-                if seen_rel.insert(rel_path.clone()) {
-                    let tokens: HashSet<String> =
-                        extract_hygiene_tokens(&content).into_iter().collect();
-                    docs.push(RepoDocEntry {
-                        rel_path,
-                        content,
-                        tokens,
-                    });
+                if !seen_rel.insert(rel_path.clone()) || content.trim().is_empty() {
+                    continue;
                 }
-            }
-        }
-        project_docs_cache.insert(proj.clone(), docs);
-    }
-
-    let mut candidates = Vec::new();
-    for summary in summaries {
-        if summary.scope != "personal" || summary.pinned || pending_note_ids.contains(&summary.id) {
-            continue;
-        }
-        let Ok(note) = store.read_note(&summary.id) else {
-            continue;
-        };
-        if note.pinned || note.scope != "personal" {
-            continue;
-        }
-        let note_title_tokens = extract_hygiene_tokens(&note.title);
-        let note_body_tokens = extract_hygiene_tokens(&note.content);
-        let note_all_text = format!("{}\n{}", note.title, note.content);
-        let note_all_prop = extract_proprietary_english_topic_terms(&note_all_text);
-        let note_all_tokens: HashSet<String> =
-            extract_hygiene_tokens(&note_all_text).into_iter().collect();
-
-        let mut best_match: Option<(f64, String, String)> = None;
-        for sk in &skills {
-            let source_ref = format!("skill:{}", sk.slug);
-            let fp = build_repo_or_skill_dup_fingerprint(&note.id, note.version, &source_ref);
-            if store.has_auto_heal_fingerprint(&fp)
-                || dismissed_pairs
-                    .contains(&format!("{}:{}", note.id, source_ref.to_ascii_lowercase()))
-            {
-                continue;
-            }
-            let slug_or_name_hit = sk
-                .slug_name_tokens
-                .iter()
-                .any(|t| note_all_prop.contains(t) || note_all_tokens.contains(t))
-                || (sk.slug.len() >= 5 && note_all_text.to_ascii_lowercase().contains(&sk.slug));
-            let distinctive_hits = sk
-                .distinctive_tokens
-                .iter()
-                .filter(|t| note_all_prop.contains(*t) || note_all_tokens.contains(*t))
-                .count();
-            let body_overlap = if note_body_tokens.is_empty() {
-                0.0
-            } else {
-                note_body_tokens
-                    .iter()
-                    .filter(|t| sk.all_tokens.contains(*t))
-                    .count() as f64
-                    / note_body_tokens.len() as f64
-            };
-            let matched = slug_or_name_hit && (distinctive_hits >= 2 || body_overlap >= 0.30);
-            if matched {
-                let score = distinctive_hits as f64 + body_overlap * 2.0 + 1.0;
-                if best_match
-                    .as_ref()
-                    .map(|(best_s, _, _)| score > *best_s)
-                    .unwrap_or(true)
-                {
-                    best_match = Some((score, source_ref, sk.content.clone()));
-                }
-            }
-        }
-
-        if let Some(docs) = project_docs_cache.get(&note.project) {
-            if note_title_tokens.len() >= 2 && note_body_tokens.len() >= 6 {
-                for doc in docs {
-                    let source_ref = format!("repo:{}", doc.rel_path);
-                    let fp =
-                        build_repo_or_skill_dup_fingerprint(&note.id, note.version, &source_ref);
-                    if store.has_auto_heal_fingerprint(&fp)
-                        || dismissed_pairs
-                            .contains(&format!("{}:{}", note.id, source_ref.to_ascii_lowercase()))
+                let headings = extract_markdown_headings(&content);
+                let excerpt = truncate_chars(&content, 300);
+                let query = if headings.is_empty() {
+                    excerpt
+                } else {
+                    format!("{headings} {excerpt}")
+                };
+                let Ok(hits) =
+                    store.recall_similar_personal_notes_for_hygiene(Some(proj), &query, None, 8)
+                else {
+                    continue;
+                };
+                let source_ref = format!("repo:{rel_path}");
+                for cand in hits {
+                    if cand.matched_tokens >= 2
+                        && (cand.title_hits >= 1 || cand.matched_ascii >= 1)
+                        && cand.score >= 0.45
                     {
-                        continue;
-                    }
-                    let title_hits = note_title_tokens
-                        .iter()
-                        .filter(|t| doc.tokens.contains(*t))
-                        .count();
-                    if title_hits < 2 {
-                        continue;
-                    }
-                    let body_hits = note_body_tokens
-                        .iter()
-                        .filter(|t| doc.tokens.contains(*t))
-                        .count();
-                    let body_coverage = body_hits as f64 / note_body_tokens.len() as f64;
-                    if body_coverage >= 0.55 {
-                        let score = 2.0 + body_coverage * 3.0;
-                        if best_match
-                            .as_ref()
-                            .map(|(best_s, _, _)| score > *best_s)
-                            .unwrap_or(true)
-                        {
-                            best_match = Some((score, source_ref, doc.content.clone()));
-                        }
+                        consider_candidate(cand, &source_ref, &content, 0.0);
                     }
                 }
             }
         }
-
-        if let Some((_, source_ref, matched_doc)) = best_match {
-            candidates.push(RepoOrSkillDupCandidate {
-                note_id: note.id,
-                note_version: note.version,
-                source_ref,
-                matched_doc,
-            });
-        }
     }
 
-    candidates
+    best_per_note.into_values().map(|(_, v)| v).collect()
 }
 
 pub(crate) fn find_duplicate_note_pair_candidates(
@@ -4190,21 +3887,19 @@ pub(crate) fn find_duplicate_note_pair_candidates(
     let pending_note_ids = load_pending_note_ids(store);
     let dismissed_pairs = store.list_dismissed_rsi_pairs_pub();
 
-    struct NoteInfo {
+    struct NoteMeta {
         id: String,
         project: String,
         title: String,
+        trigger_hint: String,
         pinned: bool,
         version: u32,
         hit_count: u32,
         updated_at: String,
-        content_len: usize,
-        title_bigrams: HashSet<String>,
-        prop_terms: HashSet<String>,
-        title_hint_tokens: HashSet<String>,
+        char_count: usize,
     }
 
-    let mut by_project: HashMap<String, Vec<NoteInfo>> = HashMap::new();
+    let mut metas: Vec<NoteMeta> = Vec::new();
     for s in summaries {
         if s.scope != "personal" || pending_note_ids.contains(&s.id) {
             continue;
@@ -4212,120 +3907,112 @@ pub(crate) fn find_duplicate_note_pair_candidates(
         let Ok(detail) = store.read_note(&s.id) else {
             continue;
         };
-        let title_bigrams = title_char_bigrams(&detail.title);
-        let project_self_terms = extract_project_self_terms(&detail.project);
-        let prop_terms: HashSet<String> = extract_proprietary_english_topic_terms(&detail.title)
-            .into_iter()
-            .filter(|t| !project_self_terms.contains(t))
-            .collect();
-        let title_hint_tokens: HashSet<String> =
-            extract_hygiene_tokens(&format!("{} {}", detail.title, detail.trigger_hint))
-                .into_iter()
-                .collect();
-        by_project
-            .entry(detail.project.clone())
-            .or_default()
-            .push(NoteInfo {
-                id: detail.id,
-                project: detail.project,
-                title: detail.title,
-                pinned: detail.pinned,
-                version: detail.version,
-                hit_count: detail.hit_count,
-                updated_at: detail.updated_at,
-                content_len: detail.content.chars().count(),
-                title_bigrams,
-                prop_terms,
-                title_hint_tokens,
-            });
+        metas.push(NoteMeta {
+            id: detail.id,
+            project: detail.project,
+            title: detail.title,
+            trigger_hint: detail.trigger_hint,
+            pinned: detail.pinned,
+            version: detail.version,
+            hit_count: detail.hit_count,
+            updated_at: detail.updated_at,
+            char_count: detail.content.chars().count(),
+        });
     }
 
+    let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
     let mut out = Vec::new();
-    for (_proj, mut notes) in by_project {
-        if notes.len() < 2 {
+
+    for meta in &metas {
+        let query = format!("{} {}", meta.title, meta.trigger_hint);
+        let Ok(cands) = store.recall_similar_personal_notes_for_hygiene(
+            Some(&meta.project),
+            &query,
+            Some(&meta.id),
+            5,
+        ) else {
             continue;
-        }
-        notes.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.hit_count.cmp(&a.hit_count))
-                .then_with(|| b.content_len.cmp(&a.content_len))
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-
-        for i in 0..notes.len() {
-            for j in (i + 1)..notes.len() {
-                let primary = &notes[i];
-                let secondary = &notes[j];
-                if secondary.pinned {
-                    continue;
-                }
-                let fp = build_duplicate_merge_fingerprint(
-                    &primary.id,
-                    primary.version,
-                    &secondary.id,
-                    secondary.version,
-                );
-                if store.has_auto_heal_fingerprint(&fp)
-                    || dismissed_pairs.contains(&format!(
-                        "{}:{}",
-                        primary.id.to_ascii_lowercase(),
-                        secondary.id.to_ascii_lowercase()
-                    ))
-                {
-                    continue;
-                }
-
-                let bigram_jacc =
-                    if primary.title_bigrams.len() >= 3 && secondary.title_bigrams.len() >= 3 {
-                        jaccard_similarity(&primary.title_bigrams, &secondary.title_bigrams)
-                    } else {
-                        0.0
-                    };
-
-                let shared_prop: Vec<&String> = primary
-                    .prop_terms
-                    .iter()
-                    .filter(|t| secondary.prop_terms.contains(*t))
-                    .collect();
-                let title_hint_jacc =
-                    jaccard_similarity(&primary.title_hint_tokens, &secondary.title_hint_tokens);
-                let shared_th_tokens = primary
-                    .title_hint_tokens
-                    .iter()
-                    .filter(|t| secondary.title_hint_tokens.contains(*t))
-                    .count();
-
-                let prop_match = !shared_prop.is_empty()
-                    && (title_hint_jacc >= 0.30 || shared_th_tokens >= 2);
-                if bigram_jacc >= 0.45 || prop_match {
-                    let reason = if !shared_prop.is_empty() && prop_match {
-                        format!(
-                            "同项目[{}]共享专有主题词({})且标题/场景高度重合",
-                            primary.project,
-                            shared_prop
-                                .iter()
-                                .take(2)
-                                .map(|s| s.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    } else {
-                        format!(
-                            "同项目[{}]标题相似度 {:.2}（{} vs {}）",
-                            primary.project, bigram_jacc, primary.title, secondary.title
-                        )
-                    };
-                    out.push(DuplicateNotePairCandidate {
-                        primary_id: primary.id.clone(),
-                        primary_version: primary.version,
-                        secondary_id: secondary.id.clone(),
-                        secondary_version: secondary.version,
-                        reason,
-                    });
-                }
+        };
+        for cand in cands {
+            if cand.pinned || pending_note_ids.contains(&cand.note_id) {
+                continue;
             }
+            if !(cand.matched_tokens >= 2
+                && (cand.title_hits >= 2 || (cand.matched_ascii >= 1 && cand.title_hits >= 1))
+                && cand.score >= 0.55)
+            {
+                continue;
+            }
+
+            // 确定性主次排序：pinned DESC, hit_count DESC, char_count DESC, updated_at DESC, id ASC
+            let meta_is_primary = if meta.pinned != cand.pinned {
+                meta.pinned
+            } else {
+                (
+                    meta.hit_count,
+                    meta.char_count,
+                    meta.updated_at.as_str(),
+                    cand.note_id.as_str(),
+                ) >= (
+                    cand.hit_count,
+                    cand.char_count,
+                    cand.updated_at.as_str(),
+                    meta.id.as_str(),
+                )
+            };
+
+            let (primary_id, primary_version, secondary_id, secondary_version, secondary_title, primary_title) =
+                if meta_is_primary {
+                    (
+                        meta.id.clone(),
+                        meta.version,
+                        cand.note_id.clone(),
+                        cand.version,
+                        cand.title.clone(),
+                        meta.title.clone(),
+                    )
+                } else {
+                    (
+                        cand.note_id.clone(),
+                        cand.version,
+                        meta.id.clone(),
+                        meta.version,
+                        meta.title.clone(),
+                        cand.title.clone(),
+                    )
+                };
+
+            if !seen_pairs.insert((primary_id.clone(), secondary_id.clone())) {
+                continue;
+            }
+
+            let fp = build_duplicate_merge_fingerprint(
+                &primary_id,
+                primary_version,
+                &secondary_id,
+                secondary_version,
+            );
+            if store.has_auto_heal_fingerprint(&fp)
+                || dismissed_pairs.contains(&format!(
+                    "{}:{}",
+                    primary_id.to_ascii_lowercase(),
+                    secondary_id.to_ascii_lowercase()
+                ))
+            {
+                continue;
+            }
+
+            let reason = format!(
+                "同项目[{}] BM25 相似度 {:.2}（{} vs {}）",
+                meta.project, cand.score, primary_title, secondary_title
+            );
+            out.push(DuplicateNotePairCandidate {
+                primary_id,
+                primary_version,
+                secondary_id,
+                secondary_version,
+                reason,
+            });
         }
     }
 
@@ -4388,7 +4075,6 @@ pub fn self_heal_rsi_note(
     }
 
     let chosen_engine = resolve_quality_engine(&store, preferred_engine)?;
-    let habits = store.list_habits().unwrap_or_default();
 
     // 收集该项目绑定的有效本地目录，便于引擎核对当前真实源码
     let mut repo_dirs: Vec<String> = Vec::new();
@@ -4625,12 +4311,6 @@ pub fn self_heal_rsi_note(
         truncate_chars(&note.content, 3600)
     ));
     prompt.push_str(&context_block);
-    if !habits.is_empty() {
-        prompt.push_str("\n## 用户整理习惯\n");
-        for h in &habits {
-            prompt.push_str(&format!("- {}\n", h.rule_text));
-        }
-    }
     if matches!(
         heal_kind,
         "stale_anchor" | "repo_or_skill_dup" | "duplicate_merge" | "bloat_compact"
@@ -5195,7 +4875,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
         return Ok(AutoSelfHealPassResult::default());
     }
 
-    let report = store.get_rsi_health_report()?;
+    let report = store.refresh_rsi_diagnostics()?;
     let mut project_dirs: HashMap<String, Vec<String>> = HashMap::new();
     let mut all_repo_dirs: Vec<String> = Vec::new();
     for group in store.list_project_mappings()? {
@@ -5266,6 +4946,100 @@ pub fn run_autonomous_rsi_self_heal_pass(
                 note_id: item.note_id.clone(),
                 clue_id: None,
             });
+        }
+
+        // Priority 2b: 仅在主分支干净时，用 git log -S 核实消亡的代码符号作为候选（绝不误报未证实符号）
+        if let Ok(all_personal) = store.search_notes(None, Some("personal"), None) {
+            let pending_note_ids = load_pending_note_ids(&store);
+            let dismissed_pairs = store.list_dismissed_rsi_pairs_pub();
+            let mut project_corpus_cache: HashMap<String, Option<rsi::RepoSourceCorpus>> =
+                HashMap::new();
+            let mut project_identities_cache: HashMap<String, HashSet<String>> = HashMap::new();
+            for summary in all_personal {
+                if summary.scope != "personal"
+                    || summary.pinned
+                    || seen_note_ids.contains(&summary.id)
+                    || pending_note_ids.contains(&summary.id)
+                    || dismissed_pairs
+                        .contains(&format!("stale_anchor:{}", summary.id.to_ascii_lowercase()))
+                {
+                    continue;
+                }
+                let Some(dirs) = project_dirs.get(&summary.project) else {
+                    continue;
+                };
+                if dirs.is_empty() {
+                    continue;
+                }
+                let repo_ok = *project_clean_cache
+                    .entry(summary.project.clone())
+                    .or_insert_with(|| {
+                        is_repo_clean_and_settled_on_default_branch(dirs, min_repo_idle_secs)
+                    });
+                if !repo_ok {
+                    continue;
+                }
+                let corpus_opt = project_corpus_cache
+                    .entry(summary.project.clone())
+                    .or_insert_with(|| Some(rsi::RepoSourceCorpus::from_repo_dirs(dirs)));
+                let Some(corpus) = corpus_opt.as_ref() else {
+                    continue;
+                };
+                let Ok(detail) = store.read_note(&summary.id) else {
+                    continue;
+                };
+                let repo_identities = project_identities_cache
+                    .entry(summary.project.clone())
+                    .or_insert_with(|| {
+                        store
+                            .list_project_identities_for_projects(std::slice::from_ref(
+                                &summary.project,
+                            ))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|id| {
+                                let clean = id.repo_identity.trim();
+                                (!clean.is_empty()).then(|| clean.to_ascii_lowercase())
+                            })
+                            .collect()
+                    });
+                if crate::store::is_note_multi_repo_scoped(
+                    &detail.project,
+                    dirs,
+                    repo_identities,
+                    &detail.title,
+                    &detail.content,
+                ) {
+                    continue;
+                }
+                let missing_syms = rsi::find_missing_code_symbols_with_corpus(
+                    &detail.title,
+                    &detail.content,
+                    corpus,
+                );
+                let git_verified_syms: Vec<String> = missing_syms
+                    .into_iter()
+                    .filter(|sym| {
+                        let raw_sym = sym.strip_prefix("symbol:").unwrap_or(sym);
+                        dirs.iter()
+                            .any(|d| run_git_log_for_symbol(Path::new(d), raw_sym).is_some())
+                    })
+                    .collect();
+                if git_verified_syms.is_empty() {
+                    continue;
+                }
+                let fp = build_stale_anchor_fingerprint(&detail.id, &git_verified_syms);
+                if store.has_auto_heal_fingerprint(&fp) {
+                    continue;
+                }
+                seen_note_ids.insert(detail.id.clone());
+                candidates.push(AutoHealCandidate::Note {
+                    fp,
+                    kind: "stale_anchor".to_string(),
+                    note_id: detail.id,
+                    clue_id: None,
+                });
+            }
         }
 
         // Priority 3: 工作流 Skill 体检（排除仅需同步的 drift；stale_anchor 需仓库干净稳定）
@@ -5504,6 +5278,10 @@ pub fn run_autonomous_rsi_self_heal_pass(
         }
     }
 
+    if out.proposals_created > 0 || out.silent_resolved_count > 0 {
+        let _ = store.refresh_rsi_diagnostics();
+    }
+
     Ok(out)
 }
 
@@ -5670,7 +5448,6 @@ pub fn self_heal_rsi_skill(
     let clean_slug = slug.trim().to_ascii_lowercase();
     let detail = skill_hub::read_workflow_skill(&data_dir, &clean_slug)?;
     let chosen_engine = resolve_quality_engine(&store, preferred_engine)?;
-    let habits = store.list_habits().unwrap_or_default();
 
     let mut repo_dirs: Vec<String> = Vec::new();
     if let Ok(groups) = store.list_project_mappings() {
@@ -5749,7 +5526,7 @@ pub fn self_heal_rsi_skill(
 
     let mut prompt = String::new();
     prompt.push_str(&format!(
-        "{INTERNAL_RUN_MARKER}\n你是 Sevo 工作流 Skill 自愈总编。请针对以下客观体检问题，对现有 `SKILL.md` 进行精准修订，输出完整、可直接落地的新版 `SKILL.md`（保留或完善 YAML frontmatter 的 `name` 与 `description`），严禁返回 JSON 以外的解释文字。\n\n## 撰写与 Diff 纪律\n1. **中文撰写规范**：除非用户习惯偏好另有明确要求，`SKILL.md` 的各级标题、适用场景、执行步骤、避坑红线以及 YAML frontmatter 的 `description` **必须统一使用简明清晰的中文撰写**（CLI 命令、参数标志、路径、环境变量与代码标识符保持反引号英文原样）；若原 `SKILL.md` 为英文，本次一并整理为结构清晰的精炼中文版（≤150 行）。\n2. **最小改动纪律**：若原 `SKILL.md` 已是中文，未涉及本次问题的原有章节必须**逐字保留原文**，严禁无故改写措辞制造整篇冗余 Diff！\n\n"
+        "{INTERNAL_RUN_MARKER}\n你是 Sevo 工作流 Skill 自愈总编。请针对以下客观体检问题，对现有 `SKILL.md` 进行精准修订，输出完整、可直接落地的新版 `SKILL.md`（保留或完善 YAML frontmatter 的 `name` 与 `description`），严禁返回 JSON 以外的解释文字。\n\n## 撰写与 Diff 纪律\n1. **中文撰写规范**：默认情况下，`SKILL.md` 的各级标题、适用场景、执行步骤、避坑红线以及 YAML frontmatter 的 `description` **必须统一使用简明清晰的中文撰写**（CLI 命令、参数标志、路径、环境变量与代码标识符保持反引号英文原样）；若原 `SKILL.md` 为英文，本次一并整理为结构清晰的精炼中文版（≤150 行）。\n2. **最小改动纪律**：若原 `SKILL.md` 已是中文，未涉及本次问题的原有章节必须**逐字保留原文**，严禁无故改写措辞制造整篇冗余 Diff！\n\n"
     ));
     prompt.push_str(&format!(
         "## 目标工作流 Skill\n- slug: `{}`\n- name: {}\n- 当前触发描述: {}\n",
@@ -5760,12 +5537,6 @@ pub fn self_heal_rsi_skill(
         truncate_chars(&detail.content, 5000)
     ));
     prompt.push_str(&context_block);
-    if !habits.is_empty() {
-        prompt.push_str("\n## 用户习惯偏好\n");
-        for h in &habits {
-            prompt.push_str(&format!("- {}\n", h.rule_text));
-        }
-    }
     prompt.push_str(
         "\n## 输出要求\n返回严格 JSON：`{\"title\":\"简洁修订提案标题\",\"trigger_hint\":\"一句精准的中文 Skill 触发条件 description（含适用与不适用边界，≤120字）\",\"scene\":\"本次自愈修订原因（1句话）\",\"summary_points\":[\"2~4条简明中文改动要点，每条≤42字，直接点明新增/修改/删减的核心内容\"],\"skill_markdown\":\"修订后的完整 SKILL.md 正文（含 frontmatter、明确步骤清单与校验点）\"}`\n",
     );
@@ -5880,7 +5651,6 @@ pub fn synthesize_workflow_skill(
     let _guard = SingleFlightGuard::acquire_labeled("总结工作流 Skill")?;
     let store = SevoStore::open(data_dir.clone())?;
     let chosen_engine = resolve_quality_engine(&store, preferred_engine)?;
-    let habits = store.list_habits().unwrap_or_default();
 
     let project_filter = project
         .map(str::trim)
@@ -5929,7 +5699,7 @@ pub fn synthesize_workflow_skill(
     prompt.push_str("2. 如果某主题已经存在功能相近的托管 Skill，必须复用其既有 `slug` 做增量升级修订，绝不要重复造轮子。\n");
     prompt.push_str("3. 新建 `slug` 必须为小写英文短横线风格（如 `release-desktop-app`），严禁以 `sevo-` 开头。\n");
     prompt.push_str("4. 生成的 `skill_markdown` 须包含 YAML frontmatter（`name`、`description`）、清晰分步流程（≥3 步）、防错红线与最终验证清单。\n");
-    prompt.push_str("5. 除非用户习惯另有指定，生成的 `SKILL.md` 正文与 `description` 统一使用简明清晰的中文撰写（命令、标志与代码标识符保持英文原样），总行数精炼控制在 150 行以内。\n\n");
+    prompt.push_str("5. 生成的 `SKILL.md` 正文与 `description` 统一使用简明清晰的中文撰写（命令、标志与代码标识符保持英文原样），总行数精炼控制在 150 行以内。\n\n");
 
     if let Some(proj) = project_filter {
         prompt.push_str(&format!("## 指定聚焦项目\n- `{proj}`\n\n"));
@@ -5967,14 +5737,6 @@ pub fn synthesize_workflow_skill(
                 c.title,
                 truncate_chars(&c.summary, 240)
             ));
-        }
-        prompt.push('\n');
-    }
-
-    if !habits.is_empty() {
-        prompt.push_str("## 用户习惯偏好\n");
-        for h in &habits {
-            prompt.push_str(&format!("- {}\n", h.rule_text));
         }
         prompt.push('\n');
     }
@@ -6757,6 +6519,7 @@ pub fn triage_pending_clues_with_progress(
 
     if batch.is_empty() {
         if pre_dismissed_count > 0 {
+            let _ = store.refresh_rsi_diagnostics();
             emit(
                 "done",
                 "rule-filter",
@@ -7056,6 +6819,9 @@ pub fn triage_pending_clues_with_progress(
 
     let total_scanned = batch.len() + pre_dismissed_count;
     let total_dismissed = dismissed_count + pre_dismissed_count;
+    if kept_count > 0 || total_dismissed > 0 {
+        let _ = store.refresh_rsi_diagnostics();
+    }
     emit(
         "done",
         &engine_used,
@@ -7142,7 +6908,7 @@ mod tests {
         );
         assert!(enum_vals.iter().any(|s| s == "不适用"));
 
-        let prompt = build_curator_prompt_with_rsi_feedback(&[], &[], &[], &[], &[], &[]);
+        let prompt = build_curator_prompt_with_rsi_feedback(&[], &[], &[], &[], &[]);
         assert!(prompt.contains("`dismiss` 时 `kind` 填 `\"不适用\"`"));
     }
 
@@ -7528,7 +7294,6 @@ mod tests {
 
         let prompt = build_curator_prompt_with_rsi_feedback(
             &[clue_with_link],
-            &[],
             &existing_notes,
             &other_catalog,
             &[],
@@ -8075,7 +7840,6 @@ mod tests {
             &[],
             &[],
             &[],
-            &[],
             &docs_digest,
             &skills_digest,
         );
@@ -8301,26 +8065,26 @@ mod tests {
             "unrelated note must NOT match douyin-open-cli: {dups:?}"
         );
 
-        // 2. Two unrelated notes under `screeps-bot` sharing project name `screeps` must NOT pair as duplicates
+        // 2. Two unrelated notes under `demo-bot` sharing project name `demo` must NOT pair as duplicates
         let n_grafana = store
             .create_note(
-                "screeps-bot",
-                "飞牛 NAS Screeps Grafana 3030",
-                "# 飞牛 NAS Screeps Grafana 3030\n\n- Grafana 看板端口 3030。\n",
+                "demo-bot",
+                "飞牛 NAS 看板 Grafana 3030",
+                "# 飞牛 NAS 看板 Grafana 3030\n\n- Grafana 看板端口 3030。\n",
             )
             .unwrap();
         store
-            .update_note_trigger(&n_grafana.id, "排查 Screeps NAS Grafana 看板时查阅")
+            .update_note_trigger(&n_grafana.id, "排查 demo NAS Grafana 看板时查阅")
             .unwrap();
         let n_market = store
             .create_note(
-                "screeps-bot",
-                "Screeps 市场、疲劳与 Memory",
-                "# Screeps 市场、疲劳与 Memory\n\n- Screeps 市场订单与 Creep 疲劳检查。\n",
+                "demo-bot",
+                "demo 市场、疲劳与 Memory",
+                "# demo 市场、疲劳与 Memory\n\n- demo 市场订单与任务调度检查。\n",
             )
             .unwrap();
         store
-            .update_note_trigger(&n_market.id, "开发 Screeps 市场订单或 Memory 序列化时查阅")
+            .update_note_trigger(&n_market.id, "开发 demo 市场订单或 Memory 序列化时查阅")
             .unwrap();
 
         let pairs = find_duplicate_note_pair_candidates(&store);
@@ -8329,7 +8093,7 @@ mod tests {
                 (p.primary_id == n_grafana.id && p.secondary_id == n_market.id)
                     || (p.primary_id == n_market.id && p.secondary_id == n_grafana.id)
             }),
-            "project self-term `screeps` must NOT falsely pair unrelated notes: {pairs:?}"
+            "project self-term `demo` must NOT falsely pair unrelated notes: {pairs:?}"
         );
 
         let _ = fs::remove_dir_all(&base);

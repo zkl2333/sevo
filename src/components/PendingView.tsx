@@ -5,8 +5,6 @@ import {
   Eye,
   FileDiff,
   Loader2,
-  Pencil,
-  Plus,
   RotateCcw,
   Settings2,
   Share2,
@@ -28,9 +26,7 @@ import {
   DialogTitle,
 } from './ui/dialog'
 import { UiSelect } from './ui/select'
-import { Separator } from './ui/separator'
 import { Heading, Subheading } from './ui/heading'
-import { Input } from './ui/input'
 import type {
   AutomationMode,
   AutomationRuntimeState,
@@ -40,7 +36,6 @@ import type {
   ClueSource,
   CurateProgressEvent,
   CuratorEngineInfo,
-  Habit,
   Proposal,
   TriageProgressEvent,
 } from '../types'
@@ -54,7 +49,6 @@ interface PendingViewProps {
   proposals: Proposal[]
   clues: Clue[]
   curatorEngines: CuratorEngineInfo[]
-  habits: Habit[]
   pushedNoteIds: Record<string, boolean>
   busyId: string | null
   undoingProposalId?: string | null
@@ -99,9 +93,6 @@ interface PendingViewProps {
   canStopAi?: boolean
   onStopAi?: () => void
   onOpenRuns?: () => void
-  onAddHabit: (ruleText: string) => Promise<void>
-  onUpdateHabit: (id: number, ruleText: string) => Promise<void>
-  onDeleteHabit: (id: number) => Promise<void>
   onOpenCuratorEngines?: () => void
 }
 
@@ -192,7 +183,6 @@ export function PendingView({
   proposals,
   clues,
   curatorEngines,
-  habits,
   pushedNoteIds,
   busyId,
   undoingProposalId = null,
@@ -232,9 +222,6 @@ export function PendingView({
   canStopAi = false,
   onStopAi,
   onOpenRuns,
-  onAddHabit,
-  onUpdateHabit,
-  onDeleteHabit,
   onOpenCuratorEngines,
 }: PendingViewProps) {
   const [filter, setFilter] = useState<PendingTab>(() => {
@@ -256,12 +243,6 @@ export function PendingView({
   const [expandedFullDiff, setExpandedFullDiff] = useState<Record<string, boolean>>({})
   const [dismissTarget, setDismissTarget] = useState<Proposal | null>(null)
   const [dismissSubmitting, setDismissSubmitting] = useState(false)
-
-  const [newHabit, setNewHabit] = useState('')
-  const [addingHabit, setAddingHabit] = useState(false)
-  const [editingHabitId, setEditingHabitId] = useState<number | null>(null)
-  const [editingHabitText, setEditingHabitText] = useState('')
-  const [editingHabitSaving, setEditingHabitSaving] = useState(false)
 
   const projectOptions = useMemo(() => {
     const counts = new Map<string, { total: number; pending: number }>()
@@ -363,55 +344,6 @@ export function PendingView({
     } catch {
       // 错误已通过外层 Toast 提示
     }
-  }
-
-  const handleAddHabitSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const trimmed = newHabit.trim()
-    if (!trimmed || addingHabit) return
-    setAddingHabit(true)
-    try {
-      await onAddHabit(trimmed)
-      setNewHabit('')
-    } catch {
-      // 错误已通过外层 Toast 提示，保留输入内容
-    } finally {
-      setAddingHabit(false)
-    }
-  }
-
-  const startEditHabit = (habit: Habit) => {
-    setEditingHabitId(habit.id)
-    setEditingHabitText(habit.ruleText)
-  }
-
-  const cancelEditHabit = () => {
-    if (editingHabitSaving) return
-    setEditingHabitId(null)
-    setEditingHabitText('')
-  }
-
-  const handleSaveHabitEdit = async (id: number) => {
-    const trimmed = editingHabitText.trim()
-    if (!trimmed || editingHabitSaving) return
-    setEditingHabitSaving(true)
-    try {
-      await onUpdateHabit(id, trimmed)
-      setEditingHabitId(null)
-      setEditingHabitText('')
-    } catch {
-      // 错误已通过外层 Toast 提示，保持编辑态以便修改重试
-    } finally {
-      setEditingHabitSaving(false)
-    }
-  }
-
-  const handleDeleteHabitClick = async (id: number) => {
-    if (editingHabitId === id) {
-      setEditingHabitId(null)
-      setEditingHabitText('')
-    }
-    await onDeleteHabit(id)
   }
 
   return (
@@ -1413,127 +1345,6 @@ export function PendingView({
         </div>
       )}
 
-      {filter !== 'runs' && (
-        <>
-          <Separator soft />
-
-          {/* 底部紧凑整理习惯卡片 */}
-          <section className="rounded-xl border border-border bg-card p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-        <div className="space-y-0.5">
-          <div className="flex items-center gap-2">
-            <Subheading>整理习惯</Subheading>
-            <Badge tone="zinc" className="tabular-nums">
-              {habits.length} 条
-            </Badge>
-          </div>
-          <p className="text-[13px] leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
-            提炼线索和生成建议时，AI 总编会自动遵循你在这里维护的写作与沉淀偏好。
-          </p>
-        </div>
-
-        <form onSubmit={(e) => void handleAddHabitSubmit(e)} className="mt-3.5 flex gap-2">
-          <Input
-            value={newHabit}
-            onChange={(e) => setNewHabit(e.target.value)}
-            placeholder="新增一条整理习惯，例如：命令行参数必须带默认值说明"
-            className="flex-1"
-            disabled={addingHabit}
-          />
-          <Button type="submit" variant="outline" disabled={!newHabit.trim() || addingHabit}>
-            <Plus data-slot="icon" strokeWidth={1.85} />
-            <span>添加</span>
-          </Button>
-        </form>
-
-        {habits.length === 0 ? (
-          <div className="mt-3.5 rounded-lg border border-dashed border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/60 dark:bg-zinc-800/60 px-4 py-5 text-center text-xs text-zinc-500 dark:text-zinc-400">
-            暂无整理习惯，可在上方直接添加你的写作风格或沉淀偏好。
-          </div>
-        ) : (
-          <ul className="mt-3.5 divide-y divide-zinc-200/55 dark:divide-zinc-800/55 rounded-lg bg-zinc-900/[0.028] dark:bg-white/[0.04]">
-            {habits.map((habit) => {
-              const isEditing = editingHabitId === habit.id
-              return (
-                <li
-                  key={habit.id}
-                  className="flex items-center justify-between gap-3 px-3.5 py-2 text-[13px] leading-5"
-                >
-                  {isEditing ? (
-                    <div className="flex flex-1 flex-wrap items-center gap-2">
-                      <Input
-                        autoFocus
-                        aria-label="编辑整理习惯"
-                        value={editingHabitText}
-                        disabled={editingHabitSaving}
-                        onChange={(e) => setEditingHabitText(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.nativeEvent.isComposing) return
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            void handleSaveHabitEdit(habit.id)
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault()
-                            cancelEditHabit()
-                          }
-                        }}
-                        className="min-w-0 flex-1"
-                      />
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <Button
-                          variant="default"
-                          size="sm"
-                          disabled={!editingHabitText.trim() || editingHabitSaving}
-                          onClick={() => void handleSaveHabitEdit(habit.id)}
-                        >
-                          {editingHabitSaving ? '保存中…' : '保存'}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={editingHabitSaving}
-                          onClick={cancelEditHabit}
-                        >
-                          取消
-                        </Button>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="min-w-0">
-                        <span className="font-medium text-zinc-800 dark:text-zinc-200">{habit.ruleText}</span>
-                        <span className="ml-2 text-xs text-zinc-400 dark:text-zinc-500">· {habit.sourceReason}</span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        <button
-                          type="button"
-                          onClick={() => startEditHabit(habit)}
-                          className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 after:absolute after:inset-[-4px] hover:bg-accent hover:text-zinc-700 dark:hover:text-zinc-300"
-                          title="编辑习惯"
-                          aria-label="编辑习惯"
-                        >
-                          <Pencil className="size-3.5" strokeWidth={1.75} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteHabitClick(habit.id)}
-                          className="relative inline-flex size-7 shrink-0 items-center justify-center rounded-md text-zinc-400 dark:text-zinc-500 transition-[background-color,color] duration-150 after:absolute after:inset-[-4px] hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400"
-                          title="删除习惯"
-                          aria-label="删除习惯"
-                        >
-                          <Trash2 className="size-3.5" strokeWidth={1.75} />
-                        </button>
-                      </div>
-                    </>
-                  )}
-                </li>
-              )
-            })}
-          </ul>
-        )}
-      </section>
-        </>
-      )}
-
       {/* 忽略轻确认弹窗 */}
       <Dialog
         open={Boolean(dismissTarget)}
@@ -1544,7 +1355,7 @@ export function PendingView({
       >
         <DialogTitle>忽略这条改动建议？</DialogTitle>
         <DialogDescription>
-          仅丢弃本条建议，不会写入整理习惯，也不会修改任何本地笔记。
+          仅丢弃本条建议，不会修改任何本地笔记。
         </DialogDescription>
         {dismissTarget && (
           <DialogBody>

@@ -709,6 +709,9 @@ pub fn scan_sessions_with_roots_and_options(
         .unwrap_or(0);
     let scanned_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let _ = store.set_last_ingest_scanned_at(&scanned_at);
+    if total_added > 0 {
+        let _ = store.refresh_rsi_diagnostics();
+    }
 
     Ok(ScanSessionsResult {
         total_added,
@@ -6650,7 +6653,7 @@ fn extract_zcode_origin_session_id(raw: &str) -> Option<String> {
 }
 
 fn strip_zcode_memory_dir_hash(dir_name: &str) -> Option<&str> {
-    // Strip trailing -<16 hex chars>, e.g. "screeps-bot-14501dd5ef6eebf6" -> "screeps-bot"
+    // Strip trailing -<16 hex chars>, e.g. "demo-app-14501dd5ef6eebf6" -> "demo-app"
     let (prefix, suffix) = dir_name.rsplit_once('-')?;
     if suffix.len() == 16 && suffix.chars().all(|c| c.is_ascii_hexdigit()) {
         // Skip ephemeral numeric-timestamp workspace directories like "1792740058065-c5be72eb-..."

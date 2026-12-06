@@ -523,7 +523,7 @@ fn build_session_start_context_with_notes(
         return (String::new(), Vec::new());
     };
 
-    if pack.pinned_rules.is_empty() && pack.note_map.is_empty() && pack.habits.is_empty() {
+    if pack.pinned_rules.is_empty() && pack.note_map.is_empty() {
         return (String::new(), Vec::new());
     }
 
@@ -663,30 +663,6 @@ fn build_session_start_context_with_notes(
     }
     if !shown_map_ids.is_empty() {
         let _ = store.record_session_note_exposures(sid, cwd, &shown_map_ids);
-    }
-
-    if !pack.habits.is_empty() {
-        let section_header = "\n### 用户协作习惯\n";
-        let mut header_written = false;
-        for h in pack.habits.iter().take(6) {
-            let line = format!("- {}\n", truncate_chars(h.trim(), 120));
-            let extra = if header_written {
-                0
-            } else {
-                section_header.chars().count()
-            };
-            let line_chars = line.chars().count();
-            if used_chars + extra + line_chars > body_budget {
-                break;
-            }
-            if !header_written {
-                out.push_str(section_header);
-                used_chars += extra;
-                header_written = true;
-            }
-            out.push_str(&line);
-            used_chars += line_chars;
-        }
     }
 
     if used_chars + footer_chars <= SESSION_START_MAX_CHARS {
@@ -2812,7 +2788,10 @@ mod tests {
     fn test_native_hook_runner_session_start_and_stop_queue() {
         let data_dir = temp_dir("hook-run");
         let store = SevoStore::open(data_dir.clone()).unwrap();
-        store.add_habit("禁止使用 npm，统一使用 pnpm").unwrap();
+        let pinned = store
+            .create_note("通用", "工程红线", "# 工程红线\n\n- 严禁盲猜路径，结论必须先行\n")
+            .unwrap();
+        store.toggle_note_pin(&pinned.id, true).unwrap();
 
         let agy_out = run_hook_command(
             &data_dir,
@@ -2823,7 +2802,7 @@ mod tests {
         let injected = agy_out["injectSteps"][0]["systemMessage"]["systemMessage"]
             .as_str()
             .unwrap_or("");
-        assert!(injected.contains("禁止使用 npm，统一使用 pnpm"));
+        assert!(injected.contains("严禁盲猜路径，结论必须先行"));
 
         let claude_out =
             run_hook_command(&data_dir, "claude", "session-start", r#"{"cwd":"/tmp/demo"}"#);

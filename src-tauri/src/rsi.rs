@@ -481,8 +481,6 @@ pub fn detect_repo_tech_tags(dir_paths: &[String]) -> Vec<String> {
                     ("\"electron\"", "electron"),
                     ("\"@tauri-apps/", "tauri"),
                     ("\"@base-ui/", "ui"),
-                    ("\"screeps", "screeps"),
-                    ("\"@types/screeps\"", "screeps"),
                 ] {
                     if lower.contains(needle) {
                         tags.insert(tag.to_string());
@@ -539,7 +537,6 @@ fn detect_note_mentioned_tech_tags(title: &str, trigger_hint: &str, content: &st
         (&["swift", "xcode", "ios", "testflight"], "ios"),
         (&["flutter", "dart"], "flutter"),
         (&["docker", "dockerfile"], "docker"),
-        (&["screeps"], "screeps"),
     ];
     for (needles, canonical) in RULES {
         if needles
@@ -1041,92 +1038,6 @@ pub fn find_missing_anchors(markdown: &str, repo_roots: &[String]) -> Vec<String
     find_missing_anchors_scoped(markdown, repo_roots, false)
 }
 
-const EXTERNAL_SYMBOL_WHITELIST: &[&str] = &[
-    "javascriptcore",
-    "jscontext",
-    "userdefaults",
-    "cloudflare",
-    "testflight",
-    "tailwind",
-    "tailwindcss",
-    "typescript",
-    "javascript",
-    "antigravity",
-    "opencode",
-    "modeldial",
-    "costmatrix",
-    "pathfinder",
-    "roomposition",
-    "rawmemory",
-    "powercreep",
-    "structuretower",
-    "structurespawn",
-    "structureextension",
-    "structurelink",
-    "structurestorage",
-    "structureterminal",
-    "structurelab",
-    "structurefactory",
-    "structurenuker",
-    "structureobserver",
-    "structurepowerspawn",
-    "structurecontroller",
-    "structurerampart",
-    "structurewall",
-    "structureroad",
-    "structurecontainer",
-    "structureextractor",
-    "constructionsite",
-    "intershardmemory",
-    "roomvisual",
-    "roomterrain",
-    "roomobject",
-    "postgresql",
-    "websocket",
-    "localstorage",
-    "sessionstorage",
-    "indexeddb",
-    "notificationcenter",
-    "dispatchqueue",
-    "urlsession",
-    "wkwebview",
-    "appstore",
-    "storekit",
-    "cloudkit",
-    "coredata",
-    "swiftui",
-    "playwright",
-    "puppeteer",
-    "created_at",
-    "updated_at",
-    "deleted_at",
-    "content_type",
-    "access_token",
-    "refresh_token",
-    "user_agent",
-    "scrollviewreader",
-    "geometryreader",
-    "navigationstack",
-    "navigationview",
-    "tabview",
-    "lazyvstack",
-    "lazyhstack",
-    "onscrollgeometrychange",
-    "scenephase",
-    "xcuielement",
-    "xcuiapplication",
-    "xctestcase",
-    "swipeleft",
-    "swiperight",
-    "pincompletetick",
-    "userpowercreeps",
-    "roomobjects",
-    "_applydamage",
-    "_healtoapply",
-    "hasaccesstoallbuilds",
-    "betabuildlocalizations",
-];
-
 fn subclause_marks_legacy_symbol(subclause: &str) -> bool {
     ["原 ", "原`", "旧 ", "旧`", "废弃", "移除", "删除"]
         .iter()
@@ -1166,12 +1077,7 @@ fn is_high_signal_code_symbol(ident: &str) -> bool {
 
     let is_camel_or_pascal = has_lower && has_upper;
     let is_snake_case = has_lower && ident.contains('_') && len >= 10;
-    if !is_camel_or_pascal && !is_snake_case {
-        return false;
-    }
-
-    let lower = ident.to_ascii_lowercase();
-    !EXTERNAL_SYMBOL_WHITELIST.contains(&lower.as_str())
+    is_camel_or_pascal || is_snake_case
 }
 
 /// 从 Markdown 非代码块、非否定历史子句的行内反引号中提取高区分度专有代码符号
@@ -1559,7 +1465,7 @@ mod tests {
     fn test_clean_clue_anchor_handles_markdown_links_worktrees_and_noise() {
         assert_eq!(
             clean_clue_anchor(
-                "official.ts](file:///Users/zkl2333/workspace/game/screepsWorld/screeps-bot.worktrees/antigravity-2/src/config/profiles/official.ts#L9-L20)"
+                "official.ts](file:///Users/demo/workspace/demo-bot.worktrees/antigravity-2/src/config/profiles/official.ts#L9-L20)"
             ),
             Some("src/config/profiles/official.ts".to_string())
         );
@@ -1597,15 +1503,15 @@ mod tests {
         ));
         assert!(is_ephemeral_or_bogus_project_name("wt-1201-131623"));
         assert!(is_ephemeral_or_bogus_project_name("null"));
-        assert!(!is_ephemeral_or_bogus_project_name("screeps-bot"));
+        assert!(!is_ephemeral_or_bogus_project_name("demo-bot"));
         assert!(!is_ephemeral_or_bogus_project_name("sevo"));
         assert!(!is_ephemeral_or_bogus_project_name("弹幕捕手"));
 
         assert_eq!(
             extract_repo_from_worktree_path(
-                "/Users/zkl2333/workspace/game/screepsWorld/screeps-bot.worktrees/fix-sk-mineral-and-economics"
+                "/Users/demo/workspace/demo-bot.worktrees/fix-mineral-and-economics"
             ),
-            Some("screeps-bot".to_string())
+            Some("demo-bot".to_string())
         );
     }
 
@@ -1701,7 +1607,7 @@ mod tests {
             "用户纠正：不应该是是个配置吗？",
             "之前直接改了配置文件",
             &[
-                "official.ts](file:///Users/zkl2333/workspace/game/screepsWorld/screeps-bot.worktrees/antigravity-2/src/config/profiles/official.ts#L9-L20)"
+                "official.ts](file:///Users/demo/workspace/demo-bot.worktrees/antigravity-2/src/config/profiles/official.ts#L9-L20)"
                     .to_string(),
                 "src/main.ts".to_string(),
             ],
@@ -1862,7 +1768,6 @@ mod tests {
             "# 分享卡样式 `shareCardStyleKey` 迁移\n\n",
             "- 现用 `originPlannerPending` 与 `_rampartBackoff` 与 `lab_reaction_policy`。\n",
             "- 环境变量 `MATCH_PASSWORD` 与 `TAURI_SIGNING_PRIVATE_KEY` 不可入库。\n",
-            "- 外部类型 `JSContext`、`JavaScriptCore`、`UserDefaults`、`ModelDial`、`StructureTower` 不应误报。\n",
             "- 已删除旧函数 `legacyRemovedHelper` 不应提取（原 `formerDeadMethod` 也应跳过）。\n",
             "```ts\n",
             "const codeFenceOnlySymbol = 1;\n",
@@ -1875,11 +1780,6 @@ mod tests {
         assert!(symbols.contains(&"lab_reaction_policy".to_string()));
         assert!(!symbols.iter().any(|s| s == "MATCH_PASSWORD"));
         assert!(!symbols.iter().any(|s| s == "TAURI_SIGNING_PRIVATE_KEY"));
-        assert!(!symbols.iter().any(|s| s == "JSContext"));
-        assert!(!symbols.iter().any(|s| s == "JavaScriptCore"));
-        assert!(!symbols.iter().any(|s| s == "UserDefaults"));
-        assert!(!symbols.iter().any(|s| s == "ModelDial"));
-        assert!(!symbols.iter().any(|s| s == "StructureTower"));
         assert!(!symbols.iter().any(|s| s == "legacyRemovedHelper"));
         assert!(!symbols.iter().any(|s| s == "formerDeadMethod"));
         assert!(!symbols.iter().any(|s| s == "codeFenceOnlySymbol"));
@@ -1921,13 +1821,13 @@ mod tests {
         );
         assert!(live_missing.is_empty(), "unexpected missing: {live_missing:?}");
 
-        // 3. Env var / system & SwiftUI & Screeps whitelist does NOT trigger false positive even when absent from repo
-        let whitelist_only = find_missing_code_symbols(
-            "签名与桥接规范",
-            "# 签名与桥接规范\n\n- 依赖 `MATCH_PASSWORD`、`JSContext`、`UserDefaults`、`StructureTower`、`ScrollViewReader`、`NavigationStack`、`XCUIElement`、`onScrollGeometryChange`、`pIncompleteTick`、`_applyDamage`、`hasAccessToAllBuilds`。\n",
+        // 3. Env var (ALL_CAPS) does NOT trigger false positive even when absent from repo
+        let env_only = find_missing_code_symbols(
+            "签名与配置规范",
+            "# 签名与配置规范\n\n- 依赖 `MATCH_PASSWORD` 与 `TAURI_SIGNING_PRIVATE_KEY`。\n",
             &roots,
         );
-        assert!(whitelist_only.is_empty(), "whitelist triggered: {whitelist_only:?}");
+        assert!(env_only.is_empty(), "env var triggered: {env_only:?}");
 
         // 4. First body line subject backtick symbol & specific test[A-Z]... symbol trigger even when other live symbols exist
         let mixed_subject_and_test = find_missing_code_symbols(

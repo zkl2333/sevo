@@ -12,21 +12,20 @@ use crate::collector::{self, CollectorRoots};
 use crate::models::{
     ApproveResult, AutomationRunLog, AutomationSettings, BootstrapIndexItem, BootstrapPack,
     BootstrapPinnedItem, Clue, CuratorEngineConfigInput, CuratorModelOption, DiscoveredRepo, DismissalFeedbackItem,
-    DropClueInput, Habit, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
-    Overview, P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncHabit, PersonalSyncNote,
+    DropClueInput, ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary,
+    Overview, P2pStoredConfig, PersonalSyncApplyReport, PersonalSyncNote,
     PersonalSyncSnapshot, PersonalSyncTombstone, PrepareChangeNote, PrepareChangeResult,
     ProjectBoundPath,
     ProjectMappingRecord, ProjectRuleGroup, ProjectSpaceView, Proposal, ProposalSourceClue,
     PublishResult, RecallMemoryItem, RecallResult,
     RejectedProposalHint, ResubmitRejectedResult, RsiDormantNoteItem, RsiHealthReport,
-    RsiRecurringItem, RsiStaleAnchorItem, SanitizeCluesResult, SelfCheckItem, SelfCheckResult,
+    RsiRecurringItem, RsiSkillIssueItem, RsiStaleAnchorItem, SanitizeCluesResult, SelfCheckItem, SelfCheckResult,
     SkillSyncState, SourceCursor, SubmitChangeInput, SubmitChangeResult, SyncProjectIdentity,
     TeamInboxItem, TeamState, TeamSyncApplyReport, TeamSyncNote, TrustedPeer,
 };
 use crate::rsi;
 #[cfg(test)]
-#[cfg(test)]
-use crate::seed::{seed_habits, seed_notes, seed_proposals};
+use crate::seed::{seed_notes, seed_proposals};
 use crate::skill_sync::{
     inspect_synced_skills, sync_skills_to_dir, SkillNoteEntry, SkillProjectInput,
 };
@@ -1406,47 +1405,6 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn normalize_memory_title_for_grouping(title: &str) -> String {
-    let mut s = title.trim();
-    const PREFIXES: &[&str] = &[
-        "TSpace 记忆更新：",
-        "TSpace 记忆更新:",
-        "TSpace 记忆：",
-        "TSpace 记忆:",
-        "Claude 记忆更新：",
-        "Claude 记忆更新:",
-        "Claude 记忆：",
-        "Claude 记忆:",
-        "Codex 记忆更新：",
-        "Codex 记忆更新:",
-        "Codex 记忆：",
-        "Codex 记忆:",
-        "Gemini 记忆更新：",
-        "Gemini 记忆更新:",
-        "Gemini 记忆：",
-        "Gemini 记忆:",
-        "OpenCode 记忆更新：",
-        "OpenCode 记忆更新:",
-        "OpenCode 记忆：",
-        "OpenCode 记忆:",
-        "ZCode 记忆更新：",
-        "ZCode 记忆更新:",
-        "ZCode 记忆：",
-        "ZCode 记忆:",
-        "外部规则更新：",
-        "外部规则更新:",
-        "外部规则：",
-        "外部规则:",
-    ];
-    for prefix in PREFIXES {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim();
-            break;
-        }
-    }
-    s.to_lowercase()
-}
-
 pub fn humanize_clue_source(source: &str) -> String {
     match source.trim().to_ascii_lowercase().as_str() {
         "claude" => "Claude Code 会话".to_string(),
@@ -1960,6 +1918,21 @@ fn apply_text_patch(content: &str, before_text: &str, after_text: &str) -> Resul
     Ok(replaced)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct HygieneNoteCandidate {
+    pub note_id: String,
+    pub title: String,
+    pub version: u32,
+    pub pinned: bool,
+    pub hit_count: u32,
+    pub updated_at: String,
+    pub char_count: usize,
+    pub score: f64,
+    pub matched_tokens: usize,
+    pub title_hits: usize,
+    pub matched_ascii: usize,
+}
+
 pub struct SevoStore {
     data_dir: PathBuf,
     conn: Connection,
@@ -2009,7 +1982,6 @@ impl SevoStore {
         };
         store.init_schema()?;
         store.init_default_settings()?;
-        store.run_startup_data_migrations()?;
         Ok(store)
     }
 
@@ -2125,12 +2097,7 @@ impl SevoStore {
                     pre_apply_text TEXT NOT NULL DEFAULT ''
                 );
 
-                CREATE TABLE IF NOT EXISTS habits (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    rule_text TEXT NOT NULL UNIQUE,
-                    source_reason TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
+                DROP TABLE IF EXISTS habits;
 
                 CREATE TABLE IF NOT EXISTS team_inbox (
                     id TEXT PRIMARY KEY,
@@ -2251,6 +2218,17 @@ impl SevoStore {
                     PRIMARY KEY (session_id, note_id, event_kind)
                 );
 
+                CREATE TABLE IF NOT EXISTS rsi_diagnostics (
+                    diag_key TEXT PRIMARY KEY,
+                    diag_kind TEXT NOT NULL,
+                    project TEXT NOT NULL DEFAULT '',
+                    target_id TEXT NOT NULL,
+                    target_version INTEGER NOT NULL DEFAULT 0,
+                    related_clue_id TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_clues_status ON clues(status);
                 CREATE INDEX IF NOT EXISTS idx_dismissal_feedback_created ON dismissal_feedback(created_at);
                 CREATE INDEX IF NOT EXISTS idx_clues_thread ON clues(canonical_thread_id);
@@ -2258,6 +2236,7 @@ impl SevoStore {
                 CREATE INDEX IF NOT EXISTS idx_project_identities_project ON project_identities(project);
                 CREATE INDEX IF NOT EXISTS idx_note_session_usage_cwd ON note_session_usage(cwd, created_at);
                 CREATE INDEX IF NOT EXISTS idx_note_session_usage_created ON note_session_usage(created_at);
+                CREATE INDEX IF NOT EXISTS idx_rsi_diagnostics_kind ON rsi_diagnostics(diag_kind);
                 ",
             )
             .map_err(|e| format!("初始化表结构失败: {e}"))?;
@@ -2625,521 +2604,6 @@ impl SevoStore {
         Ok(())
     }
 
-    fn run_startup_data_migrations(&self) -> Result<(), String> {
-        if self.get_setting("migration_v063_retire_fragments_v1", "")? != "1" {
-            let tx = self
-                .conn
-                .unchecked_transaction()
-                .map_err(|e| format!("开启启动数据迁移事务失败: {e}"))?;
-
-            // 1. 归档旧版静态仓库规则遗留：关联线索非空且全部为「仓库规则」的待审提案
-            tx.execute(
-                "UPDATE proposals
-                 SET status = 'dismissed',
-                     reject_reason = '版本升级自动归档：仓库静态规则不再重复抄录'
-                 WHERE status = 'pending'
-                   AND EXISTS (SELECT 1 FROM clues c WHERE c.proposal_id = proposals.id)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM clues c
-                       WHERE c.proposal_id = proposals.id AND c.signal_kind != '仓库规则'
-                   )",
-                [],
-            )
-            .map_err(|e| format!("迁移归档仓库规则提案失败: {e}"))?;
-
-            tx.execute(
-                "UPDATE clues
-                 SET status = 'dismissed',
-                     triage_status = 'dismissed',
-                     triage_reason = '版本升级自动归档：仓库静态规则不再重复抄录'
-                 WHERE status = 'pending' AND signal_kind = '仓库规则'",
-                [],
-            )
-            .map_err(|e| format!("迁移归档仓库规则线索失败: {e}"))?;
-
-            // 2. 归档旧版被切碎的项目记忆卡碎片并重置卡片游标
-            tx.execute(
-                "UPDATE clues
-                 SET status = 'dismissed',
-                     triage_status = 'dismissed',
-                     triage_reason = '版本升级自动归档：旧版切碎的主题记忆卡已改为整卡采集'
-                 WHERE status = 'pending'
-                   AND source IN ('zcode_memory', 'claude_memory')
-                   AND (anchors_json LIKE '%/memory/%' OR anchors_json LIKE '%\\memory\\%')",
-                [],
-            )
-            .map_err(|e| format!("迁移归档切碎记忆卡线索失败: {e}"))?;
-
-            tx.execute(
-                "DELETE FROM source_cursors
-                 WHERE source IN ('zcode_memory', 'claude_memory')
-                   AND (locator LIKE '%/memory/%' OR locator LIKE '%\\memory\\%')",
-                [],
-            )
-            .map_err(|e| format!("迁移重置记忆卡游标失败: {e}"))?;
-
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('migration_v063_retire_fragments_v1', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
-            )
-            .map_err(|e| format!("写入迁移标记失败: {e}"))?;
-
-            tx.commit()
-                .map_err(|e| format!("提交启动数据迁移事务失败: {e}"))?;
-        }
-
-        if self.get_setting("migration_v065_retire_stale_duplicate_proposals_v1", "")? != "1" {
-            let tx = self
-                .conn
-                .unchecked_transaction()
-                .map_err(|e| format!("开启 v0.6.5 提案去重迁移事务失败: {e}"))?;
-
-            // 1. 清理历史遗留的 dismissed 状态提案记录
-            tx.execute("DELETE FROM proposals WHERE status = 'dismissed'", [])
-                .map_err(|e| format!("清理历史 dismissed 提案失败: {e}"))?;
-
-            // 2. 清理目标笔记已在提案生成后更新、且待替换原文已失效的旧版待审「修正」提案
-            let mut stale_ids: Vec<String> = Vec::new();
-            {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT p.id, p.before_text, p.created_at, n.content, n.updated_at
-                         FROM proposals p
-                         JOIN notes n ON n.id = p.target_note_id
-                         WHERE p.status = 'pending'
-                           AND p.kind = '修正'
-                           AND p.id NOT LIKE 'prop-sync-%'",
-                    )
-                    .map_err(|e| format!("查询失效待审修正提案失败: {e}"))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, String>(4)?,
-                        ))
-                    })
-                    .map_err(|e| format!("读取失效待审修正提案失败: {e}"))?;
-                for row in rows {
-                    let (pid, before_text, p_created_at, n_content, n_updated_at) =
-                        row.map_err(|e| format!("解析失效待审修正提案行失败: {e}"))?;
-                    if !before_text.is_empty()
-                        && !n_content.contains(&before_text)
-                        && n_updated_at.as_str() > p_created_at.as_str()
-                    {
-                        stale_ids.push(pid);
-                    }
-                }
-            }
-            for pid in stale_ids {
-                tx.execute("DELETE FROM proposals WHERE id = ?1", params![pid])
-                    .map_err(|e| format!("清理已过时待审修正提案失败: {e}"))?;
-            }
-
-            // 3. 对同目标笔记保留最新一条待审非同步提案，清理较旧重复草稿
-            tx.execute(
-                "DELETE FROM proposals
-                 WHERE status = 'pending'
-                   AND COALESCE(target_type, 'note') != 'skill'
-                   AND TRIM(target_note_id) != ''
-                   AND id NOT LIKE 'prop-sync-%'
-                   AND rowid NOT IN (
-                       SELECT MAX(rowid)
-                       FROM proposals
-                       WHERE status = 'pending'
-                         AND COALESCE(target_type, 'note') != 'skill'
-                         AND TRIM(target_note_id) != ''
-                         AND id NOT LIKE 'prop-sync-%'
-                       GROUP BY target_note_id
-                   )",
-                [],
-            )
-            .map_err(|e| format!("去重同目标待审提案失败: {e}"))?;
-
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('migration_v065_retire_stale_duplicate_proposals_v1', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
-            )
-            .map_err(|e| format!("写入 v0.6.5 迁移标记失败: {e}"))?;
-
-            tx.commit()
-                .map_err(|e| format!("提交 v0.6.5 提案去重迁移事务失败: {e}"))?;
-        }
-
-        if self.get_setting("migration_v066_sync_note_h1_titles_v1", "")? != "1" {
-            let tx = self
-                .conn
-                .unchecked_transaction()
-                .map_err(|e| format!("开启 v0.6.6 笔记标题对齐迁移事务失败: {e}"))?;
-
-            let mut updates: Vec<(String, String, String, String, String)> = Vec::new();
-            {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT id, scope, project, title, content
-                         FROM notes
-                         WHERE scope = 'personal'",
-                    )
-                    .map_err(|e| format!("查询待对齐标题的个人笔记失败: {e}"))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, String>(4)?,
-                        ))
-                    })
-                    .map_err(|e| format!("读取待对齐标题的个人笔记失败: {e}"))?;
-                for row in rows {
-                    let (id, scope, project, title, content) =
-                        row.map_err(|e| format!("解析个人笔记标题对齐行失败: {e}"))?;
-                    if let Some(h1) = extract_leading_markdown_h1(&content) {
-                        if h1 != title {
-                            updates.push((id, scope, project, h1, content));
-                        }
-                    }
-                }
-            }
-
-            for (id, scope, project, h1, content) in updates {
-                tx.execute(
-                    "UPDATE notes SET title = ?1 WHERE id = ?2",
-                    params![h1, id],
-                )
-                .map_err(|e| format!("同步个人笔记 H1 标题失败: {e}"))?;
-                self.upsert_fts(&id, &scope, &project, &h1, &content)?;
-            }
-
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('migration_v066_sync_note_h1_titles_v1', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
-            )
-            .map_err(|e| format!("写入 v0.6.6 标题对齐迁移标记失败: {e}"))?;
-
-            tx.commit()
-                .map_err(|e| format!("提交 v0.6.6 笔记标题对齐迁移事务失败: {e}"))?;
-        }
-
-        if self.get_setting("migration_v068_clean_busy_conflict_run_logs_v1", "")? != "1" {
-            let logs = self.list_automation_run_logs()?;
-            let cleaned: Vec<AutomationRunLog> = logs
-                .iter()
-                .filter(|log| {
-                    !( !log.ok
-                        && (log.error.contains("正在提炼线索中")
-                            || log.summary.contains("正在提炼线索中")) )
-                })
-                .cloned()
-                .collect();
-            if cleaned.len() != logs.len() {
-                let raw = serde_json::to_string(&cleaned)
-                    .map_err(|e| format!("序列化清理后的运行日志失败: {e}"))?;
-                self.set_setting("automation_run_logs_json", &raw)?;
-            }
-            self.set_setting("migration_v068_clean_busy_conflict_run_logs_v1", "1")?;
-        }
-
-        if self.get_setting("migration_v068_retire_retriggered_skill_proposals_v1", "")? != "1" {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, target_slug
-                     FROM proposals
-                     WHERE status = 'pending'
-                       AND COALESCE(target_type, 'note') = 'skill'
-                       AND TRIM(target_slug) != ''",
-                )
-                .map_err(|e| format!("查询待处理 Skill 提案失败: {e}"))?;
-            let pending_skill_props: Vec<(String, String)> = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(|e| format!("映射待处理 Skill 提案失败: {e}"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("读取待处理 Skill 提案失败: {e}"))?;
-
-            for (pid, slug) in pending_skill_props {
-                let last_approved_at: Option<String> = self
-                    .conn
-                    .query_row(
-                        "SELECT MAX(created_at)
-                         FROM proposals
-                         WHERE status = 'approved'
-                           AND COALESCE(target_type, 'note') = 'skill'
-                           AND LOWER(target_slug) = LOWER(?1)",
-                        params![slug.trim()],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| format!("查询已采纳 Skill 提案时间失败: {e}"))?;
-
-                let Some(last_approved_at) = last_approved_at.filter(|s| !s.trim().is_empty()) else {
-                    continue;
-                };
-
-                let mut cstmt = self
-                    .conn
-                    .prepare("SELECT created_at FROM clues WHERE proposal_id = ?1")
-                    .map_err(|e| format!("查询提案关联线索失败: {e}"))?;
-                let linked_created_ats: Vec<String> = cstmt
-                    .query_map(params![pid], |row| row.get(0))
-                    .map_err(|e| format!("映射提案关联线索失败: {e}"))?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| format!("读取提案关联线索失败: {e}"))?;
-
-                if !linked_created_ats.is_empty()
-                    && linked_created_ats
-                        .iter()
-                        .all(|c| c.as_str() < last_approved_at.as_str())
-                {
-                    self.conn
-                        .execute("DELETE FROM proposals WHERE id = ?1", params![pid])
-                        .map_err(|e| format!("清理重复触发的 Skill 提案失败: {e}"))?;
-                }
-            }
-
-            self.set_setting("migration_v068_retire_retriggered_skill_proposals_v1", "1")?;
-        }
-
-        if self.get_setting("migration_v069_clean_superseded_memory_clues_v1", "")? != "1" {
-            let tx = self
-                .conn
-                .unchecked_transaction()
-                .map_err(|e| format!("开启 v0.6.9 记忆线索去重迁移事务失败: {e}"))?;
-
-            let pending_memory_rows: Vec<(String, String, String)> = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT id, source, title
-                         FROM clues
-                         WHERE status = 'pending'
-                           AND source IN ('tspace_memory', 'claude_memory', 'codex_memory', 'gemini_memory', 'opencode_memory')
-                         ORDER BY created_at DESC, rowid DESC",
-                    )
-                    .map_err(|e| format!("查询待处理外部记忆线索失败: {e}"))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    })
-                    .map_err(|e| format!("映射待处理外部记忆线索失败: {e}"))?;
-                rows.collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| format!("读取待处理外部记忆线索失败: {e}"))?
-            };
-
-            let mut seen_groups: HashSet<(String, String)> = HashSet::new();
-            for (clue_id, source, title) in pending_memory_rows {
-                let norm_heading = normalize_memory_title_for_grouping(&title);
-                if norm_heading.is_empty() {
-                    continue;
-                }
-                let group_key = (source, norm_heading);
-                if !seen_groups.insert(group_key) {
-                    tx.execute(
-                        "UPDATE clues
-                         SET status = 'dismissed',
-                             triage_status = 'dismissed',
-                             triage_priority = 0,
-                             triage_reason = '已被同章节最新记忆更新覆盖'
-                         WHERE id = ?1 AND status = 'pending'",
-                        params![clue_id],
-                    )
-                    .map_err(|e| format!("归档同章节重复记忆线索失败: {e}"))?;
-                }
-            }
-
-            tx.execute(
-                "UPDATE clues
-                 SET project = '宝可梦代肝',
-                     related_note_id = CASE
-                         WHEN related_note_id LIKE 'personal-通用-%' THEN ''
-                         ELSE related_note_id
-                     END
-                 WHERE source = 'tspace_memory'
-                   AND status = 'pending'
-                   AND project = '通用'
-                   AND title LIKE '%宝可梦代肝 ·%'",
-                [],
-            )
-            .map_err(|e| format!("修正独立 Bot 记忆线索项目归属失败: {e}"))?;
-
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('migration_v069_clean_superseded_memory_clues_v1', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
-            )
-            .map_err(|e| format!("写入 v0.6.9 记忆线索迁移标记失败: {e}"))?;
-
-            tx.commit()
-                .map_err(|e| format!("提交 v0.6.9 记忆线索迁移事务失败: {e}"))?;
-        }
-
-        if self.get_setting("migration_v070_enable_autonomous_mode_v1", "")? != "1" {
-            let raw = self.get_setting("automation_settings", "")?;
-            if !raw.trim().is_empty() {
-                let mut settings = self.get_automation_settings()?;
-                if settings.mode == "full_pipeline" {
-                    settings.mode = "autonomous".to_string();
-                    self.save_automation_settings(&settings)?;
-                }
-            }
-            self.set_setting("migration_v070_enable_autonomous_mode_v1", "1")?;
-        }
-
-        if self.get_setting("migration_v072_progressive_recall_clean_slate_v1", "")? != "1" {
-            let tx = self
-                .conn
-                .unchecked_transaction()
-                .map_err(|e| format!("开启 v0.7.2 渐进召回清理迁移事务失败: {e}"))?;
-
-            tx.execute(
-                "UPDATE notes SET hit_count = 0, exposed_count = 0, last_hit_at = ''",
-                [],
-            )
-            .map_err(|e| format!("重置历史笔记命中与曝光计数失败: {e}"))?;
-
-            tx.execute("DELETE FROM note_session_usage", [])
-                .map_err(|e| format!("清理历史会话使用记录失败: {e}"))?;
-
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('migration_v072_progressive_recall_clean_slate_v1', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
-            )
-            .map_err(|e| format!("写入 v0.7.2 迁移标记失败: {e}"))?;
-
-            tx.commit()
-                .map_err(|e| format!("提交 v0.7.2 清理迁移事务失败: {e}"))?;
-
-            for legacy_file in ["hook_prompt_dedup.json", "session_injected_notes.json"] {
-                let path = self.data_dir.join(legacy_file);
-                if path.exists() {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-
-            self.rebuild_all_notes_fts()?;
-        }
-
-        if self.get_setting("migration_v073_clean_internal_curator_loop_v1", "")? != "1" {
-            let tx = self
-                .conn
-                .unchecked_transaction()
-                .map_err(|e| format!("开启 v0.7.3 内部总编回环清理迁移事务失败: {e}"))?;
-
-            tx.execute(
-                "DELETE FROM note_session_usage
-                 WHERE LOWER(REPLACE(cwd, '\\', '/')) LIKE '%/.sevo/temp%'
-                    OR LOWER(REPLACE(cwd, '\\', '/')) LIKE '%/sevo-curator-%'
-                    OR LOWER(REPLACE(cwd, '\\', '/')) LIKE '%delegation_artifacts%'",
-                [],
-            )
-            .map_err(|e| format!("清理内部总编临时目录产生的会话计数记录失败: {e}"))?;
-
-            tx.execute(
-                "UPDATE notes SET
-                   exposed_count = CASE WHEN pinned = 0 THEN (
-                     SELECT COUNT(DISTINCT u.session_id) FROM note_session_usage u
-                     WHERE u.note_id = notes.id AND u.event_kind = 'expose'
-                   ) ELSE 0 END,
-                   hit_count = (
-                     SELECT COUNT(DISTINCT u.session_id) FROM note_session_usage u
-                     WHERE u.note_id = notes.id AND u.event_kind = 'read'
-                   )",
-                [],
-            )
-            .map_err(|e| format!("基于真实会话记录重算笔记曝光与点阅计数失败: {e}"))?;
-
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('migration_v073_clean_internal_curator_loop_v1', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
-            )
-            .map_err(|e| format!("写入 v0.7.3 迁移标记失败: {e}"))?;
-
-            tx.commit()
-                .map_err(|e| format!("提交 v0.7.3 清理迁移事务失败: {e}"))?;
-
-            let (mut overrides, _) = self.get_curator_engine_overrides()?;
-            let mut engine_updated = false;
-            for item in &mut overrides {
-                if item.id == "antigravity"
-                    && item.args.len() == 1
-                    && item.args[0] == "acp"
-                {
-                    item.args = vec![
-                        "acp".to_string(),
-                        "--include-default-customizations=false".to_string(),
-                    ];
-                    engine_updated = true;
-                }
-            }
-            if engine_updated {
-                let encoded = serde_json::to_string(&overrides)
-                    .map_err(|e| format!("序列化更新后的引擎配置失败: {e}"))?;
-                self.set_setting("curator_engines_json", &encoded)?;
-            }
-
-            let logs = self.list_automation_run_logs()?;
-            let cleaned: Vec<AutomationRunLog> = logs
-                .iter()
-                .filter(|log| {
-                    !(!log.ok
-                        && (log
-                            .summary
-                            .contains("未能从本机 CLI 输出中解析出合法的 JSON 审编结果")
-                            || log
-                                .summary
-                                .contains("ACP 调用 session/new 连续 60 秒无响应")
-                            || log
-                                .error
-                                .contains("未能从本机 CLI 输出中解析出合法的 JSON 审编结果")
-                            || log
-                                .error
-                                .contains("ACP 调用 session/new 连续 60 秒无响应")))
-                })
-                .cloned()
-                .collect();
-            if cleaned.len() != logs.len() {
-                let raw = serde_json::to_string(&cleaned)
-                    .map_err(|e| format!("序列化清理后的运行日志失败: {e}"))?;
-                self.set_setting("automation_run_logs_json", &raw)?;
-            }
-
-            let mcp_cache_dir = self
-                .resolve_skill_hub_home()
-                .join(".gemini")
-                .join("antigravity-cli")
-                .join("mcp")
-                .join("sevo_submit");
-            if mcp_cache_dir.exists() {
-                let _ = fs::remove_dir_all(&mcp_cache_dir);
-            }
-        }
-
-        if self.get_setting("migration_v074_retire_triage_only_mode_v1", "")? != "1" {
-            let raw = self.get_setting("automation_settings", "")?;
-            if !raw.trim().is_empty() {
-                if let Ok(mut parsed) = serde_json::from_str::<AutomationSettings>(&raw) {
-                    if parsed.mode.trim() == "triage_only" {
-                        parsed.mode = "autonomous".to_string();
-                        self.save_automation_settings(&parsed)?;
-                    }
-                }
-            }
-            self.set_setting("migration_v074_retire_triage_only_mode_v1", "1")?;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
     #[cfg(test)]
     pub fn seed_demo_data(&self) -> Result<(), String> {
         let count: i64 = self
@@ -3205,16 +2669,6 @@ impl SevoStore {
                     ],
                 )
                 .map_err(|e| format!("初始化待处理建议失败: {e}"))?;
-        }
-
-        for (rule, reason) in seed_habits() {
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO habits (rule_text, source_reason, created_at)
-                     VALUES (?1, ?2, ?3)",
-                    params![rule, reason, now],
-                )
-                .map_err(|e| format!("初始化整理习惯失败: {e}"))?;
         }
 
         self.set_setting("team_version", "14")?;
@@ -3298,10 +2752,6 @@ impl SevoStore {
                 |row| row.get(0),
             )
             .map_err(|e| format!("统计协作笔记失败: {e}"))?;
-        let habit_count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM habits", [], |row| row.get(0))
-            .map_err(|e| format!("统计整理习惯失败: {e}"))?;
         let last_synced_at = self.current_last_synced_at()?;
         let shared_project_count: i64 = self
             .conn
@@ -3387,7 +2837,6 @@ impl SevoStore {
             clue_count: clue_count as usize,
             personal_note_count: personal_note_count as usize,
             team_note_count: team_note_count as usize,
-            habit_count: habit_count as usize,
             last_synced_at,
             shared_project_count: shared_project_count as usize,
             data_dir: self.data_dir.to_string_lossy().to_string(),
@@ -3787,7 +3236,6 @@ impl SevoStore {
         } else {
             Some(self.read_note(target_note_id)?)
         };
-        let habits = self.list_habits()?;
 
         let checked_text = after_text.to_string();
 
@@ -3819,7 +3267,7 @@ impl SevoStore {
             },
         };
 
-        // 2. 回归检查（核对原文件可命中 + 已记住的整理习惯）
+        // 2. 回归检查（核对原文件可命中）
         let mut reg_issues: Vec<String> = Vec::new();
         if let Some(note) = &target_note {
             if note.scope != "personal" {
@@ -3837,30 +3285,6 @@ impl SevoStore {
             }
         }
 
-        if !is_delete_cleanup {
-            let has_source_habit = habits
-                .iter()
-                .any(|h| h.rule_text.contains("源码") || h.rule_text.contains("出处"));
-            if has_source_habit
-                && !checked_text.trim().is_empty()
-                && !["src/", "scripts/", ".ts", ".rs", ".py"]
-                    .iter()
-                    .any(|marker| checked_text.contains(marker))
-            {
-                reg_issues.push("当前习惯要求标明源码或脚本出处".to_string());
-            }
-            let has_concise_habit = habits
-                .iter()
-                .any(|h| h.rule_text.contains("精简") || h.rule_text.contains("铺垫"));
-            let concise_limit = if kind == "修正" && target_note.is_some() {
-                550
-            } else {
-                360
-            };
-            if has_concise_habit && char_count > concise_limit {
-                reg_issues.push(format!("当前习惯要求正文不超过 {concise_limit} 字"));
-            }
-        }
         let regression_ok = reg_issues.is_empty();
         let regression_item = SelfCheckItem {
             key: "regression".to_string(),
@@ -3870,9 +3294,9 @@ impl SevoStore {
                 if is_delete_cleanup {
                     "已关联个人笔记，确认执行整篇清理移除".to_string()
                 } else if target_note.is_some() {
-                    format!("命中原文片段，且通过 {} 条整理习惯校验", habits.len())
+                    "命中原文片段，且通过基础规范校验".to_string()
                 } else {
-                    format!("新增笔记校验通过，且符合 {} 条整理习惯", habits.len())
+                    "新增笔记校验通过".to_string()
                 }
             } else {
                 reg_issues.join("；")
@@ -5095,67 +4519,6 @@ impl SevoStore {
         Ok(updated_proposal)
     }
 
-    pub fn list_habits(&self) -> Result<Vec<Habit>, String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, rule_text, source_reason, created_at FROM habits ORDER BY id DESC")
-            .map_err(|e| format!("查询整理习惯失败: {e}"))?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(Habit {
-                    id: row.get(0)?,
-                    rule_text: row.get(1)?,
-                    source_reason: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })
-            .map_err(|e| format!("映射习惯列表失败: {e}"))?;
-
-        let mut list = Vec::new();
-        for item in rows {
-            list.push(item.map_err(|e| format!("读取习惯行失败: {e}"))?);
-        }
-        Ok(list)
-    }
-
-    pub fn add_habit(&self, rule_text: &str) -> Result<Habit, String> {
-        let trimmed = rule_text.trim();
-        if trimmed.is_empty() {
-            return Err("习惯内容不能为空".to_string());
-        }
-        let now = now_str();
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO habits (rule_text, source_reason, created_at)
-                 VALUES (?1, '手动添加', ?2)",
-                params![trimmed, now],
-            )
-            .map_err(|e| format!("添加整理习惯失败: {e}"))?;
-
-        self.conn
-            .query_row(
-                "SELECT id, rule_text, source_reason, created_at FROM habits WHERE rule_text = ?1",
-                params![trimmed],
-                |row| {
-                    Ok(Habit {
-                        id: row.get(0)?,
-                        rule_text: row.get(1)?,
-                        source_reason: row.get(2)?,
-                        created_at: row.get(3)?,
-                    })
-                },
-            )
-            .map_err(|e| format!("读取新增习惯失败: {e}"))
-    }
-
-    pub fn delete_habit(&self, id: i64) -> Result<(), String> {
-        self.conn
-            .execute("DELETE FROM habits WHERE id = ?1", params![id])
-            .map_err(|e| format!("删除整理习惯失败: {e}"))?;
-        Ok(())
-    }
-
     pub fn search_notes(
         &self,
         query: Option<&str>,
@@ -5539,7 +4902,6 @@ impl SevoStore {
     ) -> Result<PrepareChangeResult, String> {
         let resolved_project = self.resolve_project_with_optional_path(project, project_path, &[]);
         let clean_project = resolved_project.trim();
-        let habits = self.list_habits()?;
 
         let mut seen_ids = std::collections::HashSet::new();
         let mut candidate_summaries = Vec::new();
@@ -5638,7 +5000,6 @@ impl SevoStore {
 
         Ok(PrepareChangeResult {
             project: clean_project.to_string(),
-            habits,
             existing_notes,
             rejected_proposals,
         })
@@ -7034,53 +6395,6 @@ impl SevoStore {
             .execute("DELETE FROM proposals WHERE status IN ('approved', 'undone')", [])
             .map_err(|e| format!("清理已采纳建议失败: {e}"))?;
         Ok(affected)
-    }
-
-    pub fn update_habit(&self, id: i64, rule_text: &str) -> Result<Habit, String> {
-        let trimmed = rule_text.trim();
-        if trimmed.is_empty() {
-            return Err("习惯内容不能为空".to_string());
-        }
-
-        let duplicate = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM habits WHERE rule_text = ?1 AND id != ?2",
-                params![trimmed, id],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(|e| format!("校验重复整理习惯失败: {e}"))?
-            .is_some();
-        if duplicate {
-            return Err("已存在相同的整理习惯".to_string());
-        }
-
-        let affected = self
-            .conn
-            .execute(
-                "UPDATE habits SET rule_text = ?1 WHERE id = ?2",
-                params![trimmed, id],
-            )
-            .map_err(|e| format!("更新整理习惯失败: {e}"))?;
-        if affected == 0 {
-            return Err(format!("未找到对应整理习惯: {id}"));
-        }
-
-        self.conn
-            .query_row(
-                "SELECT id, rule_text, source_reason, created_at FROM habits WHERE id = ?1",
-                params![id],
-                |row| {
-                    Ok(Habit {
-                        id: row.get(0)?,
-                        rule_text: row.get(1)?,
-                        source_reason: row.get(2)?,
-                        created_at: row.get(3)?,
-                    })
-                },
-            )
-            .map_err(|e| format!("读取更新后的整理习惯失败: {e}"))
     }
 
     // ==================== 线索池与增量游标 ====================
@@ -8634,41 +7948,13 @@ impl SevoStore {
         Ok(())
     }
 
-    /// 汇总知识库健康与自进化体检报告（锚点失效 / 同类踩坑复发与命中后质检 / 沉睡条目 / 脏线索统计）
-    pub fn get_rsi_health_report(&self) -> Result<RsiHealthReport, String> {
-        let summaries = self.search_notes(None, Some("personal"), None)?;
-        let total_hits: u64 = summaries.iter().map(|n| n.hit_count as u64).sum();
-        let global_note_count = summaries.iter().filter(|n| n.project == "通用").count();
-        let dismissal_feedback_count: usize = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM dismissal_feedback", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .map(|v| v.max(0) as usize)
-            .unwrap_or(0);
+    fn resolve_home_dir(&self) -> PathBuf {
+        self.home_override
+            .clone()
+            .unwrap_or_else(crate::agent_hub::user_home_dir)
+    }
 
-        // 索引笔记元信息（命中数、最近命中时间、置顶、更新时间），用于区分「召回失败」与「命中后仍复发」
-        let note_meta: HashMap<String, &NoteSummary> = summaries
-            .iter()
-            .map(|n| (n.id.clone(), n))
-            .collect();
-
-        // 项目 → 已绑定且存在的本地目录
-        let mut project_dirs: HashMap<String, Vec<String>> = HashMap::new();
-        for group in self.list_project_mappings()? {
-            let dirs: Vec<String> = group
-                .paths
-                .iter()
-                .filter(|p| p.exists)
-                .map(|p| p.dir_path.clone())
-                .collect();
-            if !dirs.is_empty() {
-                project_dirs.insert(group.project, dirs);
-            }
-        }
-
-        let dismissed_pairs = self.list_dismissed_rsi_pairs();
-
+    fn collect_pending_proposal_targets(&self) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
         let mut pending_note_ids: HashSet<String> = HashSet::new();
         let mut pending_skill_slugs: HashSet<String> = HashSet::new();
         if let Ok(mut stmt) = self.conn.prepare(
@@ -8715,6 +8001,32 @@ impl SevoStore {
                 }
             }
         }
+        (pending_note_ids, pending_skill_slugs, pending_clue_ids)
+    }
+
+    /// 显式刷新知识库健康与自进化持久化诊断表 `rsi_diagnostics`（仅检查确定性路径锚点、复发线索与 Skill 非漂移问题）
+    pub fn refresh_rsi_diagnostics(&self) -> Result<RsiHealthReport, String> {
+        let summaries = self.search_notes(None, Some("personal"), None)?;
+        let note_meta: HashMap<String, &NoteSummary> = summaries
+            .iter()
+            .map(|n| (n.id.clone(), n))
+            .collect();
+
+        // 项目 → 已绑定且存在的本地目录
+        let mut project_dirs: HashMap<String, Vec<String>> = HashMap::new();
+        for group in self.list_project_mappings()? {
+            let dirs: Vec<String> = group
+                .paths
+                .iter()
+                .filter(|p| p.exists)
+                .map(|p| p.dir_path.clone())
+                .collect();
+            if !dirs.is_empty() {
+                project_dirs.insert(group.project, dirs);
+            }
+        }
+
+        let dismissed_pairs = self.list_dismissed_rsi_pairs();
 
         // 统计每个项目关联的不同仓库指纹数，用于识别多仓归并项目
         let mut project_repo_identities: HashMap<String, HashSet<String>> = HashMap::new();
@@ -8729,14 +8041,21 @@ impl SevoStore {
             }
         }
 
-        // 1. 引用路径变动与专有符号消亡体检（仅检查已绑定目录的项目，支持持久忽略与多仓/远端防误报）
-        let mut stale_anchors: Vec<RsiStaleAnchorItem> = Vec::new();
-        let mut project_corpus_cache: HashMap<String, rsi::RepoSourceCorpus> = HashMap::new();
+        struct DiagRow {
+            diag_key: String,
+            diag_kind: String,
+            project: String,
+            target_id: String,
+            target_version: u32,
+            related_clue_id: String,
+            payload_json: String,
+        }
+        let mut rows_to_persist: Vec<DiagRow> = Vec::new();
+
+        // 1. 仅检查确定性相对文件路径缺失（绝不把未经模型核实的反引号符号零命中塞入 UI 过时红字）
         let empty_identities: HashSet<String> = HashSet::new();
+        let mut stale_count = 0usize;
         for summary in &summaries {
-            if pending_note_ids.contains(&summary.id) {
-                continue;
-            }
             if dismissed_pairs.contains(&format!("stale_anchor:{}", summary.id.to_ascii_lowercase()))
             {
                 continue;
@@ -8757,39 +8076,35 @@ impl SevoStore {
                 &detail.title,
                 &detail.content,
             );
-            let mut missing =
+            let missing =
                 rsi::find_missing_anchors_scoped(&detail.content, dirs, multi_repo_project);
-            if !multi_repo_project {
-                let corpus = project_corpus_cache
-                    .entry(summary.project.clone())
-                    .or_insert_with(|| rsi::RepoSourceCorpus::from_repo_dirs(dirs));
-                for sym in rsi::find_missing_code_symbols_with_corpus(
-                    &detail.title,
-                    &detail.content,
-                    corpus,
-                ) {
-                    if !missing.iter().any(|m| m.eq_ignore_ascii_case(&sym)) {
-                        missing.push(sym);
-                    }
-                }
-            }
             if !missing.is_empty() {
-                stale_anchors.push(RsiStaleAnchorItem {
+                let item = RsiStaleAnchorItem {
                     note_id: summary.id.clone(),
                     project: summary.project.clone(),
                     title: summary.title.clone(),
                     missing_anchors: missing,
-                });
-            }
-            if stale_anchors.len() >= 30 {
-                break;
+                };
+                if let Ok(payload_json) = serde_json::to_string(&item) {
+                    rows_to_persist.push(DiagRow {
+                        diag_key: format!("stale_anchor:{}", summary.id),
+                        diag_kind: "stale_anchor".to_string(),
+                        project: summary.project.clone(),
+                        target_id: summary.id.clone(),
+                        target_version: detail.version,
+                        related_clue_id: String::new(),
+                        payload_json,
+                    });
+                    stale_count += 1;
+                    if stale_count >= 60 {
+                        break;
+                    }
+                }
             }
         }
 
         // 2. 同类踩坑复发检测 + 命中后仍复发反向质检（先静默规范清洗存量待处理线索）
         let clue_injected_map = self.load_all_clue_injected_notes();
-        let mut recurring_pitfalls: Vec<RsiRecurringItem> = Vec::new();
-        let dirty_clue_count: usize = 0;
         let mut pending_clues = self.list_clues(Some("pending"))?;
         if !pending_clues.is_empty() {
             let has_dirty_clues = pending_clues.iter().any(|clue| {
@@ -8832,11 +8147,8 @@ impl SevoStore {
             };
 
             let mut seen_pair: HashSet<(String, String)> = HashSet::new();
+            let mut rec_count = 0usize;
             for clue in pending_clues.iter().take(400) {
-                if pending_clue_ids.contains(&clue.id) {
-                    continue;
-                }
-                // 静态外部记忆/仓库规则快照不算「踩坑复发」，仅检测排障与用户纠正类线索
                 if matches!(
                     clue.signal_kind.as_str(),
                     "外部记忆" | "仓库规则" | "全局规则" | "记忆规则"
@@ -8845,7 +8157,6 @@ impl SevoStore {
                 {
                     continue;
                 }
-                // 即使线索尚未清洗，若路径属于 `<repo>.worktrees/...` 也先按真实主仓匹配
                 let raw_project_path = clue.project_path.as_deref().unwrap_or("");
                 let effective_project = rsi::extract_repo_from_worktree_path(raw_project_path)
                     .or_else(|| {
@@ -8855,7 +8166,6 @@ impl SevoStore {
                     })
                     .unwrap_or_else(|| clue.project.clone());
 
-                // 汇总该线索所属会话曾实际注入过的笔记 ID 账本（优先持久化账本 + 实时会话账本兜底）
                 let mut session_injected_ids: Vec<String> = clue_injected_map
                     .get(&clue.id)
                     .cloned()
@@ -8898,7 +8208,6 @@ impl SevoStore {
                     if deterministic.is_some() {
                         deterministic
                     } else if !session_injected_ids.is_empty() {
-                        // 因果账本兜底：若本场会话已注入某篇笔记且新线索共享核心锚点，直接作为因果复发匹配
                         let core_anchors = rsi::filter_display_clue_anchors(&clue.anchors);
                         let mut causal_match = None;
                         if !core_anchors.is_empty() {
@@ -8947,9 +8256,6 @@ impl SevoStore {
                 };
 
                 if let Some((note_id, note_title, mut reason, high_confidence_match)) = matched_note {
-                    if pending_note_ids.contains(&note_id) {
-                        continue;
-                    }
                     if dismissed_pairs
                         .contains(&format!("{}:{}", clue.id, note_id.to_ascii_lowercase()))
                     {
@@ -8961,6 +8267,7 @@ impl SevoStore {
                     let meta = note_meta.get(&note_id).copied();
                     let note_hit_count = meta.map(|m| m.hit_count).unwrap_or(0);
                     let note_pinned = meta.map(|m| m.pinned).unwrap_or(false);
+                    let target_version = meta.map(|m| m.version).unwrap_or(0);
                     let causal_injected = session_injected_ids.iter().any(|id| id == &note_id);
                     if causal_injected && !reason.contains("本场会话已注入该笔记") {
                         reason = format!("本场会话已注入该笔记但仍发生同类纠偏/踩坑（{reason}）");
@@ -8985,11 +8292,11 @@ impl SevoStore {
                         .or_else(|| meta.map(|m| m.excerpt.clone()))
                         .unwrap_or_default();
 
-                    recurring_pitfalls.push(RsiRecurringItem {
+                    let item = RsiRecurringItem {
                         clue_id: clue.id.clone(),
                         clue_title: clue.title.clone(),
-                        note_id,
-                        project: effective_project,
+                        note_id: note_id.clone(),
+                        project: effective_project.clone(),
                         note_title,
                         reason,
                         recurrence_kind: if post_hit {
@@ -9008,81 +8315,349 @@ impl SevoStore {
                             .map(|m| m.trigger_hint.clone())
                             .unwrap_or_default(),
                         note_excerpt,
-                    });
-                }
-                if recurring_pitfalls.len() >= 24 {
-                    break;
+                    };
+                    if let Ok(payload_json) = serde_json::to_string(&item) {
+                        rows_to_persist.push(DiagRow {
+                            diag_key: format!("recurrence:{}:{}", clue.id, note_id),
+                            diag_kind: "recurrence".to_string(),
+                            project: effective_project,
+                            target_id: note_id,
+                            target_version,
+                            related_clue_id: clue.id.clone(),
+                            payload_json,
+                        });
+                        rec_count += 1;
+                        if rec_count >= 48 {
+                            break;
+                        }
+                    }
                 }
             }
-
-            // 命中/置顶后仍复发（疑似内容过时或误导）排在最前
-            recurring_pitfalls.sort_by(|a, b| {
-                let a_sev = if a.recurrence_kind == "post_hit_recurrence" { 0 } else { 1 };
-                let b_sev = if b.recurrence_kind == "post_hit_recurrence" { 0 } else { 1 };
-                a_sev.cmp(&b_sev).then_with(|| b.note_hit_count.cmp(&a.note_hit_count))
-            });
         }
 
-        // 3. 沉睡条目（同项目会话目录曝光 >= DORMANT_EXPOSURE_THRESHOLD 场仍从未被 AI 命中）
-        let mut dormant_notes: Vec<RsiDormantNoteItem> = summaries
-            .iter()
-            .filter(|n| {
-                n.scope == "personal"
-                    && !n.pinned
-                    && n.hit_count == 0
-                    && n.exposed_count >= DORMANT_EXPOSURE_THRESHOLD
-                    && !pending_note_ids.contains(&n.id)
-                    && !dismissed_pairs.contains(&format!("dormant:{}", n.id.to_ascii_lowercase()))
-            })
-            .map(|n| RsiDormantNoteItem {
-                note_id: n.id.clone(),
-                project: n.project.clone(),
-                title: n.title.clone(),
-                updated_at: n.updated_at.clone(),
-                exposed_count: n.exposed_count,
-            })
-            .collect();
-        dormant_notes.sort_by(|a, b| {
-            b.exposed_count
-                .cmp(&a.exposed_count)
-                .then_with(|| a.updated_at.cmp(&b.updated_at))
-        });
-        dormant_notes.truncate(30);
-
-        // 4. 工作流 Skill 客观健康体检（锚点失效 / 踩坑复发 / 镜像漂移 / 触发重叠，不依赖虚幻命中率）
+        // 3. 工作流 Skill 非 drift 诊断项（stale_anchor / post_use_correction / overlap）
         let all_repo_dirs: Vec<String> = project_dirs
             .values()
             .flat_map(|v| v.iter().cloned())
             .collect();
-        let pending_recent_clues = self.list_clues(Some("pending")).unwrap_or_default();
-        let mut skill_issues = crate::skill_hub::compute_skill_rsi_issues(
+        let home_dir = self.resolve_home_dir();
+        let skill_issues = crate::skill_hub::compute_skill_rsi_issues(
             &self.data_dir,
-            &crate::agent_hub::user_home_dir(),
+            &home_dir,
             self,
             &all_repo_dirs,
-            &pending_recent_clues,
+            &pending_clues,
         );
-        skill_issues.retain(|item| {
-            let slug_lower = item.slug.trim().to_ascii_lowercase();
-            if item.issue_kind != "drift" && pending_skill_slugs.contains(&slug_lower) {
-                return false;
+        for item in skill_issues {
+            if item.issue_kind == "drift" {
+                continue;
             }
-            !(item.issue_kind == "post_use_correction"
+            let slug_lower = item.slug.trim().to_ascii_lowercase();
+            if item.issue_kind == "post_use_correction"
                 && !item.related_clue_id.trim().is_empty()
                 && dismissed_pairs.contains(&format!(
                     "{}:{}",
                     item.related_clue_id.trim(),
                     slug_lower
-                )))
+                ))
+            {
+                continue;
+            }
+            if let Ok(payload_json) = serde_json::to_string(&item) {
+                rows_to_persist.push(DiagRow {
+                    diag_key: format!(
+                        "skill_issue:{}:{}:{}:{}",
+                        item.issue_kind,
+                        slug_lower,
+                        item.related_clue_id.trim(),
+                        item.overlap_slug.trim().to_ascii_lowercase()
+                    ),
+                    diag_kind: "skill_issue".to_string(),
+                    project: String::new(),
+                    target_id: item.slug.clone(),
+                    target_version: 0,
+                    related_clue_id: item.related_clue_id.clone(),
+                    payload_json,
+                });
+            }
+        }
+
+        // 4. 事务落盘到 rsi_diagnostics 并更新 rsi_last_checked_at
+        let now = now_str();
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("开启刷新诊断事务失败: {e}"))?;
+        tx.execute("DELETE FROM rsi_diagnostics", [])
+            .map_err(|e| format!("清理旧诊断记录失败: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO rsi_diagnostics
+                     (diag_key, diag_kind, project, target_id, target_version, related_clue_id, payload_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(|e| format!("准备写入诊断记录失败: {e}"))?;
+            for row in rows_to_persist {
+                stmt.execute(params![
+                    row.diag_key,
+                    row.diag_kind,
+                    row.project,
+                    row.target_id,
+                    row.target_version,
+                    row.related_clue_id,
+                    row.payload_json,
+                    now
+                ])
+                .map_err(|e| format!("写入诊断记录失败: {e}"))?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('rsi_last_checked_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now],
+        )
+        .map_err(|e| format!("更新体检时间戳失败: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("提交刷新诊断事务失败: {e}"))?;
+
+        self.get_rsi_health_report()
+    }
+
+    /// 轻量读取知识库健康与自进化体检报告（O(1) SQLite 读取 + 实时动态失效过滤，绝不扫描仓库源码或遍历笔记正文）
+    pub fn get_rsi_health_report(&self) -> Result<RsiHealthReport, String> {
+        let last_checked_at = self.get_setting("rsi_last_checked_at", "")?;
+        if last_checked_at.trim().is_empty() {
+            return self.refresh_rsi_diagnostics();
+        }
+
+        let (total_notes, total_hits, global_note_count): (usize, u64, usize) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(hit_count), 0),
+                        COALESCE(SUM(CASE WHEN project = '通用' THEN 1 ELSE 0 END), 0)
+                 FROM notes
+                 WHERE scope = 'personal'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as usize,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                        row.get::<_, i64>(2)?.max(0) as usize,
+                    ))
+                },
+            )
+            .map_err(|e| format!("汇总个人笔记指标失败: {e}"))?;
+
+        let dismissal_feedback_count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM dismissal_feedback", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|v| v.max(0) as usize)
+            .unwrap_or(0);
+
+        let mut note_versions: HashMap<String, u32> = HashMap::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, version FROM notes WHERE scope = 'personal'")
+        {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            }) {
+                for (id, ver) in rows.flatten() {
+                    note_versions.insert(id, ver);
+                }
+            }
+        }
+
+        let mut active_pending_clues: HashSet<String> = HashSet::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id FROM clues WHERE status = 'pending'")
+        {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                for cid in rows.flatten() {
+                    active_pending_clues.insert(cid);
+                }
+            }
+        }
+
+        let dismissed_pairs = self.list_dismissed_rsi_pairs();
+        let (pending_note_ids, pending_skill_slugs, pending_clue_ids) =
+            self.collect_pending_proposal_targets();
+
+        // 从持久化表读取诊断项并做实时动态过滤
+        let mut stale_anchors: Vec<RsiStaleAnchorItem> = Vec::new();
+        let mut recurring_pitfalls: Vec<RsiRecurringItem> = Vec::new();
+        let mut skill_issues: Vec<RsiSkillIssueItem> = Vec::new();
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT diag_kind, target_id, target_version, related_clue_id, payload_json
+                     FROM rsi_diagnostics
+                     ORDER BY rowid ASC",
+                )
+                .map_err(|e| format!("读取持久化健康诊断失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, u32>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|e| format!("映射健康诊断记录失败: {e}"))?;
+
+            for row in rows.flatten() {
+                let (diag_kind, target_id, target_version, related_clue_id, payload_json) = row;
+                let clue_trimmed = related_clue_id.trim();
+                if !clue_trimmed.is_empty()
+                    && (!active_pending_clues.contains(clue_trimmed)
+                        || pending_clue_ids.contains(clue_trimmed))
+                {
+                    continue;
+                }
+                match diag_kind.as_str() {
+                    "stale_anchor" => {
+                        if stale_anchors.len() >= 30 {
+                            continue;
+                        }
+                        if note_versions.get(&target_id) != Some(&target_version) {
+                            continue;
+                        }
+                        if pending_note_ids.contains(&target_id) {
+                            continue;
+                        }
+                        if dismissed_pairs
+                            .contains(&format!("stale_anchor:{}", target_id.to_ascii_lowercase()))
+                        {
+                            continue;
+                        }
+                        if let Ok(item) = serde_json::from_str::<RsiStaleAnchorItem>(&payload_json) {
+                            stale_anchors.push(item);
+                        }
+                    }
+                    "recurrence" => {
+                        if recurring_pitfalls.len() >= 24 {
+                            continue;
+                        }
+                        if note_versions.get(&target_id) != Some(&target_version) {
+                            continue;
+                        }
+                        if pending_note_ids.contains(&target_id) {
+                            continue;
+                        }
+                        if dismissed_pairs
+                            .contains(&format!("{clue_trimmed}:{}", target_id.to_ascii_lowercase()))
+                        {
+                            continue;
+                        }
+                        if let Ok(item) = serde_json::from_str::<RsiRecurringItem>(&payload_json) {
+                            recurring_pitfalls.push(item);
+                        }
+                    }
+                    "skill_issue" => {
+                        let slug_lower = target_id.trim().to_ascii_lowercase();
+                        if pending_skill_slugs.contains(&slug_lower) {
+                            continue;
+                        }
+                        if !self
+                            .data_dir
+                            .join("skills")
+                            .join(&target_id)
+                            .join("SKILL.md")
+                            .is_file()
+                        {
+                            continue;
+                        }
+                        if let Ok(item) = serde_json::from_str::<RsiSkillIssueItem>(&payload_json) {
+                            if item.issue_kind == "drift" {
+                                continue;
+                            }
+                            if item.issue_kind == "post_use_correction"
+                                && !item.related_clue_id.trim().is_empty()
+                                && dismissed_pairs.contains(&format!(
+                                    "{}:{}",
+                                    item.related_clue_id.trim(),
+                                    slug_lower
+                                ))
+                            {
+                                continue;
+                            }
+                            skill_issues.push(item);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        recurring_pitfalls.sort_by(|a, b| {
+            let a_sev = if a.recurrence_kind == "post_hit_recurrence" { 0 } else { 1 };
+            let b_sev = if b.recurrence_kind == "post_hit_recurrence" { 0 } else { 1 };
+            a_sev.cmp(&b_sev).then_with(|| b.note_hit_count.cmp(&a.note_hit_count))
         });
 
+        // 沉睡条目直接由 SQLite 实时过滤查询
+        let mut dormant_notes: Vec<RsiDormantNoteItem> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, project, title, updated_at, exposed_count
+                     FROM notes
+                     WHERE scope = 'personal'
+                       AND pinned = 0
+                       AND hit_count = 0
+                       AND exposed_count >= ?1
+                     ORDER BY exposed_count DESC, updated_at ASC",
+                )
+                .map_err(|e| format!("查询沉睡笔记失败: {e}"))?;
+            let rows = stmt
+                .query_map(params![DORMANT_EXPOSURE_THRESHOLD], |row| {
+                    Ok(RsiDormantNoteItem {
+                        note_id: row.get(0)?,
+                        project: row.get(1)?,
+                        title: row.get(2)?,
+                        updated_at: row.get(3)?,
+                        exposed_count: row.get(4)?,
+                    })
+                })
+                .map_err(|e| format!("映射沉睡笔记失败: {e}"))?;
+            for item in rows.flatten() {
+                if pending_note_ids.contains(&item.note_id)
+                    || dismissed_pairs
+                        .contains(&format!("dormant:{}", item.note_id.to_ascii_lowercase()))
+                {
+                    continue;
+                }
+                dormant_notes.push(item);
+                if dormant_notes.len() >= 30 {
+                    break;
+                }
+            }
+        }
+
+        // 合并轻量实时计算的托管 Skill 副本 drift 项
+        let home_dir = self.resolve_home_dir();
+        skill_issues.extend(crate::skill_hub::compute_skill_drift_issues(
+            &self.data_dir,
+            &home_dir,
+        ));
+
         Ok(RsiHealthReport {
-            checked_at: now_str(),
-            total_notes: summaries.len(),
+            checked_at: last_checked_at,
+            total_notes,
             total_hits,
             global_note_count,
             dismissal_feedback_count,
-            dirty_clue_count,
+            dirty_clue_count: 0,
             stale_anchors,
             recurring_pitfalls,
             dormant_notes,
@@ -9322,7 +8897,7 @@ fn contains_ascii_repo_token(haystack_lower: &str, token_lower: &str) -> bool {
 
 /// 判定单篇笔记是否应按「多仓未克隆全的子仓上下文」豁免无前缀路径与符号检测：
 /// 若绑定本地目录名已等于 `project` 本身，则历史外部参考仓记录不再误伤主仓笔记，
-/// 仅当笔记显式提及同 owner/同前缀子仓名或 `xxscreeps` 时才视作跨子仓笔记。
+/// 仅当笔记显式提及同 owner/同前缀子仓名时才视作跨子仓笔记。
 pub(crate) fn is_note_multi_repo_scoped(
     project: &str,
     dirs: &[String],
@@ -9363,7 +8938,7 @@ pub(crate) fn is_note_multi_repo_scoped(
         .filter(|p| p.len() >= 4)
         .map(|p| p.to_string());
 
-    let mut sub_repo_names: Vec<String> = vec!["xxscreeps".to_string()];
+    let mut sub_repo_names: Vec<String> = Vec::new();
     for rid in repo_identities {
         if let Some((owner, repo)) = split_repo_identity_owner_and_name(rid) {
             let repo_lower = repo.to_ascii_lowercase();
@@ -10293,11 +9868,6 @@ impl SevoStore {
         project_path: Option<&str>,
     ) -> Result<BootstrapPack, String> {
         let all_projects = self.list_projects()?;
-        let habits: Vec<String> = self
-            .list_habits()?
-            .into_iter()
-            .map(|h| h.rule_text)
-            .collect();
 
         let (resolved_project, mut matched_by) =
             self.resolve_project_for_bootstrap(project, project_path, &all_projects);
@@ -10505,7 +10075,6 @@ impl SevoStore {
             matched_by,
             pinned_rules,
             note_map,
-            habits,
             all_projects,
             detected_tech_tags,
             global_injected_count,
@@ -10613,7 +10182,6 @@ impl SevoStore {
                 query: q_trimmed.to_string(),
                 resolved_project,
                 items: Vec::new(),
-                matched_habits: Vec::new(),
             });
         };
 
@@ -10781,37 +10349,169 @@ impl SevoStore {
             }
         }
 
-        // Match user habits that overlap with salient query tokens
-        let mut matched_habits = Vec::new();
-        if let Ok(habits) = self.list_habits() {
-            for h in habits {
-                let hay = h.rule_text.to_ascii_lowercase();
-                let mut ascii_hits = 0usize;
-                let mut cjk_hits = 0usize;
-                for tok in &tokens {
-                    if hay.contains(&tok.raw) {
-                        if tok.is_ascii {
-                            ascii_hits += 1;
-                        } else {
-                            cjk_hits += 1;
-                        }
-                    }
-                }
-                if ascii_hits >= 1 || cjk_hits >= 2 || (tokens.len() == 1 && cjk_hits >= 1) {
-                    matched_habits.push(h.rule_text);
-                    if matched_habits.len() >= 3 {
-                        break;
-                    }
-                }
-            }
-        }
-
         Ok(RecallResult {
             query: q_trimmed.to_string(),
             resolved_project,
             items: scored,
-            matched_habits,
         })
+    }
+
+    /// 基于现有 SQLite FTS5 (`notes_fts`) 多列加权 BM25 为知识库自清粗筛最相近的非置顶个人笔记候选
+    pub(crate) fn recall_similar_personal_notes_for_hygiene(
+        &self,
+        project: Option<&str>,
+        query_text: &str,
+        exclude_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<HygieneNoteCandidate>, String> {
+        let project_filter = project.map(str::trim).filter(|s| !s.is_empty());
+        let mut tokens = extract_recall_tokens(query_text.trim());
+        if let Some(proj) = project_filter {
+            if proj != "通用" {
+                let mut self_terms: HashSet<String> = HashSet::new();
+                let proj_lower = proj.to_ascii_lowercase();
+                self_terms.insert(proj_lower.clone());
+                for part in proj_lower.split(['-', '_', '.', ' ', '/']) {
+                    let clean = part.trim();
+                    if clean.len() >= 3 {
+                        self_terms.insert(clean.to_string());
+                    }
+                }
+                tokens.retain(|t| !self_terms.contains(&t.raw));
+            }
+        }
+        let query_token_count = tokens.len();
+        let Some(fts_expr) = build_fts_recall_query(&tokens) else {
+            return Ok(Vec::new());
+        };
+        let scoped_fts_expr = format!("{{title_tokens hint_tokens body_tokens}} : ({fts_expr})");
+
+        let limit = limit.clamp(1, 20);
+        let fetch_limit = (limit * 4).clamp(16, 48) as i64;
+        let total_notes: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE scope = 'personal' AND pinned = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let mut sql = String::from(
+            "SELECT n.id, n.project, n.title, n.content, n.file_path, n.version, n.pinned, n.hit_count, n.updated_at, n.trigger_hint,
+                    bm25(notes_fts, 0.0, 0.0, 1.5, 6.0, 3.5, 1.0) AS rank
+             FROM notes_fts f
+             JOIN notes n ON n.id = f.note_id
+             WHERE notes_fts MATCH ?1
+               AND n.scope = 'personal'
+               AND n.pinned = 0",
+        );
+        let mut param_values: Vec<String> = vec![scoped_fts_expr];
+        let mut idx = 2;
+        if let Some(proj) = project_filter {
+            sql.push_str(&format!(" AND LOWER(n.project) = LOWER(?{idx})"));
+            param_values.push(proj.to_string());
+            idx += 1;
+        }
+        if let Some(excl) = exclude_id.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND n.id != ?{idx}"));
+            param_values.push(excl.to_string());
+            idx += 1;
+        }
+        sql.push_str(&format!(
+            " ORDER BY rank ASC, n.updated_at DESC LIMIT ?{idx}"
+        ));
+
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("准备去重候选检索失败: {e}"))?;
+        let mut params_refs: Vec<&dyn rusqlite::ToSql> = param_values
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
+        params_refs.push(&fetch_limit);
+
+        let rows = stmt
+            .query_map(params_refs.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, u32>(5)?,
+                    row.get::<_, i64>(6)? != 0,
+                    row.get::<_, u32>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, f64>(10).unwrap_or(0.0),
+                ))
+            })
+            .map_err(|e| format!("执行去重候选检索失败: {e}"))?;
+
+        let mut out: Vec<HygieneNoteCandidate> = Vec::new();
+        for row in rows {
+            let (id, _item_project, title, db_content, file_path, version, pinned, hit_count, updated_at, raw_hint, bm25_raw) =
+                row.map_err(|e| format!("读取去重候选失败: {e}"))?;
+            let content = fs::read_to_string(&file_path).unwrap_or(db_content);
+            let trigger_hint = effective_trigger_hint(&raw_hint, &title, &content);
+            let title_hay = format!("{} {}", title, trigger_hint).to_ascii_lowercase();
+            let full_hay = format!("{} {}", title_hay, content.to_ascii_lowercase());
+
+            let mut matched_tokens = 0usize;
+            let mut title_hits = 0usize;
+            let mut matched_ascii = 0usize;
+            for tok in &tokens {
+                if full_hay.contains(&tok.raw) {
+                    matched_tokens += 1;
+                    if tok.is_ascii {
+                        matched_ascii += 1;
+                    }
+                    if title_hay.contains(&tok.raw) {
+                        title_hits += 1;
+                    }
+                }
+            }
+            if matched_tokens == 0 {
+                continue;
+            }
+
+            let bm25_pos = (-bm25_raw).max(0.0);
+            let effective_bm25_pos = if total_notes <= 4 && bm25_pos < 0.1 {
+                (title_hits as f64) * 3.0 + (matched_ascii as f64) * 2.5 + (matched_tokens as f64)
+            } else {
+                bm25_pos
+            };
+            let bm25_norm = effective_bm25_pos / (effective_bm25_pos + 5.0);
+            let denom = (query_token_count.min(8) as f64).max(1.0);
+            let coverage = ((matched_tokens as f64) / denom).min(1.0);
+            let score = (0.70 * bm25_norm + 0.30 * coverage).clamp(0.0, 1.0);
+
+            out.push(HygieneNoteCandidate {
+                note_id: id,
+                title,
+                version,
+                pinned,
+                hit_count,
+                updated_at,
+                char_count: content.chars().count(),
+                score,
+                matched_tokens,
+                title_hits,
+                matched_ascii,
+            });
+        }
+
+        out.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.matched_tokens.cmp(&a.matched_tokens))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        out.truncate(limit);
+        Ok(out)
     }
 
     pub fn collect_skill_project_inputs(&self) -> Result<Vec<SkillProjectInput>, String> {
@@ -11309,7 +11009,7 @@ impl SevoStore {
         Ok(hashes)
     }
 
-    /// Export all local personal notes (with revision hash chains) and personal habits.
+    /// Export all local personal notes (with revision hash chains).
     /// Deliberately excludes `project_mappings`, `clues`, and `team` notes.
     pub fn export_personal_sync_snapshot(&self) -> Result<PersonalSyncSnapshot, String> {
         let cfg = self.get_p2p_config()?;
@@ -11361,16 +11061,6 @@ impl SevoStore {
             });
         }
 
-        let habits = self
-            .list_habits()?
-            .into_iter()
-            .map(|h| PersonalSyncHabit {
-                rule_text: h.rule_text,
-                source_reason: h.source_reason,
-                created_at: h.created_at,
-            })
-            .collect();
-
         let project_identities = self.list_project_identities().unwrap_or_default();
 
         let mut tomb_stmt = self
@@ -11398,7 +11088,6 @@ impl SevoStore {
         Ok(PersonalSyncSnapshot {
             device_name: cfg.device_name,
             notes,
-            habits,
             project_identities,
             deleted_notes,
         })
@@ -11432,36 +11121,7 @@ impl SevoStore {
             let _ = self.apply_synced_project_identities(&snapshot.project_identities, None)?;
         }
 
-        // 1. Merge personal habits (idempotent by UNIQUE rule_text)
-        for habit in &snapshot.habits {
-            let rule = habit.rule_text.trim();
-            if rule.is_empty() {
-                continue;
-            }
-            let reason = if habit.source_reason.trim().is_empty() {
-                format!("同步自设备「{peer_label}」")
-            } else {
-                habit.source_reason.trim().to_string()
-            };
-            let created = if habit.created_at.trim().is_empty() {
-                now.as_str()
-            } else {
-                habit.created_at.trim()
-            };
-            let inserted = self
-                .conn
-                .execute(
-                    "INSERT OR IGNORE INTO habits (rule_text, source_reason, created_at)
-                     VALUES (?1, ?2, ?3)",
-                    params![rule, reason, created],
-                )
-                .map_err(|e| format!("合并整理习惯失败: {e}"))?;
-            if inserted > 0 {
-                report.added_habits += 1;
-            }
-        }
-
-        // 2. Load existing local personal notes keyed by (project, slug)
+        // 1. Load existing local personal notes keyed by (project, slug)
         struct LocalPersonalRow {
             id: String,
             title: String,
@@ -12740,12 +12400,10 @@ mod tests {
         assert_eq!(overview.pending_count, 0);
         assert_eq!(overview.personal_note_count, 0);
         assert_eq!(overview.team_note_count, 0);
-        assert_eq!(overview.habit_count, 0);
         assert_eq!(overview.last_synced_at.len(), 5);
         assert_eq!(overview.last_synced_at.as_bytes()[2], b':');
         assert_eq!(store.get_setting("team_version", "0").unwrap(), "0");
         assert!(store.list_proposals().unwrap().is_empty());
-        assert!(store.list_habits().unwrap().is_empty());
         assert!(store.search_notes(None, None, None).unwrap().is_empty());
         assert!(store.get_team_state().unwrap().inbox.is_empty());
     }
@@ -13265,38 +12923,31 @@ mod tests {
             .expect("query busy_timeout");
         assert_eq!(timeout, 5000);
 
-        // Seed a habit and mark proposal as needs_rewrite to verify MCP prepare_change & resubmit_rejected flow
-        store_desktop
-            .add_habit("涉及字段或脚本改动时，必须标明源码或脚本文件路径")
-            .expect("add habit");
+        // Mark proposal as needs_rewrite to verify MCP prepare_change & resubmit_rejected flow
         store_desktop
             .conn
             .execute(
-                "UPDATE proposals SET reject_reason = '缺源码出处', needs_rewrite = 1, revision_count = 1 WHERE id = 'prop-client-identity'",
+                "UPDATE proposals SET reject_reason = '篇幅过长请精简', needs_rewrite = 1, revision_count = 1 WHERE id = 'prop-client-identity'",
                 [],
             )
             .expect("mark needs_rewrite");
 
-        // MCP prepare_change sees both habits, existing notes, and the rejected proposal
+        // MCP prepare_change sees existing notes and the rejected proposal
         let prep = store_mcp
             .prepare_change("桌面客户端", Some("上报"))
             .expect("prepare change");
-        assert!(!prep.habits.is_empty());
         assert!(!prep.existing_notes.is_empty());
         assert!(prep
             .rejected_proposals
             .iter()
-            .any(|r| r.proposal_id == "prop-client-identity" && r.reject_reason == "缺源码出处"));
+            .any(|r| r.proposal_id == "prop-client-identity" && r.reject_reason == "篇幅过长请精简"));
 
-        // Resubmit missing source ref must fail self-check
-        let err_missing_src = store_mcp
-            .resubmit_rejected(
-                "prop-client-identity",
-                "- PC 端：`pc_client_id`\n- 移动端：`mobile_device_id`（移动端独立通道）",
-                None,
-            )
-            .expect_err("missing source reference should fail");
-        assert!(err_missing_src.contains("源码或脚本出处"));
+        // Resubmit exceeding length limit must fail self-check
+        let too_long = "- 补充过长说明：请务必区分多端标识字段并完整记录各端通道。".repeat(25);
+        let err_too_long = store_mcp
+            .resubmit_rejected("prop-client-identity", &too_long, None)
+            .expect_err("overlong rewrite should fail self-check");
+        assert!(err_too_long.contains("篇幅检查"));
 
         // Resubmit with source ref succeeds and clears needs_rewrite
         let resubmitted = store_mcp
@@ -13588,7 +13239,6 @@ mod tests {
         let store = SevoStore::open(tmp.path.clone()).expect("open store");
         store.seed_demo_data().expect("seed demo data");
 
-        let habits_before = store.list_habits().unwrap().len();
         let note_before = store
             .read_note("personal-cloud-console-elk-domains")
             .unwrap()
@@ -13600,11 +13250,10 @@ mod tests {
             .expect_err("missing proposal must fail");
         assert!(missing_err.contains("未找到"));
 
-        // 2. 忽略待处理建议：删除提案，不写习惯，不改笔记
+        // 2. 忽略待处理建议：删除提案，不改笔记
         store
             .dismiss_proposal("prop-remove-old-domain")
             .expect("dismiss proposal");
-        assert_eq!(store.list_habits().unwrap().len(), habits_before);
         assert_eq!(
             store
                 .read_note("personal-cloud-console-elk-domains")
@@ -13634,46 +13283,6 @@ mod tests {
 
         // 再次清理返回 0
         assert_eq!(store.clear_approved_proposals().unwrap(), 0);
-    }
-
-    #[test]
-    fn test_update_habit_in_place_and_validates_input() {
-        let tmp = TempDirGuard::new("update-habit");
-        let store = SevoStore::open(tmp.path.clone()).expect("open store");
-
-        let h1 = store.add_habit("结论先行，给出具体字段名").expect("add h1");
-        let h2 = store.add_habit("跨端问题分开说明").expect("add h2");
-
-        // 空白校验
-        assert!(store.update_habit(h1.id, "   ").is_err());
-
-        // 重复校验
-        let dup_err = store
-            .update_habit(h1.id, "跨端问题分开说明")
-            .expect_err("duplicate habit rule must fail");
-        assert!(dup_err.contains("已存在"));
-
-        // 不存在 ID 校验
-        let missing_err = store
-            .update_habit(999999, "新规则")
-            .expect_err("missing habit id must fail");
-        assert!(missing_err.contains("未找到"));
-
-        // 正常原地修改
-        let updated = store
-            .update_habit(h1.id, "  结论先行，直接附带字段名与文件路径  ")
-            .expect("update h1");
-        assert_eq!(updated.id, h1.id);
-        assert_eq!(updated.rule_text, "结论先行，直接附带字段名与文件路径");
-        assert_eq!(updated.source_reason, h1.source_reason);
-        assert_eq!(updated.created_at, h1.created_at);
-
-        let all = store.list_habits().unwrap();
-        assert_eq!(all.len(), 2);
-        assert!(all.iter().any(|h| h.id == h2.id));
-        assert!(all
-            .iter()
-            .any(|h| h.id == h1.id && h.rule_text == "结论先行，直接附带字段名与文件路径"));
     }
 
     #[test]
@@ -14337,7 +13946,6 @@ mod tests {
         store
             .add_project_path("统一交易平台", &mapped_repo.to_string_lossy())
             .expect("bind mapped_repo");
-        store.add_habit("结论先行，给出真实文件路径").expect("habit");
 
         let pinned_note = store
             .create_note(
@@ -14380,7 +13988,6 @@ mod tests {
         assert!(pack_mapped.pinned_rules[0].digest.chars().count() <= 280);
         assert_eq!(pack_mapped.note_map.len(), 2);
         assert!(pack_mapped.note_map[0].pinned);
-        assert_eq!(pack_mapped.habits, vec!["结论先行，给出真实文件路径"]);
         assert!(pack_mapped.all_projects.contains(&"统一交易平台".to_string()));
         assert!(pack_mapped.all_projects.contains(&"solo-worker".to_string()));
 
@@ -14648,9 +14255,9 @@ mod tests {
             params!["clue-uuid-2"],
         );
 
-        // Before hit: get_rsi_health_report silently sanitizes dirty clues (dirty_clue_count == 0)
+        // Before hit: refresh_rsi_diagnostics silently sanitizes dirty clues (dirty_clue_count == 0)
         // and detects recurrence via symbol anchor as recall_miss
-        let r1 = store.get_rsi_health_report().expect("rsi report 1");
+        let r1 = store.refresh_rsi_diagnostics().expect("rsi report 1");
         assert_eq!(r1.dirty_clue_count, 0);
         let rec1 = r1
             .recurring_pitfalls
@@ -14661,7 +14268,7 @@ mod tests {
 
         // Record a hit on p_note -> clue created_at (2099) >= last_hit_at -> must flip to post_hit_recurrence!
         store.record_note_hits(&[p_note.id.clone()]).expect("record hit");
-        let r2 = store.get_rsi_health_report().expect("rsi report 2");
+        let r2 = store.refresh_rsi_diagnostics().expect("rsi report 2");
         assert_eq!(r2.dirty_clue_count, 0);
         let rec2 = r2
             .recurring_pitfalls
@@ -14695,7 +14302,7 @@ mod tests {
     #[test]
     fn test_rsi_stale_anchor_dismiss_and_note_update_restore() {
         let tmp = TempDirGuard::new("rsi-stale-anchor-dismiss");
-        let repo_dir = tmp.path.join("screeps-bot");
+        let repo_dir = tmp.path.join("demo-bot");
         fs::create_dir_all(repo_dir.join("src/utils/pathing")).expect("mkdir repo");
         fs::write(
             repo_dir.join("src/utils/pathing/cost-matrix.ts"),
@@ -14705,36 +14312,36 @@ mod tests {
 
         let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
         store
-            .add_project_path("screeps-bot", &repo_dir.to_string_lossy())
+            .add_project_path("demo-bot", &repo_dir.to_string_lossy())
             .expect("bind local repo");
 
-        // Record 2 distinct repo identities for screeps-bot with only 1 bound local dir -> multi_repo_project = true for sibling sub-repo note
+        // Record 2 distinct repo identities for demo-bot with only 1 bound local dir -> multi_repo_project = true for sibling sub-repo note
         store
             .conn
             .execute(
                 "INSERT OR REPLACE INTO project_identities (repo_identity, project, manual, updated_at)
-                 VALUES (?1, 'screeps-bot', 1, '2026-12-05 10:00:00'), (?2, 'screeps-bot', 1, '2026-12-05 10:00:00')",
-                params!["github.com/user/screeps-bot", "github.com/user/screeps-engine"],
+                 VALUES (?1, 'demo-bot', 1, '2026-12-05 10:00:00'), (?2, 'demo-bot', 1, '2026-12-05 10:00:00')",
+                params!["github.com/user/demo-bot", "github.com/user/demo-engine"],
             )
             .expect("insert project identities");
 
         let note_missing = store
             .create_note(
-                "screeps-bot",
+                "demo-bot",
                 "寻路工具迁移记录",
                 "# 寻路工具迁移记录\n\n- 保留 `src/utils/pathing/cost-matrix.ts`，清理旧 `src/utils/utilities.ts`。\n",
             )
             .expect("create missing note");
         let _note_engine = store
             .create_note(
-                "screeps-bot",
-                "官方引擎 screeps-engine tick 调度",
-                "# 官方引擎 screeps-engine tick 调度\n\n- 参考 `screeps-engine` 仓 `controllers/tick.js`。\n",
+                "demo-bot",
+                "官方引擎 demo-engine tick 调度",
+                "# 官方引擎 demo-engine tick 调度\n\n- 参考 `demo-engine` 仓 `controllers/tick.js`。\n",
             )
             .expect("create engine note");
         let _note_remote = store
             .create_note(
-                "screeps-bot",
+                "demo-bot",
                 "飞牛 NAS 看板部署",
                 "# 飞牛 NAS 看板部署\n\n- 通过 `ssh fnos` 更新 `dashboards-src/build_dashboards.py`。\n",
             )
@@ -14759,7 +14366,7 @@ mod tests {
             report2.stale_anchors
         );
 
-        // Updating note content via save_note clears stale_anchor dismissal and restores detection
+        // Updating note content via save_note clears stale_anchor dismissal and restores detection upon refresh
         store
             .save_note(
                 &note_missing.id,
@@ -14768,14 +14375,14 @@ mod tests {
                 Some("更新引用路径"),
             )
             .expect("save note");
-        let report3 = store.get_rsi_health_report().expect("report 3");
+        let report3 = store.refresh_rsi_diagnostics().expect("report 3");
         assert_eq!(report3.stale_anchors.len(), 1);
         assert_eq!(
             report3.stale_anchors[0].missing_anchors,
             vec!["src/utils/new-missing.ts".to_string()]
         );
 
-        // Dismiss again, then approve a revision proposal -> must also clear dismissal and restore detection
+        // Dismiss again, then approve a revision proposal -> must also clear dismissal and restore detection upon refresh
         store
             .dismiss_rsi_recurrence("stale_anchor", &note_missing.id)
             .expect("dismiss stale_anchor again");
@@ -14783,7 +14390,7 @@ mod tests {
 
         let submit = store
             .submit_change(SubmitChangeInput {
-                project: "screeps-bot".to_string(),
+                project: "demo-bot".to_string(),
                 kind: "修正".to_string(),
                 title: "更新寻路路径".to_string(),
                 scene: "测试批准提案恢复检测".to_string(),
@@ -14800,7 +14407,7 @@ mod tests {
         store
             .approve_proposal(&submit.proposal.id)
             .expect("approve proposal");
-        let report5 = store.get_rsi_health_report().expect("report 5");
+        let report5 = store.refresh_rsi_diagnostics().expect("report 5");
         assert_eq!(report5.stale_anchors.len(), 1);
         assert_eq!(
             report5.stale_anchors[0].missing_anchors,
@@ -15245,9 +14852,6 @@ mod tests {
                 "# 样式构建说明\n\n使用 Tailwind CSS v4 构建组件样式。\n",
             )
             .unwrap();
-        store
-            .add_habit("禁止使用 npm install，统一改用 pnpm install")
-            .unwrap();
 
         // 1. Natural language conversational query with filler words still hits high-signal note
         let res = store
@@ -15268,16 +14872,7 @@ mod tests {
         let after_read = store.read_note(&n_pay.id).unwrap();
         assert_eq!(after_read.hit_count, 1);
 
-        // 2. Habit matching works on natural language query
-        let res_habit = store
-            .recall_memories("请帮我把脚本里的 npm 依赖命令统一一下", None, None, None, 5, false)
-            .unwrap();
-        assert!(res_habit
-            .matched_habits
-            .iter()
-            .any(|h| h.contains("pnpm install")));
-
-        // 3. Unrelated short chatter returns empty (noise floor)
+        // 2. Unrelated short chatter returns empty (noise floor)
         let res_noise = store
             .recall_memories("好的谢谢继续", None, None, None, 5, false)
             .unwrap();
@@ -15704,7 +15299,6 @@ mod tests {
                 updated_at: "2099-01-01 00:00:00".to_string(),
                 revision_hashes: vec![],
             }],
-            habits: vec![],
             project_identities: vec![],
             deleted_notes: vec![],
         };
@@ -15717,7 +15311,6 @@ mod tests {
         let stale_remote_tomb_snap = PersonalSyncSnapshot {
             device_name: "NodeB".to_string(),
             notes: vec![],
-            habits: vec![],
             project_identities: vec![],
             deleted_notes: vec![PersonalSyncTombstone {
                 project: "整点".to_string(),
@@ -15846,176 +15439,6 @@ mod tests {
     }
 
     #[test]
-    fn test_startup_migration_v063_retires_fragments_idempotently() {
-        let tmp = TempDirGuard::new("migration-v063");
-        let data_dir = tmp.path.clone();
-
-        // 1. Initialize store, then reset migration flag & seed legacy pre-v0.6.3 state
-        let store = SevoStore::open(data_dir.clone()).expect("open initial store");
-        store
-            .conn
-            .execute(
-                "DELETE FROM settings WHERE key = 'migration_v063_retire_fragments_v1'",
-                [],
-            )
-            .unwrap();
-
-        // (1) Legacy 仓库规则 pending clue + pending proposal linked only to 仓库规则 clues
-        store
-            .conn
-            .execute(
-                "INSERT INTO proposals (id, kind, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, status, created_at)
-                 VALUES ('prop-repo-1', 'create', '旧仓库规则提案', 'sevo', '', 'repo-rule', 'ctx', '', 'after', 'after', '', 'pending', '2026-12-01 00:00:00')",
-                [],
-            )
-            .unwrap();
-        store
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
-                 VALUES ('clue-repo-linked', 'cursor_and_repo_rules', 'repo:1', 'sevo', '仓库规则', '仓库规则提案源线索', 'summary', '[\"AGENTS.md\"]', 'snippet', 'converted', 'prop-repo-1', '2026-12-01 00:00:00')",
-                [],
-            )
-            .unwrap();
-        store
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
-                 VALUES ('clue-repo-pending', 'cursor_and_repo_rules', 'repo:2', 'sevo', '仓库规则', '待审仓库规则线索', 'summary', '[\"CLAUDE.md\"]', 'snippet', 'pending', NULL, '2026-12-01 00:00:00')",
-                [],
-            )
-            .unwrap();
-
-        // (2) Legacy fragmented zcode_memory /memory/foo.md clue + cursor (and Windows backslash variant)
-        store
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
-                 VALUES ('clue-zcode-frag', 'zcode_memory', 'memhash:oldfrag1', 'sevo', '外部记忆', 'ZCode 记忆：背景', 'summary', '[\"~/.zcode/cli/memories/projects/sevo/memory/foo.md\"]', 'snippet', 'pending', NULL, '2026-12-01 00:00:00')",
-                [],
-            )
-            .unwrap();
-        store
-            .conn
-            .execute(
-                "INSERT INTO source_cursors (source, locator, mtime_ms, byte_offset, last_seq, extra_json, updated_at)
-                 VALUES ('zcode_memory', '/Users/demo/.zcode/cli/memories/projects/sevo/memory/foo.md', 1000, 128, 0, '{}', '2026-12-01 00:00:00')",
-                [],
-            )
-            .unwrap();
-        // Global AGENTS.md cursor (not under /memory/) must be preserved
-        store
-            .conn
-            .execute(
-                "INSERT INTO source_cursors (source, locator, mtime_ms, byte_offset, last_seq, extra_json, updated_at)
-                 VALUES ('zcode_memory', '/Users/demo/.zcode/AGENTS.md', 1000, 64, 0, '{}', '2026-12-01 00:00:00')",
-                [],
-            )
-            .unwrap();
-
-        // (3) Normal tspace/mcp session clue & pending proposal must remain untouched
-        store
-            .conn
-            .execute(
-                "INSERT INTO proposals (id, kind, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, status, created_at)
-                 VALUES ('prop-sess-1', 'create', '正常会话提案', 'sevo', '', 'normal-fix', 'ctx', '', 'after', 'after', '', 'pending', '2026-12-01 00:00:00')",
-                [],
-            )
-            .unwrap();
-        store
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
-                 VALUES ('clue-tspace-ok', 'tspace', 'tspace:1', 'sevo', '踩坑排障', '正常排障线索', 'summary', '[\"src/store.rs\"]', 'snippet', 'pending', NULL, '2026-12-01 00:00:00')",
-                [],
-            )
-            .unwrap();
-        store
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
-                 VALUES ('clue-mcp-linked', 'mcp', 'mcp:1', 'sevo', '用户纠正', '正常 MCP 线索', 'summary', '[\"src/lib.rs\"]', 'snippet', 'converted', 'prop-sess-1', '2026-12-01 00:00:00')",
-                [],
-            )
-            .unwrap();
-        drop(store);
-
-        // 2. Reopen store -> triggers startup migration automatically
-        let migrated = SevoStore::open(data_dir.clone()).expect("reopen triggers migration");
-        assert_eq!(
-            migrated
-                .get_setting("migration_v063_retire_fragments_v1", "")
-                .unwrap(),
-            "1"
-        );
-
-        let proposals = migrated.list_proposals().unwrap();
-        assert!(
-            !proposals.iter().any(|p| p.id == "prop-repo-1"),
-            "dismissed proposal must be hidden from list_proposals()"
-        );
-        let (repo_prop, _, _) = migrated.get_proposal_raw("prop-repo-1").unwrap();
-        assert_eq!(repo_prop.status, "dismissed");
-        assert_eq!(
-            repo_prop.reject_reason.as_deref(),
-            Some("版本升级自动归档：仓库静态规则不再重复抄录")
-        );
-        let sess_prop = proposals.iter().find(|p| p.id == "prop-sess-1").unwrap();
-        assert_eq!(sess_prop.status, "pending");
-
-        let all_clues = migrated.list_clues(Some("all")).unwrap();
-        let repo_pending = all_clues.iter().find(|c| c.id == "clue-repo-pending").unwrap();
-        assert_eq!(repo_pending.status, "dismissed");
-        assert_eq!(repo_pending.triage_status, "dismissed");
-        assert_eq!(
-            repo_pending.triage_reason,
-            "版本升级自动归档：仓库静态规则不再重复抄录"
-        );
-
-        let frag_clue = all_clues.iter().find(|c| c.id == "clue-zcode-frag").unwrap();
-        assert_eq!(frag_clue.status, "dismissed");
-        assert_eq!(frag_clue.triage_status, "dismissed");
-        assert_eq!(
-            frag_clue.triage_reason,
-            "版本升级自动归档：旧版切碎的主题记忆卡已改为整卡采集"
-        );
-
-        let normal_clue = all_clues.iter().find(|c| c.id == "clue-tspace-ok").unwrap();
-        assert_eq!(normal_clue.status, "pending");
-
-        assert!(migrated
-            .get_source_cursor(
-                "zcode_memory",
-                "/Users/demo/.zcode/cli/memories/projects/sevo/memory/foo.md"
-            )
-            .unwrap()
-            .is_none());
-        assert!(migrated
-            .get_source_cursor("zcode_memory", "/Users/demo/.zcode/AGENTS.md")
-            .unwrap()
-            .is_some());
-
-        // 3. Insert a new whole-card zcode_memory clue after migration and reopen -> idempotent, must NOT dismiss new clue
-        migrated
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
-                 VALUES ('clue-zcode-whole', 'zcode_memory', 'memhash:whole1', 'sevo', '外部记忆', 'ZCode 记忆：foo', 'summary', '[\"~/.zcode/cli/memories/projects/sevo/memory/foo.md\"]', 'whole card body', 'pending', NULL, '2026-12-05 00:00:00')",
-                [],
-            )
-            .unwrap();
-        drop(migrated);
-
-        let reopened_again = SevoStore::open(data_dir).expect("second reopen is idempotent");
-        let after_clues = reopened_again.list_clues(Some("pending")).unwrap();
-        let whole_clue = after_clues
-            .iter()
-            .find(|c| c.id == "clue-zcode-whole")
-            .expect("new whole-card clue must survive second open");
-        assert_eq!(whole_clue.status, "pending");
-    }
-
-    #[test]
     fn test_submit_change_supersedes_existing_pending_proposal_for_same_note() {
         let tmp = TempDirGuard::new("submit-supersede-same-note");
         let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
@@ -16099,10 +15522,10 @@ mod tests {
     }
 
     #[test]
-    fn test_approve_proposal_retires_stale_sibling_drafts_and_startup_migration_v065() {
-        let tmp = TempDirGuard::new("approve-retire-and-v065");
+    fn test_approve_proposal_retires_stale_sibling_drafts() {
+        let tmp = TempDirGuard::new("approve-retire-siblings");
         let data_dir = tmp.path.join("sevo-data");
-        let store = SevoStore::open(data_dir.clone()).expect("open store");
+        let store = SevoStore::open(data_dir).expect("open store");
 
         let note1 = store
             .create_note(
@@ -16112,7 +15535,7 @@ mod tests {
             )
             .expect("create note1");
 
-        // Simulate legacy DB with two pending 修正 proposals targeting note1
+        // Two pending 修正 proposals targeting note1
         store
             .conn
             .execute(
@@ -16136,46 +15559,6 @@ mod tests {
             .filter(|p| p.status == "pending")
             .collect();
         assert!(remaining_after_approve.is_empty());
-
-        // Now test startup migration v0.6.5 retiring stale pending 修正 whose target note already advanced
-        let note2 = store
-            .create_note("sevo", "笔记二", "# 笔记二\n\n最新正文 v2。\n")
-            .expect("create note2");
-        store
-            .conn
-            .execute(
-                "UPDATE notes SET updated_at = '2026-12-05 12:00:00' WHERE id = ?1",
-                params![note2.id],
-            )
-            .unwrap();
-        store
-            .conn
-            .execute(
-                "INSERT INTO proposals (id, kind, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, status, created_at)
-                 VALUES
-                 ('prop-stale-v065', '修正', '过时修正', 'sevo', ?1, '', 'ctx', '已被替换的旧内容 v1', '新内容', '', '', 'pending', '2026-12-01 00:00:00'),
-                 ('prop-dismissed-v065', '新增', '历史忽略', 'sevo', '', 'old-dismissed', 'ctx', '', 'body', '', '', 'dismissed', '2026-12-01 00:00:00')",
-                params![note2.id],
-            )
-            .unwrap();
-        store
-            .conn
-            .execute(
-                "DELETE FROM settings WHERE key = 'migration_v065_retire_stale_duplicate_proposals_v1'",
-                [],
-            )
-            .unwrap();
-        drop(store);
-
-        let reopened = SevoStore::open(data_dir).expect("reopen triggers v065 migration");
-        assert_eq!(
-            reopened
-                .get_setting("migration_v065_retire_stale_duplicate_proposals_v1", "")
-                .unwrap(),
-            "1"
-        );
-        assert!(reopened.get_proposal_raw("prop-stale-v065").is_err());
-        assert!(reopened.get_proposal_raw("prop-dismissed-v065").is_err());
     }
 
     #[test]
@@ -16246,10 +15629,10 @@ mod tests {
     }
 
     #[test]
-    fn test_whole_note_rewrite_approve_and_migration_v066_sync_h1_title() {
-        let tmp = TempDirGuard::new("v066-sync-h1-title");
+    fn test_whole_note_rewrite_approve_sync_h1_title() {
+        let tmp = TempDirGuard::new("sync-h1-title");
         let data_dir = tmp.path.join("sevo-data");
-        let store = SevoStore::open(data_dir.clone()).expect("open store");
+        let store = SevoStore::open(data_dir).expect("open store");
 
         let note = store
             .create_note(
@@ -16288,48 +15671,6 @@ mod tests {
         assert!(
             hits.iter().any(|h| h.id == note.id && h.title == "整点公开站 1Panel 部署与 R2 下载"),
             "FTS and note title should reflect new H1 heading after whole-note rewrite"
-        );
-
-        let legacy = store
-            .create_note(
-                "zhengdian",
-                "遗留旧标题",
-                "# 对齐后的新标题\n\n- 正文内容。\n",
-            )
-            .expect("create legacy note");
-        store
-            .conn
-            .execute(
-                "UPDATE notes SET title = '遗留旧标题' WHERE id = ?1",
-                params![legacy.id],
-            )
-            .expect("simulate lagging DB title");
-        store
-            .conn
-            .execute(
-                "DELETE FROM settings WHERE key = 'migration_v066_sync_note_h1_titles_v1'",
-                [],
-            )
-            .expect("reset v066 migration flag");
-        drop(store);
-
-        let reopened = SevoStore::open(data_dir).expect("reopen triggers v066 migration");
-        assert_eq!(
-            reopened
-                .get_setting("migration_v066_sync_note_h1_titles_v1", "")
-                .unwrap(),
-            "1"
-        );
-        let migrated = reopened.read_note(&legacy.id).expect("read migrated note");
-        assert_eq!(migrated.title, "对齐后的新标题");
-        let fts_hits = reopened
-            .search_notes(Some("对齐后的新标题"), Some("personal"), Some("zhengdian"))
-            .expect("search migrated title in fts");
-        assert!(
-            fts_hits
-                .iter()
-                .any(|h| h.id == legacy.id && h.title == "对齐后的新标题"),
-            "FTS must be updated by migration_v066_sync_note_h1_titles_v1"
         );
     }
 
@@ -16428,93 +15769,8 @@ mod tests {
     }
 
     #[test]
-    fn test_migration_v068_cleans_busy_conflict_false_error_logs() {
-        let tmp = TempDirGuard::new("migration-v068-clean-busy-logs");
-        let store = SevoStore::open(tmp.path.clone()).expect("open store");
-
-        let seeded_logs = vec![
-            AutomationRunLog {
-                id: "run-busy-err".to_string(),
-                started_at: "2026-12-05 19:57:20".to_string(),
-                finished_at: "2026-12-05 19:57:22".to_string(),
-                trigger: "manual_curate".to_string(),
-                ok: false,
-                summary: "高质量提炼失败：正在提炼线索中，请稍候".to_string(),
-                scanned_added: 0,
-                triaged_kept: 0,
-                triaged_dismissed: 0,
-                proposals_created: 0,
-                auto_applied_count: 0,
-                gate_held_count: 0,
-                fast_engine_used: String::new(),
-                quality_engine_used: String::new(),
-                error: "正在提炼线索中，请稍候".to_string(),
-            },
-            AutomationRunLog {
-                id: "run-real-err".to_string(),
-                started_at: "2026-12-05 19:50:00".to_string(),
-                finished_at: "2026-12-05 19:50:05".to_string(),
-                trigger: "auto".to_string(),
-                ok: false,
-                summary: "高质量提炼失败：模型调用超时".to_string(),
-                scanned_added: 0,
-                triaged_kept: 0,
-                triaged_dismissed: 0,
-                proposals_created: 0,
-                auto_applied_count: 0,
-                gate_held_count: 0,
-                fast_engine_used: String::new(),
-                quality_engine_used: String::new(),
-                error: "模型调用超时".to_string(),
-            },
-            AutomationRunLog {
-                id: "run-ok".to_string(),
-                started_at: "2026-12-05 19:40:00".to_string(),
-                finished_at: "2026-12-05 19:40:10".to_string(),
-                trigger: "auto".to_string(),
-                ok: true,
-                summary: "初筛 3 条".to_string(),
-                scanned_added: 1,
-                triaged_kept: 2,
-                triaged_dismissed: 1,
-                proposals_created: 1,
-                auto_applied_count: 0,
-                gate_held_count: 0,
-                fast_engine_used: "fast".to_string(),
-                quality_engine_used: "quality".to_string(),
-                error: String::new(),
-            },
-        ];
-        let raw = serde_json::to_string(&seeded_logs).expect("serialize logs");
-        store
-            .set_setting("automation_run_logs_json", &raw)
-            .expect("write seeded logs");
-        store
-            .set_setting("migration_v068_clean_busy_conflict_run_logs_v1", "")
-            .expect("reset migration flag");
-
-        store
-            .run_startup_data_migrations()
-            .expect("run migration v068");
-
-        let after = store
-            .list_automation_run_logs()
-            .expect("list logs after migration");
-        assert_eq!(after.len(), 2);
-        assert!(after.iter().all(|l| l.id != "run-busy-err"));
-        assert!(after.iter().any(|l| l.id == "run-real-err"));
-        assert!(after.iter().any(|l| l.id == "run-ok"));
-        assert_eq!(
-            store
-                .get_setting("migration_v068_clean_busy_conflict_run_logs_v1", "")
-                .expect("read migration flag"),
-            "1"
-        );
-    }
-
-    #[test]
-    fn test_passive_collected_clue_yields_to_recent_mcp_clue_and_migration_v068_retires_retriggered_skill() {
-        let tmp = TempDirGuard::new("mcp-suppress-and-v068-retire");
+    fn test_passive_collected_clue_yields_to_recent_mcp_clue() {
+        let tmp = TempDirGuard::new("mcp-suppress-passive");
         let repo_dir = tmp.path.join("sevo");
         fs::create_dir_all(repo_dir.join("scripts")).expect("create scripts dir");
         fs::write(repo_dir.join("scripts/deploy_web.sh"), "#!/bin/sh\necho ok\n")
@@ -16574,226 +15830,17 @@ mod tests {
             unrelated.is_some(),
             "unrelated passive clue must not be suppressed"
         );
-
-        // 2. migration_v068_retire_retriggered_skill_proposals_v1 deletes pending skill proposal
-        //    whose linked clues all predate an already-approved skill proposal for the same slug.
-        store
-            .conn
-            .execute(
-                "INSERT INTO proposals (id, kind, target_type, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, summary_json, status, created_at)
-                 VALUES ('prop-skill-approved', '修正', 'skill', 'Release Workflow', '通用', '', 'release-workflow', '', '', '# approved', '', 'release', '[]', 'approved', '2026-12-05 12:00:00')",
-                [],
-            )
-            .expect("insert approved skill proposal");
-        store
-            .conn
-            .execute(
-                "INSERT INTO proposals (id, kind, target_type, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, summary_json, status, created_at)
-                 VALUES ('prop-skill-retriggered', '修正', 'skill', 'Release Workflow Retriggered', '通用', '', 'release-workflow', '', '', '# stale', '', 'release', '[]', 'pending', '2026-12-05 13:00:00')",
-                [],
-            )
-            .expect("insert retriggered pending skill proposal");
-        store
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, related_skill_slug)
-                 VALUES ('clue-old-skill', 'tspace', 'Sevo', '用户纠正', 'old skill clue', 'old summary', '[]', '', 'curated', 'prop-skill-retriggered', '2026-12-05 10:00:00', 'release-workflow')",
-                [],
-            )
-            .expect("insert old linked clue");
-
-        store
-            .conn
-            .execute(
-                "INSERT INTO proposals (id, kind, target_type, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, summary_json, status, created_at)
-                 VALUES ('prop-skill-fresh', '修正', 'skill', 'Release Workflow Fresh', '通用', '', 'release-workflow', '', '', '# fresh', '', 'release', '[]', 'pending', '2026-12-05 14:00:00')",
-                [],
-            )
-            .expect("insert fresh pending skill proposal");
-        store
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, related_skill_slug)
-                 VALUES ('clue-new-skill', 'tspace', 'Sevo', '用户纠正', 'new skill clue', 'new summary', '[]', '', 'curated', 'prop-skill-fresh', '2026-12-05 12:30:00', 'release-workflow')",
-                [],
-            )
-            .expect("insert new linked clue");
-
-        store
-            .set_setting("migration_v068_retire_retriggered_skill_proposals_v1", "")
-            .expect("reset v068 retire flag");
-        store
-            .run_startup_data_migrations()
-            .expect("run startup migrations");
-
-        let remaining_ids: Vec<String> = store
-            .list_proposals()
-            .expect("list proposals")
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
-        assert!(
-            !remaining_ids.iter().any(|id| id == "prop-skill-retriggered"),
-            "retriggered pending skill proposal must be deleted: {:?}",
-            remaining_ids
-        );
-        assert!(
-            remaining_ids.iter().any(|id| id == "prop-skill-fresh"),
-            "fresh pending skill proposal must be preserved: {:?}",
-            remaining_ids
-        );
-        assert!(
-            remaining_ids.iter().any(|id| id == "prop-skill-approved"),
-            "approved skill proposal must be preserved: {:?}",
-            remaining_ids
-        );
-        assert_eq!(
-            store
-                .get_setting("migration_v068_retire_retriggered_skill_proposals_v1", "")
-                .expect("read retire flag"),
-            "1"
-        );
     }
 
     #[test]
-    fn test_migration_v069_cleans_superseded_memory_clues_idempotently() {
-        let tmp = TempDirGuard::new("v069-mem-migration");
+    fn test_automation_settings_normalizes_triage_only_to_autonomous() {
+        let tmp = TempDirGuard::new("normalize-triage-only");
         let store = SevoStore::open(tmp.path.join("data")).expect("open store");
-
-        // 1. Seed duplicate pending clues across title / updated_title for the same section
-        store
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
-                 VALUES ('clue-mem-old', 'tspace_memory', 'memhash:old1', '博客管家', '外部记忆', 'TSpace 记忆：博客管家 · 发布规范', '旧摘要', '[]', '旧正文', 'pending', NULL, '2026-12-05 09:00:00')",
-                [],
-            )
-            .expect("insert old memory clue");
-        store
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at)
-                 VALUES ('clue-mem-new', 'tspace_memory', 'memhash:new2', '博客管家', '外部记忆', 'TSpace 记忆更新：博客管家 · 发布规范', '新摘要', '[]', '新正文', 'pending', NULL, '2026-12-05 11:00:00')",
-                [],
-            )
-            .expect("insert new memory clue");
-
-        // 2. Seed misrouted 宝可梦代肝 pending clue with project='通用' and related_note_id='personal-通用-old'
-        store
-            .conn
-            .execute(
-                "INSERT INTO clues (id, source, canonical_thread_id, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, related_note_id)
-                 VALUES ('clue-pokemon-misrouted', 'tspace_memory', 'memhash:poke1', '通用', '外部记忆', 'TSpace 记忆：宝可梦代肝 · 对战策略', '策略摘要', '[]', '正文', 'pending', NULL, '2026-12-05 10:00:00', 'personal-通用-old')",
-                [],
-            )
-            .expect("insert misrouted pokemon clue");
-
-        // Reset flag and run startup migrations twice to verify idempotency
-        store
-            .set_setting("migration_v069_clean_superseded_memory_clues_v1", "")
-            .expect("reset v069 flag");
-        store
-            .run_startup_data_migrations()
-            .expect("run v069 migration pass 1");
-        store
-            .run_startup_data_migrations()
-            .expect("run v069 migration pass 2");
-
-        let old_clue = store.get_clue("clue-mem-old").expect("get old clue");
-        assert_eq!(old_clue.status, "dismissed");
-        assert_eq!(old_clue.triage_status, "dismissed");
-        assert_eq!(old_clue.triage_reason, "已被同章节最新记忆更新覆盖");
-
-        let new_clue = store.get_clue("clue-mem-new").expect("get new clue");
-        assert_eq!(new_clue.status, "pending");
-
-        let poke_clue = store
-            .get_clue("clue-pokemon-misrouted")
-            .expect("get pokemon clue");
-        assert_eq!(poke_clue.status, "pending");
-        assert_eq!(poke_clue.project, "宝可梦代肝");
-        assert_eq!(poke_clue.related_note_id, "");
-
         assert_eq!(
-            store
-                .get_setting("migration_v069_clean_superseded_memory_clues_v1", "")
-                .expect("read v069 flag"),
-            "1"
-        );
-    }
-
-    #[test]
-    fn test_migration_v070_enable_autonomous_mode_v1() {
-        // 1. Fresh store defaults to "autonomous"
-        let tmp_fresh = TempDirGuard::new("v070-fresh-default");
-        let fresh_store = SevoStore::open(tmp_fresh.path.join("data")).expect("open fresh store");
-        assert_eq!(
-            fresh_store
-                .get_automation_settings()
-                .expect("fresh settings")
-                .mode,
+            store.get_automation_settings().expect("fresh settings").mode,
             "autonomous"
         );
 
-        // 2. Existing "full_pipeline" upgrades to "autonomous" while "manual" remains unchanged
-        let tmp_upgrade = TempDirGuard::new("v070-upgrade-full");
-        let up_store = SevoStore::open(tmp_upgrade.path.join("data")).expect("open upgrade store");
-        up_store
-            .save_automation_settings(&AutomationSettings {
-                mode: "full_pipeline".to_string(),
-                ..AutomationSettings::default()
-            })
-            .expect("save full_pipeline");
-        up_store
-            .set_setting("migration_v070_enable_autonomous_mode_v1", "")
-            .expect("reset v070 flag");
-        up_store
-            .run_startup_data_migrations()
-            .expect("run v070 migration");
-        assert_eq!(
-            up_store
-                .get_automation_settings()
-                .expect("reloaded settings")
-                .mode,
-            "autonomous"
-        );
-        assert_eq!(
-            up_store
-                .get_setting("migration_v070_enable_autonomous_mode_v1", "")
-                .expect("flag"),
-            "1"
-        );
-
-        let tmp_keep = TempDirGuard::new("v070-keep-manual");
-        let keep_store =
-            SevoStore::open(tmp_keep.path.join("data")).expect("open keep store");
-        keep_store
-            .save_automation_settings(&AutomationSettings {
-                mode: "manual".to_string(),
-                ..AutomationSettings::default()
-            })
-            .expect("save preserved mode");
-        keep_store
-            .set_setting("migration_v070_enable_autonomous_mode_v1", "")
-            .expect("reset v070 flag");
-        keep_store
-            .run_startup_data_migrations()
-            .expect("run v070 migration");
-        assert_eq!(
-            keep_store
-                .get_automation_settings()
-                .expect("reloaded preserved")
-                .mode,
-            "manual"
-        );
-    }
-
-    #[test]
-    fn test_migration_v074_retires_triage_only_mode_and_normalizes_settings() {
-        let tmp = TempDirGuard::new("v074-retire-triage-only");
-        let store = SevoStore::open(tmp.path.join("data")).expect("open store");
-
-        // 1. Legacy raw JSON with "triage_only" reads as "autonomous" and migration rewrites it
         let legacy_json = serde_json::json!({
             "mode": "triage_only",
             "scanIntervalMins": 15
@@ -16807,26 +15854,6 @@ mod tests {
             "autonomous"
         );
 
-        store
-            .set_setting("migration_v074_retire_triage_only_mode_v1", "")
-            .expect("reset v074 flag");
-        store
-            .run_startup_data_migrations()
-            .expect("run v074 migration");
-        assert_eq!(
-            store
-                .get_setting("migration_v074_retire_triage_only_mode_v1", "")
-                .expect("v074 flag"),
-            "1"
-        );
-        let stored_raw = store
-            .get_setting("automation_settings", "")
-            .expect("read persisted json");
-        let stored_val: serde_json::Value =
-            serde_json::from_str(&stored_raw).expect("parse persisted json");
-        assert_eq!(stored_val["mode"], "autonomous");
-
-        // 2. save_automation_settings normalizes "triage_only" to "autonomous"
         store
             .save_automation_settings(&AutomationSettings {
                 mode: "triage_only".to_string(),
@@ -17523,10 +16550,10 @@ mod tests {
     }
 
     #[test]
-    fn test_v072_session_usage_dedup_and_clean_slate_migration() {
-        let tmp = TempDirGuard::new("v072-migration");
+    fn test_session_usage_dedup_per_session() {
+        let tmp = TempDirGuard::new("session-usage-dedup");
         let data_dir = tmp.path.join("data");
-        let store = SevoStore::open(data_dir.clone()).expect("open store");
+        let store = SevoStore::open(data_dir).expect("open store");
 
         let pinned = store
             .create_note("sevo", "置顶规范", "# 置顶规范\n\n- 始终生效\n")
@@ -17536,7 +16563,7 @@ mod tests {
             .create_note("sevo", "普通条目", "# 普通条目\n\n- 按需点阅\n")
             .unwrap();
 
-        // 1. Session usage accounting: pinned never bumps hit/exposed; read bumps hit once per session
+        // Session usage accounting: pinned never bumps hit/exposed; read bumps hit once per session
         store
             .record_session_note_pinned("s1", "/tmp/sevo", &[pinned.id.clone()])
             .unwrap();
@@ -17558,272 +16585,6 @@ mod tests {
         let active = store.lookup_active_notes_for_session(Some("s1"), Some("/tmp/sevo"));
         assert!(active.contains(&pinned.id));
         assert!(active.contains(&normal.id));
-
-        // 2. Simulate legacy polluted state + legacy JSON files + legacy single-column notes_fts
-        fs::write(data_dir.join("hook_prompt_dedup.json"), "[]").unwrap();
-        fs::write(data_dir.join("session_injected_notes.json"), "[]").unwrap();
-        store
-            .conn
-            .execute(
-                "UPDATE notes SET hit_count = 13500, exposed_count = 42, last_hit_at = '2026-12-05 00:00:00'",
-                [],
-            )
-            .unwrap();
-        store
-            .conn
-            .execute_batch(
-                "DROP TABLE IF EXISTS notes_fts;
-                 CREATE VIRTUAL TABLE notes_fts USING fts5(
-                     note_id UNINDEXED,
-                     scope UNINDEXED,
-                     project,
-                     title,
-                     content,
-                     tokens,
-                     tokenize='unicode61'
-                 );",
-            )
-            .unwrap();
-        store
-            .set_setting("migration_v072_progressive_recall_clean_slate_v1", "")
-            .unwrap();
-        drop(store);
-
-        // Re-opening upgrades notes_fts schema, runs clean-slate migration, deletes legacy JSONs, and rebuilds FTS5
-        let reopened = SevoStore::open(data_dir.clone()).expect("reopen store");
-        let n_after = reopened.read_note(&normal.id).unwrap();
-        assert_eq!(n_after.hit_count, 0);
-        assert_eq!(n_after.exposed_count, 0);
-        assert_eq!(n_after.last_hit_at, "");
-        assert!(!data_dir.join("hook_prompt_dedup.json").exists());
-        assert!(!data_dir.join("session_injected_notes.json").exists());
-        let usage_count: i64 = reopened
-            .conn
-            .query_row("SELECT COUNT(*) FROM note_session_usage", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(usage_count, 0);
-        assert_eq!(
-            reopened
-                .get_setting("migration_v072_progressive_recall_clean_slate_v1", "")
-                .unwrap(),
-            "1"
-        );
-        // Upgraded multi-column FTS5 works immediately
-        let search_res = reopened.search_notes(Some("按需点阅"), Some("personal"), None).unwrap();
-        assert_eq!(search_res.len(), 1);
-        assert_eq!(search_res[0].id, normal.id);
-    }
-
-    #[test]
-    fn test_migration_v073_cleans_internal_curator_usage_recomputes_counts_and_updates_settings() {
-        let tmp = TempDirGuard::new("v073-clean-internal-loop");
-        let home_dir = tmp.path.join("home");
-        let data_dir = tmp.path.join("data");
-        let store = SevoStore::open_with_home(data_dir.clone(), home_dir.clone())
-            .expect("open store with home");
-
-        let pinned = store
-            .create_note("Sevo", "置顶规范", "# 置顶规范\n\n- 必守。\n")
-            .expect("create pinned");
-        store.toggle_note_pin(&pinned.id, true).unwrap();
-        let normal = store
-            .create_note("Sevo", "真实曝光笔记", "# 真实曝光笔记\n\n- 真实使用。\n")
-            .expect("create normal");
-
-        // Real user sessions (1 expose + 1 read)
-        store
-            .record_session_note_exposures("real-sess-1", "/Users/alice/workspace/sevo", &[normal.id.clone()])
-            .unwrap();
-        store
-            .record_session_note_read("real-sess-1", "/Users/alice/workspace/sevo", &normal.id)
-            .unwrap();
-
-        // Polluted internal curator temp cwds (Unix + Windows + sevo-curator + delegation_artifacts)
-        store
-            .record_session_note_exposures(
-                "curator-sess-1",
-                "/Users/alice/.sevo/temp/curator-123",
-                &[normal.id.clone()],
-            )
-            .unwrap();
-        store
-            .record_session_note_exposures(
-                "curator-sess-2",
-                r"C:\Users\alice\.sevo\temp\curator-456",
-                &[normal.id.clone()],
-            )
-            .unwrap();
-        store
-            .record_session_note_exposures(
-                "curator-sess-3",
-                "/tmp/sevo-curator-789",
-                &[normal.id.clone()],
-            )
-            .unwrap();
-        store
-            .record_session_note_read(
-                "curator-sess-4",
-                "/Users/alice/.canvas-dev/data/delegation_artifacts/chat-1",
-                &normal.id,
-            )
-            .unwrap();
-        // Also simulate pinned note polluted directly in DB
-        store
-            .conn
-            .execute(
-                "UPDATE notes SET exposed_count = 99 WHERE id = ?1",
-                params![pinned.id],
-            )
-            .unwrap();
-        assert_eq!(store.read_note(&normal.id).unwrap().exposed_count, 4);
-        assert_eq!(store.read_note(&normal.id).unwrap().hit_count, 2);
-
-        // Legacy antigravity engine override with args = ["acp"]
-        store
-            .save_curator_engine_override(&CuratorEngineConfigInput {
-                id: "antigravity".to_string(),
-                label: "Antigravity (agy)".to_string(),
-                protocol: "acp".to_string(),
-                command: "agy".to_string(),
-                args: vec!["acp".to_string()],
-                env: BTreeMap::new(),
-                model: "gemini-4-hydrogen".to_string(),
-                base_url: String::new(),
-                api_key: String::new(),
-                enabled: true,
-                note: String::new(),
-            })
-            .unwrap();
-
-        // Legacy spam error logs vs legitimate error/ok logs
-        let seeded_logs = vec![
-            AutomationRunLog {
-                id: "spam-1".to_string(),
-                started_at: "2026-12-06 10:00:00".to_string(),
-                finished_at: "2026-12-06 10:00:02".to_string(),
-                trigger: "hook_event".to_string(),
-                ok: false,
-                summary: "高质量提炼失败：未能从本机 CLI 输出中解析出合法的 JSON 审编结果".to_string(),
-                scanned_added: 0,
-                triaged_kept: 0,
-                triaged_dismissed: 0,
-                proposals_created: 0,
-                auto_applied_count: 0,
-                gate_held_count: 0,
-                fast_engine_used: String::new(),
-                quality_engine_used: "antigravity".to_string(),
-                error: "未能从本机 CLI 输出中解析出合法的 JSON 审编结果".to_string(),
-            },
-            AutomationRunLog {
-                id: "spam-2".to_string(),
-                started_at: "2026-12-06 10:00:05".to_string(),
-                finished_at: "2026-12-06 10:01:05".to_string(),
-                trigger: "hook_event".to_string(),
-                ok: false,
-                summary: "ACP 调用 session/new 连续 60 秒无响应".to_string(),
-                scanned_added: 0,
-                triaged_kept: 0,
-                triaged_dismissed: 0,
-                proposals_created: 0,
-                auto_applied_count: 0,
-                gate_held_count: 0,
-                fast_engine_used: String::new(),
-                quality_engine_used: "antigravity".to_string(),
-                error: "ACP 调用 session/new 连续 60 秒无响应".to_string(),
-            },
-            AutomationRunLog {
-                id: "real-err".to_string(),
-                started_at: "2026-12-06 10:02:00".to_string(),
-                finished_at: "2026-12-06 10:02:03".to_string(),
-                trigger: "auto".to_string(),
-                ok: false,
-                summary: "网络连接超时".to_string(),
-                scanned_added: 0,
-                triaged_kept: 0,
-                triaged_dismissed: 0,
-                proposals_created: 0,
-                auto_applied_count: 0,
-                gate_held_count: 0,
-                fast_engine_used: String::new(),
-                quality_engine_used: String::new(),
-                error: "网络连接超时".to_string(),
-            },
-            AutomationRunLog {
-                id: "real-ok".to_string(),
-                started_at: "2026-12-06 10:03:00".to_string(),
-                finished_at: "2026-12-06 10:03:05".to_string(),
-                trigger: "manual".to_string(),
-                ok: true,
-                summary: "巡检完成".to_string(),
-                scanned_added: 1,
-                triaged_kept: 1,
-                triaged_dismissed: 0,
-                proposals_created: 1,
-                auto_applied_count: 0,
-                gate_held_count: 0,
-                fast_engine_used: "fast".to_string(),
-                quality_engine_used: "quality".to_string(),
-                error: String::new(),
-            },
-        ];
-        store
-            .set_setting(
-                "automation_run_logs_json",
-                &serde_json::to_string(&seeded_logs).unwrap(),
-            )
-            .unwrap();
-
-        let mcp_cache_dir = home_dir
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("mcp")
-            .join("sevo_submit");
-        fs::create_dir_all(&mcp_cache_dir).unwrap();
-        fs::write(mcp_cache_dir.join("schema.json"), "{}").unwrap();
-
-        store
-            .set_setting("migration_v073_clean_internal_curator_loop_v1", "")
-            .unwrap();
-        store.run_startup_data_migrations().expect("run v073 migration");
-
-        // 1. Polluted usage records deleted; real user expose & hit preserved!
-        let n_after = store.read_note(&normal.id).unwrap();
-        assert_eq!(n_after.exposed_count, 1);
-        assert_eq!(n_after.hit_count, 1);
-        assert_eq!(store.read_note(&pinned.id).unwrap().exposed_count, 0);
-
-        let remaining_usage: i64 = store
-            .conn
-            .query_row("SELECT COUNT(*) FROM note_session_usage", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(remaining_usage, 2); // 1 real expose + 1 real read
-
-        // 2. Antigravity args updated in-place
-        let (overrides, _) = store.get_curator_engine_overrides().unwrap();
-        let agy = overrides.iter().find(|e| e.id == "antigravity").unwrap();
-        assert_eq!(
-            agy.args,
-            vec![
-                "acp".to_string(),
-                "--include-default-customizations=false".to_string()
-            ]
-        );
-        assert_eq!(agy.model, "gemini-4-hydrogen");
-
-        // 3. Spam logs cleaned while real error & ok logs preserved
-        let after_logs = store.list_automation_run_logs().unwrap();
-        assert_eq!(after_logs.len(), 2);
-        assert!(after_logs.iter().any(|l| l.id == "real-err"));
-        assert!(after_logs.iter().any(|l| l.id == "real-ok"));
-
-        // 4. Old MCP cache removed
-        assert!(!mcp_cache_dir.exists());
-        assert_eq!(
-            store
-                .get_setting("migration_v073_clean_internal_curator_loop_v1", "")
-                .unwrap(),
-            "1"
-        );
     }
 
     #[test]
@@ -18023,7 +16784,7 @@ mod tests {
     #[test]
     fn test_v075_historical_reference_repos_do_not_suppress_primary_repo_detection() {
         let tmp = TempDirGuard::new("v075-multi-repo-ref-guard");
-        let repo_dir = tmp.path.join("screeps-bot");
+        let repo_dir = tmp.path.join("demo-bot");
         fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
         fs::write(
             repo_dir.join("src/main.ts"),
@@ -18033,48 +16794,49 @@ mod tests {
 
         let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
         store
-            .add_project_path("screeps-bot", &repo_dir.to_string_lossy())
+            .add_project_path("demo-bot", &repo_dir.to_string_lossy())
             .expect("bind primary repo");
 
-        // Primary repo + external reference repos + one same-owner sibling sub-repo
+        // Primary repo + external reference repos + same-owner sibling sub-repos
         for rid in [
-            "github.com/zkl2333/screeps-bot",
-            "github.com/bencbartlett/overmind",
-            "github.com/screeps/engine",
-            "github.com/zkl2333/screeps-assistant",
+            "github.com/org/demo-bot",
+            "github.com/thirdparty/ref-framework",
+            "github.com/thirdparty/engine",
+            "github.com/org/demo-adapter",
+            "github.com/org/demo-assistant",
         ] {
             store
                 .conn
                 .execute(
                     "INSERT OR REPLACE INTO project_identities (repo_identity, project, manual, updated_at)
-                     VALUES (?1, 'screeps-bot', 0, '2026-12-06 10:00:00')",
+                     VALUES (?1, 'demo-bot', 0, '2026-12-06 10:00:00')",
                     params![rid],
                 )
                 .expect("insert repo identity");
         }
 
-        // 1. Primary repo note with dead symbol & missing unprefixed path MUST be detected (not suppressed by overmind/screeps/engine)
+        // 1. Primary repo note with missing unprefixed path & dead symbol MUST be isolated by bootstrap and path flagged in UI stale_anchors
         let n_dead = store
             .create_note(
-                "screeps-bot",
-                "废弃 `_rampartBackoff` 调度",
-                "# 废弃 `_rampartBackoff` 调度\n\n- 原实现在 `roles/legacy-worker.ts` 中调用 `_rampartBackoff`。\n",
+                "demo-bot",
+                "废弃 `legacyBackoffHandler` 调度",
+                "# 废弃 `legacyBackoffHandler` 调度\n\n- 原实现在 `roles/legacy-worker.ts` 中调用 `legacyBackoffHandler`。\n",
             )
             .expect("create dead primary note");
 
-        // 2. Sibling sub-repo note mentioning xxscreeps or screeps-assistant MUST remain exempted
-        let n_xx = store
+        // 2. Sibling sub-repo notes mentioning demo-adapter or demo-assistant MUST remain exempted
+        let n_adapter = store
             .create_note(
-                "screeps-bot",
-                "xxscreeps 私有服兼容",
-                "# xxscreeps 私有服兼容\n\n- 仅 `xxscreeps` 引擎加载 `mods/compat.js` 与 `xxCustomHook`。\n",
+                "demo-bot",
+                "demo-adapter 私有兼容",
+                "# demo-adapter 私有兼容\n\n- 仅 `demo-adapter` 引擎加载 `mods/compat.js` 与 `adapterCustomHook`。\n",
             )
-            .expect("create xxscreeps note");
+            .expect("create demo-adapter note");
         let n_sib = store
             .create_note(
-                "screeps-bot",
-                "screeps-assistant 联动脚本",
-                "# screeps-assistant 联动脚本\n\n- 辅助仓 `screeps-assistant` 入口 `cli/sync.ts`。\n",
+                "demo-bot",
+                "demo-assistant 联动脚本",
+                "# demo-assistant 联动脚本\n\n- 辅助仓 `demo-assistant` 入口 `cli/sync.ts`。\n",
             )
             .expect("create sibling note");
 
@@ -18083,17 +16845,17 @@ mod tests {
             .stale_anchors
             .iter()
             .find(|s| s.note_id == n_dead.id)
-            .expect("primary note with dead path/symbol must appear in stale_anchors");
-        assert!(
-            stale_dead
-                .missing_anchors
-                .contains(&"symbol:_rampartBackoff".to_string()),
-            "expected symbol:_rampartBackoff in {:?}",
+            .expect("primary note with dead path must appear in stale_anchors");
+        // UI diagnostics only report deterministic missing relative paths (not unverified symbols)
+        assert_eq!(
+            stale_dead.missing_anchors,
+            vec!["roles/legacy-worker.ts".to_string()],
+            "expected missing relative path in {:?}",
             stale_dead.missing_anchors
         );
         assert!(
-            !report.stale_anchors.iter().any(|s| s.note_id == n_xx.id),
-            "xxscreeps note must remain exempted"
+            !report.stale_anchors.iter().any(|s| s.note_id == n_adapter.id),
+            "demo-adapter sibling sub-repo note must remain exempted"
         );
         assert!(
             !report.stale_anchors.iter().any(|s| s.note_id == n_sib.id),
@@ -18101,14 +16863,101 @@ mod tests {
         );
 
         let pack = store
-            .bootstrap_project(Some("screeps-bot"), Some(&repo_dir.to_string_lossy()))
-            .expect("bootstrap screeps-bot");
+            .bootstrap_project(Some("demo-bot"), Some(&repo_dir.to_string_lossy()))
+            .expect("bootstrap demo-bot");
         let map_ids: Vec<&str> = pack.note_map.iter().map(|n| n.note_id.as_str()).collect();
         assert!(
             !map_ids.contains(&n_dead.id.as_str()),
             "primary stale note must be isolated from bootstrap note_map"
         );
-        assert!(map_ids.contains(&n_xx.id.as_str()));
+        assert!(map_ids.contains(&n_adapter.id.as_str()));
         assert!(map_ids.contains(&n_sib.id.as_str()));
+    }
+
+    #[test]
+    fn test_rsi_diagnostics_persistence_o1_read_and_dynamic_invalidation() {
+        let tmp = TempDirGuard::new("rsi-diagnostics-o1");
+        let repo_dir = tmp.path.join("diag-app");
+        fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+        let target_file = repo_dir.join("src/live_mod.ts");
+        fs::write(&target_file, "export const liveMod = () => 1;\n").expect("write live_mod.ts");
+
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        store
+            .add_project_path("diag-app", &repo_dir.to_string_lossy())
+            .expect("bind repo");
+
+        let note = store
+            .create_note(
+                "diag-app",
+                "核心模块约定",
+                "# 核心模块约定\n\n- 入口位于 `src/live_mod.ts`，并且勿直接调用 `ghostSymOnlyInBackticks`。\n",
+            )
+            .expect("create note");
+
+        // 1. First read initializes rsi_last_checked_at via refresh_rsi_diagnostics
+        assert_eq!(store.get_setting("rsi_last_checked_at", "").unwrap(), "");
+        let r0 = store.get_rsi_health_report().expect("initial health report");
+        assert!(r0.stale_anchors.is_empty());
+        assert!(!store.get_setting("rsi_last_checked_at", "").unwrap().is_empty());
+
+        // 2. Delete file on disk AFTER snapshot -> immediate O(1) read still returns clean snapshot without scanning disk
+        fs::remove_file(&target_file).expect("remove live_mod.ts");
+        let r_cached = store.get_rsi_health_report().expect("cached O(1) read");
+        assert!(
+            r_cached.stale_anchors.is_empty(),
+            "get_rsi_health_report must read persisted diagnostics in O(1) without rescanning disk"
+        );
+
+        // 3. Explicit incremental refresh detects the missing file (and never reports unverified backtick symbol!)
+        let r_refreshed = store.refresh_rsi_diagnostics().expect("refresh diagnostics");
+        assert_eq!(r_refreshed.stale_anchors.len(), 1);
+        assert_eq!(
+            r_refreshed.stale_anchors[0].missing_anchors,
+            vec!["src/live_mod.ts".to_string()]
+        );
+
+        // 4. Pending proposal dynamically hides row in O(1) read; dismissing restores it in O(1) read
+        let prop = store
+            .submit_change(SubmitChangeInput {
+                project: "diag-app".to_string(),
+                kind: "修正".to_string(),
+                title: "修复路径".to_string(),
+                scene: "移除失效路径".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: Some("- 入口位于 `src/live_mod.ts`".to_string()),
+                after_text: "- 入口已迁移".to_string(),
+                trigger_hint: None,
+                force_draft: None,
+                source_clue_ids: None,
+                summary_points: None,
+            })
+            .expect("submit pending proposal")
+            .proposal;
+        assert!(store.get_rsi_health_report().unwrap().stale_anchors.is_empty());
+
+        store.dismiss_proposal(&prop.id).expect("dismiss pending");
+        assert_eq!(store.get_rsi_health_report().unwrap().stale_anchors.len(), 1);
+
+        // 5. Updating note version dynamically invalidates stale diagnostic row on O(1) read
+        store
+            .save_note(
+                &note.id,
+                "核心模块约定",
+                "# 核心模块约定\n\n- 已改用 `src/new_missing.ts`。\n",
+                None,
+            )
+            .expect("save note bumps version");
+        assert!(
+            store.get_rsi_health_report().unwrap().stale_anchors.is_empty(),
+            "version mismatch must invalidate old diagnostic row during O(1) read"
+        );
+        let r_rechecked = store.refresh_rsi_diagnostics().expect("recheck after note update");
+        assert_eq!(r_rechecked.stale_anchors.len(), 1);
+        assert_eq!(
+            r_rechecked.stale_anchors[0].missing_anchors,
+            vec!["src/new_missing.ts".to_string()]
+        );
     }
 }

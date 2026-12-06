@@ -93,7 +93,6 @@ struct PersonalSyncResponse {
     peer_added_notes: usize,
     peer_updated_notes: usize,
     peer_conflict_proposals: usize,
-    peer_added_habits: usize,
     #[serde(default)]
     peer_deleted_notes: usize,
 }
@@ -652,7 +651,6 @@ impl P2pManager {
                     pulled_notes: 0,
                     pushed_notes: 0,
                     conflict_proposals: 0,
-                    synced_habits: 0,
                     delivered_inbox_items: 0,
                     synced_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                 })
@@ -768,12 +766,11 @@ impl P2pManager {
             local_apply.added_notes + local_apply.updated_notes + local_apply.deleted_notes;
         let pushed_notes =
             resp.peer_added_notes + resp.peer_updated_notes + resp.peer_deleted_notes;
-        let synced_habits = local_apply.added_habits + resp.peer_added_habits;
         let conflict_proposals = local_apply.conflict_proposals;
 
         let status_text = if conflict_proposals > 0 {
             format!("已同步（{conflict_proposals} 篇并发冲突待确认）")
-        } else if pulled_notes > 0 || pushed_notes > 0 || synced_habits > 0 {
+        } else if pulled_notes > 0 || pushed_notes > 0 {
             format!("同步完成（拉取 {pulled_notes} / 推送 {pushed_notes}）")
         } else {
             "已是最新".to_string()
@@ -795,7 +792,6 @@ impl P2pManager {
             pulled_notes,
             pushed_notes,
             conflict_proposals,
-            synced_habits,
             delivered_inbox_items: 0,
             synced_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         })
@@ -970,7 +966,6 @@ impl P2pManager {
             pulled_notes,
             pushed_notes: 0,
             conflict_proposals,
-            synced_habits: 0,
             delivered_inbox_items,
             synced_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         })
@@ -1211,7 +1206,7 @@ async fn handle_personal_connection(conn: Connection, store: Arc<StdMutex<SevoSt
             apply_report.added_notes + apply_report.updated_notes + apply_report.deleted_notes;
         let status_text = if apply_report.conflict_proposals > 0 {
             format!("已同步（{} 篇并发冲突待确认）", apply_report.conflict_proposals)
-        } else if changed_notes + apply_report.added_habits > 0 {
+        } else if changed_notes > 0 {
             if apply_report.deleted_notes > 0
                 && apply_report.added_notes + apply_report.updated_notes == 0
             {
@@ -1238,7 +1233,6 @@ async fn handle_personal_connection(conn: Connection, store: Arc<StdMutex<SevoSt
             peer_added_notes: apply_report.added_notes,
             peer_updated_notes: apply_report.updated_notes,
             peer_conflict_proposals: apply_report.conflict_proposals,
-            peer_added_habits: apply_report.added_habits,
             peer_deleted_notes: apply_report.deleted_notes,
         }
     };
@@ -1283,7 +1277,7 @@ async fn handle_team_connection(conn: Connection, store: Arc<StdMutex<SevoStore>
 
     // Strict boundary: ONLY touch `scope == 'team'` notes and `team_inbox`
     // within the intersection of locally authorized projects and peer's shared projects.
-    // Never reads personal notes, clues, or personal habits, and never leaks unauthorized projects.
+    // Never reads personal notes or clues, and never leaks unauthorized projects.
     let response = {
         let Ok(guard) = store.lock() else {
             conn.close(500u32.into(), b"store lock error");
@@ -1988,7 +1982,7 @@ mod tests {
         let (store_a, mgr_a) = make_test_node(&dir_a.0, "Workstation-A");
         let (store_b, mgr_b) = make_test_node(&dir_b.0, "Laptop-B");
 
-        // Prepare Node A data: personal note with pin & trigger_hint, personal habit, and local repo mapping
+        // Prepare Node A data: personal note with pin & trigger_hint, and local repo mapping
         let note_a = {
             let s = store_a.lock().unwrap();
             let created = s
@@ -2001,7 +1995,6 @@ mod tests {
             s.toggle_note_pin(&created.id, true).unwrap();
             s.update_note_trigger(&created.id, "排查连接超时或重连失败时阅读")
                 .unwrap();
-            s.add_habit("结论直接给出字段名和命令").unwrap();
             s.add_project_path("SevoCore", "E:/machine-a-only/sevo-repo")
                 .unwrap();
             s.read_note(&created.id).unwrap()
@@ -2072,13 +2065,6 @@ mod tests {
             assert!(
                 synced_note.file_path.contains(&dir_b.0.to_string_lossy().to_string()),
                 "synced note must land in Node B's own data_dir"
-            );
-
-            // Verify habit synced
-            let habits_b = sb.list_habits().unwrap();
-            assert!(
-                habits_b.iter().any(|h| h.rule_text == "结论直接给出字段名和命令"),
-                "personal habit must sync to Node B"
             );
 
             // Verify project_mappings were NOT synced

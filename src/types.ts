@@ -3,7 +3,6 @@ export interface Overview {
   clueCount: number
   personalNoteCount: number
   teamNoteCount: number
-  habitCount: number
   lastSyncedAt: string
   sharedProjectCount: number
   dataDir: string
@@ -73,13 +72,6 @@ export interface SelfCheckResult {
   items: SelfCheckItem[]
   checkedAt: string
   warnings?: string[]
-}
-
-export interface Habit {
-  id: number
-  ruleText: string
-  sourceReason: string
-  createdAt: string
 }
 
 export interface NoteSummary {
@@ -529,7 +521,6 @@ export interface BootstrapPack {
   matchedBy: string
   pinnedRules: BootstrapPinnedItem[]
   noteMap: BootstrapIndexItem[]
-  habits: string[]
   allProjects: string[]
 }
 
@@ -611,7 +602,6 @@ export interface SyncPeerResult {
   pulledNotes: number
   pushedNotes: number
   conflictProposals: number
-  syncedHabits: number
   deliveredInboxItems: number
   syncedAt: string
 }

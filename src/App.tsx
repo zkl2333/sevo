@@ -565,7 +565,6 @@ export default function App() {
               proposals={ws.proposals}
               clues={ws.clues}
               curatorEngines={ws.curatorEngines}
-              habits={ws.habits}
               pushedNoteIds={ws.pushedNoteIds}
               busyId={ws.busyId}
               undoingProposalId={ws.undoingProposalId}
@@ -607,9 +606,6 @@ export default function App() {
               canStopAi={ws.aiCancellable}
               onStopAi={ws.aiCancellable ? () => void ws.handleStopAutomation() : undefined}
               onOpenRuns={() => handleOpenRuns()}
-              onAddHabit={ws.handleAddHabit}
-              onUpdateHabit={ws.handleUpdateHabit}
-              onDeleteHabit={ws.handleDeleteHabit}
               onOpenCuratorEngines={handleOpenCuratorEngines}
             />
           )}

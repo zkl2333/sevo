@@ -184,7 +184,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sevo_prepare_change",
-            "description": "自进化前置上下文拉取：在踩坑、发现旧知识有误或被用户纠正时先调用此工具。一次性返回用户全部整理习惯（habits）、该项目现有个人笔记片段（便于决定修正/新增/清理，避免重复新建），以及界面被打回待重写的提案与打回原因。",
+            "description": "自进化前置上下文拉取：在踩坑、发现旧知识有误或被用户纠正时先调用此工具。一次性返回该项目现有个人笔记片段（便于决定修正/新增/清理，避免重复新建），以及界面被打回待重写的提案与打回原因。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -206,7 +206,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sevo_submit_change",
-            "description": "提交知识库变更提案（修正/新增/清理）。入库前会执行硬自检（篇幅与整理习惯、原文命中校验）；自检不通过将直接拦截并返回具体原因，需修正后再提交。",
+            "description": "提交知识库变更提案（修正/新增/清理）。入库前会执行硬自检（篇幅与原文命中校验）；自检不通过将直接拦截并返回具体原因，需修正后再提交。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -268,7 +268,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sevo_resubmit_rejected",
-            "description": "重写被打回的待处理建议：在读取用户打回原因与最新整理习惯后，提交重新精炼后的 after_text 并执行自检。",
+            "description": "重写被打回的待处理建议：在读取用户打回原因后，提交重新精炼后的 after_text 并执行自检。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -333,7 +333,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sevo_list_clues",
-            "description": "总编 Agent 拉取待提炼线索列表，同时返回全部用户整理习惯（habits），便于核对源码后调用 sevo_submit_change(source_clue_ids) 生成正式提案或用 sevo_dismiss_clue 丢弃噪音。",
+            "description": "总编 Agent 拉取待提炼线索列表，便于核对源码后调用 sevo_submit_change(source_clue_ids) 生成正式提案或用 sevo_dismiss_clue 丢弃噪音。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -464,7 +464,6 @@ fn handle_tool_call_with_session(
                     "query": res.query,
                     "resolvedProject": res.resolved_project,
                     "items": res.items,
-                    "matchedHabits": res.matched_habits,
                     "hint": "以上为精简摘要；选中真正相关的条目后，请调用 sevo_read(note_id) 读取全文。",
                 }))),
                 Err(err) => Ok(tool_err(err)),
@@ -655,15 +654,10 @@ fn handle_tool_call_with_session(
                 Ok(list) => list,
                 Err(err) => return Ok(tool_err(err)),
             };
-            let habits = match store.list_habits() {
-                Ok(list) => list,
-                Err(err) => return Ok(tool_err(err)),
-            };
             Ok(tool_ok(json!({
                 "status": status,
                 "count": clues.len(),
                 "clues": clues,
-                "habits": habits,
             })))
         }
         "sevo_dismiss_clue" => {
@@ -1163,7 +1157,6 @@ mod tests {
             serde_json::from_str(clues_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(clues_payload["count"], 1);
-        assert!(clues_payload["habits"].is_array());
 
         let submit_resp = process_request(
             &store,
@@ -1309,7 +1302,6 @@ mod tests {
         store
             .add_project_path("订单中心", &repo_dir.to_string_lossy())
             .expect("bind repo");
-        store.add_habit("结论先行，给出具体字段名").expect("add habit");
 
         // Submit proposal with trigger_hint via MCP and approve it
         let submit_resp = process_request(
@@ -1401,7 +1393,6 @@ mod tests {
             1,
             "unpinned note in noteMap must record 1 exposure on sevo_bootstrap"
         );
-        assert_eq!(pack["habits"][0], "结论先行，给出具体字段名");
         assert!(pack["allProjects"]
             .as_array()
             .unwrap()

@@ -1451,19 +1451,7 @@ pub fn list_managed_skill_summaries(data_dir: &Path) -> Vec<(String, String, Str
     items
 }
 
-/// 客观 Skill RSI 健康检测（不依赖命中率）：
-/// 1. 路径/脚本锚点失效 (`stale_anchor`)
-/// 2. 流程踩坑复发 (`post_use_correction`)
-/// 3. 跨端镜像漂移 (`drift`)
-/// 4. 触发描述高度重叠 (`overlap`)
-pub fn compute_skill_rsi_issues(
-    data_dir: &Path,
-    home: &Path,
-    _store: &SevoStore,
-    repo_dirs: &[String],
-    recent_clues: &[Clue],
-) -> Vec<RsiSkillIssueItem> {
-    // 快路径：仅检查 `~/.sevo/skills` 下的已托管工作流 Skills，绝不触发全机 26+ Agent 未托管目录扫描
+fn collect_managed_skill_dirs(data_dir: &Path) -> Vec<(String, PathBuf)> {
     let croot = canonical_root(data_dir);
     if !croot.is_dir() {
         return Vec::new();
@@ -1483,26 +1471,89 @@ pub fn compute_skill_rsi_issues(
         }
         managed_dirs.push((slug, p));
     }
+    managed_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    managed_dirs
+}
+
+/// 轻量计算已托管工作流 Skill 的跨端镜像漂移 (`drift`)，仅做目录哈希比对，不扫描仓库源码
+pub fn compute_skill_drift_issues(data_dir: &Path, home: &Path) -> Vec<RsiSkillIssueItem> {
+    let managed_dirs = collect_managed_skill_dirs(data_dir);
     if managed_dirs.is_empty() {
         return Vec::new();
     }
-    managed_dirs.sort_by(|a, b| a.0.cmp(&b.0));
-
     let meta = load_meta(data_dir);
     let specs = resolve_all_agents(data_dir, home);
     let spec_by_id: BTreeMap<&str, &ResolvedAgentSpec> =
         specs.iter().map(|s| (s.id.as_str(), s)).collect();
 
     let mut issues = Vec::new();
+    for (slug, cdir) in managed_dirs {
+        let smeta = meta.workflow_skills.get(&slug);
+        let enabled = smeta.map(|m| m.enabled).unwrap_or(true);
+        let target_agents = smeta.map(|m| m.target_agents.as_slice()).unwrap_or(&[]);
+        if !enabled || target_agents.is_empty() {
+            continue;
+        }
+        let content = fs::read_to_string(cdir.join("SKILL.md")).unwrap_or_default();
+        let (name, _) = parse_skill_frontmatter(&content, &slug);
+        let (canonical_hash, _) = fnv1a_64_dir(&cdir);
+        let mut drifted_labels: Vec<String> = Vec::new();
+        for aid in target_agents {
+            let Some(spec) = spec_by_id.get(aid.as_str()) else {
+                continue;
+            };
+            let tdir = spec.skills_dir.join(&slug);
+            if !tdir.join("SKILL.md").is_file() {
+                drifted_labels.push(format!("{}(missing)", spec.label));
+            } else {
+                let (thash, _) = fnv1a_64_dir(&tdir);
+                if thash != canonical_hash {
+                    drifted_labels.push(format!("{}(drifted)", spec.label));
+                }
+            }
+        }
+        if !drifted_labels.is_empty() {
+            issues.push(RsiSkillIssueItem {
+                slug,
+                name,
+                issue_kind: "drift".to_string(),
+                reason: "多端 Agent 镜像与 Sevo 真源不一致或缺失".to_string(),
+                detail: drifted_labels.join(" · "),
+                missing_anchors: Vec::new(),
+                related_clue_id: String::new(),
+                related_clue_title: String::new(),
+                overlap_slug: String::new(),
+            });
+        }
+    }
+    issues
+}
+
+/// 客观 Skill RSI 健康检测（不依赖命中率）：
+/// 1. 路径/脚本锚点失效 (`stale_anchor`)
+/// 2. 流程踩坑复发 (`post_use_correction`)
+/// 3. 跨端镜像漂移 (`drift`)
+/// 4. 触发描述高度重叠 (`overlap`)
+pub fn compute_skill_rsi_issues(
+    data_dir: &Path,
+    home: &Path,
+    _store: &SevoStore,
+    repo_dirs: &[String],
+    recent_clues: &[Clue],
+) -> Vec<RsiSkillIssueItem> {
+    // 快路径：仅检查 `~/.sevo/skills` 下的已托管工作流 Skills，绝不触发全机 26+ Agent 未托管目录扫描
+    let managed_dirs = collect_managed_skill_dirs(data_dir);
+    if managed_dirs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut issues = compute_skill_drift_issues(data_dir, home);
     let mut skill_contents: Vec<(String, String, String, String, BTreeSet<String>)> = Vec::new();
 
     for (slug, cdir) in managed_dirs {
         let skill_md = cdir.join("SKILL.md");
         let content = fs::read_to_string(&skill_md).unwrap_or_default();
         let (name, description) = parse_skill_frontmatter(&content, &slug);
-        let smeta = meta.workflow_skills.get(&slug);
-        let enabled = smeta.map(|m| m.enabled).unwrap_or(true);
-        let target_agents = smeta.map(|m| m.target_agents.as_slice()).unwrap_or(&[]);
 
         // 1. 锚点失效检测：
         // - 先纳入 Skill 自身目录 `cdir`（识别包内自带的 `references/`、`scripts/` 等附属文件）；
@@ -1575,39 +1626,6 @@ pub fn compute_skill_rsi_issues(
                         });
                     }
                 }
-            }
-        }
-
-        // 2. 跨端镜像漂移（仅比对已勾选的目标 Agent，不扫未托管目录）
-        if enabled && !target_agents.is_empty() {
-            let (canonical_hash, _) = fnv1a_64_dir(&cdir);
-            let mut drifted_labels: Vec<String> = Vec::new();
-            for aid in target_agents {
-                let Some(spec) = spec_by_id.get(aid.as_str()) else {
-                    continue;
-                };
-                let tdir = spec.skills_dir.join(&slug);
-                if !tdir.join("SKILL.md").is_file() {
-                    drifted_labels.push(format!("{}(missing)", spec.label));
-                } else {
-                    let (thash, _) = fnv1a_64_dir(&tdir);
-                    if thash != canonical_hash {
-                        drifted_labels.push(format!("{}(drifted)", spec.label));
-                    }
-                }
-            }
-            if !drifted_labels.is_empty() {
-                issues.push(RsiSkillIssueItem {
-                    slug: slug.clone(),
-                    name: name.clone(),
-                    issue_kind: "drift".to_string(),
-                    reason: "多端 Agent 镜像与 Sevo 真源不一致或缺失".to_string(),
-                    detail: drifted_labels.join(" · "),
-                    missing_anchors: Vec::new(),
-                    related_clue_id: String::new(),
-                    related_clue_title: String::new(),
-                    overlap_slug: String::new(),
-                });
             }
         }
 

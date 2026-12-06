@@ -16,7 +16,6 @@ import type {
   CustomAgentInput,
   DiscoveredRepo,
   DropClueInput,
-  Habit,
   ImportFileInput,
   ImportMcpsResult,
   IngestState,
@@ -75,12 +74,6 @@ export const api = {
   dismissProposal: (proposalId: string) =>
     callCommand<void>('dismiss_proposal', { proposalId }),
   clearApprovedProposals: () => callCommand<number>('clear_approved_proposals'),
-
-  listHabits: () => callCommand<Habit[]>('list_habits'),
-  addHabit: (ruleText: string) => callCommand<Habit>('add_habit', { ruleText }),
-  updateHabit: (id: number, ruleText: string) =>
-    callCommand<Habit>('update_habit', { id, ruleText }),
-  deleteHabit: (id: number) => callCommand<void>('delete_habit', { id }),
 
   listProjects: () => callCommand<string[]>('list_projects'),
   listProjectMappings: () => callCommand<ProjectRuleGroup[]>('list_project_mappings'),
@@ -200,6 +193,7 @@ export const api = {
   cancelCurate: (runId: string) => callCommand<boolean>('cancel_curate', { runId }),
 
   getRsiHealthReport: () => callCommand<RsiHealthReport>('get_rsi_health_report'),
+  refreshRsiHealthReport: () => callCommand<RsiHealthReport>('refresh_rsi_health_report'),
   dismissRsiRecurrence: (clueId: string, targetId: string) =>
     callCommand<void>('dismiss_rsi_recurrence', { clueId, targetId }),
   sanitizeExistingClues: () => callCommand<SanitizeCluesResult>('sanitize_existing_clues'),

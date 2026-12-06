@@ -13,7 +13,6 @@ import type {
   CuratorEngineTestResult,
   DiscoveredRepo,
   DropClueInput,
-  Habit,
   ImportFileInput,
   ImportMcpsResult,
   IngestSourceStatus,
@@ -433,11 +432,6 @@ const proposalsDb: Proposal[] = [
     revisionCount: 0,
     createdAt: '2026-12-02 10:00:00',
   },
-]
-
-const habitsDb: Habit[] = [
-  { id: 2, ruleText: '涉及多端差异时，PC 与移动端分点写清', sourceReason: '初始习惯', createdAt: '2026-12-02 10:00:00' },
-  { id: 1, ruleText: '结论直接给字段名或命令，不写铺垫废话', sourceReason: '初始习惯', createdAt: '2026-12-02 10:00:00' },
 ]
 
 const cluesDb: Clue[] = [
@@ -1091,7 +1085,6 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         clueCount: cluesDb.filter((c) => c.status === 'pending').length,
         personalNoteCount: notesDb.filter((n) => n.scope === 'personal').length,
         teamNoteCount: notesDb.filter((n) => n.scope === 'team').length,
-        habitCount: habitsDb.length,
         lastSyncedAt,
         sharedProjectCount: projectSpacesDb.length,
         dataDir: '.sevo（浏览器预览模式）',
@@ -1118,7 +1111,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         checkedAt: '刚刚',
         items: [
           { key: 'length', label: '篇幅检查', passed: true, detail: '符合简洁标准' },
-          { key: 'regression', label: '回归检查', passed: true, detail: `通过 ${habitsDb.length} 条整理习惯校验` },
+          { key: 'regression', label: '回归检查', passed: true, detail: '通过基础规范校验' },
         ],
         warnings: [],
       } satisfies SelfCheckResult
@@ -1219,39 +1212,6 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       p.status = 'undone'
       p.undoneAt = '刚刚'
       return { ...p }
-    }
-    case 'list_habits':
-      return [...habitsDb]
-    case 'add_habit': {
-      const item: Habit = {
-        id: Date.now(),
-        ruleText: String(args.ruleText),
-        sourceReason: '手动添加',
-        createdAt: '刚刚',
-      }
-      habitsDb.unshift(item)
-      return item
-    }
-    case 'delete_habit': {
-      const idx = habitsDb.findIndex((h) => h.id === args.id)
-      if (idx >= 0) habitsDb.splice(idx, 1)
-      return undefined
-    }
-    case 'update_habit': {
-      const id = Number(args.id)
-      const trimmed = String(args.ruleText ?? '').trim()
-      if (!trimmed) {
-        throw new Error('习惯内容不能为空')
-      }
-      if (habitsDb.some((h) => h.ruleText === trimmed && h.id !== id)) {
-        throw new Error('已存在相同的整理习惯')
-      }
-      const habit = habitsDb.find((h) => h.id === id)
-      if (!habit) {
-        throw new Error(`未找到对应整理习惯: ${id}`)
-      }
-      habit.ruleText = trimmed
-      return { ...habit }
     }
     case 'dismiss_proposal': {
       const pid = String(args.proposalId ?? '')
@@ -1670,7 +1630,6 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           pinned: n.pinned,
           updatedAt: n.updatedAt,
         })),
-        habits: habitsDb.map((h) => h.ruleText),
         allProjects,
       } satisfies BootstrapPack
     }
@@ -2305,7 +2264,6 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         pulledNotes: 1,
         pushedNotes: 0,
         conflictProposals: 0,
-        syncedHabits: 0,
         deliveredInboxItems: 0,
         syncedAt: added.lastSyncedAt,
       } satisfies SyncPeerResult
@@ -2329,7 +2287,6 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         pulledNotes: 0,
         pushedNotes: 0,
         conflictProposals: 0,
-        syncedHabits: 0,
         deliveredInboxItems: 0,
         syncedAt,
       } satisfies SyncPeerResult
@@ -2349,7 +2306,6 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           pulledNotes: 0,
           pushedNotes: 0,
           conflictProposals: 0,
-          syncedHabits: 0,
           deliveredInboxItems: 0,
           syncedAt,
         }
@@ -2486,7 +2442,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         warnings: [],
       } satisfies TriageResult
     }
-    case 'get_rsi_health_report': {
+    case 'get_rsi_health_report':
+    case 'refresh_rsi_health_report': {
       const totalHits = notesDb.reduce((acc, n) => acc + (n.hitCount ?? 0), 0)
       const sampleRecurring = [
         {

@@ -116,10 +116,3 @@ pub fn seed_proposals() -> Vec<SeedProposal> {
         },
     ]
 }
-
-pub fn seed_habits() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("结论直接给字段名或命令，不写铺垫废话", "初始习惯"),
-        ("涉及多端差异时，PC 与移动端分点写清", "初始习惯"),
-    ]
-}

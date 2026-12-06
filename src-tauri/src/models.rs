@@ -9,7 +9,6 @@ pub struct Overview {
     pub clue_count: usize,
     pub personal_note_count: usize,
     pub team_note_count: usize,
-    pub habit_count: usize,
     pub last_synced_at: String,
     pub shared_project_count: usize,
     pub data_dir: String,
@@ -113,15 +112,6 @@ pub struct SelfCheckResult {
     pub checked_at: String,
     #[serde(default)]
     pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Habit {
-    pub id: i64,
-    pub rule_text: String,
-    pub source_reason: String,
-    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,7 +258,6 @@ pub struct RejectedProposalHint {
 #[serde(rename_all = "camelCase")]
 pub struct PrepareChangeResult {
     pub project: String,
-    pub habits: Vec<Habit>,
     pub existing_notes: Vec<PrepareChangeNote>,
     pub rejected_proposals: Vec<RejectedProposalHint>,
 }
@@ -572,7 +561,6 @@ pub struct BootstrapPack {
     pub matched_by: String,
     pub pinned_rules: Vec<BootstrapPinnedItem>,
     pub note_map: Vec<BootstrapIndexItem>,
-    pub habits: Vec<String>,
     pub all_projects: Vec<String>,
     #[serde(default)]
     pub detected_tech_tags: Vec<String>,
@@ -684,7 +672,6 @@ pub struct SyncPeerResult {
     pub pulled_notes: usize,
     pub pushed_notes: usize,
     pub conflict_proposals: usize,
-    pub synced_habits: usize,
     pub delivered_inbox_items: usize,
     pub synced_at: String,
 }
@@ -714,14 +701,6 @@ pub struct PersonalSyncNote {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PersonalSyncHabit {
-    pub rule_text: String,
-    pub source_reason: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PersonalSyncTombstone {
     pub project: String,
     pub slug: String,
@@ -735,7 +714,6 @@ pub struct PersonalSyncTombstone {
 pub struct PersonalSyncSnapshot {
     pub device_name: String,
     pub notes: Vec<PersonalSyncNote>,
-    pub habits: Vec<PersonalSyncHabit>,
     #[serde(default)]
     pub project_identities: Vec<SyncProjectIdentity>,
     #[serde(default)]
@@ -748,7 +726,6 @@ pub struct PersonalSyncApplyReport {
     pub updated_notes: usize,
     pub deleted_notes: usize,
     pub conflict_proposals: usize,
-    pub added_habits: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1086,7 +1063,7 @@ pub struct TriageProgressEvent {
 #[serde(rename_all = "camelCase")]
 pub struct RecallMemoryItem {
     pub id: String,
-    /// "note" | "habit"
+    /// "note"
     pub kind: String,
     pub title: String,
     pub project: String,
@@ -1104,5 +1081,4 @@ pub struct RecallResult {
     pub query: String,
     pub resolved_project: String,
     pub items: Vec<RecallMemoryItem>,
-    pub matched_habits: Vec<String>,
 }

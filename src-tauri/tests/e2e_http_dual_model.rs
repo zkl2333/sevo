@@ -497,7 +497,7 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
             "skill-dismiss-check",
         )
         .unwrap();
-    let rsi_with_extra = store.get_rsi_health_report().unwrap();
+    let rsi_with_extra = store.refresh_rsi_diagnostics().unwrap();
     assert!(rsi_with_extra
         .recurring_pitfalls
         .iter()
