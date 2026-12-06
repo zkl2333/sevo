@@ -1,6 +1,7 @@
 import type {
   AgentHubState,
   ApproveResult,
+  AutomationMode,
   AutomationRunLog,
   AutomationRuntimeState,
   AutomationSettings,
@@ -613,14 +614,18 @@ const curatorEnginesMock: CuratorEngineInfo[] = [
     args: [],
     env: {},
     model: '',
-    availableModels: [],
+    availableModels: [
+      { id: 'gpt-5.4', label: 'gpt-5.4', description: '' },
+      { id: 'gpt-5.3-codex', label: 'gpt-5.3-codex', description: '' },
+      { id: 'gpt-5.4-mini', label: 'gpt-5.4-mini', description: '' },
+    ],
     binaryPath: '/Users/dev/.local/bin/codex',
     available: true,
     enabled: true,
     preferred: false,
     builtin: true,
     customized: false,
-    note: '原生只读沙盒（codex exec --ephemeral）（预览模式）',
+    note: '原生只读沙盒 · codex exec --ephemeral',
   },
   {
     id: 'claude',
@@ -630,14 +635,18 @@ const curatorEnginesMock: CuratorEngineInfo[] = [
     args: [],
     env: {},
     model: '',
-    availableModels: [],
+    availableModels: [
+      { id: 'sonnet', label: 'Claude Sonnet', description: '' },
+      { id: 'opus', label: 'Claude Opus', description: '' },
+      { id: 'haiku', label: 'Claude Haiku', description: '' },
+    ],
     binaryPath: '',
     available: false,
     enabled: true,
     preferred: false,
     builtin: true,
     customized: false,
-    note: '本机未检测到 `claude` · 原生非交互模式（claude -p）',
+    note: '本机未检测到 `claude` · 原生非交互模式',
   },
 ]
 
@@ -2059,6 +2068,30 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         availableModels: e.availableModels.map((m) => ({ ...m })),
       }))
     }
+    case 'discover_curator_engine_models': {
+      const targetId = String(args.engineId ?? '')
+      const target = curatorEnginesMock.find((e) => e.id === targetId)
+      if (!target || !target.enabled) return []
+      if (target.protocol === 'acp' && target.binaryPath && target.availableModels.length === 0) {
+        target.availableModels = [
+          { id: `${target.id}-default`, label: `${target.label} Default`, description: '' },
+          { id: `${target.id}-pro`, label: `${target.label} Pro`, description: '' },
+        ]
+      }
+      if (
+        (target.protocol === 'openai_api' || target.protocol === 'anthropic_api') &&
+        target.baseUrl &&
+        target.availableModels.length === 0
+      ) {
+        const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:|\/|$)/i.test(
+          target.baseUrl
+        )
+        if (!isLocal && !target.apiKey) return []
+        const defaultId = target.model || 'deepseek-chat'
+        target.availableModels = [{ id: defaultId, label: defaultId, description: '' }]
+      }
+      return target.availableModels.map((m) => ({ ...m }))
+    }
     case 'test_curator_engine': {
       const targetId = String(args.engineId ?? '')
       const target = curatorEnginesMock.find((e) => e.id === targetId)
@@ -2336,12 +2369,13 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       return { ...automationSettingsDb }
     case 'save_automation_settings': {
       const next = args.settings as AutomationSettings
-      const mode =
-        next?.mode === 'triage_only' ||
-        next?.mode === 'full_pipeline' ||
-        next?.mode === 'autonomous'
-          ? next.mode
-          : 'manual'
+      const rawMode = String(next?.mode ?? '')
+      const mode: AutomationMode =
+        rawMode === 'full_pipeline'
+          ? 'full_pipeline'
+          : rawMode === 'autonomous' || rawMode === 'triage_only'
+            ? 'autonomous'
+            : 'manual'
       automationSettingsDb = {
         mode,
         scanIntervalMins: Math.min(Math.max(Number(next?.scanIntervalMins) || 15, 5), 24 * 60),

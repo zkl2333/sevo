@@ -342,7 +342,7 @@ export interface TriageProgressEvent {
   percent: number
 }
 
-export type AutomationMode = 'manual' | 'triage_only' | 'full_pipeline' | 'autonomous'
+export type AutomationMode = 'manual' | 'full_pipeline' | 'autonomous'
 export type ReasoningEffort = '' | 'off' | 'low' | 'medium' | 'high' | string
 
 export interface AutomationSettings {

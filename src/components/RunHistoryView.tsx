@@ -13,7 +13,6 @@ import {
   History,
   Layers,
   Loader2,
-  Play,
   Radar,
   Sparkles,
   Square,
@@ -35,10 +34,8 @@ export interface RunHistoryViewProps {
   aiBusy?: boolean
   aiBusyLabel?: string
   canStop?: boolean
-  canRunNow: boolean
   initialSelectedRunId?: string | null
   onInitialSelectedConsumed?: () => void
-  onRunNow: () => void
   onStop: () => void
   onOpenPending: () => void
   onOpenModels: () => void
@@ -139,10 +136,8 @@ export function RunHistoryView({
   aiBusy = false,
   aiBusyLabel = '',
   canStop = true,
-  canRunNow,
   initialSelectedRunId,
   onInitialSelectedConsumed,
-  onRunNow,
   onStop,
   onOpenPending,
   onOpenModels,
@@ -247,8 +242,8 @@ export function RunHistoryView({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            {running ? (
-              canStop ? (
+            {running &&
+              (canStop ? (
                 <Button variant="outline" size="sm" onClick={onStop}>
                   <Square className="size-3 fill-current" strokeWidth={2} />
                   <span>停止当前轮次</span>
@@ -258,19 +253,7 @@ export function RunHistoryView({
                   <Loader2 className="mr-1 inline size-3 animate-spin" strokeWidth={2} />
                   任务执行中
                 </Badge>
-              )
-            ) : (
-              <Button
-                variant="default"
-                size="sm"
-                disabled={!canRunNow}
-                onClick={onRunNow}
-                title="立即执行一轮采集、初筛与提炼"
-              >
-                <Play className="size-3 fill-current" strokeWidth={2} />
-                <span>立即跑一轮</span>
-              </Button>
-            )}
+              ))}
           </div>
         </div>
       ) : (
@@ -296,8 +279,8 @@ export function RunHistoryView({
                 下次检查 {runtime.nextRunAt}
               </span>
             )}
-            {running ? (
-              canStop ? (
+            {running &&
+              (canStop ? (
                 <Button variant="outline" size="sm" onClick={onStop}>
                   <Square className="size-3 fill-current" strokeWidth={2} />
                   <span>停止当前轮次</span>
@@ -307,19 +290,7 @@ export function RunHistoryView({
                   <Loader2 className="mr-1 inline size-3 animate-spin" strokeWidth={2} />
                   任务执行中
                 </Badge>
-              )
-            ) : (
-              <Button
-                variant="default"
-                size="sm"
-                disabled={!canRunNow}
-                onClick={onRunNow}
-                title="立即执行一轮采集、初筛与提炼"
-              >
-                <Play className="size-3 fill-current" strokeWidth={2} />
-                <span>立即跑一轮</span>
-              </Button>
-            )}
+              ))}
           </div>
         </header>
       )}
@@ -499,7 +470,7 @@ export function RunHistoryView({
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
               {runs.length === 0
-                ? '点击右上角「立即跑一轮」，或在总览开启半自动/全自动流水线后，每次执行战报都会清晰记录在这里。'
+                ? '每次后台自动整理或点击总览右上角「立即整理」后，运行明细都会记录在这里。'
                 : '切换筛选条件即可查看其他历史运行记录。'}
             </p>
           </div>
@@ -862,13 +833,6 @@ export function RunHistoryView({
                         )}
                         <span>{showRawError ? '收起原始返回' : '查看原始返回'}</span>
                       </button>
-
-                      {!running && canRunNow && (
-                        <Button variant="outline" size="xs" onClick={onRunNow} className="ml-auto">
-                          <Play className="size-3 fill-current" strokeWidth={2} />
-                          <span>重新跑一轮</span>
-                        </Button>
-                      )}
                     </div>
 
                     {showRawError && (

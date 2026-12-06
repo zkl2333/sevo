@@ -9,14 +9,12 @@ import {
   ChevronRight,
   History,
   Loader2,
-  Play,
   SlidersHorizontal,
   Sparkles,
   Square,
   Zap,
 } from 'lucide-react'
 import type {
-  AutomationMode,
   AutomationRuntimeState,
   AutomationSettings,
   CuratorEngineInfo,
@@ -36,7 +34,6 @@ interface AutomationPipelineCardProps {
   aiBusyLabel?: string
   saving: boolean
   onUpdateSettings: (next: AutomationSettings) => void
-  onRunNow: () => void
   onStop: () => void
   onOpenModels: () => void
   onOpenPending: () => void
@@ -78,7 +75,6 @@ export function AutomationPipelineCard({
   aiBusyLabel = '',
   saving,
   onUpdateSettings,
-  onRunNow,
   onStop,
   onOpenModels,
   onOpenPending,
@@ -118,20 +114,26 @@ export function AutomationPipelineCard({
     settings.qualityModel
   )
 
-  const modeOptions: { value: AutomationMode; label: string; hint: string }[] = [
-    { value: 'manual', label: '仅手动', hint: '关闭定时巡检，仅在手动触发时运行' },
-    { value: 'triage_only', label: '仅快筛', hint: '自动采集线索并由快模型完成初筛去噪' },
-    { value: 'full_pipeline', label: '生成待审', hint: '自动提炼为待确认提案，由人工逐条采纳' },
+  const autoEnabled = settings.mode !== 'manual'
+  const applyOptions: { value: 'autonomous' | 'full_pipeline'; label: string; hint: string }[] = [
     {
       value: 'autonomous',
-      label: '全自动',
-      hint: '通过安全检查后自动完成更新，每次改动都留有记录可随时撤回',
+      label: '自动生效',
+      hint: '通过安全检查后直接更新知识库，每次改动留有记录可随时撤回',
+    },
+    {
+      value: 'full_pipeline',
+      label: '先经我确认',
+      hint: '生成修改建议放入记录页，由你确认后再写入',
     },
   ]
+  const idleHint = !autoEnabled
+    ? '已暂停后台自动整理，可在总览点击立即整理手动运行。'
+    : applyOptions.find((m) => m.value === settings.mode)?.hint
 
   return (
     <section className="rounded-xl border border-border bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-3.5">
-      {/* 顶行：标题 + 实时阶段 + 4 档模式 + 立即运行/停止 */}
+      {/* 顶行：标题 + 实时阶段 + 后台自动整理开关 + 停止 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -141,7 +143,7 @@ export function AutomationPipelineCard({
               {running && <Loader2 className="mr-1 inline size-3 animate-spin" strokeWidth={2} />}
               {phase.text}
             </Badge>
-            {runtime?.nextRunAt && settings.mode !== 'manual' && !running && (
+            {runtime?.nextRunAt && autoEnabled && !running && (
               <span className="text-[11.5px] tabular-nums text-muted-foreground">
                 下次巡检 {runtime.nextRunAt}
               </span>
@@ -154,17 +156,48 @@ export function AutomationPipelineCard({
                 ? `上次运行异常：${cleanRunErrorText(runtime.lastError).clean}`
                 : liveDetail
                   ? liveDetail
-                  : modeOptions.find((m) => m.value === settings.mode)?.hint}
+                  : idleHint}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+            <span>后台自动整理</span>
+            <Switch
+              aria-label="后台自动整理"
+              color="emerald"
+              checked={autoEnabled}
+              disabled={saving}
+              onCheckedChange={(checked) =>
+                onUpdateSettings({ ...settings, mode: checked ? 'autonomous' : 'manual' })
+              }
+            />
+          </label>
+
+          {running && (
+            <Button variant="outline" size="xs" onClick={onStop}>
+              <Square className="size-3 fill-current" strokeWidth={2} />
+              <span>停止</span>
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* 入库方式二选一：仅开启后台自动整理时展示 */}
+      {autoEnabled && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/75 bg-muted/35 px-3.5 py-2.5 text-xs">
+          <div className="min-w-0 space-y-0.5">
+            <div className="font-medium text-foreground">入库方式</div>
+            <div className="text-[11.5px] text-muted-foreground">
+              {applyOptions.find((m) => m.value === settings.mode)?.hint}
+            </div>
+          </div>
           <div
             role="radiogroup"
-            aria-label="自动消化运行模式"
-            className="inline-flex items-center rounded-lg bg-muted p-0.5 ring-1 ring-border/70"
+            aria-label="入库方式"
+            className="inline-flex shrink-0 items-center rounded-lg bg-muted p-0.5 ring-1 ring-border/70"
           >
-            {modeOptions.map((opt) => {
+            {applyOptions.map((opt) => {
               const active = settings.mode === opt.value
               return (
                 <button
@@ -175,7 +208,7 @@ export function AutomationPipelineCard({
                   disabled={saving}
                   onClick={() => onUpdateSettings({ ...settings, mode: opt.value })}
                   className={clsx(
-                    'inline-flex h-7 cursor-pointer items-center justify-center rounded-md px-2.5 text-[11.5px] leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+                    'inline-flex h-7 cursor-pointer items-center justify-center rounded-md px-3 text-[11.5px] leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
                     active
                       ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
                       : 'text-muted-foreground hover:text-foreground'
@@ -186,26 +219,8 @@ export function AutomationPipelineCard({
               )
             })}
           </div>
-
-          {running ? (
-            <Button variant="outline" size="xs" onClick={onStop}>
-              <Square className="size-3 fill-current" strokeWidth={2} />
-              <span>停止</span>
-            </Button>
-          ) : (
-            <Button
-              variant="default"
-              size="xs"
-              disabled={!qualityEngine}
-              onClick={onRunNow}
-              title="立即执行一轮采集、初筛与提炼"
-            >
-              <Play className="size-3 fill-current" strokeWidth={2} />
-              <span>立即跑一轮</span>
-            </Button>
-          )}
         </div>
-      </div>
+      )}
 
       {/* 中间漏斗状态条 + 双模型槽位胶囊 */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/80 bg-muted/45 px-3.5 py-2.5 text-xs">
@@ -270,7 +285,7 @@ export function AutomationPipelineCard({
               <ChevronRight className="size-3.5" strokeWidth={1.8} />
             )}
             <History className="size-3.5" strokeWidth={1.75} />
-            <span>最近运行记录 ({recentRuns.length})</span>
+            <span>最近运行记录 · {recentRuns.length}</span>
           </button>
 
           {onOpenRunHistory && (
@@ -335,7 +350,7 @@ export function AutomationPipelineCard({
         <div className="rounded-lg border border-border bg-muted/40">
           {recentRuns.length === 0 ? (
             <div className="px-3.5 py-4 text-center text-xs text-muted-foreground">
-              暂无运行记录，点击右上角「立即跑一轮」或开启自动模式后这里会记录每次消化明细。
+              暂无运行记录，后台自动整理或点击总览右上角「立即整理」后，这里会记录每次明细。
             </div>
           ) : (
             <ul className="divide-y divide-border/70">

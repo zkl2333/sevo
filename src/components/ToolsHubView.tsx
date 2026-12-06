@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
-import { Check, Copy, RefreshCw, Terminal } from 'lucide-react'
-import type { IngestState, ScanSessionsResult } from '../types'
+import { Check, Copy, Terminal } from 'lucide-react'
+import type { IngestState } from '../types'
 import { AgentHubPanel } from './AgentHubPanel'
 import { Button } from './ui/button'
 import {
@@ -15,11 +15,9 @@ import { Heading } from './ui/heading'
 
 interface ToolsHubViewProps {
   ingestState: IngestState | null
-  scanningTarget: string | null
   togglingSourceId: string | null
   mcpBinaryPath: string
   dataDir: string
-  onScanSessions: (sources?: string[]) => Promise<ScanSessionsResult | null>
   onToggleIngestSource: (sourceId: string, enabled: boolean) => Promise<void>
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
 }
@@ -46,11 +44,9 @@ async function copyText(text: string): Promise<boolean> {
 
 export function ToolsHubView({
   ingestState,
-  scanningTarget,
   togglingSourceId,
   mcpBinaryPath,
   dataDir,
-  onScanSessions,
   onToggleIngestSource,
   onNotify,
 }: ToolsHubViewProps) {
@@ -66,13 +62,6 @@ export function ToolsHubView({
       }
     }
   }, [])
-
-  const enabledCount = useMemo(
-    () => (ingestState?.sources ?? []).filter((s) => s.enabled).length,
-    [ingestState]
-  )
-  const isScanningAny = scanningTarget !== null
-  const isScanningAll = scanningTarget === '__all__'
 
   const aiSetupPrompt = useMemo(
     () =>
@@ -151,27 +140,12 @@ export function ToolsHubView({
             <Terminal className="size-3.5" strokeWidth={1.75} />
             <span>手动配置</span>
           </Button>
-
-          <Button
-            variant="default"
-            size="sm"
-            disabled={isScanningAny || enabledCount === 0}
-            onClick={() => void onScanSessions()}
-          >
-            <RefreshCw
-              className={clsx('size-3.5', isScanningAll && 'animate-spin')}
-              strokeWidth={1.8}
-            />
-            <span>{isScanningAll ? '正在扫描…' : '扫描已启用源'}</span>
-          </Button>
         </div>
       </header>
 
       <AgentHubPanel
         ingestState={ingestState}
-        scanningTarget={scanningTarget}
         togglingSourceId={togglingSourceId}
-        onScanSessions={onScanSessions}
         onToggleIngestSource={onToggleIngestSource}
         onNotify={onNotify}
       />

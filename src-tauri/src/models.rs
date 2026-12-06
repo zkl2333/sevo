@@ -831,7 +831,7 @@ fn default_max_pending_proposals() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationSettings {
-    /// 流水线运行模式：`"manual"` | `"triage_only"` | `"full_pipeline"` | `"autonomous"`
+    /// 流水线运行模式：`"manual"` | `"full_pipeline"` | `"autonomous"`
     #[serde(default = "default_automation_mode")]
     pub mode: String,
     /// 后台巡检/采集周期（分钟）

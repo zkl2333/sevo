@@ -105,7 +105,6 @@ function formatShortTime(raw?: string | null): string {
 function modeBadgeInfo(mode?: string): { label: string; tone: 'emerald' | 'sky' | 'zinc' } {
   if (mode === 'autonomous') return { label: '全自动', tone: 'emerald' }
   if (mode === 'full_pipeline') return { label: '生成待审', tone: 'sky' }
-  if (mode === 'triage_only') return { label: '仅快筛', tone: 'zinc' }
   return { label: '手动', tone: 'zinc' }
 }
 
@@ -422,7 +421,7 @@ export function DashboardView({
           ) : (
             <Button variant="outline" size="sm" onClick={onScanSessions}>
               <Sparkles className="size-3.5 text-muted-foreground" strokeWidth={1.75} />
-              <span>立即扫描</span>
+              <span>立即整理</span>
             </Button>
           )}
         </div>

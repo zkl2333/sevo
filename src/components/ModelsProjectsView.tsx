@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import clsx from 'clsx'
-import { Cpu, FolderGit2, Radar, RefreshCw } from 'lucide-react'
+import { Cpu, FolderGit2, Radar } from 'lucide-react'
 import type {
   AutomationRuntimeState,
   AutomationSettings,
@@ -8,12 +8,10 @@ import type {
   CuratorEngineInfo,
   CuratorEngineTestResult,
   IngestState,
-  ScanSessionsResult,
 } from '../types'
 import { AutomationPipelineCard } from './AutomationPipelineCard'
 import { CuratorEnginePanel } from './CuratorEnginePanel'
 import { ProjectMappingPanel } from './ProjectMappingDialog'
-import { Button } from './ui/button'
 import { Heading } from './ui/heading'
 import { Switch } from './ui/switch'
 
@@ -23,6 +21,7 @@ interface ModelsProjectsViewProps {
   activeSubTab: ModelsProjectsSubTab
   onSubTabChange: (tab: ModelsProjectsSubTab) => void
   curatorEngines: CuratorEngineInfo[]
+  discoveringEngineIds?: Record<string, boolean>
   refreshingEngines: boolean
   savingEngine: boolean
   testingEngineId: string | null
@@ -33,16 +32,14 @@ interface ModelsProjectsViewProps {
   aiBusyLabel?: string
   savingAutomation?: boolean
   onUpdateAutomation?: (next: AutomationSettings) => void
-  onRunAutomationNow?: () => void
   onStopAutomation?: () => void
   onOpenRecords?: () => void
   onOpenRunHistory?: (runId?: string) => void
   ingestState?: IngestState | null
-  scanningTarget?: string | null
   togglingSourceId?: string | null
-  onScanSessions?: (sources?: string[]) => Promise<ScanSessionsResult | null>
   onToggleIngestSource?: (sourceId: string, enabled: boolean) => Promise<void>
   onTestModelSlot?: (role: 'quality' | 'fast') => Promise<CuratorEngineTestResult | null>
+  onDiscoverModels?: (engineId: string) => Promise<unknown>
   onProjectMappingChanged: () => void | Promise<void>
   onRefreshCuratorEngines: () => Promise<void>
   onSaveCuratorEngine: (config: CuratorEngineConfigInput) => Promise<boolean>
@@ -56,6 +53,7 @@ export function ModelsProjectsView({
   activeSubTab,
   onSubTabChange,
   curatorEngines,
+  discoveringEngineIds = {},
   refreshingEngines,
   savingEngine,
   testingEngineId,
@@ -66,16 +64,14 @@ export function ModelsProjectsView({
   aiBusyLabel = '',
   savingAutomation = false,
   onUpdateAutomation,
-  onRunAutomationNow,
   onStopAutomation,
   onOpenRecords,
   onOpenRunHistory,
   ingestState = null,
-  scanningTarget = null,
   togglingSourceId = null,
-  onScanSessions,
   onToggleIngestSource,
   onTestModelSlot,
+  onDiscoverModels,
   onProjectMappingChanged,
   onRefreshCuratorEngines,
   onSaveCuratorEngine,
@@ -101,7 +97,6 @@ export function ModelsProjectsView({
     () => sources.filter((item) => item.category !== 'session'),
     [sources]
   )
-  const isScanningAll = scanningTarget === '__all__'
 
   const renderSourceGroup = (title: string, items: typeof sources) => {
     if (items.length === 0) return null
@@ -115,7 +110,6 @@ export function ModelsProjectsView({
         </div>
         <ul className="divide-y divide-border/60">
           {items.map((source) => {
-            const isThisScanning = scanningTarget === source.id
             const isThisToggling = togglingSourceId === source.id
             return (
               <li
@@ -155,26 +149,12 @@ export function ModelsProjectsView({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2.5">
-                  {onScanSessions && (
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      disabled={scanningTarget !== null || isThisToggling}
-                      onClick={() => void onScanSessions([source.id])}
-                    >
-                      <RefreshCw
-                        className={clsx('size-3', isThisScanning && 'animate-spin')}
-                        strokeWidth={1.8}
-                      />
-                      <span>{isThisScanning ? '扫描中…' : '立即扫描'}</span>
-                    </Button>
-                  )}
                   {onToggleIngestSource && (
                     <Switch
                       aria-label={`启用 ${source.label}`}
                       color="emerald"
                       checked={source.enabled}
-                      disabled={isThisToggling || scanningTarget !== null}
+                      disabled={isThisToggling}
                       onCheckedChange={(val) => void onToggleIngestSource(source.id, val)}
                     />
                   )}
@@ -275,7 +255,6 @@ export function ModelsProjectsView({
               aiBusyLabel={aiBusyLabel}
               saving={savingAutomation}
               onUpdateSettings={onUpdateAutomation}
-              onRunNow={() => onRunAutomationNow?.()}
               onStop={() => onStopAutomation?.()}
               onOpenModels={() => onSubTabChange('engines')}
               onOpenPending={() => onOpenRecords?.()}
@@ -285,6 +264,7 @@ export function ModelsProjectsView({
 
           <CuratorEnginePanel
             engines={curatorEngines}
+            discoveringEngineIds={discoveringEngineIds}
             refreshing={refreshingEngines}
             saving={savingEngine}
             testingEngineId={testingEngineId}
@@ -293,6 +273,7 @@ export function ModelsProjectsView({
             savingAutomation={savingAutomation}
             onUpdateAutomation={onUpdateAutomation}
             onTestModelSlot={onTestModelSlot}
+            onDiscoverModels={onDiscoverModels}
             onRefresh={onRefreshCuratorEngines}
             onSaveEngine={onSaveCuratorEngine}
             onDeleteEngine={onDeleteCuratorEngine}
@@ -313,20 +294,6 @@ export function ModelsProjectsView({
                 上次扫描：{ingestState?.lastScannedAt || '尚未扫描'}
               </div>
             </div>
-            {onScanSessions && (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={scanningTarget !== null || enabledSourceCount === 0}
-                onClick={() => void onScanSessions()}
-              >
-                <RefreshCw
-                  className={clsx('size-3.5', isScanningAll && 'animate-spin')}
-                  strokeWidth={1.8}
-                />
-                <span>{isScanningAll ? '扫描中…' : '扫描已启用源'}</span>
-              </Button>
-            )}
           </div>
 
           {sources.length === 0 ? (

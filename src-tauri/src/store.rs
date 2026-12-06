@@ -3123,6 +3123,19 @@ impl SevoStore {
                 let _ = fs::remove_dir_all(&mcp_cache_dir);
             }
         }
+
+        if self.get_setting("migration_v074_retire_triage_only_mode_v1", "")? != "1" {
+            let raw = self.get_setting("automation_settings", "")?;
+            if !raw.trim().is_empty() {
+                if let Ok(mut parsed) = serde_json::from_str::<AutomationSettings>(&raw) {
+                    if parsed.mode.trim() == "triage_only" {
+                        parsed.mode = "autonomous".to_string();
+                        self.save_automation_settings(&parsed)?;
+                    }
+                }
+            }
+            self.set_setting("migration_v074_retire_triage_only_mode_v1", "1")?;
+        }
         Ok(())
     }
 
@@ -8255,9 +8268,11 @@ impl SevoStore {
         }
         let mut settings: AutomationSettings =
             serde_json::from_str(&raw).unwrap_or_else(|_| AutomationSettings::default());
-        if !matches!(
+        if settings.mode == "triage_only" {
+            settings.mode = "autonomous".to_string();
+        } else if !matches!(
             settings.mode.as_str(),
-            "manual" | "triage_only" | "full_pipeline" | "autonomous"
+            "manual" | "full_pipeline" | "autonomous"
         ) {
             settings.mode = "autonomous".to_string();
         }
@@ -8266,9 +8281,8 @@ impl SevoStore {
 
     pub fn save_automation_settings(&self, settings: &AutomationSettings) -> Result<(), String> {
         let mode = match settings.mode.trim() {
-            "triage_only" => "triage_only",
+            "triage_only" | "autonomous" => "autonomous",
             "full_pipeline" => "full_pipeline",
-            "autonomous" => "autonomous",
             _ => "manual",
         }
         .to_string();
@@ -16509,7 +16523,7 @@ mod tests {
             "autonomous"
         );
 
-        // 2. Existing "full_pipeline" upgrades to "autonomous" while "manual" and "triage_only" remain unchanged
+        // 2. Existing "full_pipeline" upgrades to "autonomous" while "manual" remains unchanged
         let tmp_upgrade = TempDirGuard::new("v070-upgrade-full");
         let up_store = SevoStore::open(tmp_upgrade.path.join("data")).expect("open upgrade store");
         up_store
@@ -16538,30 +16552,79 @@ mod tests {
             "1"
         );
 
-        for preserved_mode in ["manual", "triage_only"] {
-            let tmp_keep = TempDirGuard::new(&format!("v070-keep-{preserved_mode}"));
-            let keep_store =
-                SevoStore::open(tmp_keep.path.join("data")).expect("open keep store");
+        let tmp_keep = TempDirGuard::new("v070-keep-manual");
+        let keep_store =
+            SevoStore::open(tmp_keep.path.join("data")).expect("open keep store");
+        keep_store
+            .save_automation_settings(&AutomationSettings {
+                mode: "manual".to_string(),
+                ..AutomationSettings::default()
+            })
+            .expect("save preserved mode");
+        keep_store
+            .set_setting("migration_v070_enable_autonomous_mode_v1", "")
+            .expect("reset v070 flag");
+        keep_store
+            .run_startup_data_migrations()
+            .expect("run v070 migration");
+        assert_eq!(
             keep_store
-                .save_automation_settings(&AutomationSettings {
-                    mode: preserved_mode.to_string(),
-                    ..AutomationSettings::default()
-                })
-                .expect("save preserved mode");
-            keep_store
-                .set_setting("migration_v070_enable_autonomous_mode_v1", "")
-                .expect("reset v070 flag");
-            keep_store
-                .run_startup_data_migrations()
-                .expect("run v070 migration");
-            assert_eq!(
-                keep_store
-                    .get_automation_settings()
-                    .expect("reloaded preserved")
-                    .mode,
-                preserved_mode
-            );
-        }
+                .get_automation_settings()
+                .expect("reloaded preserved")
+                .mode,
+            "manual"
+        );
+    }
+
+    #[test]
+    fn test_migration_v074_retires_triage_only_mode_and_normalizes_settings() {
+        let tmp = TempDirGuard::new("v074-retire-triage-only");
+        let store = SevoStore::open(tmp.path.join("data")).expect("open store");
+
+        // 1. Legacy raw JSON with "triage_only" reads as "autonomous" and migration rewrites it
+        let legacy_json = serde_json::json!({
+            "mode": "triage_only",
+            "scanIntervalMins": 15
+        })
+        .to_string();
+        store
+            .set_setting("automation_settings", &legacy_json)
+            .expect("write legacy raw json");
+        assert_eq!(
+            store.get_automation_settings().expect("normalized read").mode,
+            "autonomous"
+        );
+
+        store
+            .set_setting("migration_v074_retire_triage_only_mode_v1", "")
+            .expect("reset v074 flag");
+        store
+            .run_startup_data_migrations()
+            .expect("run v074 migration");
+        assert_eq!(
+            store
+                .get_setting("migration_v074_retire_triage_only_mode_v1", "")
+                .expect("v074 flag"),
+            "1"
+        );
+        let stored_raw = store
+            .get_setting("automation_settings", "")
+            .expect("read persisted json");
+        let stored_val: serde_json::Value =
+            serde_json::from_str(&stored_raw).expect("parse persisted json");
+        assert_eq!(stored_val["mode"], "autonomous");
+
+        // 2. save_automation_settings normalizes "triage_only" to "autonomous"
+        store
+            .save_automation_settings(&AutomationSettings {
+                mode: "triage_only".to_string(),
+                ..AutomationSettings::default()
+            })
+            .expect("save triage_only");
+        assert_eq!(
+            store.get_automation_settings().expect("read after save").mode,
+            "autonomous"
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ import type {
   CuratorEngineConfigInput,
   CuratorEngineInfo,
   CuratorEngineTestResult,
+  CuratorModelOption,
   CustomAgentInput,
   DiscoveredRepo,
   DropClueInput,
@@ -177,6 +178,8 @@ export const api = {
     callCommand<CuratorEngineInfo[]>('delete_curator_engine', { engineId }),
   setDefaultCuratorEngine: (engineId: string) =>
     callCommand<CuratorEngineInfo[]>('set_default_curator_engine', { engineId }),
+  discoverCuratorEngineModels: (engineId: string) =>
+    callCommand<CuratorModelOption[]>('discover_curator_engine_models', { engineId }),
   testCuratorEngine: (engineId: string) =>
     callCommand<CuratorEngineTestResult>('test_curator_engine', { engineId }),
   testModelSlot: (role: 'quality' | 'fast') =>

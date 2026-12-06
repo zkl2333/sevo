@@ -27,7 +27,6 @@ import type {
   IngestState,
   McpServerConfigInput,
   McpServerRecord,
-  ScanSessionsResult,
 } from '../types'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -44,9 +43,7 @@ import { HelpTip, SimpleTooltip } from './ui/tooltip'
 
 interface AgentHubPanelProps {
   ingestState?: IngestState | null
-  scanningTarget?: string | null
   togglingSourceId?: string | null
-  onScanSessions?: (sources?: string[]) => Promise<ScanSessionsResult | null>
   onToggleIngestSource?: (sourceId: string, enabled: boolean) => Promise<void>
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
 }
@@ -90,9 +87,7 @@ const MATRIX_GRID =
 
 export function AgentHubPanel({
   ingestState,
-  scanningTarget = null,
   togglingSourceId = null,
-  onScanSessions,
   onToggleIngestSource,
   onNotify,
 }: AgentHubPanelProps) {
@@ -518,8 +513,7 @@ export function AgentHubPanel({
     const capturedTotal = linkedSources.reduce((acc, s) => acc + s.capturedCount, 0)
     const ingestBusy =
       busyKey === `ingest:${agent.id}` ||
-      linkedSources.some((s) => togglingSourceId === s.id) ||
-      scanningTarget !== null
+      linkedSources.some((s) => togglingSourceId === s.id)
     const hookBusy = busyKey === `hook:${agent.id}`
     const memBusy = busyKey === `mem:${agent.id}`
     const mcpBusy = busyKey === `mcp:${agent.id}`
@@ -797,56 +791,39 @@ export function AgentHubPanel({
               <div className="space-y-1.5 border-t border-border/50 pt-2">
                 <div className="text-[11px] font-medium text-foreground/80">关联采集源</div>
                 <div className="space-y-1">
-                  {linkedSources.map((src) => {
-                    const scanningThis = scanningTarget === src.id
-                    return (
-                      <div
-                        key={src.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-card/80 px-2.5 py-1.5"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={clsx(
-                                'size-1.5 rounded-full',
-                                src.detected ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
-                              )}
-                            />
-                            <span className="text-xs font-medium text-foreground">{src.label}</span>
-                            <span className="tabular-nums text-[11px] text-muted-foreground">
-                              已采 {src.capturedCount} 条
-                            </span>
-                          </div>
-                          <div className="truncate font-mono text-[10.5px] text-muted-foreground/80">
-                            {src.locationHint}
-                          </div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          {onScanSessions && (
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              disabled={scanningTarget !== null}
-                              onClick={() => void onScanSessions([src.id])}
-                            >
-                              <RefreshCw
-                                className={clsx('size-3', scanningThis && 'animate-spin')}
-                                strokeWidth={1.8}
-                              />
-                              <span>{scanningThis ? '扫描中…' : '单独扫描'}</span>
-                            </Button>
-                          )}
-                          <Switch
-                            aria-label={`切换 ${src.label}`}
-                            checked={src.enabled}
-                            disabled={togglingSourceId === src.id || scanningTarget !== null}
-                            color="emerald"
-                            onCheckedChange={(val) => void onToggleIngestSource(src.id, val)}
+                  {linkedSources.map((src) => (
+                    <div
+                      key={src.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-card/80 px-2.5 py-1.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={clsx(
+                              'size-1.5 rounded-full',
+                              src.detected ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
+                            )}
                           />
+                          <span className="text-xs font-medium text-foreground">{src.label}</span>
+                          <span className="tabular-nums text-[11px] text-muted-foreground">
+                            已采 {src.capturedCount} 条
+                          </span>
+                        </div>
+                        <div className="truncate font-mono text-[10.5px] text-muted-foreground/80">
+                          {src.locationHint}
                         </div>
                       </div>
-                    )
-                  })}
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Switch
+                          aria-label={`切换 ${src.label}`}
+                          checked={src.enabled}
+                          disabled={togglingSourceId === src.id}
+                          color="emerald"
+                          onCheckedChange={(val) => void onToggleIngestSource(src.id, val)}
+                        />
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
@@ -857,7 +834,6 @@ export function AgentHubPanel({
   }
 
   const renderSourceRow = (source: IngestSourceStatus) => {
-    const isThisScanning = scanningTarget === source.id
     const isThisToggling = togglingSourceId === source.id
     return (
       <li
@@ -894,26 +870,12 @@ export function AgentHubPanel({
         </div>
 
         <div className="flex shrink-0 items-center gap-2.5">
-          {onScanSessions && (
-            <Button
-              variant="ghost"
-              size="xs"
-              disabled={scanningTarget !== null || isThisToggling}
-              onClick={() => void onScanSessions([source.id])}
-            >
-              <RefreshCw
-                className={clsx('size-3', isThisScanning && 'animate-spin')}
-                strokeWidth={1.8}
-              />
-              <span>{isThisScanning ? '扫描中…' : '单独扫描'}</span>
-            </Button>
-          )}
           {onToggleIngestSource && (
             <Switch
               aria-label={`启用 ${source.label}`}
               color="emerald"
               checked={source.enabled}
-              disabled={isThisToggling || scanningTarget !== null}
+              disabled={isThisToggling}
               onCheckedChange={(val) => void onToggleIngestSource(source.id, val)}
             />
           )}

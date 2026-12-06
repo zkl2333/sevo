@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import {
   Check,
@@ -31,6 +31,7 @@ import { HelpTip } from './ui/tooltip'
 
 interface CuratorEnginePanelProps {
   engines: CuratorEngineInfo[]
+  discoveringEngineIds?: Record<string, boolean>
   refreshing: boolean
   saving: boolean
   testingEngineId: string | null
@@ -39,6 +40,7 @@ interface CuratorEnginePanelProps {
   savingAutomation?: boolean
   onUpdateAutomation?: (next: AutomationSettings) => void
   onTestModelSlot?: (role: 'quality' | 'fast') => Promise<CuratorEngineTestResult | null>
+  onDiscoverModels?: (engineId: string) => Promise<unknown>
   onRefresh: () => Promise<void>
   onSaveEngine: (config: CuratorEngineConfigInput) => Promise<boolean>
   onDeleteEngine: (engineId: string) => Promise<void>
@@ -231,6 +233,7 @@ function formatEnvText(env: Record<string, string>): string {
 
 export function CuratorEnginePanel({
   engines,
+  discoveringEngineIds = {},
   refreshing,
   saving,
   testingEngineId,
@@ -239,6 +242,7 @@ export function CuratorEnginePanel({
   savingAutomation = false,
   onUpdateAutomation,
   onTestModelSlot,
+  onDiscoverModels,
   onRefresh,
   onSaveEngine,
   onDeleteEngine,
@@ -252,6 +256,7 @@ export function CuratorEnginePanel({
   >({})
   const [qualityModelDraft, setQualityModelDraft] = useState<string | null>(null)
   const [fastModelDraft, setFastModelDraft] = useState<string | null>(null)
+  const attemptedDiscoverRef = useRef<Set<string>>(new Set())
 
   const availableEngines = useMemo(() => engines.filter((e) => e.available), [engines])
   const readyEngines = useMemo(
@@ -281,6 +286,23 @@ export function CuratorEnginePanel({
     }
     return effectiveQualityEngine
   }, [automation?.fastEngineId, availableEngines, effectiveQualityEngine])
+
+  useEffect(() => {
+    if (!onDiscoverModels) return
+    for (const engine of engines) {
+      if (
+        engine.available &&
+        engine.availableModels.length === 0 &&
+        (engine.protocol === 'acp' ||
+          engine.protocol === 'openai_api' ||
+          engine.protocol === 'anthropic_api') &&
+        !attemptedDiscoverRef.current.has(engine.id)
+      ) {
+        attemptedDiscoverRef.current.add(engine.id)
+        void onDiscoverModels(engine.id)
+      }
+    }
+  }, [engines, effectiveQualityEngine?.id, effectiveFastEngine?.id, onDiscoverModels])
 
   const commitSlotModel = (role: 'quality' | 'fast', nextModel: string) => {
     if (role === 'quality') setQualityModelDraft(null)
@@ -403,6 +425,7 @@ export function CuratorEnginePanel({
       note: draft.note.trim(),
     })
     if (ok) {
+      attemptedDiscoverRef.current.delete(id)
       setDraft(null)
     }
   }
@@ -428,6 +451,9 @@ export function CuratorEnginePanel({
     const isTestingThis = testingSlot === role
     const slotRes = slotTestResults[role]
     const cachedModels = resolvedEngine?.availableModels ?? []
+    const isDiscoveringThis = Boolean(
+      resolvedEngine && discoveringEngineIds[resolvedEngine.id] && cachedModels.length === 0
+    )
     const isCustomModel = Boolean(modelVal && !cachedModels.some((m) => m.id === modelVal))
 
     return (
@@ -510,8 +536,8 @@ export function CuratorEnginePanel({
                       {
                         value: '',
                         label: effectiveQualityEngine
-                          ? `同高质量（${effectiveQualityEngine.label}）`
-                          : '同高质量模型',
+                          ? `跟随主力模型 · ${effectiveQualityEngine.label}`
+                          : '跟随主力模型',
                       },
                       ...availableEngines.map((e) => ({
                         value: e.id,
@@ -527,7 +553,12 @@ export function CuratorEnginePanel({
             <span className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
               指定模型
             </span>
-            {cachedModels.length > 0 && modelDraft === null ? (
+            {isDiscoveringThis && modelDraft === null ? (
+              <div className="flex h-7 w-full items-center gap-1.5 rounded-md border border-zinc-200/85 dark:border-zinc-700/85 bg-white dark:bg-zinc-900 px-2 text-[11.5px] text-zinc-500 dark:text-zinc-400">
+                <Loader2 className="size-3 shrink-0 animate-spin" strokeWidth={2} />
+                <span className="truncate">正在读取模型列表…</span>
+              </div>
+            ) : cachedModels.length > 0 && modelDraft === null ? (
               <UiSelect
                 ariaLabel={isQuality ? '选择高质量具体模型' : '选择快模型具体模型'}
                 size="xs"
@@ -547,7 +578,7 @@ export function CuratorEnginePanel({
                   {
                     value: '',
                     label: resolvedEngine?.model
-                      ? `默认（${resolvedEngine.model}）`
+                      ? `默认 · ${resolvedEngine.model}`
                       : '跟随连接默认',
                   },
                   ...cachedModels.map((m) => ({
@@ -556,7 +587,7 @@ export function CuratorEnginePanel({
                     description: m.label !== m.id ? m.id : undefined,
                   })),
                   ...(isCustomModel
-                    ? [{ value: '__custom__', label: `${modelVal}（自定义）` }]
+                    ? [{ value: '__custom__', label: `自定义 · ${modelVal}` }]
                     : []),
                   { value: '__custom__', label: '手填模型 ID…' },
                 ]}
@@ -713,7 +744,7 @@ export function CuratorEnginePanel({
                   label: 'Anthropic Messages API',
                   description: 'Claude 官方或兼容中转接口',
                 },
-                { value: 'acp', label: '标准 ACP (JSON-RPC stdio)', description: '本机 Agent 协议' },
+                { value: 'acp', label: '标准 ACP · JSON-RPC stdio', description: '本机 Agent 协议' },
                 { value: 'cli_codex', label: 'Codex 原生 CLI' },
                 { value: 'cli_claude', label: 'Claude 原生 CLI' },
                 { value: 'cli_agy', label: 'Antigravity 原生 CLI' },
@@ -754,7 +785,7 @@ export function CuratorEnginePanel({
               <label className="space-y-1">
                 <span className="flex items-center gap-1 text-[11.5px] font-medium text-zinc-600 dark:text-zinc-400">
                   <span>默认模型 ID</span>
-                  <HelpTip content="选填；留空也可在保存后点击「测试并拉取模型」自动发现可用列表。" />
+                  <HelpTip content="选填；留空时保存后会自动发现可用模型列表。" />
                 </span>
                 <input
                   type="text"
@@ -1042,7 +1073,7 @@ export function CuratorEnginePanel({
               </span>
             </div>
             <p className="text-xs leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
-              管理本机已登录 CLI/ACP 与直连 HTTP API / Ollama；点击「测试并拉取模型」后即可在上方槽位中直接点选模型。
+              管理本机已登录 CLI/ACP 与直连 HTTP API / Ollama；保存或连接后自动拉取可用模型，无需先点测试。
             </p>
           </div>
 

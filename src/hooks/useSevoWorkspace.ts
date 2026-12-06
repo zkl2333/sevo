@@ -11,6 +11,7 @@ import type {
   CuratorEngineConfigInput,
   CuratorEngineInfo,
   CuratorEngineTestResult,
+  CuratorModelOption,
   Habit,
   IngestState,
   Overview,
@@ -65,6 +66,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [proposals, setProposals] = useState<Proposal[]>([])
   const [clues, setClues] = useState<Clue[]>([])
   const [curatorEngines, setCuratorEngines] = useState<CuratorEngineInfo[]>([])
+  const [discoveringEngineIds, setDiscoveringEngineIds] = useState<Record<string, boolean>>({})
   const [refreshingEngines, setRefreshingEngines] = useState(false)
   const [savingEngine, setSavingEngine] = useState(false)
   const [testingEngineId, setTestingEngineId] = useState<string | null>(null)
@@ -115,6 +117,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [projectVersion, setProjectVersion] = useState(0)
 
   const refreshingRef = useRef(false)
+  const discoveringEngineIdsRef = useRef<Set<string>>(new Set())
   const prevAutomationRunningRef = useRef(false)
   const activeCurateRunIdRef = useRef<string | null>(null)
   const activeTriageRunIdRef = useRef<string | null>(null)
@@ -122,9 +125,9 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const isBusyConflictError = (message: string) =>
     message.includes('正在提炼线索中') || message.includes('当前正在执行')
 
-  const refreshAutomationRuntimeQuietly = () => {
+  const refreshAutomationRuntimeQuietly = useCallback(() => {
     void api.getAutomationRuntime().then((rt) => setAutomationRuntime(rt)).catch(() => {})
-  }
+  }, [])
 
   const aiBusy =
     Boolean(automationRuntime?.running) ||
@@ -345,9 +348,11 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   useEffect(() => {
     const onFocus = () => {
       void refreshAll(true)
+      refreshAutomationRuntimeQuietly()
     }
     const timer = window.setInterval(() => {
       void refreshAll(true)
+      refreshAutomationRuntimeQuietly()
     }, 4000)
     window.addEventListener('focus', onFocus)
 
@@ -381,7 +386,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       unlistenTray?.()
       unlistenAuto?.()
     }
-  }, [refreshAll, refreshAgentHubState, refreshRsiReport])
+  }, [refreshAll, refreshAgentHubState, refreshAutomationRuntimeQuietly, refreshRsiReport])
 
   const handleApprove = async (proposalId: string) => {
     setBusyId(proposalId)
@@ -1286,12 +1291,43 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     }
   }
 
+  const handleDiscoverEngineModels = useCallback(
+    async (engineId: string): Promise<CuratorModelOption[]> => {
+      const cleanId = engineId.trim()
+      if (!cleanId || discoveringEngineIdsRef.current.has(cleanId)) return []
+      discoveringEngineIdsRef.current.add(cleanId)
+      setDiscoveringEngineIds((prev) => ({ ...prev, [cleanId]: true }))
+      try {
+        const models = await api.discoverCuratorEngineModels(cleanId)
+        if (models.length > 0) {
+          const refreshed = await api.listCuratorEngines().catch(() => null)
+          if (refreshed) {
+            setCuratorEngines(refreshed)
+          }
+        }
+        return models
+      } catch {
+        // 后台静默拉取，异常静默吞掉，绝不弹错误 Toast
+        return []
+      } finally {
+        discoveringEngineIdsRef.current.delete(cleanId)
+        setDiscoveringEngineIds((prev) => {
+          const next = { ...prev }
+          delete next[cleanId]
+          return next
+        })
+      }
+    },
+    []
+  )
+
   const handleSaveCuratorEngine = async (config: CuratorEngineConfigInput): Promise<boolean> => {
     setSavingEngine(true)
     try {
       const next = await api.saveCuratorEngine(config)
       setCuratorEngines(next)
       showToast(`已保存提炼引擎「${config.label}」`, 'success')
+      void handleDiscoverEngineModels(config.id)
       return true
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -1359,6 +1395,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     proposals,
     clues,
     curatorEngines,
+    discoveringEngineIds,
     refreshingEngines,
     savingEngine,
     testingEngineId,
@@ -1457,6 +1494,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handleRevealDataDir,
     handleProjectMappingChanged,
     handleRefreshCuratorEngines,
+    handleDiscoverEngineModels,
     handleSaveCuratorEngine,
     handleDeleteCuratorEngine,
     handleSetDefaultCuratorEngine,

@@ -235,7 +235,7 @@ export default function App() {
                     )}
                   </div>
 
-                  {ws.aiBusy ? (
+                  {ws.aiBusy || ws.scanningTarget !== null ? (
                     <button
                       type="button"
                       data-tauri-drag-region="false"
@@ -243,7 +243,7 @@ export default function App() {
                       className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10.5px] leading-none font-medium text-sky-700 transition-colors hover:bg-sky-500/25 dark:bg-sky-400/15 dark:text-sky-300"
                     >
                       <Loader2 className="size-2.5 animate-spin" strokeWidth={2.2} />
-                      <span>运行中</span>
+                      <span>整理中</span>
                     </button>
                   ) : ws.automationSettings?.mode === 'autonomous' ? (
                     <button
@@ -255,18 +255,27 @@ export default function App() {
                       <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
                       <span>自动运行</span>
                     </button>
-                  ) : (
+                  ) : ws.automationSettings?.mode === 'full_pipeline' ? (
                     <button
                       type="button"
                       data-tauri-drag-region="false"
-                      onClick={cycleTheme}
-                      title={themeTitle}
-                      aria-label={themeTitle}
-                      className="inline-flex size-6.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                      onClick={handleOpenCuratorEngines}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-sky-500/12 px-2 py-1 text-[10.5px] leading-none font-medium text-sky-700 transition-colors hover:bg-sky-500/20 dark:bg-sky-400/15 dark:text-sky-300"
                     >
-                      <ThemeIcon className="size-3.5" strokeWidth={1.85} />
+                      <span className="size-1.5 rounded-full bg-sky-500" aria-hidden="true" />
+                      <span>需确认</span>
                     </button>
-                  )}
+                  ) : ws.automationSettings ? (
+                    <button
+                      type="button"
+                      data-tauri-drag-region="false"
+                      onClick={handleOpenCuratorEngines}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-zinc-500/12 px-2 py-1 text-[10.5px] leading-none font-medium text-zinc-600 transition-colors hover:bg-zinc-500/20 dark:bg-zinc-400/15 dark:text-zinc-400"
+                    >
+                      <span className="size-1.5 rounded-full bg-zinc-400" aria-hidden="true" />
+                      <span>已暂停</span>
+                    </button>
+                  ) : null}
                 </div>
 
                 <div className="space-y-1">
@@ -415,7 +424,7 @@ export default function App() {
 
               <SidebarFooter className="space-y-1">
                 <div className="flex items-center justify-between gap-2 px-2 py-0.5">
-                  <div className="flex items-center gap-1">
+                  <div className="flex min-w-0 items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => void updater.openUpdateCenter(false)}
@@ -424,61 +433,61 @@ export default function App() {
                     >
                       v{updater.appVersion}
                     </button>
-                    <button
-                      type="button"
-                      onClick={cycleTheme}
-                      title={themeTitle}
-                      aria-label={themeTitle}
-                      className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-                    >
-                      <ThemeIcon className="size-3" strokeWidth={1.85} />
-                    </button>
+                    {updater.shouldShowReminder && updater.state.phase === 'ready' ? (
+                      <button
+                        type="button"
+                        onClick={() => void updater.openUpdateCenter(false)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-400"
+                      >
+                        <RefreshCw className="size-2.5 shrink-0" strokeWidth={1.9} />
+                        <span>重启更新 v{updater.state.version}</span>
+                      </button>
+                    ) : updater.state.phase === 'downloading' ? (
+                      <button
+                        type="button"
+                        onClick={() => void updater.openUpdateCenter(false)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-muted px-1.5 py-1 text-[10.5px] leading-none font-medium text-muted-foreground transition-colors hover:text-foreground"
+                      >
+                        <Download className="size-2.5 shrink-0 animate-pulse" strokeWidth={1.9} />
+                        <span className="tabular-nums">
+                          {updater.state.totalBytes && updater.state.totalBytes > 0
+                            ? `下载 ${Math.min(100, Math.round((updater.state.downloadedBytes / updater.state.totalBytes) * 100))}%`
+                            : '后台下载中…'}
+                        </span>
+                      </button>
+                    ) : updater.shouldShowReminder && updater.state.phase === 'available' ? (
+                      <button
+                        type="button"
+                        onClick={() => void updater.openUpdateCenter(false)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-400"
+                      >
+                        <Download className="size-3 shrink-0" strokeWidth={1.9} />
+                        <span>新版本 v{updater.state.version}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={updater.checkingUpdate}
+                        onClick={() => void updater.openUpdateCenter(true)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] leading-none font-medium text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`size-2.5 shrink-0 ${updater.checkingUpdate ? 'animate-spin' : ''}`}
+                          strokeWidth={1.9}
+                        />
+                        <span>{updater.checkingUpdate ? '检查中…' : '检查更新'}</span>
+                      </button>
+                    )}
                   </div>
-                  {updater.shouldShowReminder && updater.state.phase === 'ready' ? (
-                    <button
-                      type="button"
-                      onClick={() => void updater.openUpdateCenter(false)}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-400"
-                    >
-                      <RefreshCw className="size-2.5 shrink-0" strokeWidth={1.9} />
-                      <span>重启更新 v{updater.state.version}</span>
-                    </button>
-                  ) : updater.state.phase === 'downloading' ? (
-                    <button
-                      type="button"
-                      onClick={() => void updater.openUpdateCenter(false)}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-muted px-1.5 py-1 text-[10.5px] leading-none font-medium text-muted-foreground transition-colors hover:text-foreground"
-                    >
-                      <Download className="size-2.5 shrink-0 animate-pulse" strokeWidth={1.9} />
-                      <span className="tabular-nums">
-                        {updater.state.totalBytes && updater.state.totalBytes > 0
-                          ? `下载 ${Math.min(100, Math.round((updater.state.downloadedBytes / updater.state.totalBytes) * 100))}%`
-                          : '后台下载中…'}
-                      </span>
-                    </button>
-                  ) : updater.shouldShowReminder && updater.state.phase === 'available' ? (
-                    <button
-                      type="button"
-                      onClick={() => void updater.openUpdateCenter(false)}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-1 text-[10.5px] leading-none font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-400"
-                    >
-                      <Download className="size-3 shrink-0" strokeWidth={1.9} />
-                      <span>新版本 v{updater.state.version}</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={updater.checkingUpdate}
-                      onClick={() => void updater.openUpdateCenter(true)}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[10.5px] leading-none font-medium text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`size-2.5 shrink-0 ${updater.checkingUpdate ? 'animate-spin' : ''}`}
-                        strokeWidth={1.9}
-                      />
-                      <span>{updater.checkingUpdate ? '检查中…' : '检查更新'}</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={cycleTheme}
+                    title={themeTitle}
+                    aria-label={themeTitle}
+                    className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                  >
+                    <ThemeIcon className="size-3.5" strokeWidth={1.85} />
+                  </button>
                 </div>
 
                 {ws.overview?.dataDir && (
@@ -538,7 +547,7 @@ export default function App() {
               undoingProposalId={ws.undoingProposalId}
               onUndoProposal={ws.handleUndoProposal}
               onStopAutomation={() => void ws.handleStopAutomation()}
-              onScanSessions={() => void ws.handleScanSessions()}
+              onScanSessions={() => void ws.handleRunAutomationNow()}
               onOpenPending={handleOpenPending}
               onOpenApprovedHistory={handleOpenApprovedHistory}
               onOpenKnowledge={handleOpenKnowledge}
@@ -568,7 +577,6 @@ export default function App() {
               initialSelectedRunId={selectedRunId}
               onInitialSelectedRunConsumed={() => setSelectedRunId(null)}
               clearingApproved={ws.clearingApproved}
-              scanningSessions={ws.scanningTarget !== null}
               curatingTarget={ws.curatingTarget}
               curateProgress={ws.curateProgress}
               curateStreamText={ws.curateStreamText}
@@ -583,10 +591,7 @@ export default function App() {
               onUndoProposal={ws.handleUndoProposal}
               onDismiss={ws.handleDismissProposal}
               onClearApproved={ws.handleClearApproved}
-              onScanSessions={() => ws.handleScanSessions()}
-              onTriageClues={ws.handleTriageClues}
               onCancelTriage={() => void ws.handleCancelTriage()}
-              onCurateClues={ws.handleCurateClues}
               onCancelCurate={() => void ws.handleCancelCurate()}
               onDismissClue={ws.handleDismissClue}
               onRestoreClue={ws.handleRestoreClue}
@@ -598,11 +603,9 @@ export default function App() {
               synthesizingSkillKey={ws.synthesizingSkillKey}
               onSynthesizeSkill={ws.handleSynthesizeSkill}
               aiBusy={ws.aiBusy}
-              aiBusyPhase={ws.automationRuntime?.phase ?? 'idle'}
               aiBusyLabel={ws.aiBusyLabel}
               canStopAi={ws.aiCancellable}
               onStopAi={ws.aiCancellable ? () => void ws.handleStopAutomation() : undefined}
-              onRunAutomationNow={() => void ws.handleRunAutomationNow()}
               onOpenRuns={() => handleOpenRuns()}
               onAddHabit={ws.handleAddHabit}
               onUpdateHabit={ws.handleUpdateHabit}
@@ -650,11 +653,9 @@ export default function App() {
           {tab === 'tools' && (
             <ToolsHubView
               ingestState={ws.ingestState}
-              scanningTarget={ws.scanningTarget}
               togglingSourceId={ws.togglingSourceId}
               mcpBinaryPath={mcpBinaryPath}
               dataDir={dataDir}
-              onScanSessions={ws.handleScanSessions}
               onToggleIngestSource={ws.handleToggleIngestSource}
               onNotify={showToast}
             />
@@ -665,6 +666,7 @@ export default function App() {
               activeSubTab={settingsSubTab}
               onSubTabChange={setSettingsSubTab}
               curatorEngines={ws.curatorEngines}
+              discoveringEngineIds={ws.discoveringEngineIds}
               refreshingEngines={ws.refreshingEngines}
               savingEngine={ws.savingEngine}
               testingEngineId={ws.testingEngineId}
@@ -675,16 +677,14 @@ export default function App() {
               aiBusyLabel={ws.aiBusyLabel}
               savingAutomation={ws.savingAutomation}
               onUpdateAutomation={(next) => void ws.handleUpdateAutomation(next)}
-              onRunAutomationNow={() => void ws.handleRunAutomationNow()}
               onStopAutomation={() => void ws.handleStopAutomation()}
               onOpenRecords={handleOpenPending}
               onOpenRunHistory={handleOpenRuns}
               ingestState={ws.ingestState}
-              scanningTarget={ws.scanningTarget}
               togglingSourceId={ws.togglingSourceId}
-              onScanSessions={ws.handleScanSessions}
               onToggleIngestSource={ws.handleToggleIngestSource}
               onTestModelSlot={ws.handleTestModelSlot}
+              onDiscoverModels={ws.handleDiscoverEngineModels}
               onProjectMappingChanged={ws.handleProjectMappingChanged}
               onRefreshCuratorEngines={ws.handleRefreshCuratorEngines}
               onSaveCuratorEngine={ws.handleSaveCuratorEngine}

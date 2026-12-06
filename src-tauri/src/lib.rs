@@ -26,7 +26,7 @@ use tauri::{Emitter, Manager, State};
 use crate::models::{
     ApproveResult, AutomationRunLog, AutomationRuntimeState, AutomationSettings, BootstrapPack,
     Clue, CurateProgressEvent, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
-    CuratorEngineTestResult, DiscoveredRepo, DropClueInput, Habit, ImportFileInput, IngestState,
+    CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DropClueInput, Habit, ImportFileInput, IngestState,
     NoteDetail, NoteRevision, NoteSummary, Overview, P2pState, PairingTicketInfo,
     ProjectOrganizePlan, ProjectRuleGroup, Proposal, PublishResult, RsiHealthReport,
     SanitizeCluesResult, ScanSessionsResult, SelfCheckResult, SelfHealResult, SkillSyncState,
@@ -894,6 +894,19 @@ async fn set_default_curator_engine(
     .map_err(|e| format!("设置默认提炼引擎异常: {e}"))??;
     automation.reset_backoff();
     Ok(res)
+}
+
+#[tauri::command]
+async fn discover_curator_engine_models(
+    state: State<'_, AppState>,
+    engine_id: String,
+) -> Result<Vec<CuratorModelOption>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        curator::discover_curator_engine_models(data_dir, &engine_id)
+    })
+    .await
+    .map_err(|e| format!("发现模型列表异常: {e}"))?
 }
 
 #[tauri::command]
@@ -2004,11 +2017,10 @@ pub fn run() {
                                 });
                             }
 
-                            // 阶段 2：快模型分批清仓初筛（triage_only / full_pipeline / autonomous / 手动立即跑一轮）
+                            // 阶段 2：快模型分批清仓初筛（full_pipeline / autonomous / 手动立即整理）
                             let should_triage = run_error.is_empty()
                                 && !cancel_flag.load(Ordering::SeqCst)
-                                && (settings.mode == "triage_only"
-                                    || settings.mode == "full_pipeline"
+                                && (settings.mode == "full_pipeline"
                                     || settings.mode == "autonomous"
                                     || trigger == "manual");
                             if should_triage {
@@ -2600,6 +2612,7 @@ pub fn run() {
             save_curator_engine,
             delete_curator_engine,
             set_default_curator_engine,
+            discover_curator_engine_models,
             test_curator_engine,
             test_model_slot,
             triage_clues,

@@ -652,6 +652,96 @@ fn probe_binary_version(path: &Path, extra_env: &BTreeMap<String, String>) -> Op
     Some(out)
 }
 
+fn read_claude_settings_model(home: Option<&Path>) -> Option<String> {
+    let path = home?.join(".claude").join("settings.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    val.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn read_codex_config_model(home: Option<&Path>) -> Option<String> {
+    let path = home?.join(".codex").join("config.toml");
+    let raw = fs::read_to_string(path).ok()?;
+    let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
+    doc.get("model")
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn default_cli_models_with_home(
+    id: &str,
+    protocol: &str,
+    home: Option<&Path>,
+) -> Vec<CuratorModelOption> {
+    if protocol == "cli_claude" || (id == "claude" && protocol != "acp" && protocol != "openai_api" && protocol != "anthropic_api") {
+        let mut options = vec![
+            CuratorModelOption {
+                id: "sonnet".to_string(),
+                label: "Claude Sonnet".to_string(),
+                description: String::new(),
+            },
+            CuratorModelOption {
+                id: "opus".to_string(),
+                label: "Claude Opus".to_string(),
+                description: String::new(),
+            },
+            CuratorModelOption {
+                id: "haiku".to_string(),
+                label: "Claude Haiku".to_string(),
+                description: String::new(),
+            },
+        ];
+        if let Some(configured) = read_claude_settings_model(home) {
+            if !options.iter().any(|m| m.id == configured) {
+                options.insert(
+                    0,
+                    CuratorModelOption {
+                        id: configured.clone(),
+                        label: configured,
+                        description: String::new(),
+                    },
+                );
+            }
+        }
+        return options;
+    }
+
+    if protocol == "cli_codex" || (id == "codex" && protocol != "acp" && protocol != "openai_api" && protocol != "anthropic_api") {
+        let presets = ["gpt-5.4", "gpt-5.3-codex", "gpt-5.4-mini"];
+        let mut options: Vec<CuratorModelOption> = Vec::with_capacity(presets.len() + 1);
+        if let Some(configured) = read_codex_config_model(home) {
+            options.push(CuratorModelOption {
+                id: configured.clone(),
+                label: configured,
+                description: String::new(),
+            });
+        }
+        for model_id in presets {
+            if !options.iter().any(|m| m.id == model_id) {
+                options.push(CuratorModelOption {
+                    id: model_id.to_string(),
+                    label: model_id.to_string(),
+                    description: String::new(),
+                });
+            }
+        }
+        return options;
+    }
+
+    Vec::new()
+}
+
+fn default_cli_models(id: &str, protocol: &str) -> Vec<CuratorModelOption> {
+    let home = user_home_dir();
+    default_cli_models_with_home(id, protocol, home.as_deref())
+}
+
 pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>, String> {
     let (overrides, saved_default_id) = store.get_curator_engine_overrides()?;
     let models_cache = store.get_curator_engine_models_cache()?;
@@ -681,7 +771,12 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
             .unwrap_or_else(|| preset.args.iter().map(|s| s.to_string()).collect());
         let env = custom.map(|c| c.env.clone()).unwrap_or_default();
         let model = custom.map(|c| c.model.clone()).unwrap_or_default();
-        let available_models = models_cache.get(preset.id).cloned().unwrap_or_default();
+        let cached_models = models_cache.get(preset.id).cloned().unwrap_or_default();
+        let available_models = if cached_models.is_empty() {
+            default_cli_models(preset.id, &protocol)
+        } else {
+            cached_models
+        };
         let enabled = custom.map(|c| c.enabled).unwrap_or(true);
         let base_note = custom
             .filter(|c| !c.note.trim().is_empty())
@@ -759,7 +854,12 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
                 ),
             }
         };
-        let available_models = models_cache.get(&custom.id).cloned().unwrap_or_default();
+        let cached_models = models_cache.get(&custom.id).cloned().unwrap_or_default();
+        let available_models = if cached_models.is_empty() {
+            default_cli_models(&custom.id, &custom.protocol)
+        } else {
+            cached_models
+        };
         engines.push(CuratorEngineInfo {
             id: custom.id,
             label: custom.label,
@@ -891,12 +991,36 @@ where
     rt.block_on(fut)
 }
 
-async fn probe_http_api_engine(
+fn is_local_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme
+        .split(&['/', '?', '#'][..])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let host_part = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(inner) = host_part.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        host_part.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
+}
+
+async fn fetch_http_models_list(
     engine: &CuratorEngineInfo,
-    model_override: Option<&str>,
-) -> Result<(Vec<CuratorModelOption>, String), String> {
+    timeout: Duration,
+) -> Result<Vec<CuratorModelOption>, String> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(timeout)
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
     let base = engine.base_url.trim().trim_end_matches('/');
@@ -924,13 +1048,9 @@ async fn probe_http_api_engine(
         req = req.header("anthropic-version", "2023-06-01");
     }
 
-    let mut discovered: Vec<CuratorModelOption> = Vec::new();
-    let mut models_ok = false;
-    let mut last_err = String::new();
-
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
-            models_ok = true;
+            let mut discovered: Vec<CuratorModelOption> = Vec::new();
             if let Ok(val) = resp.json::<Value>().await {
                 if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
                     for item in arr {
@@ -959,14 +1079,48 @@ async fn probe_http_api_engine(
             }
             discovered.sort_by(|a, b| a.id.cmp(&b.id));
             discovered.dedup_by(|a, b| a.id == b.id);
+            Ok(discovered)
         }
         Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            last_err = format!("GET {models_url} 返回 HTTP {status}: {}", summarize_http_error_body(&body));
+            Err(format!(
+                "GET {models_url} 返回 HTTP {status}: {}",
+                summarize_http_error_body(&body)
+            ))
+        }
+        Err(err) => Err(format!("连接 {models_url} 失败: {err}")),
+    }
+}
+
+async fn fetch_http_models_readonly(
+    engine: &CuratorEngineInfo,
+) -> Result<Vec<CuratorModelOption>, String> {
+    let base = engine.base_url.trim();
+    if base.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !is_local_base_url(base) && engine.api_key.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    fetch_http_models_list(engine, Duration::from_secs(6)).await
+}
+
+async fn probe_http_api_engine(
+    engine: &CuratorEngineInfo,
+    model_override: Option<&str>,
+) -> Result<(Vec<CuratorModelOption>, String), String> {
+    let mut discovered: Vec<CuratorModelOption> = Vec::new();
+    let mut models_ok = false;
+    let mut last_err = String::new();
+
+    match fetch_http_models_list(engine, Duration::from_secs(15)).await {
+        Ok(models) => {
+            models_ok = true;
+            discovered = models;
         }
         Err(err) => {
-            last_err = format!("连接 {models_url} 失败: {err}");
+            last_err = err;
         }
     }
 
@@ -1351,6 +1505,58 @@ async fn invoke_http_api_async(
         }
     }
     Err(last_err)
+}
+
+pub fn discover_curator_engine_models(
+    data_dir: PathBuf,
+    engine_id: &str,
+) -> Result<Vec<CuratorModelOption>, String> {
+    let store = SevoStore::open(data_dir.clone())?;
+    let engines = list_curator_engines(&store)?;
+    let target = engines
+        .into_iter()
+        .find(|e| e.id.eq_ignore_ascii_case(engine_id.trim()))
+        .ok_or_else(|| format!("未找到模型连接: {engine_id}"))?;
+
+    if !target.enabled {
+        return Ok(Vec::new());
+    }
+
+    if target.protocol == "acp" && !target.binary_path.trim().is_empty() {
+        let bin_path = PathBuf::from(&target.binary_path);
+        let temp_dir = data_dir
+            .join("temp")
+            .join(format!("acp-discover-{}", Local::now().timestamp_millis()));
+        fs::create_dir_all(&temp_dir).map_err(|e| format!("创建探测目录失败: {e}"))?;
+        let _guard = TempDirGuard {
+            path: temp_dir.clone(),
+        };
+        let extra_dirs = unix_common_bin_dirs();
+        let info = acp::probe_acp_handshake(
+            &bin_path,
+            &target.args,
+            &target.env,
+            &temp_dir,
+            &extra_dirs,
+            Duration::from_secs(8),
+        )?;
+        if !info.available_models.is_empty() {
+            let _ = store.save_curator_engine_models_cache(&target.id, &info.available_models);
+        }
+        return Ok(info.available_models);
+    }
+
+    if (target.protocol == "openai_api" || target.protocol == "anthropic_api")
+        && !target.base_url.trim().is_empty()
+    {
+        let models = run_http_future(fetch_http_models_readonly(&target))?;
+        if !models.is_empty() {
+            let _ = store.save_curator_engine_models_cache(&target.id, &models);
+        }
+        return Ok(models);
+    }
+
+    Ok(target.available_models)
 }
 
 pub fn test_curator_engine(
@@ -5708,6 +5914,77 @@ mod tests {
             .expect("delete custom engine");
         let after_del = list_curator_engines(&store).expect("list after del");
         assert!(!after_del.iter().any(|e| e.id == "my-custom-acp"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_builtin_model_candidates_and_silent_discover_guards() {
+        let dir = std::env::temp_dir().join(format!("sevo-cli-models-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data");
+        let home_dir = dir.join("home");
+        fs::create_dir_all(home_dir.join(".claude")).expect("create .claude");
+        fs::create_dir_all(home_dir.join(".codex")).expect("create .codex");
+
+        let store = SevoStore::open(data_dir.clone()).expect("open test store");
+        let engines = list_curator_engines(&store).expect("list presets");
+
+        let claude = engines.iter().find(|e| e.id == "claude").expect("claude preset");
+        let claude_ids: Vec<&str> = claude.available_models.iter().map(|m| m.id.as_str()).collect();
+        assert!(claude_ids.contains(&"sonnet"));
+        assert!(claude_ids.contains(&"opus"));
+        assert!(claude_ids.contains(&"haiku"));
+
+        let codex = engines.iter().find(|e| e.id == "codex").expect("codex preset");
+        let codex_ids: Vec<&str> = codex.available_models.iter().map(|m| m.id.as_str()).collect();
+        assert!(codex_ids.contains(&"gpt-5.4"));
+        assert!(codex_ids.contains(&"gpt-5.3-codex"));
+        assert!(codex_ids.contains(&"gpt-5.4-mini"));
+
+        // Verify reading custom configured models from ~/.claude/settings.json and ~/.codex/config.toml
+        fs::write(
+            home_dir.join(".claude").join("settings.json"),
+            r#"{"model": "claude-sonnet-4-5"}"#,
+        )
+        .expect("write claude settings");
+        fs::write(
+            home_dir.join(".codex").join("config.toml"),
+            "model = \"gpt-5.3-codex\"\n",
+        )
+        .expect("write codex config");
+
+        let claude_with_home = default_cli_models_with_home("claude", "cli_claude", Some(&home_dir));
+        assert_eq!(claude_with_home[0].id, "claude-sonnet-4-5");
+        assert_eq!(claude_with_home.len(), 4);
+
+        let codex_with_home = default_cli_models_with_home("codex", "cli_codex", Some(&home_dir));
+        assert_eq!(codex_with_home[0].id, "gpt-5.3-codex");
+        assert_eq!(codex_with_home.len(), 3);
+
+        // Verify remote HTTP API with empty api_key returns empty Ok without making network calls
+        assert!(is_local_base_url("http://127.0.0.1:11434/v1"));
+        assert!(is_local_base_url("http://localhost:8080/v1"));
+        assert!(!is_local_base_url("https://api.deepseek.com/v1"));
+
+        store
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "remote-no-key".to_string(),
+                label: "Remote No Key".to_string(),
+                protocol: "openai_api".to_string(),
+                command: "http".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                model: String::new(),
+                base_url: "https://api.deepseek.com/v1".to_string(),
+                api_key: String::new(),
+                enabled: true,
+                note: String::new(),
+            })
+            .expect("save remote no key");
+        let discovered =
+            discover_curator_engine_models(data_dir.clone(), "remote-no-key").expect("silent empty");
+        assert!(discovered.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
