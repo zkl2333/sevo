@@ -1104,6 +1104,27 @@ const EXTERNAL_SYMBOL_WHITELIST: &[&str] = &[
     "access_token",
     "refresh_token",
     "user_agent",
+    "scrollviewreader",
+    "geometryreader",
+    "navigationstack",
+    "navigationview",
+    "tabview",
+    "lazyvstack",
+    "lazyhstack",
+    "onscrollgeometrychange",
+    "scenephase",
+    "xcuielement",
+    "xcuiapplication",
+    "xctestcase",
+    "swipeleft",
+    "swiperight",
+    "pincompletetick",
+    "userpowercreeps",
+    "roomobjects",
+    "_applydamage",
+    "_healtoapply",
+    "hasaccesstoallbuilds",
+    "betabuildlocalizations",
 ];
 
 fn subclause_marks_legacy_symbol(subclause: &str) -> bool {
@@ -1346,6 +1367,31 @@ fn contains_ascii_ident(haystack: &str, needle: &str) -> bool {
     false
 }
 
+fn is_specific_test_symbol(ident: &str) -> bool {
+    let bytes = ident.as_bytes();
+    bytes.len() >= 11
+        && bytes.starts_with(b"test")
+        && bytes[4].is_ascii_uppercase()
+        && bytes[5..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn extract_leading_backtick_subject_symbol(markdown: &str) -> Option<String> {
+    let first_body_line = markdown
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))?;
+    let rest = first_body_line.strip_prefix('`')?;
+    let seg = rest.split('`').next()?.trim();
+    let ident = seg.strip_suffix("()").unwrap_or(seg).trim();
+    if is_high_signal_code_symbol(ident) {
+        Some(ident.to_string())
+    } else {
+        None
+    }
+}
+
 /// 基于已构建的源码语料缓存检测笔记中已消亡的专有代码符号（返回格式如 `symbol:shareCardStyleKey`）
 pub fn find_missing_code_symbols_with_corpus(
     title: &str,
@@ -1385,12 +1431,34 @@ pub fn find_missing_code_symbols_with_corpus(
         missing.len() >= 6
     };
 
+    // 1. 标题中出现的代码符号在仓库中 0 命中
     for sym in &title_symbols {
-        if !corpus.contains_symbol(sym) {
-            push_missing(sym);
+        if !corpus.contains_symbol(sym) && push_missing(sym) {
+            return missing;
         }
     }
 
+    // 2. 正文第一个非标题非空行以反引号符号开头作为主语且在仓库中 0 命中
+    if let Some(subj) = extract_leading_backtick_subject_symbol(markdown) {
+        if body_symbols.iter().any(|s| s == &subj)
+            && !corpus.contains_symbol(&subj)
+            && push_missing(&subj)
+        {
+            return missing;
+        }
+    }
+
+    // 3. 正文中形如 `test[A-Z][A-Za-z0-9_]{6,}` 的具体测试函数符号在仓库中 0 命中
+    for sym in &body_symbols {
+        if is_specific_test_symbol(sym)
+            && !corpus.contains_symbol(sym)
+            && push_missing(sym)
+        {
+            return missing;
+        }
+    }
+
+    // 4. 正文符号全部 0 命中
     if !body_symbols.is_empty() {
         let missing_body: Vec<&String> = body_symbols
             .iter()
@@ -1853,13 +1921,22 @@ mod tests {
         );
         assert!(live_missing.is_empty(), "unexpected missing: {live_missing:?}");
 
-        // 3. Env var / system class whitelist does NOT trigger false positive even when absent from repo
+        // 3. Env var / system & SwiftUI & Screeps whitelist does NOT trigger false positive even when absent from repo
         let whitelist_only = find_missing_code_symbols(
             "签名与桥接规范",
-            "# 签名与桥接规范\n\n- 依赖 `MATCH_PASSWORD`、`JSContext`、`UserDefaults` 与 `StructureTower`。\n",
+            "# 签名与桥接规范\n\n- 依赖 `MATCH_PASSWORD`、`JSContext`、`UserDefaults`、`StructureTower`、`ScrollViewReader`、`NavigationStack`、`XCUIElement`、`onScrollGeometryChange`、`pIncompleteTick`、`_applyDamage`、`hasAccessToAllBuilds`。\n",
             &roots,
         );
         assert!(whitelist_only.is_empty(), "whitelist triggered: {whitelist_only:?}");
+
+        // 4. First body line subject backtick symbol & specific test[A-Z]... symbol trigger even when other live symbols exist
+        let mixed_subject_and_test = find_missing_code_symbols(
+            "分享页样式与滑动删除测试",
+            "# 分享页样式与滑动删除测试\n\n`shareCardStyleKey` 仅在分享页读取 `activeSymbolName`，单测覆盖 `testListTabSwipeDeletes`。\n",
+            &roots,
+        );
+        assert!(mixed_subject_and_test.contains(&"symbol:shareCardStyleKey".to_string()));
+        assert!(mixed_subject_and_test.contains(&"symbol:testListTabSwipeDeletes".to_string()));
 
         let _ = fs::remove_dir_all(&dir);
     }

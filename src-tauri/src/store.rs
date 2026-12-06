@@ -8732,6 +8732,7 @@ impl SevoStore {
         // 1. 引用路径变动与专有符号消亡体检（仅检查已绑定目录的项目，支持持久忽略与多仓/远端防误报）
         let mut stale_anchors: Vec<RsiStaleAnchorItem> = Vec::new();
         let mut project_corpus_cache: HashMap<String, rsi::RepoSourceCorpus> = HashMap::new();
+        let empty_identities: HashSet<String> = HashSet::new();
         for summary in &summaries {
             if pending_note_ids.contains(&summary.id) {
                 continue;
@@ -8746,10 +8747,16 @@ impl SevoStore {
             let Ok(detail) = self.read_note(&summary.id) else {
                 continue;
             };
-            let multi_repo_project = project_repo_identities
+            let repo_ids = project_repo_identities
                 .get(&summary.project)
-                .map(|ids| ids.len() > 1 && ids.len() > dirs.len())
-                .unwrap_or(false);
+                .unwrap_or(&empty_identities);
+            let multi_repo_project = is_note_multi_repo_scoped(
+                &summary.project,
+                dirs,
+                repo_ids,
+                &detail.title,
+                &detail.content,
+            );
             let mut missing =
                 rsi::find_missing_anchors_scoped(&detail.content, dirs, multi_repo_project);
             if !multi_repo_project {
@@ -9274,6 +9281,116 @@ impl SevoStore {
             .filter(|id| allowed_projects.iter().any(|p| p == &id.project))
             .collect())
     }
+
+    // end helper marker
+}
+
+fn split_repo_identity_owner_and_name(repo_id: &str) -> Option<(&str, &str)> {
+    let clean = repo_id.trim().trim_end_matches('/');
+    let (owner, repo) = clean.rsplit_once('/')?;
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((owner, repo))
+}
+
+fn contains_ascii_repo_token(haystack_lower: &str, token_lower: &str) -> bool {
+    if token_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let tlen = token_lower.len();
+    let mut start = 0;
+    while let Some(pos) = haystack_lower[start..].find(token_lower) {
+        let abs = start + pos;
+        let before_ok = abs == 0
+            || !(bytes[abs - 1].is_ascii_alphanumeric()
+                || bytes[abs - 1] == b'_'
+                || bytes[abs - 1] == b'-');
+        let after_idx = abs + tlen;
+        let after_ok = after_idx >= bytes.len()
+            || !(bytes[after_idx].is_ascii_alphanumeric()
+                || bytes[after_idx] == b'_'
+                || bytes[after_idx] == b'-');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// 判定单篇笔记是否应按「多仓未克隆全的子仓上下文」豁免无前缀路径与符号检测：
+/// 若绑定本地目录名已等于 `project` 本身，则历史外部参考仓记录不再误伤主仓笔记，
+/// 仅当笔记显式提及同 owner/同前缀子仓名或 `xxscreeps` 时才视作跨子仓笔记。
+pub(crate) fn is_note_multi_repo_scoped(
+    project: &str,
+    dirs: &[String],
+    repo_identities: &HashSet<String>,
+    note_title: &str,
+    note_content: &str,
+) -> bool {
+    if repo_identities.len() <= 1 || repo_identities.len() <= dirs.len() {
+        return false;
+    }
+    let proj_clean = project.trim();
+    if proj_clean.is_empty() {
+        return true;
+    }
+    let proj_lower = proj_clean.to_ascii_lowercase();
+    let has_primary_dir = dirs.iter().any(|d| {
+        Path::new(d.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|name| name.eq_ignore_ascii_case(proj_clean))
+            .unwrap_or(false)
+    });
+    if !has_primary_dir {
+        return true;
+    }
+
+    let mut primary_owners: HashSet<String> = HashSet::new();
+    for rid in repo_identities {
+        if let Some((owner, repo)) = split_repo_identity_owner_and_name(rid) {
+            if repo.eq_ignore_ascii_case(&proj_lower) {
+                primary_owners.insert(owner.to_ascii_lowercase());
+            }
+        }
+    }
+    let proj_prefix = proj_lower
+        .split(['-', '_'])
+        .next()
+        .filter(|p| p.len() >= 4)
+        .map(|p| p.to_string());
+
+    let mut sub_repo_names: Vec<String> = vec!["xxscreeps".to_string()];
+    for rid in repo_identities {
+        if let Some((owner, repo)) = split_repo_identity_owner_and_name(rid) {
+            let repo_lower = repo.to_ascii_lowercase();
+            if repo_lower == proj_lower {
+                continue;
+            }
+            let same_owner = primary_owners.contains(&owner.to_ascii_lowercase());
+            let same_prefix = proj_prefix
+                .as_ref()
+                .map(|pref| {
+                    repo_lower.starts_with(&format!("{pref}-"))
+                        || repo_lower.starts_with(&format!("{pref}_"))
+                })
+                .unwrap_or(false);
+            if (same_owner || same_prefix) && !sub_repo_names.iter().any(|s| s == &repo_lower) {
+                sub_repo_names.push(repo_lower);
+            }
+        }
+    }
+
+    let combined_lower = format!("{note_title}\n{note_content}").to_ascii_lowercase();
+    sub_repo_names
+        .iter()
+        .any(|sub| contains_ascii_repo_token(&combined_lower, sub))
+}
+
+impl SevoStore {
 
     /// Upsert a Git remote identity with deterministic precedence:
     /// - Explicit (`manual = true`) always overrides auto-inferred (`manual = false`).
@@ -10197,21 +10314,20 @@ impl SevoStore {
         // 收集当前仓库目录用于探测技术栈与对外隔离失效笔记（兼顾显式传入的 project_path 与已绑定的项目目录）
         let probe_dirs = self.collect_probe_dirs(&resolved_project, project_path);
         let detected_tech_tags = rsi::detect_repo_tech_tags(&probe_dirs);
-        let multi_repo_project = if !resolved_project.is_empty() && resolved_project != "通用" {
-            let repo_ids: HashSet<String> = self
-                .list_project_identities()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|ident| {
-                    ident.project.trim() == resolved_project
-                        && !ident.repo_identity.trim().is_empty()
-                })
-                .map(|ident| ident.repo_identity.trim().to_ascii_lowercase())
-                .collect();
-            repo_ids.len() > 1 && repo_ids.len() > probe_dirs.len()
-        } else {
-            false
-        };
+        let project_repo_ids: HashSet<String> =
+            if !resolved_project.is_empty() && resolved_project != "通用" {
+                self.list_project_identities()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|ident| {
+                        ident.project.trim() == resolved_project
+                            && !ident.repo_identity.trim().is_empty()
+                    })
+                    .map(|ident| ident.repo_identity.trim().to_ascii_lowercase())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
         let mut repo_corpus_cache: Option<rsi::RepoSourceCorpus> = None;
 
         if !resolved_project.is_empty() {
@@ -10248,18 +10364,28 @@ impl SevoStore {
                 let (note_id, scope, title, db_content, file_path, updated_at, raw_hint, pinned) =
                     row.map_err(|e| format!("读取项目引导条目失败: {e}"))?;
                 let content = fs::read_to_string(&file_path).unwrap_or(db_content);
-                if !pinned && !probe_dirs.is_empty() && !multi_repo_project {
-                    let missing_paths =
-                        rsi::find_missing_anchors_scoped(&content, &probe_dirs, false);
-                    if !missing_paths.is_empty() {
-                        continue;
-                    }
-                    let corpus = repo_corpus_cache
-                        .get_or_insert_with(|| rsi::RepoSourceCorpus::from_repo_dirs(&probe_dirs));
-                    let missing_syms =
-                        rsi::find_missing_code_symbols_with_corpus(&title, &content, corpus);
-                    if !missing_syms.is_empty() {
-                        continue;
+                if !pinned && !probe_dirs.is_empty() {
+                    let note_multi_repo = is_note_multi_repo_scoped(
+                        &resolved_project,
+                        &probe_dirs,
+                        &project_repo_ids,
+                        &title,
+                        &content,
+                    );
+                    if !note_multi_repo {
+                        let missing_paths =
+                            rsi::find_missing_anchors_scoped(&content, &probe_dirs, false);
+                        if !missing_paths.is_empty() {
+                            continue;
+                        }
+                        let corpus = repo_corpus_cache.get_or_insert_with(|| {
+                            rsi::RepoSourceCorpus::from_repo_dirs(&probe_dirs)
+                        });
+                        let missing_syms =
+                            rsi::find_missing_code_symbols_with_corpus(&title, &content, corpus);
+                        if !missing_syms.is_empty() {
+                            continue;
+                        }
                     }
                 }
                 seen_note_ids.insert(note_id.clone());
@@ -14582,13 +14708,13 @@ mod tests {
             .add_project_path("screeps-bot", &repo_dir.to_string_lossy())
             .expect("bind local repo");
 
-        // Record 2 distinct repo identities for screeps-bot with only 1 bound local dir -> multi_repo_project = true
+        // Record 2 distinct repo identities for screeps-bot with only 1 bound local dir -> multi_repo_project = true for sibling sub-repo note
         store
             .conn
             .execute(
                 "INSERT OR REPLACE INTO project_identities (repo_identity, project, manual, updated_at)
                  VALUES (?1, 'screeps-bot', 1, '2026-12-05 10:00:00'), (?2, 'screeps-bot', 1, '2026-12-05 10:00:00')",
-                params!["github.com/user/screeps-bot", "github.com/screeps/engine"],
+                params!["github.com/user/screeps-bot", "github.com/user/screeps-engine"],
             )
             .expect("insert project identities");
 
@@ -14602,8 +14728,8 @@ mod tests {
         let _note_engine = store
             .create_note(
                 "screeps-bot",
-                "官方引擎 tick 调度",
-                "# 官方引擎 tick 调度\n\n- 参考官方引擎仓 `controllers/tick.js`。\n",
+                "官方引擎 screeps-engine tick 调度",
+                "# 官方引擎 screeps-engine tick 调度\n\n- 参考 `screeps-engine` 仓 `controllers/tick.js`。\n",
             )
             .expect("create engine note");
         let _note_remote = store
@@ -17892,5 +18018,97 @@ mod tests {
             pos_useful < pos_dormant,
             "high hit_count note must rank before dormant zero-hit note: {map_ids:?}"
         );
+    }
+
+    #[test]
+    fn test_v075_historical_reference_repos_do_not_suppress_primary_repo_detection() {
+        let tmp = TempDirGuard::new("v075-multi-repo-ref-guard");
+        let repo_dir = tmp.path.join("screeps-bot");
+        fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+        fs::write(
+            repo_dir.join("src/main.ts"),
+            "export const activeLoop = () => 1;\n",
+        )
+        .expect("write main.ts");
+
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        store
+            .add_project_path("screeps-bot", &repo_dir.to_string_lossy())
+            .expect("bind primary repo");
+
+        // Primary repo + external reference repos + one same-owner sibling sub-repo
+        for rid in [
+            "github.com/zkl2333/screeps-bot",
+            "github.com/bencbartlett/overmind",
+            "github.com/screeps/engine",
+            "github.com/zkl2333/screeps-assistant",
+        ] {
+            store
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO project_identities (repo_identity, project, manual, updated_at)
+                     VALUES (?1, 'screeps-bot', 0, '2026-12-06 10:00:00')",
+                    params![rid],
+                )
+                .expect("insert repo identity");
+        }
+
+        // 1. Primary repo note with dead symbol & missing unprefixed path MUST be detected (not suppressed by overmind/screeps/engine)
+        let n_dead = store
+            .create_note(
+                "screeps-bot",
+                "废弃 `_rampartBackoff` 调度",
+                "# 废弃 `_rampartBackoff` 调度\n\n- 原实现在 `roles/legacy-worker.ts` 中调用 `_rampartBackoff`。\n",
+            )
+            .expect("create dead primary note");
+
+        // 2. Sibling sub-repo note mentioning xxscreeps or screeps-assistant MUST remain exempted
+        let n_xx = store
+            .create_note(
+                "screeps-bot",
+                "xxscreeps 私有服兼容",
+                "# xxscreeps 私有服兼容\n\n- 仅 `xxscreeps` 引擎加载 `mods/compat.js` 与 `xxCustomHook`。\n",
+            )
+            .expect("create xxscreeps note");
+        let n_sib = store
+            .create_note(
+                "screeps-bot",
+                "screeps-assistant 联动脚本",
+                "# screeps-assistant 联动脚本\n\n- 辅助仓 `screeps-assistant` 入口 `cli/sync.ts`。\n",
+            )
+            .expect("create sibling note");
+
+        let report = store.get_rsi_health_report().expect("rsi report");
+        let stale_dead = report
+            .stale_anchors
+            .iter()
+            .find(|s| s.note_id == n_dead.id)
+            .expect("primary note with dead path/symbol must appear in stale_anchors");
+        assert!(
+            stale_dead
+                .missing_anchors
+                .contains(&"symbol:_rampartBackoff".to_string()),
+            "expected symbol:_rampartBackoff in {:?}",
+            stale_dead.missing_anchors
+        );
+        assert!(
+            !report.stale_anchors.iter().any(|s| s.note_id == n_xx.id),
+            "xxscreeps note must remain exempted"
+        );
+        assert!(
+            !report.stale_anchors.iter().any(|s| s.note_id == n_sib.id),
+            "sibling sub-repo note must remain exempted"
+        );
+
+        let pack = store
+            .bootstrap_project(Some("screeps-bot"), Some(&repo_dir.to_string_lossy()))
+            .expect("bootstrap screeps-bot");
+        let map_ids: Vec<&str> = pack.note_map.iter().map(|n| n.note_id.as_str()).collect();
+        assert!(
+            !map_ids.contains(&n_dead.id.as_str()),
+            "primary stale note must be isolated from bootstrap note_map"
+        );
+        assert!(map_ids.contains(&n_xx.id.as_str()));
+        assert!(map_ids.contains(&n_sib.id.as_str()));
     }
 }

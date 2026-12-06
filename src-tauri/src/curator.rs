@@ -3938,6 +3938,52 @@ fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     }
 }
 
+fn is_generic_skill_slug_word(tok: &str) -> bool {
+    matches!(
+        tok,
+        "cli" | "open" | "skill" | "skills" | "tool" | "tools" | "guide"
+    ) || is_generic_hygiene_token(tok)
+        || is_generic_english_topic_word(tok)
+}
+
+fn extract_skill_slug_name_tokens(slug: &str, name: &str) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    let combined = format!("{slug} {name}");
+    for part in combined
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+    {
+        if part.len() >= 4
+            && part.bytes().any(|b| b.is_ascii_alphabetic())
+            && !is_generic_skill_slug_word(part)
+        {
+            tokens.insert(part.to_string());
+        }
+    }
+    for tok in extract_hygiene_tokens(&combined) {
+        if tok.chars().any(is_cjk_content_char) {
+            tokens.insert(tok);
+        }
+    }
+    tokens
+}
+
+fn extract_project_self_terms(project: &str) -> HashSet<String> {
+    let mut terms = HashSet::new();
+    let lower = project.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return terms;
+    }
+    terms.insert(lower.clone());
+    for part in lower.split(['-', '_', '.', ' ', '/']) {
+        let p = part.trim();
+        if p.len() >= 3 {
+            terms.insert(p.to_string());
+        }
+    }
+    terms
+}
+
 fn load_pending_note_ids(store: &SevoStore) -> HashSet<String> {
     store
         .list_proposals()
@@ -3975,7 +4021,7 @@ pub(crate) fn find_repo_doc_or_skill_duplicate_candidates(
         if content.trim().is_empty() {
             continue;
         }
-        let slug_name_tokens = extract_proprietary_english_topic_terms(&format!("{slug} {name}"));
+        let slug_name_tokens = extract_skill_slug_name_tokens(&slug, &name);
         let mut distinctive = slug_name_tokens.clone();
         let preview = truncate_chars(&content, 1600);
         for tok in extract_proprietary_english_topic_terms(&format!("{desc}\n{preview}")) {
@@ -4071,16 +4117,9 @@ pub(crate) fn find_repo_doc_or_skill_duplicate_candidates(
                     .count() as f64
                     / note_body_tokens.len() as f64
             };
-            let title_distinctive_hit = note_title_tokens
-                .iter()
-                .filter(|t| sk.distinctive_tokens.contains(*t))
-                .count();
-
-            let matched = (distinctive_hits >= 2 && slug_or_name_hit)
-                || (distinctive_hits >= 2 && body_overlap >= 0.30)
-                || (title_distinctive_hit >= 2 && body_overlap >= 0.40);
+            let matched = slug_or_name_hit && (distinctive_hits >= 2 || body_overlap >= 0.30);
             if matched {
-                let score = distinctive_hits as f64 + body_overlap * 2.0;
+                let score = distinctive_hits as f64 + body_overlap * 2.0 + 1.0;
                 if best_match
                     .as_ref()
                     .map(|(best_s, _, _)| score > *best_s)
@@ -4174,7 +4213,11 @@ pub(crate) fn find_duplicate_note_pair_candidates(
             continue;
         };
         let title_bigrams = title_char_bigrams(&detail.title);
-        let prop_terms = extract_proprietary_english_topic_terms(&detail.title);
+        let project_self_terms = extract_project_self_terms(&detail.project);
+        let prop_terms: HashSet<String> = extract_proprietary_english_topic_terms(&detail.title)
+            .into_iter()
+            .filter(|t| !project_self_terms.contains(t))
+            .collect();
         let title_hint_tokens: HashSet<String> =
             extract_hygiene_tokens(&format!("{} {}", detail.title, detail.trigger_hint))
                 .into_iter()
@@ -4379,8 +4422,13 @@ pub fn self_heal_rsi_note(
                     }
                 }
             }
-            let multi_repo_project = project_repo_identities.len() > 1
-                && project_repo_identities.len() > repo_dirs.len();
+            let multi_repo_project = crate::store::is_note_multi_repo_scoped(
+                &note.project,
+                &repo_dirs,
+                &project_repo_identities,
+                &note.title,
+                &note.content,
+            );
             let mut missing =
                 rsi::find_missing_anchors_scoped(&note.content, &repo_dirs, multi_repo_project);
             if !multi_repo_project {
@@ -8215,6 +8263,74 @@ mod tests {
             "expected bloated pinned note candidate: {bloats:?}"
         );
         assert!(!bloats.iter().any(|b| b.note_id == n_skill_dup.id));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_v075_calibrated_skill_dup_and_project_self_term_exclusion() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-v075-calibrated-probes-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+
+        // Unrelated skill `douyin-open-cli` sharing generic words like "session/task/cli/open"
+        let dy_dir = data_dir.join("skills/douyin-open-cli");
+        fs::create_dir_all(&dy_dir).unwrap();
+        fs::write(
+            dy_dir.join("SKILL.md"),
+            "---\nname: douyin-open-cli\ndescription: \"通过 douyin-open-cli 执行抖音开放平台发布与会话任务校验\"\n---\n\n# 抖音 Open CLI\n\n1. 仅允许父任务调度子任务关闭会话状态。\n",
+        )
+        .unwrap();
+
+        let store = SevoStore::open(data_dir).unwrap();
+
+        // 1. TSpace note must NOT falsely match `skill:douyin-open-cli`
+        let n_tspace = store
+            .create_note(
+                "sevo",
+                "TSpace 子任务只能由父会话关闭",
+                "# TSpace 子任务只能由父会话关闭\n\n- 仅允许父会话调用管理接口关闭子任务，禁止子任务自闭环或跨任务越权关闭。\n",
+            )
+            .unwrap();
+        let dups = find_repo_doc_or_skill_duplicate_candidates(&store, &HashMap::new());
+        assert!(
+            !dups.iter().any(|d| d.note_id == n_tspace.id),
+            "unrelated note must NOT match douyin-open-cli: {dups:?}"
+        );
+
+        // 2. Two unrelated notes under `screeps-bot` sharing project name `screeps` must NOT pair as duplicates
+        let n_grafana = store
+            .create_note(
+                "screeps-bot",
+                "飞牛 NAS Screeps Grafana 3030",
+                "# 飞牛 NAS Screeps Grafana 3030\n\n- Grafana 看板端口 3030。\n",
+            )
+            .unwrap();
+        store
+            .update_note_trigger(&n_grafana.id, "排查 Screeps NAS Grafana 看板时查阅")
+            .unwrap();
+        let n_market = store
+            .create_note(
+                "screeps-bot",
+                "Screeps 市场、疲劳与 Memory",
+                "# Screeps 市场、疲劳与 Memory\n\n- Screeps 市场订单与 Creep 疲劳检查。\n",
+            )
+            .unwrap();
+        store
+            .update_note_trigger(&n_market.id, "开发 Screeps 市场订单或 Memory 序列化时查阅")
+            .unwrap();
+
+        let pairs = find_duplicate_note_pair_candidates(&store);
+        assert!(
+            !pairs.iter().any(|p| {
+                (p.primary_id == n_grafana.id && p.secondary_id == n_market.id)
+                    || (p.primary_id == n_market.id && p.secondary_id == n_grafana.id)
+            }),
+            "project self-term `screeps` must NOT falsely pair unrelated notes: {pairs:?}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
