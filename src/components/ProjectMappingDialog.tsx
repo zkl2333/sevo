@@ -886,7 +886,7 @@ export function ProjectMappingPanel({
                 aria-label="按仓库名或路径实时筛选"
                 value={repoFilter}
                 onChange={(e) => setRepoFilter(e.target.value)}
-                placeholder="输入关键词实时筛选仓库名或路径（如 danmaku）…"
+                placeholder="输入关键词实时筛选仓库名或路径，如 danmaku…"
                 className="pr-7 pl-8"
               />
               {repoFilter && (
@@ -1429,7 +1429,7 @@ export function ProjectMappingPanel({
                             <Link2 className="size-3 text-emerald-600/80 dark:text-emerald-400/80" strokeWidth={1.8} />
                             <span>
                               已关联 {identities.length} 个跨设备 Git 仓库标识
-                              {!showAllIdentities ? '（点击展开）' : ''}
+                              {!showAllIdentities ? ' · 点击展开' : ''}
                             </span>
                           </button>
                         ) : (

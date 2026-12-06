@@ -69,11 +69,11 @@ export function ToolsHubView({
         '请帮我接入本地 Sevo 知识库 MCP 插件，并按以下约定协作：',
         '',
         '1. 插件挂载',
-        `- 本机 sevo-mcp 路径：${mcpBinaryPath}（本地数据目录：${dataDir}）`,
-        '- 若当前客户端尚未配置 sevo MCP，请先注册为 Stdio MCP 服务（命令即上述路径，无需额外参数）。',
+        `- 本机 sevo-mcp 路径：${mcpBinaryPath} · 本地数据目录：${dataDir}`,
+        '- 若当前客户端尚未配置 sevo MCP，请先注册为 Stdio MCP 服务，命令即上述路径且无需额外参数。',
         '',
         '2. 开始任务前读取项目上下文',
-        '- 进入仓库开始开发或排查问题前，先调用 sevo_bootstrap（传入当前仓库路径 project_path）读取该项目的置顶重点与笔记索引。',
+        '- 进入仓库开始开发或排查问题前，先调用 sevo_bootstrap 并传入当前仓库路径 project_path，读取该项目的置顶重点与笔记索引。',
         '- 遇到具体问题时可调用 sevo_recall 按自然语言问题动态召回相关经验与协作习惯，或使用 sevo_search 关键词检索；命中条目后再调用 sevo_read 阅读全文。',
         '',
         '3. 排障与纠偏留存线索',
@@ -81,7 +81,7 @@ export function ToolsHubView({
         '  · 被用户纠正了旧认知或错误做法；',
         '  · 排查反直觉问题后找到明确根因并修复；',
         '  · 用户明确要求记录到知识库。',
-        '- 一线协作中不要直接改写已有笔记全文；整理线索池时再使用 sevo_list_clues、sevo_prepare_change 与 sevo_submit_change（传 source_clue_ids）生成提案。',
+        '- 一线协作中不要直接改写已有笔记全文；整理线索池时再使用 sevo_list_clues、sevo_prepare_change 与 sevo_submit_change 并传入 source_clue_ids 生成提案。',
       ].join('\n'),
     [mcpBinaryPath, dataDir]
   )

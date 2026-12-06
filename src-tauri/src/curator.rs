@@ -2016,10 +2016,10 @@ fn build_curator_prompt_with_rsi_feedback(
     prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
     prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
     prompt.push_str("## 审编规则（四态整篇归并：ADD | UPDATE | DELETE | NOOP）\n");
-    prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 填 `\"不适用\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
+    prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！凡仅复述当前仓库函数签名、结构体字段、目录树或配置默认值（读代码即知且无隐蔽陷阱），以及可由编译器、类型检查或单测直接拦截且不涉跨会话外部环境陷阱的局部规则，也一律 `decision: \"dismiss\"`。若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 填 `\"不适用\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
     prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如 Screeps 房间/孵化/市场、特定 iOS 页面或专有组件等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
     prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤450 字），`trigger_hint` 用一句简短的话（≤38 字）概括适用场景。\n");
-    prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比。\n");
+    prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比；遇到复发坑点或规则修订时，保持整篇精炼高密度，优先点明根因边界而非叠加感叹号、重复警告或长篇叮嘱。\n");
     prompt.push_str("5. **DELETE（`decision: \"propose\"`, `kind: \"清理\"`）**：当新事实证明某篇旧笔记已完全过时、错误或已被新机制彻底取代应当移除时，指定 `target_note_id`，`before_text` 传 `\"\"`，`after_text` 传 `\"\"`，生成整篇清理归档提案！\n");
     prompt.push_str("6. **Note → Skill 升维提示**：若某篇规范包含明确可执行命令或多步核查清单且适合跨会话固定执行，可在 `scene` 中简要注明“可考虑进一步提炼为工作流 Skill”。\n");
     prompt.push_str("7. 严守用户整理习惯：结论先行、保留真实源码路径/字段名/日志索引；每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n");
@@ -3523,7 +3523,7 @@ pub fn self_heal_rsi_note(
         ));
     } else {
         prompt.push_str(&format!(
-            "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库自愈总编。请根据以下体检问题与现有笔记全文，设置 `\"decision\": \"update\"`，输出**整篇归并重写后的完整新版 Markdown JSON**（合并重复项、强化防错细节并保持精炼 ≤550 字），严禁返回 JSON 以外的解释文字。\n\n"
+            "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库自愈总编。请根据以下体检问题与现有笔记全文，设置 `\"decision\": \"update\"`，输出**整篇归并重写后的完整新版 Markdown JSON**（合并重复项、优先点明根因边界并保持精炼 ≤550 字，不叠加感叹号或长篇叮嘱），严禁返回 JSON 以外的解释文字。\n\n"
         ));
     }
     prompt.push_str(&format!(
@@ -5315,6 +5315,36 @@ fn clue_is_task_delegation_or_spec(clue: &Clue) -> bool {
     !user_part.is_empty() && is_task_delegation_or_spec_prompt(user_part)
 }
 
+fn build_triage_prompt(payload: &Value) -> String {
+    format!(
+        "{INTERNAL_RUN_MARKER}\n\
+你是一名极速、冷静的工程知识库「初筛分诊员」。\n\
+请对下面这批原始会话线索逐条判断：哪些值得交给高质量总编深度核实并沉淀进知识库（`keep`），哪些属于噪音应直接静音归档（`dismiss`），并顺手识别是否存在真实的「已有笔记/工作流 Skill 踩坑复发」。\n\n\
+## 判定标准\n\
+1. 必须 `dismiss`（宁缺毋滥，积极去噪）：\n\
+   - 未完结排查过程与中间播报（如「已定位原因，先跑一下单测」「正在运行类型检查/测试/构建/等待结果」「已推送 main」「探针已就绪」）；\n\
+   - **已经随代码修复完结的一次性局部业务 Bug 或单次对局/用例现场数据**（如特定坐标、某局 tick 战报、`24/26 通过` 等，这类归宿应是 `git commit` 而非知识库）；\n\
+   - **纯复述代码/类型事实与机械规则**：凡仅复述当前仓库函数签名、结构体字段、目录树或配置默认值（读代码即知且无隐蔽陷阱），或可由编译器、类型检查或单测直接拦截且不涉跨会话外部环境陷阱的局部规则，一律 `dismiss`；\n\
+   - 当次任务派工单、功能需求规格书或单次发版抬号指令（如「任务：将版本号升至 x.y.z…」「某某功能规格说明」），这类属于一次性任务指令而非跨会话长期规则；\n\
+   - 一次性迁移待办清单、偶发环境命令、缺乏跨会话长期复用价值的琐事；\n\
+   - 与 `existing_notes_index` 中已有笔记结论完全一致且没有任何新信息（非踩坑复发）；\n\
+   - 明显命中 `user_dismissal_preferences` 中用户反复忽略过的同类噪音。\n\
+2. 必须 `keep`（并打 1~5 分，5 分最高）：\n\
+   - 代码本身无法自解释且跨会话仍易重犯的架构契约、环境陷阱、工具边界或稳定可复用解决方案（通常 3~5 分）；\n\
+   - 用户明确提出的持久规则、偏好、审美/术语红线或避坑要求（通常 4~5 分）；\n\
+   - `外部记忆`（如 `tspace_memory` 等）中包含 `existing_notes_index` 尚未覆盖的新增条目或规则（请仔细核对 `snippet_preview` 末尾是否新增了尚未入库的规则，切勿只看首行误杀）；\n\
+   - 已有笔记虽已记录但本次再次踩中同一坑点或暴露了遗漏场景（保留 `keep` 以便总编升级原笔记）。\n\
+3. 顺手识别复发关联（严格基于真实技术语义，宁空勿猜，绝不按「完成/更新/运行」等通用动词凑数；**单点声明式规则/边界归笔记（`related_note_id`），多步标准操作流程补步归现有工作流 Skill（`related_skill_slug`），二者互斥不要同时填写**）：\n\
+   - `related_note_id`：仅当该排障/纠正线索确实与 `existing_notes_index` 中某篇笔记属于**同一技术机制或同一坑点的复发/补充**时，填入该精确 `note_id`；无关或跨项目不相关时必须填 `\"\"`。\n\
+   - `related_skill_slug`：仅当该排障/纠正线索确实是在执行或讨论 `managed_skills_index` 中某个具体工作流 Skill 时发生的**漏步、命令过时或流程踩坑**时，填入该精确 `slug`；跨领域无关（如游戏策略代码 vs 社媒发布 CLI）时必须填 `\"\"`。\n\
+4. 严禁编造 `clue_id`、`note_id` 或 `slug`；`reason` 用不超过 24 字的简明中文说明理由。\n\
+5. 除结构化提交工具 `submit_result`（若当前环境提供）外，严禁调用任何文件读取、搜索或命令执行工具。\n\n\
+## 待初筛数据\n\
+```json\n{}\n```\n",
+        serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string())
+    )
+}
+
 pub fn triage_pending_clues(
     data_dir: PathBuf,
     clue_ids: Option<Vec<String>>,
@@ -5534,32 +5564,7 @@ pub fn triage_pending_clues_with_progress(
         "dismissed_recurrence_pairs": dismissed_rsi_pairs_vec,
     });
 
-    let prompt = format!(
-        "{INTERNAL_RUN_MARKER}\n\
-你是一名极速、冷静的工程知识库「初筛分诊员」。\n\
-请对下面这批原始会话线索逐条判断：哪些值得交给高质量总编深度核实并沉淀进知识库（`keep`），哪些属于噪音应直接静音归档（`dismiss`），并顺手识别是否存在真实的「已有笔记/工作流 Skill 踩坑复发」。\n\n\
-## 判定标准\n\
-1. 必须 `dismiss`（宁缺毋滥，积极去噪）：\n\
-   - 未完结排查过程与中间播报（如「已定位原因，先跑一下单测」「正在运行类型检查/测试/构建/等待结果」「已推送 main」「探针已就绪」）；\n\
-   - **已经随代码修复完结的一次性局部业务 Bug 或单次对局/用例现场数据**（如特定坐标、某局 tick 战报、`24/26 通过` 等，这类归宿应是 `git commit` 而非知识库）；\n\
-   - 当次任务派工单、功能需求规格书或单次发版抬号指令（如「任务：将版本号升至 x.y.z…」「某某功能规格说明」），这类属于一次性任务指令而非跨会话长期规则；\n\
-   - 一次性迁移待办清单、偶发环境命令、缺乏跨会话长期复用价值的琐事；\n\
-   - 与 `existing_notes_index` 中已有笔记结论完全一致且没有任何新信息（非踩坑复发）；\n\
-   - 明显命中 `user_dismissal_preferences` 中用户反复忽略过的同类噪音。\n\
-2. 必须 `keep`（并打 1~5 分，5 分最高）：\n\
-   - 代码本身无法自解释且跨会话仍易重犯的架构契约、环境陷阱、工具边界或稳定可复用解决方案（通常 3~5 分）；\n\
-   - 用户明确提出的持久规则、偏好、审美/术语红线或避坑要求（通常 4~5 分）；\n\
-   - `外部记忆`（如 `tspace_memory` 等）中包含 `existing_notes_index` 尚未覆盖的新增条目或规则（请仔细核对 `snippet_preview` 末尾是否新增了尚未入库的规则，切勿只看首行误杀）；\n\
-   - 已有笔记虽已记录但本次再次踩中同一坑点或暴露了遗漏场景（保留 `keep` 以便总编升级原笔记）。\n\
-3. 顺手识别复发关联（严格基于真实技术语义，宁空勿猜，绝不按「完成/更新/运行」等通用动词凑数；**单点声明式规则/边界归笔记（`related_note_id`），多步标准操作流程补步归现有工作流 Skill（`related_skill_slug`），二者互斥不要同时填写**）：\n\
-   - `related_note_id`：仅当该排障/纠正线索确实与 `existing_notes_index` 中某篇笔记属于**同一技术机制或同一坑点的复发/补充**时，填入该精确 `note_id`；无关或跨项目不相关时必须填 `\"\"`。\n\
-   - `related_skill_slug`：仅当该排障/纠正线索确实是在执行或讨论 `managed_skills_index` 中某个具体工作流 Skill 时发生的**漏步、命令过时或流程踩坑**时，填入该精确 `slug`；跨领域无关（如游戏策略代码 vs 社媒发布 CLI）时必须填 `\"\"`。\n\
-4. 严禁编造 `clue_id`、`note_id` 或 `slug`；`reason` 用不超过 24 字的简明中文说明理由。\n\
-5. 除结构化提交工具 `submit_result`（若当前环境提供）外，严禁调用任何文件读取、搜索或命令执行工具。\n\n\
-## 待初筛数据\n\
-```json\n{}\n```\n",
-        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-    );
+    let prompt = build_triage_prompt(&payload);
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "sevo-triage-{}-{}",
@@ -6220,6 +6225,12 @@ mod tests {
         assert!(prompt.contains("整篇完整新版 Markdown"));
         assert!(prompt.contains("同项目与通用其余已有笔记目录"));
         assert!(prompt.contains("clue-old-1:note-old-1"));
+        assert!(prompt.contains("函数签名、结构体字段、目录树或配置默认值"));
+        assert!(prompt.contains("优先点明根因边界"));
+
+        let triage_prompt = build_triage_prompt(&json!({"clues": []}));
+        assert!(triage_prompt.contains("纯复述代码/类型事实与机械规则"));
+        assert!(triage_prompt.contains("编译器、类型检查或单测直接拦截"));
 
         // Verify whole-note auto-fill for UPDATE (before_text = "") and DELETE (after_text = "")
         let target = store

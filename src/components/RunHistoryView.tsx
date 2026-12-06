@@ -67,7 +67,7 @@ export function cleanRunErrorText(raw: string): { clean: string; hasRawHtml: boo
   // 去重类似 "HTTP 504 Gateway Timeout: 网关返回 504 Gateway Time-out" 的重复状态码后缀
   clean = clean
     .replace(
-      /(HTTP\s+(\d{3})\s+[^:：\n]+)[:：]\s*网关返回(?:错误页[（(])?\s*\2\b[^)）\n]*[)）]?/i,
+      /(HTTP\s+(\d{3})\s+[^:：\n]+)[:：]\s*网关返回(?:错误页[\uFF08(])?\s*\2\b[^)\uFF09\n]*[)\uFF09]?/i,
       '$1'
     )
     .replace(/OpenAI 兼容 API 返回 HTTP 504[^\n]*/i, '上游模型网关超时 · HTTP 504')
@@ -407,7 +407,7 @@ export function RunHistoryView({
         </div>
 
         {pulseRuns.length > 1 && (
-          <div className="flex items-end gap-1" title="最近运行状态脉搏（点击任意柱条定位该次运行）">
+          <div className="flex items-end gap-1" title="最近运行状态脉搏 · 点击任意柱条定位该次运行">
             <span className="mr-1.5 self-center text-[11px] text-muted-foreground">近期脉搏</span>
             {pulseRuns.map(({ run, ratio }) => {
               const active = selectedRun?.id === run.id

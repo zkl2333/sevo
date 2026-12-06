@@ -603,7 +603,7 @@ export function KnowledgeView({
 
     if (rejected.length > 0) {
       setImportError(
-        `已忽略不支持的文件格式：${rejected.slice(0, 3).join('、')}${rejected.length > 3 ? ` 等 ${rejected.length} 个` : ''}（仅支持 .md / .markdown / .txt）`
+        `已忽略不支持的文件格式：${rejected.slice(0, 3).join('、')}${rejected.length > 3 ? ` 等 ${rejected.length} 个` : ''} · 仅支持 .md / .markdown / .txt`
       )
     } else {
       setImportError(null)
@@ -1057,7 +1057,7 @@ export function KnowledgeView({
                             cancelEditTrigger()
                           }
                         }}
-                        placeholder="一句话说明在什么场景下查阅此笔记（留空自动生成）"
+                        placeholder="一句话说明在什么场景下查阅此笔记 · 留空自动生成"
                         className="h-7 min-w-0 flex-1 rounded-md border border-zinc-300/80 dark:border-zinc-700/80 bg-zinc-50/70 dark:bg-zinc-800/70 px-2 text-xs text-zinc-800 dark:text-zinc-200 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:border-zinc-500 focus:bg-white dark:focus:bg-zinc-900 focus:outline-none"
                       />
                       <button
@@ -1220,7 +1220,7 @@ export function KnowledgeView({
                   >
                     <div className="mb-2.5 flex items-center justify-between">
                       <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
-                        历史快照（共 {revisions.length} 个版本）
+                        历史快照 · 共 {revisions.length} 个版本
                       </span>
                       <button
                         type="button"
@@ -1373,7 +1373,7 @@ export function KnowledgeView({
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
                 <span className="font-medium tabular-nums text-zinc-700 dark:text-zinc-300">
-                  待导入文件（{importFiles.length} 个）
+                  待导入文件 · {importFiles.length} 个
                 </span>
                 <button
                   type="button"
@@ -1482,7 +1482,7 @@ export function KnowledgeView({
                       )}
                     >
                       {p}
-                      {isCurrent ? '（当前）' : ''}
+                      {isCurrent ? ' · 当前' : ''}
                     </button>
                   )
                 })}

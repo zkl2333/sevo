@@ -744,7 +744,7 @@ export function CuratorEnginePanel({
                   label: 'Anthropic Messages API',
                   description: 'Claude 官方或兼容中转接口',
                 },
-                { value: 'acp', label: '标准 ACP · JSON-RPC stdio', description: '本机 Agent 协议' },
+                { value: 'acp', label: '标准 ACP · JSON-RPC stdio', description: '本机 Harness 协议' },
                 { value: 'cli_codex', label: 'Codex 原生 CLI' },
                 { value: 'cli_claude', label: 'Claude 原生 CLI' },
                 { value: 'cli_agy', label: 'Antigravity 原生 CLI' },
