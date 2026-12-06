@@ -5234,3 +5234,78 @@
             "manually edited split derivative note must NOT be deleted on auto-rollback"
         );
     }
+
+    #[test]
+    fn test_auto_heal_fingerprint_retention_and_800_ring_cap() {
+        let tmp = TempDirGuard::new("fp-retention-cap");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        // 1. 环形缓存上限提升至 800
+        for idx in 0..805 {
+            store.record_auto_heal_fingerprint(&format!("ring-fp-{idx}"));
+        }
+        assert!(!store.has_auto_heal_fingerprint("ring-fp-0"));
+        assert!(!store.has_auto_heal_fingerprint("ring-fp-4"));
+        assert!(store.has_auto_heal_fingerprint("ring-fp-5"));
+        assert!(store.has_auto_heal_fingerprint("ring-fp-804"));
+
+        // 2. 无关联线索的自愈提案生效后：保留 dupsrc、清理 stale/rec、顺延 global_scope/compact 版本指纹
+        let note = store
+            .create_note(
+                "通用",
+                "指纹顺延边界测试",
+                "# 指纹顺延边界测试\n\n- 原始版本内容需要足够长以通过安全阈值校验。\n- 保留既有约束条款。\n",
+            )
+            .unwrap();
+        assert_eq!(note.version, 1);
+
+        let fp_dupsrc = format!("dupsrc:{}:1111:2222", note.id);
+        let fp_stale = format!("stale:{}:src/missing.rs", note.id);
+        let fp_rec = format!("rec:{}:clue-old", note.id);
+        let fp_global_v1 = format!("global_scope:{}:v1", note.id);
+        let fp_compact_v1 = format!("compact:{}:v1", note.id);
+        for fp in [
+            &fp_dupsrc,
+            &fp_stale,
+            &fp_rec,
+            &fp_global_v1,
+            &fp_compact_v1,
+        ] {
+            store.record_auto_heal_fingerprint(fp);
+        }
+
+        store
+            .submit_change(SubmitChangeInput {
+                project: "通用".to_string(),
+                kind: "修正".to_string(),
+                title: "自愈微调笔记".to_string(),
+                scene: "无关联线索自愈更新".to_string(),
+                note_id: Some(note.id.clone()),
+                before_text: Some(note.content.clone()),
+                after_text: "# 指纹顺延边界测试\n\n- 更新后版本内容保留既有约束条款并完成精炼。\n- 补充通用核对边界。\n".to_string(),
+                trigger_hint: Some("核查通用约束边界时查阅".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (applied, held) = store.process_autonomous_proposals().unwrap();
+        assert_eq!((applied, held), (1, 0));
+        let updated = store.read_note(&note.id).unwrap();
+        assert_eq!(updated.version, 2);
+
+        assert!(store.has_auto_heal_fingerprint(&fp_dupsrc));
+        assert!(!store.has_auto_heal_fingerprint(&fp_stale));
+        assert!(!store.has_auto_heal_fingerprint(&fp_rec));
+        assert!(store.has_auto_heal_fingerprint(&format!("global_scope:{}:v2", note.id)));
+        assert!(store.has_auto_heal_fingerprint(&format!("compact:{}:v2", note.id)));
+
+        // 3. 人工 save_note 必须清理所有指纹
+        store
+            .save_note(&note.id, &updated.title, &updated.content, Some("人工保存"))
+            .unwrap();
+        assert!(!store.has_auto_heal_fingerprint(&fp_dupsrc));
+        assert!(!store.has_auto_heal_fingerprint(&format!("global_scope:{}:v2", note.id)));
+        assert!(!store.has_auto_heal_fingerprint(&format!("compact:{}:v2", note.id)));
+    }

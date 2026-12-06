@@ -1499,7 +1499,39 @@ impl SevoStore {
                     .execute("DELETE FROM proposals WHERE id = ?1", params![other_id]);
             }
         }
-        self.clear_note_auto_heal_fingerprints(&final_note_id);
+        let has_linked_clues: bool = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM clues WHERE proposal_id = ?1",
+                params![proposal.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        if has_linked_clues {
+            self.clear_note_auto_heal_fingerprints(&final_note_id);
+        } else {
+            let old_ver = note.version;
+            let new_ver = final_note.version;
+            let carry_global = self.has_auto_heal_fingerprint(&format!(
+                "global_scope:{final_note_id}:v{old_ver}"
+            ));
+            let carry_compact = self.has_auto_heal_fingerprint(&format!(
+                "compact:{final_note_id}:v{old_ver}"
+            ));
+            self.clear_auto_heal_fingerprints_for_prefix(&format!("stale:{final_note_id}:"));
+            self.clear_auto_heal_fingerprints_for_prefix(&format!("rec:{final_note_id}:"));
+            if carry_global {
+                self.record_auto_heal_fingerprint(&format!(
+                    "global_scope:{final_note_id}:v{new_ver}"
+                ));
+            }
+            if carry_compact {
+                self.record_auto_heal_fingerprint(&format!(
+                    "compact:{final_note_id}:v{new_ver}"
+                ));
+            }
+        }
 
         self.maybe_auto_sync_skills();
 

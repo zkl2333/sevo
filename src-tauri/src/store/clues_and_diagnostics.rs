@@ -1585,8 +1585,8 @@ impl SevoStore {
         let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
         list.retain(|item| item != trimmed);
         list.push(trimmed.to_string());
-        if list.len() > 200 {
-            let excess = list.len() - 200;
+        if list.len() > 800 {
+            let excess = list.len() - 800;
             list.drain(0..excess);
         }
         if let Ok(json) = serde_json::to_string(&list) {

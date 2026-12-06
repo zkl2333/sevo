@@ -104,6 +104,10 @@ impl AutomationBackoffState {
     }
 }
 
+fn should_run_static_hygiene_for_trigger(trigger: &str, mode: &str, scheduled_due: bool) -> bool {
+    trigger == "manual" || trigger == "auto" || (mode != "manual" && scheduled_due)
+}
+
 struct AutomationController {
     runtime: Mutex<AutomationRuntimeState>,
     cancel_flag: Arc<AtomicBool>,
@@ -158,7 +162,10 @@ impl AutomationController {
         }
         self.cancel_flag.store(false, Ordering::SeqCst);
         if let Ok(mut slot) = self.pending_trigger.lock() {
-            *slot = Some(trigger.to_string());
+            let preserve_manual = slot.as_deref() == Some("manual") && trigger != "manual";
+            if !preserve_manual {
+                *slot = Some(trigger.to_string());
+            }
         }
         self.wake_notify.notify_one();
         true
@@ -1942,7 +1949,14 @@ pub fn run() {
                             && !curator::is_curator_busy()
                             && !automation_bg.is_running()
                         {
-                            last_pipeline = std::time::Instant::now();
+                            let should_run_static_hygiene = should_run_static_hygiene_for_trigger(
+                                &trigger,
+                                &settings.mode,
+                                scheduled_due,
+                            );
+                            if should_run_static_hygiene {
+                                last_pipeline = std::time::Instant::now();
+                            }
                             automation_bg.cancel_flag.store(false, Ordering::SeqCst);
                             let cancel_flag = automation_bg.cancel_flag.clone();
                             let started_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -2289,7 +2303,8 @@ pub fn run() {
                             }
 
                             let mut auto_healed_silent = 0usize;
-                            if !busy_yielded
+                            if should_run_static_hygiene
+                                && !busy_yielded
                                 && (settings.mode == "full_pipeline"
                                     || settings.mode == "autonomous"
                                     || trigger == "manual")
@@ -2448,6 +2463,7 @@ pub fn run() {
                             } else {
                                 let base_secs = settings.scan_interval_mins as u64 * 60;
                                 let wait_secs = base_secs
+                                    .saturating_sub(last_pipeline.elapsed().as_secs())
                                     .max(backoff.remaining_secs(std::time::Instant::now()));
                                 (chrono::Local::now() + chrono::Duration::seconds(wait_secs as i64))
                                     .format("%H:%M")
@@ -2792,5 +2808,68 @@ mod tests {
         st.record_outcome("", false, false, base + std::time::Duration::from_secs(1460));
         assert_eq!(st.consecutive_failures, 0);
         assert_eq!(st.backoff_until, None);
+    }
+
+    #[test]
+    fn test_request_run_preserves_manual_and_static_hygiene_gating() {
+        let ctrl = AutomationController::new(Vec::new());
+        assert!(ctrl.request_run("hook_event"));
+        assert_eq!(
+            ctrl.pending_trigger.lock().unwrap().as_deref(),
+            Some("hook_event")
+        );
+        // manual upgrades hook_event/scan_event
+        assert!(ctrl.request_run("manual"));
+        assert_eq!(
+            ctrl.pending_trigger.lock().unwrap().as_deref(),
+            Some("manual")
+        );
+        // hook_event & scan_event must NOT downgrade pending manual
+        assert!(ctrl.request_run("hook_event"));
+        assert_eq!(
+            ctrl.pending_trigger.lock().unwrap().as_deref(),
+            Some("manual")
+        );
+        assert!(ctrl.request_run("scan_event"));
+        assert_eq!(
+            ctrl.pending_trigger.lock().unwrap().as_deref(),
+            Some("manual")
+        );
+
+        assert!(should_run_static_hygiene_for_trigger(
+            "manual",
+            "manual",
+            false
+        ));
+        assert!(should_run_static_hygiene_for_trigger(
+            "auto",
+            "autonomous",
+            true
+        ));
+        assert!(!should_run_static_hygiene_for_trigger(
+            "hook_event",
+            "autonomous",
+            false
+        ));
+        assert!(!should_run_static_hygiene_for_trigger(
+            "scan_event",
+            "full_pipeline",
+            false
+        ));
+        assert!(should_run_static_hygiene_for_trigger(
+            "hook_event",
+            "autonomous",
+            true
+        ));
+        assert!(should_run_static_hygiene_for_trigger(
+            "scan_event",
+            "full_pipeline",
+            true
+        ));
+        assert!(!should_run_static_hygiene_for_trigger(
+            "hook_event",
+            "manual",
+            true
+        ));
     }
 }

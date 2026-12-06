@@ -7,7 +7,7 @@
     use std::fs;
     use chrono::Local;
     use serde_json::{json, Value};
-    use crate::models::{Clue, CuratorEngineConfigInput, DiscoveredRepo};
+    use crate::models::{Clue, CuratorEngineConfigInput, DiscoveredRepo, SubmitChangeInput};
     use crate::store::SevoStore;
 
     #[test]
@@ -1398,4 +1398,245 @@
         assert!(prompt.contains("[因果接触：已置顶或已点阅全文仍复发 · 命中笔记=n-1]"));
         assert!(prompt.contains("promote_skill"));
         assert!(prompt.contains("split_scope"));
+    }
+
+    #[test]
+    fn test_dupsrc_no_retrigger_after_self_heal_and_retriggers_on_doc_or_clue() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-dupsrc-no-retrigger-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let repo_dir = base.join("my-proj");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let agents_path = repo_dir.join("AGENTS.md");
+        let agents_v1 = "# 支付回调架构\n\n- 回调幂等校验必须使用 `biz_order_no + channel` 复合唯一键，禁止自增主键。\n- 订单状态流转集中在 `OrderStateMachine`，超时退款由定时扫描器补偿。\n";
+        fs::write(&agents_path, agents_v1).unwrap();
+
+        let store = SevoStore::open(data_dir).unwrap();
+        store
+            .add_project_path("my-proj", &repo_dir.to_string_lossy())
+            .unwrap();
+
+        let note_v1_content = "# 支付回调幂等校验与订单状态流转\n\n- 回调幂等校验使用 `biz_order_no + channel` 复合唯一键，禁止自增主键。\n- 订单状态流转集中在 `OrderStateMachine`，超时退款由定时扫描器补偿。\n- 隐式暗坑：回调超时重试窗口内禁止复用旧 `nonce_str`，否则上游网关直接拒签返回 403。\n";
+        let note = store
+            .create_note("my-proj", "支付回调幂等校验与订单状态流转", note_v1_content)
+            .unwrap();
+        assert_eq!(note.version, 1);
+
+        let mut pdirs = HashMap::new();
+        pdirs.insert(
+            "my-proj".to_string(),
+            vec![repo_dir.to_string_lossy().to_string()],
+        );
+
+        // 1. 首次探针命中 repo:AGENTS.md
+        let dups_initial = find_repo_doc_or_skill_duplicate_candidates(&store, &pdirs);
+        let cand = dups_initial
+            .iter()
+            .find(|d| d.note_id == note.id && d.source_ref == "repo:AGENTS.md")
+            .expect("initial probe must detect repo:AGENTS.md duplicate");
+        let fp_v1 =
+            build_repo_or_skill_dup_fingerprint(&cand.note_id, &cand.source_ref, &cand.matched_doc);
+        store.record_auto_heal_fingerprint(&fp_v1);
+
+        // 2. 模拟自愈提交无关联线索的修正提案（保留相关关键词，验证不会因 v+1 而自重触发）
+        let note_v2_content = "# 支付回调与 OrderStateMachine 暗坑\n\n- 修改 `OrderStateMachine` 处理 `biz_order_no` 支付回调重试时，禁止复用旧 `nonce_str`，否则上游网关直接拒签 403。\n- 支付回调重放测试必须重置 `channel` 幂等时间窗并核对验签字段。\n";
+        store
+            .submit_change(SubmitChangeInput {
+                project: "my-proj".to_string(),
+                kind: "修正".to_string(),
+                title: "剔除与 AGENTS.md 重复的支付回调规则".to_string(),
+                scene: "仅保留独立暗坑卡片".to_string(),
+                note_id: Some(note.id.clone()),
+                before_text: Some(note_v1_content.to_string()),
+                after_text: note_v2_content.to_string(),
+                trigger_hint: Some("修改 OrderStateMachine 支付回调重试逻辑前查阅".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (applied, held) = store.process_autonomous_proposals().unwrap();
+        assert_eq!((applied, held), (1, 0));
+        assert_eq!(store.read_note(&note.id).unwrap().version, 2);
+        assert!(store.has_auto_heal_fingerprint(&fp_v1));
+
+        // 3. 生效后再次运行探针：因源文档内容哈希未变且无新线索，不得再次命中
+        let dups_after_heal = find_repo_doc_or_skill_duplicate_candidates(&store, &pdirs);
+        assert!(
+            !dups_after_heal.iter().any(|d| d.note_id == note.id),
+            "dupsrc must NOT re-trigger immediately after self-heal update: {dups_after_heal:?}"
+        );
+
+        // 4. 修改仓库 AGENTS.md 内容 -> 文档哈希变化，必须重新命中
+        let agents_v2 = format!(
+            "{agents_v1}- 新增规范：重试测试需重置 `channel` 幂等时间窗。\n"
+        );
+        fs::write(&agents_path, &agents_v2).unwrap();
+        let dups_after_doc_change = find_repo_doc_or_skill_duplicate_candidates(&store, &pdirs);
+        let cand_v2 = dups_after_doc_change
+            .iter()
+            .find(|d| d.note_id == note.id && d.source_ref == "repo:AGENTS.md")
+            .expect("modified AGENTS.md hash must re-trigger dupsrc probe");
+        let fp_v2 = build_repo_or_skill_dup_fingerprint(
+            &cand_v2.note_id,
+            &cand_v2.source_ref,
+            &cand_v2.matched_doc,
+        );
+        assert_ne!(fp_v1, fp_v2);
+        store.record_auto_heal_fingerprint(&fp_v2);
+        assert!(!find_repo_doc_or_skill_duplicate_candidates(&store, &pdirs)
+            .iter()
+            .any(|d| d.note_id == note.id));
+
+        // 5. 合入关联真实 Clue 的提案 -> 必须清理 dupsrc 指纹并允许重检
+        let clue = store
+            .drop_clue(crate::models::DropClueInput {
+                project: "my-proj".to_string(),
+                project_path: Some(repo_dir.to_string_lossy().to_string()),
+                signal_kind: Some("用户纠正".to_string()),
+                title: "补充支付回调验签校验要求".to_string(),
+                summary: "新增验签字段边界约束".to_string(),
+                anchors: vec!["OrderStateMachine".to_string()],
+                snippet: None,
+                ..Default::default()
+            })
+            .unwrap();
+        let note_v3_content = "# 支付回调与 OrderStateMachine 暗坑\n\n- 修改 `OrderStateMachine` 处理 `biz_order_no` 支付回调重试时，禁止复用旧 `nonce_str`，否则上游网关直接拒签 403。\n- 支付回调重放测试必须重置 `channel` 幂等时间窗并核对全部验签请求头字段。\n";
+        store
+            .submit_change(SubmitChangeInput {
+                project: "my-proj".to_string(),
+                kind: "修正".to_string(),
+                title: "合入会话线索：补充验签请求头边界".to_string(),
+                scene: "新会话线索驱动更新".to_string(),
+                note_id: Some(note.id.clone()),
+                before_text: Some(note_v2_content.to_string()),
+                after_text: note_v3_content.to_string(),
+                trigger_hint: Some("修改 OrderStateMachine 支付回调重试逻辑前查阅".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: Some(vec![clue.id]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (applied2, held2) = store.process_autonomous_proposals().unwrap();
+        assert_eq!((applied2, held2), (1, 0));
+        assert_eq!(store.read_note(&note.id).unwrap().version, 3);
+        assert!(
+            !store.has_auto_heal_fingerprint(&fp_v2),
+            "clue-linked proposal must clear dupsrc fingerprint"
+        );
+        assert!(
+            find_repo_doc_or_skill_duplicate_candidates(&store, &pdirs)
+                .iter()
+                .any(|d| d.note_id == note.id),
+            "note must be eligible for dupsrc re-check after clue-linked update"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_global_scope_and_bloat_fingerprints_carry_across_unlinked_heal() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-carry-scope-bloat-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let repo_dir = base.join("alpha-proj");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let store = SevoStore::open(data_dir).unwrap();
+        store
+            .add_project_path("alpha-proj", &repo_dir.to_string_lossy())
+            .unwrap();
+
+        // 构造一篇处于 [通用] 且带有 alpha-proj 提及的超长笔记 (>480字)
+        let body_v1 = format!(
+            "# 跨项目接口排查规范\n\n- 排查 alpha-proj 请求超时前先核对网关超时参数。\n{}\n",
+            "补充保留跨项目通用排查细则以避免误判。".repeat(25)
+        );
+        assert!(body_v1.chars().count() > 480);
+        let note = store
+            .create_note("通用", "跨项目接口排查规范", &body_v1)
+            .unwrap();
+        assert_eq!(note.version, 1);
+
+        assert!(find_contaminated_global_note_candidates(&store)
+            .iter()
+            .any(|c| c.note_id == note.id));
+        assert!(find_bloat_note_candidates(&store)
+            .iter()
+            .any(|c| c.note_id == note.id));
+
+        let fp_scope_v1 = build_global_scope_fingerprint(&note.id, 1);
+        let fp_compact_v1 = build_bloat_compact_fingerprint(&note.id, 1);
+        store.record_auto_heal_fingerprint(&fp_scope_v1);
+        store.record_auto_heal_fingerprint(&fp_compact_v1);
+
+        // 无关联线索的自愈提案生效（例如仍留在 通用 但脱水到 500 字左右以便探针仍覆盖测试不重触发）
+        let body_v2 = format!(
+            "# 跨项目接口排查规范\n\n- 排查 alpha-proj 与通用网关请求超时前先核对参数。\n{}\n",
+            "保留跨项目核心通用排查要点。".repeat(32)
+        );
+        assert!(body_v2.chars().count() > 480);
+        store
+            .submit_change(SubmitChangeInput {
+                project: "通用".to_string(),
+                kind: "修正".to_string(),
+                title: "精简跨项目接口排查规范".to_string(),
+                scene: "自愈微调后应顺延版本号指纹".to_string(),
+                note_id: Some(note.id.clone()),
+                before_text: Some(body_v1),
+                after_text: body_v2.clone(),
+                trigger_hint: Some("排查跨项目接口超时前查阅".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                ..Default::default()
+            })
+            .unwrap();
+        let (applied, held) = store.process_autonomous_proposals().unwrap();
+        assert_eq!((applied, held), (1, 0));
+        assert_eq!(store.read_note(&note.id).unwrap().version, 2);
+
+        let fp_scope_v2 = build_global_scope_fingerprint(&note.id, 2);
+        let fp_compact_v2 = build_bloat_compact_fingerprint(&note.id, 2);
+        assert!(store.has_auto_heal_fingerprint(&fp_scope_v2));
+        assert!(store.has_auto_heal_fingerprint(&fp_compact_v2));
+
+        // 模拟 run_autonomous_rsi_self_heal_pass 过滤逻辑：v2 指纹已存在，跳过不重触发
+        assert!(find_contaminated_global_note_candidates(&store)
+            .into_iter()
+            .filter(|c| !store.has_auto_heal_fingerprint(&build_global_scope_fingerprint(
+                &c.note_id,
+                c.note_version,
+            )))
+            .all(|c| c.note_id != note.id));
+        assert!(find_bloat_note_candidates(&store)
+            .into_iter()
+            .filter(|c| !store.has_auto_heal_fingerprint(&build_bloat_compact_fingerprint(
+                &c.note_id,
+                c.note_version,
+            )))
+            .all(|c| c.note_id != note.id));
+
+        // 人工 save_note 编辑后必须清理所有指纹，允许重新触发
+        store
+            .save_note(&note.id, "跨项目接口排查规范", &body_v2, Some("人工修订"))
+            .unwrap();
+        assert!(!store.has_auto_heal_fingerprint(&fp_scope_v2));
+        assert!(!store.has_auto_heal_fingerprint(&fp_compact_v2));
+        assert!(find_contaminated_global_note_candidates(&store)
+            .into_iter()
+            .any(|c| c.note_id == note.id
+                && !store.has_auto_heal_fingerprint(&build_global_scope_fingerprint(
+                    &c.note_id,
+                    c.note_version,
+                ))));
+
+        let _ = fs::remove_dir_all(&base);
     }

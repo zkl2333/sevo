@@ -615,7 +615,6 @@ pub fn gather_stale_anchor_repo_evidence(
 #[derive(Debug, Clone)]
 pub(crate) struct RepoOrSkillDupCandidate {
     pub note_id: String,
-    pub note_version: u32,
     pub source_ref: String,
     pub matched_doc: String,
 }
@@ -845,7 +844,7 @@ pub(crate) fn find_repo_doc_or_skill_duplicate_candidates(
             if cand.pinned || pending_note_ids.contains(&cand.note_id) {
                 return;
             }
-            let fp = build_repo_or_skill_dup_fingerprint(&cand.note_id, cand.version, source_ref);
+            let fp = build_repo_or_skill_dup_fingerprint(&cand.note_id, source_ref, matched_doc);
             if store.has_auto_heal_fingerprint(&fp)
                 || dismissed_pairs
                     .contains(&format!("{}:{}", cand.note_id, source_ref.to_ascii_lowercase()))
@@ -855,7 +854,6 @@ pub(crate) fn find_repo_doc_or_skill_duplicate_candidates(
             let rank_score = cand.score + bonus;
             let cand_out = RepoOrSkillDupCandidate {
                 note_id: cand.note_id.clone(),
-                note_version: cand.version,
                 source_ref: source_ref.to_string(),
                 matched_doc: matched_doc.to_string(),
             };
@@ -1145,6 +1143,7 @@ pub fn self_heal_rsi_note(
     let mut linked_clue_ids: Vec<String> = Vec::new();
     let mut stale_missing_anchors: Vec<String> = Vec::new();
     let mut dup_source_ref: Option<String> = None;
+    let mut dup_matched_doc = String::new();
     let mut secondary_note_opt: Option<crate::models::NoteDetail> = None;
 
     match heal_kind {
@@ -1338,6 +1337,7 @@ pub fn self_heal_rsi_note(
             if matched_doc_text.trim().is_empty() {
                 return Err("未找到对应的仓库文档或托管 Skill 对照内容".to_string());
             }
+            dup_matched_doc = matched_doc_text.clone();
             let ref_label = dup_source_ref.as_deref().unwrap_or("未知来源");
             context_block.push_str(&format!(
                 "## 体检问题类型：与仓库文档/托管 Skill 内容重复核查（对照源：`{ref_label}`）\n"
@@ -1405,7 +1405,7 @@ pub fn self_heal_rsi_note(
         }
         "repo_or_skill_dup" => {
             prompt.push_str(&format!(
-                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库去重审编。请将「目标笔记」与上方「仓库 AGENTS.md / CLAUDE.md 或托管 Skill 原文」逐条对照，输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"delete\" — 笔记核心规则/流程已被对照源完全覆盖，或旧笔记含过时行号/旧路径已无独立保留价值：设 `after_text` 为 `\"\"`，`title` 填 `清理重复笔记：《{}》`，`scene` 写明已被哪份文档或 Skill 覆盖；\n2. \"decision\": \"update\" — 仍有少量对照源未收录的独立跨模块暗坑：删掉所有与对照源重复的段落，将纯增量避坑浓缩为 `≤260` 字卡片（含 `# 标题`）写入 `after_text`；\n3. \"decision\": \"keep\" — 实为完全不同的独立外部经验且无重复：设 `after_text` 为 `\"\"`，`scene` 写明保留理由。\n\n",
+                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库去重审编。请将「目标笔记」与上方「仓库 AGENTS.md / CLAUDE.md 或托管 Skill 原文」逐条对照，输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"delete\" — 笔记核心规则/流程已被对照源完全覆盖，或旧笔记含过时行号/旧路径已无独立保留价值：设 `after_text` 为 `\"\"`，`title` 填 `清理重复笔记：《{}》`，`scene` 写明已被哪份文档或 Skill 覆盖；\n2. \"decision\": \"update\" — 仅当笔记中确实存在与对照源实质重复的规则/流程段落需要剔除，同时保留对照源未收录的独立跨模块暗坑时使用：删掉所有与对照源重复的段落，将纯增量避坑浓缩为 `≤260` 字卡片（含 `# 标题`）写入 `after_text`；若无实质重复段落，严禁仅作字句润色或同义改写；\n3. \"decision\": \"keep\" — 对照源仅作模块目录指引或通用概述、并未收录笔记中的具体暗坑，或笔记当前已是无实质重复的纯增量要点、实为完全不同的独立外部经验且无需改动：设 `after_text` 为 `\"\"`，`scene` 写明保留理由。\n\n",
                 note.title
             ));
         }
@@ -1523,7 +1523,7 @@ pub fn self_heal_rsi_note(
         }
         "repo_or_skill_dup" => {
             if let Some(ref sref) = dup_source_ref {
-                let fp = build_repo_or_skill_dup_fingerprint(&note.id, note.version, sref);
+                let fp = build_repo_or_skill_dup_fingerprint(&note.id, sref, &dup_matched_doc);
                 store.record_auto_heal_fingerprint(&fp);
             }
         }
@@ -1946,14 +1946,14 @@ pub fn build_recurrence_fingerprint(note_id: &str, clue_id: &str) -> String {
 
 pub fn build_repo_or_skill_dup_fingerprint(
     note_id: &str,
-    version: u32,
     source_ref: &str,
+    matched_doc: &str,
 ) -> String {
     format!(
-        "dupsrc:{}:v{}:{}",
+        "dupsrc:{}:{}:{}",
         note_id.trim(),
-        version,
-        fnv1a_64_hex(source_ref.trim())
+        fnv1a_64_hex(source_ref.trim()),
+        fnv1a_64_hex(matched_doc.trim())
     )
 }
 
@@ -2745,8 +2745,8 @@ pub fn run_autonomous_rsi_self_heal_pass(
             }
             let fp = build_repo_or_skill_dup_fingerprint(
                 &dup.note_id,
-                dup.note_version,
                 &dup.source_ref,
+                &dup.matched_doc,
             );
             if store.has_auto_heal_fingerprint(&fp) {
                 continue;
