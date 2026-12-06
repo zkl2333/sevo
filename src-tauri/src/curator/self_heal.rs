@@ -11,13 +11,14 @@ use serde_json::{json, Value};
 
 use crate::collector::INTERNAL_RUN_MARKER;
 use crate::models::{
-    SelfHealResult, SubmitChangeInput,
+    SelfHealResult, SplitNotePayload, SubmitChangeInput,
 };
 use crate::rsi;
 use crate::skill_hub;
 use crate::store::{truncate_chars, SevoStore};
 use super::*;
 use super::engines::{invoke_curator_cli, resolve_quality_engine, save_editor_error_log};
+use super::skills_and_projects::sanitize_generated_skill_slug;
 use super::triage_and_curate::{
     collect_repo_agent_docs_digest, extract_json_object_slice, normalize_whole_note_merge_fields,
     scan_repo_agent_docs,
@@ -39,6 +40,14 @@ pub(super) struct RawSelfHealOutput {
     pub(super) after_text: String,
     #[serde(default, alias = "summaryPoints")]
     pub(super) summary_points: Vec<String>,
+    #[serde(default)]
+    pub(super) pinned: Option<bool>,
+    #[serde(default, alias = "targetProject")]
+    pub(super) target_project: String,
+    #[serde(default, alias = "splitNote")]
+    pub(super) split_note: Option<RawSplitNoteOutput>,
+    #[serde(default, alias = "skillDraft")]
+    pub(super) skill_draft: Option<RawSkillDraftOutput>,
 }
 
 fn self_heal_output_schema() -> Value {
@@ -49,7 +58,7 @@ fn self_heal_output_schema() -> Value {
         "properties": {
             "decision": {
                 "type": "string",
-                "enum": ["update", "delete", "keep"]
+                "enum": ["update", "re_route", "split_scope", "promote_skill", "delete", "keep"]
             },
             "title": { "type": "string" },
             "trigger_hint": { "type": "string" },
@@ -59,6 +68,34 @@ fn self_heal_output_schema() -> Value {
             "summary_points": {
                 "type": "array",
                 "items": { "type": "string" }
+            },
+            "pinned": {
+                "type": ["boolean", "null"]
+            },
+            "target_project": {
+                "type": "string"
+            },
+            "split_note": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "required": ["project", "title", "trigger_hint", "content"],
+                "properties": {
+                    "project": { "type": "string" },
+                    "title": { "type": "string" },
+                    "trigger_hint": { "type": "string" },
+                    "content": { "type": "string" }
+                }
+            },
+            "skill_draft": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "required": ["slug", "title", "trigger_hint", "skill_markdown"],
+                "properties": {
+                    "slug": { "type": "string" },
+                    "title": { "type": "string" },
+                    "trigger_hint": { "type": "string" },
+                    "skill_markdown": { "type": "string" }
+                }
             }
         }
     })
@@ -68,7 +105,23 @@ fn is_valid_self_heal_output(parsed: &RawSelfHealOutput) -> bool {
     let decision = parsed.decision.trim().to_ascii_lowercase();
     match decision.as_str() {
         "delete" | "keep" => true,
-        "" | "update" => !parsed.after_text.trim().is_empty(),
+        "" | "update" => {
+            !parsed.after_text.trim().is_empty()
+                || parsed.pinned.is_some()
+                || !parsed.target_project.trim().is_empty()
+        }
+        "re_route" => !parsed.target_project.trim().is_empty(),
+        "split_scope" => {
+            !parsed.after_text.trim().is_empty()
+                && parsed
+                    .split_note
+                    .as_ref()
+                    .is_some_and(|s| !s.project.trim().is_empty() && !s.content.trim().is_empty())
+        }
+        "promote_skill" => parsed
+            .skill_draft
+            .as_ref()
+            .is_some_and(|d| !d.slug.trim().is_empty() && !d.skill_markdown.trim().is_empty()),
         _ => false,
     }
 }
@@ -584,6 +637,172 @@ pub(crate) struct BloatNoteCandidate {
     pub char_count: usize,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct GlobalScopeContaminationCandidate {
+    pub note_id: String,
+    pub note_version: u32,
+    pub matched_projects: Vec<String>,
+    pub reason: String,
+}
+
+fn contains_project_term_boundary(haystack_lower: &str, term_lower: &str) -> bool {
+    if term_lower.is_empty() {
+        return false;
+    }
+    if term_lower.is_ascii() {
+        let bytes = haystack_lower.as_bytes();
+        let tlen = term_lower.len();
+        let mut start = 0;
+        while let Some(pos) = haystack_lower[start..].find(term_lower) {
+            let abs = start + pos;
+            let before_ok = abs == 0
+                || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+            let after_idx = abs + tlen;
+            let after_ok = after_idx >= bytes.len()
+                || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+        false
+    } else {
+        haystack_lower.contains(term_lower)
+    }
+}
+
+pub(crate) fn find_contaminated_global_note_candidates(
+    store: &SevoStore,
+) -> Vec<GlobalScopeContaminationCandidate> {
+    let mut project_terms: HashMap<String, Vec<String>> = HashMap::new();
+    let mut project_bound_dirs: HashMap<String, Vec<PathBuf>> = HashMap::new();
+
+    let mut add_term = |proj: &str, term: &str| {
+        let clean_proj = proj.trim();
+        let clean_term = term.trim();
+        if clean_proj.is_empty()
+            || clean_proj == "通用"
+            || clean_term.chars().count() < 3
+            || rsi::is_ephemeral_or_bogus_project_name(clean_term)
+        {
+            return;
+        }
+        let list = project_terms.entry(clean_proj.to_string()).or_default();
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(clean_term)) {
+            list.push(clean_term.to_string());
+        }
+    };
+
+    if let Ok(projects) = store.list_projects() {
+        for proj in projects {
+            if proj.trim() != "通用" {
+                add_term(&proj, &proj);
+            }
+        }
+    }
+
+    if let Ok(groups) = store.list_project_mappings() {
+        for g in groups {
+            if g.project.trim() == "通用" || g.project.trim().is_empty() {
+                continue;
+            }
+            add_term(&g.project, &g.project);
+            for p in g.paths {
+                let dir_path = PathBuf::from(p.dir_path.trim());
+                if let Some(leaf) = dir_path.file_name().and_then(|n| n.to_str()) {
+                    add_term(&g.project, leaf);
+                }
+                if p.exists && dir_path.is_dir() {
+                    project_bound_dirs
+                        .entry(g.project.clone())
+                        .or_default()
+                        .push(dir_path);
+                }
+            }
+        }
+    }
+
+    if project_terms.is_empty() && project_bound_dirs.is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(global_notes) = store.search_notes(None, Some("personal"), Some("通用")) else {
+        return Vec::new();
+    };
+    let pending_note_ids = load_pending_note_ids(store);
+    let dismissed_pairs = store.list_dismissed_rsi_pairs_pub();
+    let mut out = Vec::new();
+
+    for summary in global_notes {
+        if summary.scope != "personal"
+            || summary.project != "通用"
+            || pending_note_ids.contains(&summary.id)
+        {
+            continue;
+        }
+        let Ok(detail) = store.read_note(&summary.id) else {
+            continue;
+        };
+        let fp = build_global_scope_fingerprint(&detail.id, detail.version);
+        if store.has_auto_heal_fingerprint(&fp)
+            || dismissed_pairs.contains(&format!("global_scope:{}", detail.id.to_ascii_lowercase()))
+        {
+            continue;
+        }
+
+        let combined_lower = format!("{}\n{}", detail.title, detail.content).to_ascii_lowercase();
+        let mut matched_projects: Vec<String> = Vec::new();
+        let mut reasons: Vec<String> = Vec::new();
+
+        for (proj, terms) in &project_terms {
+            for term in terms {
+                let term_lower = term.to_ascii_lowercase();
+                if contains_project_term_boundary(&combined_lower, &term_lower) {
+                    if !matched_projects.iter().any(|p| p == proj) {
+                        matched_projects.push(proj.clone());
+                    }
+                    reasons.push(format!("显式提及项目/仓库名 `{term}`（归属 `{proj}`）"));
+                    break;
+                }
+            }
+        }
+
+        for anchor in rsi::extract_code_anchors(&detail.content) {
+            if !(anchor.contains('/') || anchor.contains('\\')) {
+                continue;
+            }
+            let mut hit_projects: Vec<String> = Vec::new();
+            for (proj, dirs) in &project_bound_dirs {
+                let dir_refs: Vec<&Path> = dirs.iter().map(|d| d.as_path()).collect();
+                if find_existing_anchor_file(&anchor, &dir_refs).is_some() {
+                    hit_projects.push(proj.clone());
+                }
+            }
+            if hit_projects.len() == 1 {
+                let exclusive_proj = &hit_projects[0];
+                if !matched_projects.iter().any(|p| p == exclusive_proj) {
+                    matched_projects.push(exclusive_proj.clone());
+                }
+                reasons.push(format!(
+                    "包含仅存在于项目 `{exclusive_proj}` 目录下的相对源码路径 `{anchor}`"
+                ));
+            }
+        }
+
+        if !matched_projects.is_empty() {
+            matched_projects.sort();
+            out.push(GlobalScopeContaminationCandidate {
+                note_id: detail.id,
+                note_version: detail.version,
+                matched_projects,
+                reason: reasons.join("；"),
+            });
+        }
+    }
+
+    out
+}
+
 fn load_pending_note_ids(store: &SevoStore) -> HashSet<String> {
     store
         .list_proposals()
@@ -895,6 +1114,7 @@ pub fn self_heal_rsi_note(
         "repo_or_skill_dup" => "核查重复笔记",
         "duplicate_merge" => "归并重复笔记",
         "bloat_compact" => "精简超长笔记",
+        "global_scope_audit" => "审计通用笔记边界",
         _ => "合并复发笔记",
     };
     let _guard = SingleFlightGuard::acquire_labeled(label)?;
@@ -974,25 +1194,106 @@ pub fn self_heal_rsi_note(
             }
         }
         "recurrence" => {
-            context_block.push_str("## 体检问题类型：同类踩坑复发（请强化防错细节并优化 trigger_hint）\n");
+            context_block.push_str("## 体检问题类型：同类踩坑复发（按本场三级接触状态对症自愈）\n");
+            let contacts_map = store.load_all_clue_session_contacts();
             if let Some(cid) = clue_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Ok(clues) = store.list_clues(Some("all")) {
-                    if let Some(clue) = clues.into_iter().find(|c| c.id == cid) {
-                        linked_clue_ids.push(clue.id.clone());
+                if let Ok(clue) = store.get_clue(cid) {
+                    linked_clue_ids.push(clue.id.clone());
+                    let mut merged = contacts_map.get(&clue.id).cloned().unwrap_or_default();
+                    let live = store.lookup_session_note_contacts(
+                        clue.canonical_thread_id.as_deref(),
+                        clue.project_path.as_deref(),
+                    );
+                    for id in live.pinned_ids {
+                        if !merged.pinned_ids.iter().any(|x| x == &id) {
+                            merged.pinned_ids.push(id);
+                        }
+                    }
+                    for id in live.read_ids {
+                        if !merged.read_ids.iter().any(|x| x == &id) {
+                            merged.read_ids.push(id);
+                        }
+                    }
+                    for id in live.exposed_unread_ids {
+                        if !merged.exposed_unread_ids.iter().any(|x| x == &id) {
+                            merged.exposed_unread_ids.push(id);
+                        }
+                    }
+                    let has_session_ledger = !merged.pinned_ids.is_empty()
+                        || !merged.read_ids.is_empty()
+                        || !merged.exposed_unread_ids.is_empty();
+                    let in_pinned = merged.pinned_ids.iter().any(|id| id == &note.id);
+                    let in_read = merged.read_ids.iter().any(|id| id == &note.id);
+                    let in_exposed_unread =
+                        !in_pinned && !in_read && merged.exposed_unread_ids.iter().any(|id| id == &note.id);
+                    let tier = if in_pinned
+                        || in_read
+                        || (!has_session_ledger
+                            && note.pinned
+                            && clue.created_at.as_str() >= note.updated_at.as_str())
+                    {
+                        "post_hit_recurrence"
+                    } else if in_exposed_unread {
+                        "exposed_unread"
+                    } else {
+                        "recall_miss"
+                    };
+                    let tier_diagnosis = match tier {
+                        "post_hit_recurrence" => "post_hit_recurrence（本场会话已置顶或通过 sevo_read 点阅全文，但仍发生同类踩坑/纠偏：请核实是否因在 [通用] 混入项目细节需 split_scope/re_route，或纯文本叮嘱触顶需 promote_skill 升格为可执行校验 Skill，否则精炼深化根因边界）",
+                        "exposed_unread" => "exposed_unread（本场开局按需查阅目录已展示该笔记，但模型未调用 sevo_read 点阅：请重点改写 trigger_hint 为「动手前的前置动作条件」，严禁写「遇某某报错后查阅」；若属于模型事先意识不到的隐式环境陷阱，请精炼至 200 字内并设 pinned: true）",
+                        _ => "recall_miss（本场开局目录未覆盖该笔记或项目归属错位：若归属错位请设 target_project 执行 re_route，否则优化标题/trigger_hint 与正文）",
+                    };
+                    context_block.push_str(&format!(
+                        "- 本场接触诊断：{tier_diagnosis}\n- 复发线索标题：{}\n- 复发线索摘要：{}\n- 关联锚点：{}\n",
+                        clue.title,
+                        clue.summary,
+                        rsi::clean_clue_anchors(&clue.anchors).join(", ")
+                    ));
+                    if !clue.snippet.trim().is_empty() {
                         context_block.push_str(&format!(
-                            "- 复发线索标题：{}\n- 复发线索摘要：{}\n- 关联锚点：{}\n",
-                            clue.title,
-                            clue.summary,
-                            rsi::clean_clue_anchors(&clue.anchors).join(", ")
+                            "- 现场片段：\n```\n{}\n```\n",
+                            truncate_chars(&clue.snippet, 800)
                         ));
-                        if !clue.snippet.trim().is_empty() {
-                            context_block.push_str(&format!(
-                                "- 现场片段：\n```\n{}\n```\n",
-                                truncate_chars(&clue.snippet, 800)
-                            ));
+                    }
+                }
+            }
+        }
+        "global_scope_audit" => {
+            let candidate_info = find_contaminated_global_note_candidates(&store)
+                .into_iter()
+                .find(|c| c.note_id == note.id);
+            let known_projects: Vec<String> = store
+                .list_projects()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p != "通用")
+                .collect();
+            if let Some(ref info) = candidate_info {
+                if let Ok(groups) = store.list_project_mappings() {
+                    for g in groups {
+                        if info.matched_projects.iter().any(|mp| mp == &g.project) {
+                            for p in g.paths {
+                                if p.exists && !repo_dirs.contains(&p.dir_path) {
+                                    repo_dirs.push(p.dir_path);
+                                }
+                            }
                         }
                     }
                 }
+                context_block.push_str("## 体检问题类型：[通用] 作用域污染审计\n");
+                context_block.push_str(&format!(
+                    "- 命中特征：{}\n- 疑似关联项目：{}\n",
+                    info.reason,
+                    info.matched_projects.join(", ")
+                ));
+            } else {
+                context_block.push_str("## 体检问题类型：[通用] 作用域污染审计\n- 请核查该 [通用] 笔记是否混入了特定项目的专属路径或业务约束。\n");
+            }
+            if !known_projects.is_empty() {
+                context_block.push_str(&format!(
+                    "- 库内已有具体项目名：{}\n",
+                    known_projects.join(", ")
+                ));
             }
         }
         "repo_or_skill_dup" => {
@@ -1089,7 +1390,7 @@ pub fn self_heal_rsi_note(
         }
         other => {
             return Err(format!(
-                "不支持的自愈类型: {other}（仅支持 stale_anchor / recurrence / repo_or_skill_dup / duplicate_merge / bloat_compact）"
+                "不支持的自愈类型: {other}（仅支持 stale_anchor / recurrence / repo_or_skill_dup / duplicate_merge / bloat_compact / global_scope_audit）"
             ));
         }
     }
@@ -1123,9 +1424,14 @@ pub fn self_heal_rsi_note(
                 "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库精炼总编。请将这篇超长笔记脱水瘦身并输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"update\" — 剔除与仓库 `AGENTS.md` 重复的段落、读源码即知的目录/签名复述、一次性坐标/Tick/通过率案例以及已由仓内单测保障的冗长禁词枚举，将整篇压缩至 **≤380 字**高密度要点（含 `# 标题`，非空行数 ≥3，总字数 ≥120 字）。{pinned_rule}若原 `# 标题` 与正文当前技术栈明显不符（如正文已是 1Panel+R2 标题却写 Vercel），请同步修正 `# 标题`；\n2. \"decision\": \"delete\" — （仅限非置顶笔记）确认无任何独立有效信息可留存；\n3. \"decision\": \"keep\" — 所有内容确系不可压缩的必要硬规范。\n\n"
             ));
         }
+        "global_scope_audit" => {
+            prompt.push_str(
+                &format!("{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库作用域边界审编。请核查这篇位于 `[通用]` 下的个人笔记，结合命中特征与现存项目清单做四态裁决并输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"keep\" — 确属跨项目通用规范，仅顺带拿某项目举例且无特定项目硬绑定：设 `after_text` 为 `\"\"`，`scene` 写明跨项目通用理由；\n2. \"decision\": \"re_route\" — 整篇实为某个具体项目专属经验（误放在 `通用`）：设 `target_project` 为精确项目名，`after_text` 可填去除多余通用修饰后的整篇 Markdown（或留空保持正文）；\n3. \"decision\": \"split_scope\" — 通用原则中混杂了某项目专属句子或源码路径：在 `after_text` 输出净化后的纯通用笔记 Markdown（含 `# 标题`），并在 `split_note: {{ project, title, trigger_hint, content }}` 中输出剥离出的该项目专属笔记；\n4. \"decision\": \"delete\" — （仅限非置顶笔记）过时或已被项目文档覆盖。\n\n"),
+            );
+        }
         _ => {
             prompt.push_str(&format!(
-                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库自愈总编。请根据以下体检问题与现有笔记全文，设置 `\"decision\": \"update\"`，输出**整篇归并重写后的完整新版 Markdown JSON**（合并重复项、优先点明根因边界并保持精炼 ≤450 字，不叠加感叹号或长篇叮嘱），严禁返回 JSON 以外的解释文字。\n\n"
+                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库自愈总编。请根据上方三级接触诊断与现有笔记全文选择最精准的修正策略，并仅输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"update\" — 修订整篇 Markdown（`after_text` ≤450 字）或优化 `trigger_hint`（若为 `exposed_unread`，必须改写为动手前的前置动作条件，严禁写「遇某某报错后查阅」；若属模型事先不可能意识到的隐式环境陷阱，精炼至 ≤200 字并设 `pinned: true`）；\n2. \"decision\": \"re_route\" — 笔记实际专属某项目却误放 `通用` 或错归他项目：设 `target_project` 为目标项目名；\n3. \"decision\": \"split_scope\" — `[通用]` 笔记混杂特定项目条款：在 `after_text` 写净化后的通用笔记，在 `split_note` 填剥离出的项目专属笔记；\n4. \"decision\": \"promote_skill\" — 仅限 `post_hit_recurrence` 且属多步固定流程或可执行校验门禁（纯文本叮嘱反复失灵）：在 `skill_draft: {{ slug, title, trigger_hint, skill_markdown }}` 中输出含 YAML frontmatter 与可执行验证步骤的托管 Skill 草案；\n5. \"decision\": \"delete\" / \"keep\" — 确认完全过时（非置顶）或无需改动时使用。\n\n"
             ));
         }
     }
@@ -1150,7 +1456,7 @@ pub fn self_heal_rsi_note(
         );
     } else {
         prompt.push_str(
-            "\n## 输出要求\n修订已有中文笔记时，未涉及本次问题的段落尽量逐字保留原文，避免制造整篇冗余 Diff。\n返回严格 JSON：`{\"decision\":\"update\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇适用场景（≤38字）\",\"scene\":\"本次修订背景（1句话）\",\"summary_points\":[\"2~3条简明中文改动要点（每条≤40字）\"],\"before_text\":\"\",\"after_text\":\"融入修订后的整篇完整新版 Markdown（含 # 标题，≤450字）\"}`\n",
+            "\n## 输出要求\n修订已有中文笔记时，未涉及本次问题的段落尽量逐字保留原文，避免制造整篇冗余 Diff。\n返回严格 JSON：`{\"decision\":\"update|re_route|split_scope|promote_skill|delete|keep\",\"title\":\"简洁提案标题\",\"trigger_hint\":\"一句更易被 AI 召回的整篇前置适用场景（≤38字）\",\"scene\":\"本次处置依据（1句话）\",\"summary_points\":[\"2~3条简明中文改动要点（每条≤40字）\"],\"before_text\":\"\",\"after_text\":\"整篇新版 Markdown（re_route 可留空；delete/keep 填 \\\"\\\"）\",\"pinned\":null,\"target_project\":\"\",\"split_note\":null,\"skill_draft\":null}`\n",
         );
     }
 
@@ -1236,12 +1542,21 @@ pub fn self_heal_rsi_note(
             let fp = build_bloat_compact_fingerprint(&note.id, note.version);
             store.record_auto_heal_fingerprint(&fp);
         }
+        "global_scope_audit" => {
+            let fp = build_global_scope_fingerprint(&note.id, note.version);
+            store.record_auto_heal_fingerprint(&fp);
+        }
         _ => {}
     };
 
     if matches!(
         heal_kind,
-        "stale_anchor" | "repo_or_skill_dup" | "duplicate_merge" | "bloat_compact"
+        "stale_anchor"
+            | "repo_or_skill_dup"
+            | "duplicate_merge"
+            | "bloat_compact"
+            | "recurrence"
+            | "global_scope_audit"
     ) && decision == "keep"
     {
         if heal_kind == "stale_anchor" {
@@ -1260,6 +1575,64 @@ pub fn self_heal_rsi_note(
             engine_used,
             action: "still_valid".to_string(),
             summary,
+        });
+    }
+
+    if decision == "promote_skill" {
+        let draft = parsed
+            .skill_draft
+            .as_ref()
+            .ok_or_else(|| "promote_skill 缺少 skill_draft 载荷".to_string())?;
+        let slug = sanitize_generated_skill_slug(&draft.slug);
+        if slug.is_empty() {
+            return Err("promote_skill 生成的 Skill slug 不合法".to_string());
+        }
+        let skill_md_text = draft.skill_markdown.trim();
+        if skill_md_text.is_empty() {
+            return Err("promote_skill 生成的 skill_markdown 不能为空".to_string());
+        }
+        let existing_skill = skill_hub::read_workflow_skill(&data_dir, &slug).ok();
+        let (skill_kind, skill_before) = match existing_skill {
+            Some(existing) => ("修正", existing.content),
+            None => ("新增", String::new()),
+        };
+        let skill_title = if !draft.title.trim().is_empty() {
+            draft.title.trim().to_string()
+        } else if !parsed.title.trim().is_empty() {
+            parsed.title.trim().to_string()
+        } else {
+            format!("升格工作流 Skill《{slug}》")
+        };
+        let skill_trigger = if !draft.trigger_hint.trim().is_empty() {
+            draft.trigger_hint.trim().to_string()
+        } else {
+            parsed.trigger_hint.trim().to_string()
+        };
+        let scene = if parsed.scene.trim().is_empty() {
+            format!("纯文本笔记《{}》反复踩坑失灵，升格为可执行工作流 Skill", note.title)
+        } else {
+            parsed.scene.trim().to_string()
+        };
+        let proposal = store.submit_skill_proposal(
+            &slug,
+            skill_kind,
+            &skill_title,
+            &note.project,
+            &scene,
+            &skill_before,
+            skill_md_text,
+            &skill_trigger,
+            (!linked_clue_ids.is_empty()).then_some(linked_clue_ids.as_slice()),
+            (!parsed.summary_points.is_empty()).then_some(parsed.summary_points.as_slice()),
+        )?;
+        record_fingerprint();
+        return Ok(SelfHealResult {
+            proposal_id: proposal.id,
+            title: proposal.title,
+            project: proposal.project,
+            engine_used,
+            action: "promote_skill".to_string(),
+            summary: scene,
         });
     }
 
@@ -1300,6 +1673,7 @@ pub fn self_heal_rsi_note(
             } else {
                 Some(parsed.summary_points.clone())
             },
+            ..Default::default()
         };
         let submit_res = match store.submit_change(make_sec_input(false)) {
             Ok(res) => res,
@@ -1318,7 +1692,7 @@ pub fn self_heal_rsi_note(
 
     if matches!(
         heal_kind,
-        "stale_anchor" | "repo_or_skill_dup" | "bloat_compact"
+        "stale_anchor" | "repo_or_skill_dup" | "bloat_compact" | "recurrence" | "global_scope_audit"
     ) && decision == "delete"
     {
         if note.pinned {
@@ -1363,6 +1737,7 @@ pub fn self_heal_rsi_note(
             } else {
                 Some(parsed.summary_points.clone())
             },
+            ..Default::default()
         };
 
         let submit_res = match store.submit_change(make_input(false)) {
@@ -1392,13 +1767,59 @@ pub fn self_heal_rsi_note(
             "repo_or_skill_dup" => "剔除与仓库文档或托管 Skill 重复段落".to_string(),
             "duplicate_merge" => "同项目重复笔记融合精炼".to_string(),
             "bloat_compact" => "超长笔记自动脱水瘦身".to_string(),
+            "global_scope_audit" => "调整通用笔记作用域边界".to_string(),
             _ => "RSI 同类踩坑复发强化修订".to_string(),
         }
     } else {
         parsed.scene.trim().to_string()
     };
+
+    let target_project_clean = parsed.target_project.trim();
+    let target_project_opt = if !target_project_clean.is_empty() && target_project_clean != note.project {
+        Some(target_project_clean.to_string())
+    } else {
+        None
+    };
+    if decision == "re_route" && target_project_opt.is_none() {
+        return Err("re_route 必须指定不同于原项目的 target_project".to_string());
+    }
+
+    let split_note_opt = if decision == "split_scope" {
+        let sp = parsed
+            .split_note
+            .as_ref()
+            .ok_or_else(|| "split_scope 缺少 split_note 载荷".to_string())?;
+        if sp.project.trim().is_empty() || sp.content.trim().is_empty() {
+            return Err("split_scope 的 split_note.project 与 content 均不能为空".to_string());
+        }
+        Some(SplitNotePayload {
+            project: sp.project.trim().to_string(),
+            title: sp.title.trim().to_string(),
+            trigger_hint: sp.trigger_hint.trim().to_string(),
+            content: sp.content.trim().to_string(),
+        })
+    } else {
+        parsed.split_note.as_ref().and_then(|sp| {
+            if !sp.project.trim().is_empty() && !sp.content.trim().is_empty() {
+                Some(SplitNotePayload {
+                    project: sp.project.trim().to_string(),
+                    title: sp.title.trim().to_string(),
+                    trigger_hint: sp.trigger_hint.trim().to_string(),
+                    content: sp.content.trim().to_string(),
+                })
+            } else {
+                None
+            }
+        })
+    };
+
     let raw_before = parsed.before_text.trim();
-    let after_text = parsed.after_text.trim().to_string();
+    let raw_after = parsed.after_text.trim();
+    let after_text = if raw_after.is_empty() && (target_project_opt.is_some() || parsed.pinned.is_some()) {
+        note.content.clone()
+    } else {
+        raw_after.to_string()
+    };
     if after_text.is_empty() {
         return Err("AI 引擎未生成有效修订内容，请重试".to_string());
     }
@@ -1439,6 +1860,9 @@ pub fn self_heal_rsi_note(
         } else {
             Some(parsed.summary_points.clone())
         },
+        target_pinned: parsed.pinned,
+        target_project: target_project_opt.clone(),
+        split_note: split_note_opt.clone(),
     };
 
     let submit_res = match store.submit_change(make_input(false)) {
@@ -1469,6 +1893,7 @@ pub fn self_heal_rsi_note(
                 force_draft: Some(force_draft),
                 source_clue_ids: None,
                 summary_points: Some(vec![format!("内容已合并入《{}》", note.title)]),
+                ..Default::default()
             };
             let _ = match store.submit_change(make_sec_clean(false)) {
                 Ok(res) => Ok(res),
@@ -1479,12 +1904,18 @@ pub fn self_heal_rsi_note(
 
     record_fingerprint();
 
+    let result_action = match decision.as_str() {
+        "re_route" => "re_routed",
+        "split_scope" => "split_scope",
+        _ => "updated",
+    };
+
     Ok(SelfHealResult {
         proposal_id: submit_res.proposal.id,
         title: submit_res.proposal.title,
         project: note.project,
         engine_used,
-        action: "updated".to_string(),
+        action: result_action.to_string(),
         summary: scene,
     })
 }
@@ -1543,6 +1974,10 @@ pub fn build_duplicate_merge_fingerprint(
 
 pub fn build_bloat_compact_fingerprint(note_id: &str, version: u32) -> String {
     format!("compact:{}:v{}", note_id.trim(), version)
+}
+
+pub fn build_global_scope_fingerprint(note_id: &str, version: u32) -> String {
+    format!("global_scope:{}:v{}", note_id.trim(), version)
 }
 
 pub fn build_skill_issue_fingerprint(
@@ -1906,6 +2341,24 @@ pub fn run_autonomous_rsi_self_heal_pass(
             });
         }
 
+        // Priority 3b: [通用] 作用域污染探针（含置顶与非置顶）
+        for gcand in find_contaminated_global_note_candidates(&store) {
+            if seen_note_ids.contains(&gcand.note_id) {
+                continue;
+            }
+            let fp = build_global_scope_fingerprint(&gcand.note_id, gcand.note_version);
+            if store.has_auto_heal_fingerprint(&fp) {
+                continue;
+            }
+            seen_note_ids.insert(gcand.note_id.clone());
+            candidates.push(AutoHealCandidate::Note {
+                fp,
+                kind: "global_scope_audit".to_string(),
+                note_id: gcand.note_id,
+                clue_id: None,
+            });
+        }
+
         // Priority 4: 与仓库 AGENTS.md / CLAUDE.md 或本机已托管 Skill 重复的非置顶笔记
         for dup in find_repo_doc_or_skill_duplicate_candidates(&store, &project_dirs) {
             if seen_note_ids.contains(&dup.note_id) {
@@ -2092,6 +2545,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
                 force_draft: Some(force_draft),
                 source_clue_ids: None,
                 summary_points: Some(summary_points.clone()),
+                ..Default::default()
             };
             let submit_res = match store.submit_change(make_input(false)) {
                 Ok(res) => Ok(res),

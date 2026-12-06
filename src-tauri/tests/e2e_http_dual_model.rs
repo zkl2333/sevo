@@ -134,6 +134,7 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
             anchors: vec!["src-tauri/src/lib.rs".to_string()],
             signal_kind: Some("correction".to_string()),
             project_path: None,
+            ..Default::default()
         })
         .unwrap();
     let skill_clue = store
@@ -145,6 +146,7 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
             anchors: vec!["src-tauri/Cargo.toml".to_string()],
             signal_kind: Some("correction".to_string()),
             project_path: None,
+            ..Default::default()
         })
         .unwrap();
     let noise_clue = store
@@ -156,6 +158,7 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
             anchors: vec!["pnpm exec tsc --noEmit".to_string()],
             signal_kind: Some("manual".to_string()),
             project_path: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -485,6 +488,7 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
             anchors: vec!["src/main.ts".to_string()],
             signal_kind: Some("correction".to_string()),
             project_path: None,
+            ..Default::default()
         })
         .unwrap();
     store
@@ -880,6 +884,7 @@ fn test_autonomous_rsi_self_heal_pass_dedups_note_across_recurrence_and_dormant(
             anchors: vec!["scripts/tauri-build.mjs".to_string()],
             signal_kind: Some("踩坑排障".to_string()),
             project_path: None,
+            ..Default::default()
         })
         .unwrap();
     {

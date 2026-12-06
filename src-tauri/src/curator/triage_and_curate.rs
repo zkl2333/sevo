@@ -10,13 +10,14 @@ use serde_json::{json, Value};
 
 use crate::collector::{is_task_delegation_or_spec_prompt, INTERNAL_RUN_MARKER};
 use crate::models::{
-    Clue, CurateProgressEvent, CurateResult, DismissalFeedbackItem, SubmitChangeInput,
-    TriageProgressEvent, TriageResult,
+    Clue, CurateProgressEvent, CurateResult, DismissalFeedbackItem, SplitNotePayload,
+    SubmitChangeInput, TriageProgressEvent, TriageResult,
 };
 use crate::skill_hub;
 use crate::store::{parse_local_datetime, truncate_chars, SevoStore};
 use super::*;
 use super::engines::{invoke_curator_cli, resolve_fast_engine, resolve_quality_engine, save_editor_error_log};
+use super::skills_and_projects::sanitize_generated_skill_slug;
 
 pub(crate) fn normalize_whole_note_merge_fields(
     store: &SevoStore,
@@ -81,7 +82,16 @@ pub fn build_curator_json_schema() -> Value {
                     "properties": {
                         "decision": {
                             "type": "string",
-                            "enum": ["propose", "dismiss"]
+                            "enum": [
+                                "propose",
+                                "dismiss",
+                                "re_route",
+                                "split_scope",
+                                "promote_skill",
+                                "update",
+                                "delete",
+                                "keep"
+                            ]
                         },
                         "source_clue_ids": {
                             "type": "array",
@@ -103,6 +113,32 @@ pub fn build_curator_json_schema() -> Value {
                         "summary_points": {
                             "type": "array",
                             "items": { "type": "string" }
+                        },
+                        "pinned": {
+                            "type": ["boolean", "null"]
+                        },
+                        "target_project": { "type": "string" },
+                        "split_note": {
+                            "type": ["object", "null"],
+                            "additionalProperties": false,
+                            "required": ["project", "title", "trigger_hint", "content"],
+                            "properties": {
+                                "project": { "type": "string" },
+                                "title": { "type": "string" },
+                                "trigger_hint": { "type": "string" },
+                                "content": { "type": "string" }
+                            }
+                        },
+                        "skill_draft": {
+                            "type": ["object", "null"],
+                            "additionalProperties": false,
+                            "required": ["slug", "title", "trigger_hint", "skill_markdown"],
+                            "properties": {
+                                "slug": { "type": "string" },
+                                "title": { "type": "string" },
+                                "trigger_hint": { "type": "string" },
+                                "skill_markdown": { "type": "string" }
+                            }
                         }
                     }
                 }
@@ -519,19 +555,43 @@ pub(super) fn build_curator_prompt_with_context(
     repo_docs_digest: &str,
     managed_skills_digest: &str,
 ) -> String {
+    let empty_hints = HashMap::new();
+    build_curator_prompt_with_causal_context(
+        clues,
+        existing_notes,
+        other_note_catalog,
+        dismissal_feedback,
+        dismissed_rsi_pairs,
+        repo_docs_digest,
+        managed_skills_digest,
+        &empty_hints,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_curator_prompt_with_causal_context(
+    clues: &[Clue],
+    existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
+    other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
+    dismissal_feedback: &[DismissalFeedbackItem],
+    dismissed_rsi_pairs: &[String],
+    repo_docs_digest: &str,
+    managed_skills_digest: &str,
+    clue_session_hints: &HashMap<String, String>,
+) -> String {
     let mut prompt = String::with_capacity(8192);
     prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
     prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
-    prompt.push_str("## 审编规则（四态整篇归并：ADD | UPDATE | DELETE | NOOP）\n");
+    prompt.push_str("## 审编规则（整篇归并 + 投递/拆分/升格：propose | re_route | split_scope | promote_skill | dismiss）\n");
     prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！凡仅复述当前仓库函数签名、结构体字段、目录树或配置默认值（读代码即知且无隐蔽陷阱），以及可由编译器、类型检查或单测直接拦截且不涉跨会话外部环境陷阱的局部规则，也一律 `decision: \"dismiss\"`。**凡已被绑定仓库 `AGENTS.md / CLAUDE.md` 或本机已托管 `Skill` 明确涵盖的模块职责、流程或规范，一律判 `decision: \"dismiss\"`（修订已有笔记时同步删去已被仓库文档覆盖的重复段落），严禁把仓库自带文档重复抄入笔记库。**若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 填 `\"不适用\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
     prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如特定业务模块、专有页面组件或特定仓库内部约定等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
-    prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤450 字），`trigger_hint` 用一句简短的话（≤38 字）概括适用场景。\n");
-    prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比；遇到复发坑点或规则修订时，保持整篇精炼高密度，优先点明根因边界而非叠加感叹号、重复警告或长篇叮嘱。\n");
-    prompt.push_str("5. **DELETE（`decision: \"propose\"`, `kind: \"清理\"`）**：当新事实证明某篇旧笔记已完全过时、错误或已被新机制彻底取代应当移除时，指定 `target_note_id`，`before_text` 传 `\"\"`，`after_text` 传 `\"\"`，生成整篇清理归档提案！\n");
-    prompt.push_str("6. **Note → Skill 升维提示**：若某篇规范包含明确可执行命令或多步核查清单且适合跨会话固定执行，可在 `scene` 中简要注明“可考虑进一步提炼为工作流 Skill”。\n");
-    prompt.push_str("7. **写作规范**：结论先行、保留真实源码路径/字段名/日志索引；每条待处理线索 ID 必须恰好归入某一条 `propose` 或 `dismiss` 动作的 `source_clue_ids` 中。\n");
+    prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤450 字），`trigger_hint` 用一句简短的话（≤38 字）概括**动手前的前置动作条件**（严禁写「遇某某报错后查阅」）。若属模型事先意识不到的隐式环境底线，可精炼至 ≤200 字并设可选字段 `pinned: true`。\n");
+    prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比；遇到复发坑点或规则修订时，保持整篇精炼高密度，优先点明根因边界而非叠加感叹号、重复警告或长篇叮嘱。若复发线索标记为 `exposed_unread`，重点把 `trigger_hint` 改写为动手前的前置条件，或将隐式环境陷阱精炼至 ≤200 字并设 `pinned: true`；若线索仅需调整置顶状态，可用可选字段 `pinned: true/false`。\n");
+    prompt.push_str("5. **RE-ROUTE / SPLIT-SCOPE / PROMOTE-SKILL（按三级接触诊断定向修正）**：\n   - **`decision: \"re_route\"`**：原笔记误放在 `[通用]` 或错归他项目，在 `target_note_id` 填原笔记 ID、`target_project` 填目标项目名（可选在 `after_text` 优化正文）；\n   - **`decision: \"split_scope\"`**：`[通用]` 笔记混杂了某具体项目的专属规则或源码路径，在 `target_note_id` 填原笔记 ID、`after_text` 写净化后的纯通用正文，并在 `split_note: { project, title, trigger_hint, content }` 中填剥离出的项目专属笔记；\n   - **`decision: \"promote_skill\"`**：针对 `post_hit_recurrence`（已读或置顶仍复发）且属多步固定流程或可执行校验门禁的规则（纯文本叮嘱已触顶失灵），在 `skill_draft: { slug, title, trigger_hint, skill_markdown }` 中输出含 YAML frontmatter 与明确验证步骤的托管 Skill 草案！\n");
+    prompt.push_str("6. **DELETE（`decision: \"propose\"`, `kind: \"清理\"`）**：当新事实证明某篇旧笔记已完全过时、错误或已被新机制彻底取代应当移除时，指定 `target_note_id`，`before_text` 传 `\"\"`，`after_text` 传 `\"\"`，生成整篇清理归档提案！\n");
+    prompt.push_str("7. **写作规范**：结论先行、保留真实源码路径/字段名/日志索引；每条待处理线索 ID 必须恰好归入某一条动作的 `source_clue_ids` 中。\n");
     prompt.push_str("8. 对照下方「用户近期忽略记录」与「用户标记无关对照对」：若线索命中同类噪音则直接 `dismiss`；被用户标记无关的对照对严禁再强行关联。\n");
-    prompt.push_str("9. **改动要点（`summary_points`）**：每条 `propose` 动作均应附带 2~3 条简明中文 `summary_points`（每条 ≤40 字），直接点明新增、修订或删除的核心内容（`dismiss` 时传 `[]`）。\n");
+    prompt.push_str("9. **改动要点（`summary_points`）**：每条非 `dismiss` 动作均应附带 2~3 条简明中文 `summary_points`（每条 ≤40 字），直接点明新增、修订、迁移、拆分或升格的核心内容（`dismiss` 时传 `[]`）。\n");
 
     if !dismissal_feedback.is_empty() {
         prompt.push_str("\n## 用户近期忽略记录（同类内容请勿再提议案）\n");
@@ -604,13 +664,18 @@ pub(super) fn build_curator_prompt_with_context(
         } else {
             String::new()
         };
+        let causal_line = clue_session_hints
+            .get(&clue.id)
+            .map(|h| format!("  - 会话接触诊断: {h}\n"))
+            .unwrap_or_default();
         prompt.push_str(&format!(
-            "- **clue_id**: `{}`\n  - 来源: `{}` | 信号: `{}` | 项目: `{}`\n{}  - 标题: {}\n  - 摘要: {}\n  - 锚点: {}\n  - 摘录:\n```\n{}\n```\n",
+            "- **clue_id**: `{}`\n  - 来源: `{}` | 信号: `{}` | 项目: `{}`\n{}{}  - 标题: {}\n  - 摘要: {}\n  - 锚点: {}\n  - 摘录:\n```\n{}\n```\n",
             clue.id,
             clue.source,
             clue.signal_kind,
             clue.project,
             related_line,
+            causal_line,
             clue.title,
             clue.summary,
             anchors_str,
@@ -932,7 +997,64 @@ pub fn curate_clues_with_cli(
     let repo_docs_digest = collect_repo_agent_docs_digest(&store, &target_projects, 2400);
     let managed_skills_digest = collect_managed_skills_digest(&data_dir, 1000);
 
-    let prompt = build_curator_prompt_with_context(
+    let clue_contacts_map = store.load_all_clue_session_contacts();
+    let mut clue_session_hints: HashMap<String, String> = HashMap::new();
+    for clue in &batch {
+        let mut merged = clue_contacts_map.get(&clue.id).cloned().unwrap_or_default();
+        let live = store.lookup_session_note_contacts(
+            clue.canonical_thread_id.as_deref(),
+            clue.project_path.as_deref(),
+        );
+        for id in live.pinned_ids {
+            if !merged.pinned_ids.iter().any(|x| x == &id) {
+                merged.pinned_ids.push(id);
+            }
+        }
+        for id in live.read_ids {
+            if !merged.read_ids.iter().any(|x| x == &id) {
+                merged.read_ids.push(id);
+            }
+        }
+        for id in live.exposed_unread_ids {
+            if !merged.exposed_unread_ids.iter().any(|x| x == &id) {
+                merged.exposed_unread_ids.push(id);
+            }
+        }
+        let rel = clue.related_note_id.trim();
+        let mut parts: Vec<String> = Vec::new();
+        if !rel.is_empty() {
+            let in_pinned = merged.pinned_ids.iter().any(|id| id == rel);
+            let in_read = merged.read_ids.iter().any(|id| id == rel);
+            let in_exposed = !in_pinned && !in_read && merged.exposed_unread_ids.iter().any(|id| id == rel);
+            if in_pinned || in_read {
+                parts.push(format!(
+                    "post_hit_recurrence（本场已置顶或点阅 `{rel}` 仍复发：若原笔记在 [通用] 混入项目细节请用 split_scope/re_route，若纯文本多次失灵且属可执行流程请用 promote_skill）"
+                ));
+            } else if in_exposed {
+                parts.push(format!(
+                    "exposed_unread（开局目录已展示 `{rel}` 但模型未点阅：请重点改写 trigger_hint 为动手前前置条件，或精炼至 ≤200 字并设 pinned=true）"
+                ));
+            } else {
+                parts.push(format!(
+                    "recall_miss（本场开局目录未展示 `{rel}`：请核查项目归属或用 re_route 调整）"
+                ));
+            }
+        }
+        if !merged.pinned_ids.is_empty() {
+            parts.push(format!("本场已置顶: {}", merged.pinned_ids.join(", ")));
+        }
+        if !merged.read_ids.is_empty() {
+            parts.push(format!("本场已点阅: {}", merged.read_ids.join(", ")));
+        }
+        if !merged.exposed_unread_ids.is_empty() {
+            parts.push(format!("本场曝光未读: {}", merged.exposed_unread_ids.join(", ")));
+        }
+        if !parts.is_empty() {
+            clue_session_hints.insert(clue.id.clone(), parts.join("；"));
+        }
+    }
+
+    let prompt = build_curator_prompt_with_causal_context(
         &batch,
         &existing_notes,
         &other_note_catalog,
@@ -940,6 +1062,7 @@ pub fn curate_clues_with_cli(
         &dismissed_rsi_pairs,
         &repo_docs_digest,
         &managed_skills_digest,
+        &clue_session_hints,
     );
     let schema = build_curator_json_schema();
     let schema_pretty =
@@ -1046,8 +1169,9 @@ pub fn curate_clues_with_cli(
             continue;
         }
 
-        match action.decision.trim().to_ascii_lowercase().as_str() {
-            "dismiss" => {
+        let decision_norm = action.decision.trim().to_ascii_lowercase();
+        match decision_norm.as_str() {
+            "dismiss" | "keep" => {
                 for cid in valid_cids {
                     if store.dismiss_clue(&cid).is_ok() {
                         dismissed_count += 1;
@@ -1055,7 +1179,73 @@ pub fn curate_clues_with_cli(
                     }
                 }
             }
-            "propose" => {
+            "promote_skill" => {
+                let first_clue = batch_map.get(valid_cids[0].as_str()).copied();
+                let project = if !action.project.trim().is_empty() {
+                    action.project.trim().to_string()
+                } else {
+                    first_clue
+                        .map(|c| c.project.clone())
+                        .unwrap_or_else(|| "通用".to_string())
+                };
+                let Some(ref draft) = action.skill_draft else {
+                    warnings.push("promote_skill 动作缺少 skill_draft，已跳过".to_string());
+                    continue;
+                };
+                let slug = sanitize_generated_skill_slug(&draft.slug);
+                let skill_md = draft.skill_markdown.trim();
+                if slug.is_empty() || skill_md.is_empty() {
+                    warnings.push("promote_skill 的 slug 或 skill_markdown 不合法，已跳过".to_string());
+                    continue;
+                }
+                let existing_skill = skill_hub::read_workflow_skill(&data_dir, &slug).ok();
+                let (skill_kind, skill_before) = match existing_skill {
+                    Some(existing) => ("修正", existing.content),
+                    None => ("新增", String::new()),
+                };
+                let title = if !draft.title.trim().is_empty() {
+                    draft.title.trim().to_string()
+                } else if !action.title.trim().is_empty() {
+                    action.title.trim().to_string()
+                } else {
+                    format!("升格工作流 Skill《{slug}》")
+                };
+                let scene = if !action.scene.trim().is_empty() {
+                    action.scene.trim().to_string()
+                } else {
+                    first_clue
+                        .map(|c| c.summary.clone())
+                        .unwrap_or_else(|| "纯文本反复失灵，升格为可执行工作流 Skill".to_string())
+                };
+                let trigger_hint = if !draft.trigger_hint.trim().is_empty() {
+                    draft.trigger_hint.trim().to_string()
+                } else {
+                    action.trigger_hint.trim().to_string()
+                };
+                match store.submit_skill_proposal(
+                    &slug,
+                    skill_kind,
+                    &title,
+                    &project,
+                    &scene,
+                    &skill_before,
+                    skill_md,
+                    &trigger_hint,
+                    Some(&valid_cids),
+                    (!action.summary_points.is_empty()).then_some(action.summary_points.as_slice()),
+                ) {
+                    Ok(prop) => {
+                        created_proposal_ids.push(prop.id);
+                        for cid in valid_cids {
+                            processed_ids.insert(cid);
+                        }
+                    }
+                    Err(err) => {
+                        warnings.push(format!("升格 Skill《{title}》失败：{err}"));
+                    }
+                }
+            }
+            "propose" | "re_route" | "split_scope" | "update" | "delete" => {
                 let first_clue = batch_map.get(valid_cids[0].as_str()).copied();
                 let project = if !action.project.trim().is_empty() {
                     action.project.trim().to_string()
@@ -1083,13 +1273,19 @@ pub fn curate_clues_with_cli(
                     .target_note_id
                     .trim()
                     .to_string();
-                let mut kind = match action.kind.trim() {
-                    "修正" | "新增" | "清理" => action.kind.trim().to_string(),
-                    _ => {
-                        if note_id.is_empty() {
-                            "新增".to_string()
-                        } else {
-                            "修正".to_string()
+                let mut kind = if decision_norm == "delete" {
+                    "清理".to_string()
+                } else if matches!(decision_norm.as_str(), "re_route" | "split_scope" | "update") {
+                    "修正".to_string()
+                } else {
+                    match action.kind.trim() {
+                        "修正" | "新增" | "清理" => action.kind.trim().to_string(),
+                        _ => {
+                            if note_id.is_empty() {
+                                "新增".to_string()
+                            } else {
+                                "修正".to_string()
+                            }
                         }
                     }
                 };
@@ -1098,9 +1294,9 @@ pub fn curate_clues_with_cli(
 
                 // Guard against hallucinated target_note_id or missing note_id on DELETE
                 if !note_id.is_empty() && !valid_note_ids.contains(&note_id) {
-                    if kind == "清理" {
+                    if kind == "清理" || decision_norm == "split_scope" {
                         warnings.push(format!(
-                            "提案《{title}》引用的待清理笔记 `{note_id}` 不存在，已忽略"
+                            "提案《{title}》引用的目标笔记 `{note_id}` 不存在，已忽略"
                         ));
                         continue;
                     }
@@ -1110,12 +1306,42 @@ pub fn curate_clues_with_cli(
                     note_id.clear();
                     kind = "新增".to_string();
                     before_text.clear();
-                } else if note_id.is_empty() && kind == "清理" {
-                    warnings.push(format!("提案《{title}》为清理型但未指定 target_note_id，已忽略"));
+                } else if note_id.is_empty() && (kind == "清理" || decision_norm == "split_scope") {
+                    warnings.push(format!("提案《{title}》缺少 target_note_id，已忽略"));
+                    continue;
+                }
+
+                let target_project_opt = {
+                    let tp = action.target_project.trim();
+                    if !tp.is_empty() {
+                        Some(tp.to_string())
+                    } else {
+                        None
+                    }
+                };
+                let split_note_opt = action.split_note.as_ref().and_then(|sp| {
+                    if !sp.project.trim().is_empty() && !sp.content.trim().is_empty() {
+                        Some(SplitNotePayload {
+                            project: sp.project.trim().to_string(),
+                            title: sp.title.trim().to_string(),
+                            trigger_hint: sp.trigger_hint.trim().to_string(),
+                            content: sp.content.trim().to_string(),
+                        })
+                    } else {
+                        None
+                    }
+                });
+                if decision_norm == "split_scope" && split_note_opt.is_none() {
+                    warnings.push(format!("提案《{title}》为 split_scope 但缺少有效 split_note，已忽略"));
                     continue;
                 }
 
                 if !note_id.is_empty() {
+                    if after_text.is_empty() && (target_project_opt.is_some() || action.pinned.is_some()) && kind == "修正" {
+                        if let Ok(existing) = store.read_note(&note_id) {
+                            after_text = existing.content;
+                        }
+                    }
                     let (norm_before, norm_after) = normalize_whole_note_merge_fields(
                         &store,
                         &kind,
@@ -1160,6 +1386,9 @@ pub fn curate_clues_with_cli(
                     } else {
                         Some(action.summary_points.clone())
                     },
+                    target_pinned: action.pinned,
+                    target_project: target_project_opt.clone(),
+                    split_note: split_note_opt.clone(),
                 };
 
                 match store.submit_change(make_input(false)) {

@@ -57,6 +57,10 @@ export interface Proposal {
   summaryPoints?: string[]
   originLabel?: string
   sourceClues?: ProposalSourceClue[]
+  targetPinned?: boolean | null
+  targetProject?: string
+  splitTargetProject?: string
+  splitTargetTitle?: string
 }
 
 export interface SelfCheckItem {
@@ -217,6 +221,7 @@ export interface DropClueInput {
   summary: string
   anchors: string[]
   snippet?: string | null
+  sessionId?: string | null
 }
 
 export interface ScanSourceStat {
@@ -399,7 +404,7 @@ export interface RsiRecurringItem {
   project: string
   noteTitle: string
   reason: string
-  recurrenceKind?: 'recall_miss' | 'post_hit_recurrence' | string
+  recurrenceKind?: 'recall_miss' | 'exposed_unread' | 'post_hit_recurrence' | string
   noteHitCount?: number
   notePinned?: boolean
   clueSummary?: string
@@ -455,7 +460,15 @@ export interface SelfHealResult {
   title: string
   project: string
   engineUsed: string
-  action?: 'updated' | 'delete_proposed' | 'still_valid' | 'created' | string
+  action?:
+    | 'updated'
+    | 'delete_proposed'
+    | 'still_valid'
+    | 'created'
+    | 're_routed'
+    | 'split_scope'
+    | 'promote_skill'
+    | string
   summary?: string
 }
 

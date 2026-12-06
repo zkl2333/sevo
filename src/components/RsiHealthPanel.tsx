@@ -213,13 +213,22 @@ export function RsiHealthPanel({
               ) : (
                 report.recurringPitfalls.slice(0, 8).map((item) => {
                   const isPostHit = item.recurrenceKind === 'post_hit_recurrence'
+                  const isExposedUnread = item.recurrenceKind === 'exposed_unread'
                   const cardKey = `${item.clueId}:${item.noteId}`
                   const isCollapsed = Boolean(collapsedCards[cardKey])
                   const healKey = `recurrence:${item.noteId}:${item.clueId}`
                   const isHealingThis = healingNoteKey === healKey
                   const statusTooltip = isPostHit
-                    ? '该笔记已被触发或置顶，但仍出现同类踩坑，建议合并修订'
-                    : '库内已有同类笔记，但本次会话未触发，建议合并修订触发场景'
+                    ? '该笔记已置顶或被读过全文，但仍出现同类踩坑，建议核查内容过时或升格为工作流 Skill'
+                    : isExposedUnread
+                      ? '该笔记已出现在开局目录但本次未点阅，建议改写适用场景或转为置顶'
+                      : '库内已有同类笔记，但本次开局目录未覆盖，建议调整项目归属或适用场景'
+                  const statusLabel = isPostHit
+                    ? '触发后仍踩坑'
+                    : isExposedUnread
+                      ? '目录已展示未点阅'
+                      : '开局未展示'
+                  const statusTone = isPostHit ? 'red' : isExposedUnread ? 'amber' : 'zinc'
                   const signalMeta = [
                     item.clueSignalKind?.trim(),
                     (item.cluePriority ?? 0) > 0 ? `P${item.cluePriority}` : '',
@@ -240,15 +249,17 @@ export function RsiHealthPanel({
                               'size-3.5 shrink-0',
                               isPostHit
                                 ? 'text-red-500 dark:text-red-400'
-                                : 'text-amber-500 dark:text-amber-400'
+                                : isExposedUnread
+                                  ? 'text-amber-500 dark:text-amber-400'
+                                  : 'text-zinc-500 dark:text-zinc-400'
                             )}
                             strokeWidth={1.9}
                           />
                           <Badge
-                            tone={isPostHit ? 'red' : 'amber'}
+                            tone={statusTone}
                             className="inline-flex items-center gap-1"
                           >
-                            <span>{isPostHit ? '触发后仍踩坑' : '未触发旧笔记'}</span>
+                            <span>{statusLabel}</span>
                             <span
                               title={statusTooltip}
                               aria-label={statusTooltip}

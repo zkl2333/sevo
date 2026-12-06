@@ -147,7 +147,7 @@ fn parse_synthesize_skill_output(raw: &str) -> Result<RawSynthesizeSkillOutput, 
     Err("未能从 AI 输出中解析出合法的工作流 Skill 提炼 JSON".to_string())
 }
 
-fn sanitize_generated_skill_slug(raw: &str) -> String {
+pub(super) fn sanitize_generated_skill_slug(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in raw.trim().to_ascii_lowercase().chars() {

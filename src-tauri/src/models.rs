@@ -57,6 +57,46 @@ pub struct ProposalSourceClue {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitNotePayload {
+    pub project: String,
+    pub title: String,
+    #[serde(default, alias = "trigger_hint")]
+    pub trigger_hint: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalPreApplyMeta {
+    #[serde(default)]
+    pub prev_pinned: bool,
+    #[serde(default)]
+    pub prev_project: String,
+    #[serde(default)]
+    pub prev_trigger_hint: String,
+    #[serde(default)]
+    pub prev_title: String,
+    #[serde(default)]
+    pub created_split_note_id: String,
+    #[serde(default)]
+    pub merged_split_note_id: String,
+    #[serde(default)]
+    pub merged_split_prev_content: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionNoteContacts {
+    #[serde(default)]
+    pub pinned_ids: Vec<String>,
+    #[serde(default)]
+    pub read_ids: Vec<String>,
+    #[serde(default)]
+    pub exposed_unread_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Proposal {
@@ -92,6 +132,14 @@ pub struct Proposal {
     pub origin_label: String,
     #[serde(default)]
     pub source_clues: Vec<ProposalSourceClue>,
+    #[serde(default)]
+    pub target_pinned: Option<bool>,
+    #[serde(default)]
+    pub target_project: String,
+    #[serde(default)]
+    pub split_target_project: String,
+    #[serde(default)]
+    pub split_target_title: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,7 +310,7 @@ pub struct PrepareChangeResult {
     pub rejected_proposals: Vec<RejectedProposalHint>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitChangeInput {
     pub project: String,
@@ -280,6 +328,12 @@ pub struct SubmitChangeInput {
     pub source_clue_ids: Option<Vec<String>>,
     #[serde(default, alias = "summary_points")]
     pub summary_points: Option<Vec<String>>,
+    #[serde(default, alias = "target_pinned")]
+    pub target_pinned: Option<bool>,
+    #[serde(default, alias = "target_project")]
+    pub target_project: Option<String>,
+    #[serde(default, alias = "split_note")]
+    pub split_note: Option<SplitNotePayload>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,7 +386,7 @@ pub struct Clue {
     pub related_skill_slug: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DropClueInput {
     pub project: String,
@@ -346,6 +400,8 @@ pub struct DropClueInput {
     pub anchors: Vec<String>,
     #[serde(default)]
     pub snippet: Option<String>,
+    #[serde(default, alias = "session_id")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

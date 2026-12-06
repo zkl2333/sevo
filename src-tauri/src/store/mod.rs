@@ -182,6 +182,7 @@ mod tests;
 
 pub use paths_and_git::*;
 pub use fts_and_text::*;
+pub use crate::models::SessionNoteContacts;
 use fts_and_text::build_search_tokens;
 use sync_and_spaces::default_device_name;
 
@@ -346,7 +347,11 @@ impl SevoStore {
                     applied_at TEXT NOT NULL DEFAULT '',
                     gate_hold_reason TEXT NOT NULL DEFAULT '',
                     undone_at TEXT NOT NULL DEFAULT '',
-                    pre_apply_text TEXT NOT NULL DEFAULT ''
+                    pre_apply_text TEXT NOT NULL DEFAULT '',
+                    target_pinned INTEGER,
+                    target_project TEXT NOT NULL DEFAULT '',
+                    split_payload_json TEXT NOT NULL DEFAULT '',
+                    pre_apply_meta_json TEXT NOT NULL DEFAULT ''
                 );
 
                 DROP TABLE IF EXISTS habits;
@@ -450,7 +455,9 @@ impl SevoStore {
 
                 CREATE TABLE IF NOT EXISTS clue_session_notes (
                     clue_id TEXT PRIMARY KEY,
-                    note_ids_json TEXT NOT NULL DEFAULT '[]'
+                    note_ids_json TEXT NOT NULL DEFAULT '[]',
+                    exposed_note_ids_json TEXT NOT NULL DEFAULT '[]',
+                    read_note_ids_json TEXT NOT NULL DEFAULT '[]'
                 );
 
                 CREATE TABLE IF NOT EXISTS deleted_personal_notes (
@@ -495,6 +502,7 @@ impl SevoStore {
         self.ensure_note_columns()?;
         self.ensure_proposal_columns()?;
         self.ensure_clue_columns()?;
+        self.ensure_clue_session_notes_columns()?;
         self.ensure_trusted_peer_columns()?;
         self.ensure_notes_fts_columns()?;
         self.backfill_project_identities_from_mappings();
@@ -740,6 +748,68 @@ impl SevoStore {
                     [],
                 )
                 .map_err(|e| format!("迁移 proposals.pre_apply_text 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "target_pinned") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN target_pinned INTEGER",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.target_pinned 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "target_project") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN target_project TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.target_project 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "split_payload_json") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN split_payload_json TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.split_payload_json 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "pre_apply_meta_json") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN pre_apply_meta_json TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.pre_apply_meta_json 失败: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn ensure_clue_session_notes_columns(&self) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(clue_session_notes)")
+            .map_err(|e| format!("检查 clue_session_notes 表结构失败: {e}"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("读取 clue_session_notes 字段失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析 clue_session_notes 字段失败: {e}"))?;
+
+        if !cols.iter().any(|c| c == "exposed_note_ids_json") {
+            self.conn
+                .execute(
+                    "ALTER TABLE clue_session_notes ADD COLUMN exposed_note_ids_json TEXT NOT NULL DEFAULT '[]'",
+                    [],
+                )
+                .map_err(|e| format!("迁移 clue_session_notes.exposed_note_ids_json 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "read_note_ids_json") {
+            self.conn
+                .execute(
+                    "ALTER TABLE clue_session_notes ADD COLUMN read_note_ids_json TEXT NOT NULL DEFAULT '[]'",
+                    [],
+                )
+                .map_err(|e| format!("迁移 clue_session_notes.read_note_ids_json 失败: {e}"))?;
         }
         Ok(())
     }

@@ -134,6 +134,30 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct RawSplitNoteOutput {
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, alias = "triggerHint")]
+    pub trigger_hint: String,
+    #[serde(default)]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct RawSkillDraftOutput {
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, alias = "triggerHint")]
+    pub trigger_hint: String,
+    #[serde(default, alias = "skillMarkdown")]
+    pub skill_markdown: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct CuratorOutput {
     #[serde(default)]
@@ -168,6 +192,14 @@ pub(crate) struct CuratorAction {
     pub trigger_hint: String,
     #[serde(default, alias = "summaryPoints")]
     pub summary_points: Vec<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default, alias = "targetProject")]
+    pub target_project: String,
+    #[serde(default, alias = "splitNote")]
+    pub split_note: Option<RawSplitNoteOutput>,
+    #[serde(default, alias = "skillDraft")]
+    pub skill_draft: Option<RawSkillDraftOutput>,
 }
 
 
@@ -200,7 +232,8 @@ pub use triage_and_curate::{
     KEPT_CLUES_TAIL_FLUSH_SECS,
 };
 pub use self_heal::{
-    build_bloat_compact_fingerprint, build_duplicate_merge_fingerprint, build_recurrence_fingerprint,
+    build_bloat_compact_fingerprint, build_duplicate_merge_fingerprint,
+    build_global_scope_fingerprint, build_recurrence_fingerprint,
     build_repo_or_skill_dup_fingerprint, build_skill_issue_fingerprint,
     build_stale_anchor_fingerprint, gather_stale_anchor_repo_evidence,
     is_repo_clean_and_settled_on_default_branch, run_autonomous_rsi_self_heal_pass,

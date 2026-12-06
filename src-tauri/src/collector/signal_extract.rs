@@ -1082,11 +1082,7 @@ pub(super) fn persist_signals(
     if is_ignored_internal_project_path(project_path) {
         return 0;
     }
-    let injected_note_ids = crate::agent_hub::lookup_injected_notes_for_session(
-        store.data_dir(),
-        canonical_thread_id,
-        project_path,
-    );
+    let session_contacts = store.lookup_session_note_contacts(canonical_thread_id, project_path);
     let mut added = 0usize;
     for sig in signals {
         if *remaining_budget == 0 {
@@ -1109,9 +1105,7 @@ pub(super) fn persist_signals(
             &anchors,
             &sig.snippet,
         ) {
-            if !injected_note_ids.is_empty() {
-                let _ = store.record_clue_injected_notes(&clue.id, &injected_note_ids);
-            }
+            let _ = store.record_clue_session_contacts(&clue.id, &session_contacts);
             added += 1;
             *remaining_budget = remaining_budget.saturating_sub(1);
         }

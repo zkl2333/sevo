@@ -8,14 +8,42 @@ use chrono::Local;
 use rusqlite::{params, OptionalExtension};
 
 use crate::models::{
-    ApproveResult, NoteDetail, PrepareChangeNote, PrepareChangeResult, Proposal, ProposalSourceClue,
-    RejectedProposalHint, ResubmitRejectedResult, SelfCheckItem, SelfCheckResult, SubmitChangeInput, SubmitChangeResult,
+    ApproveResult, NoteDetail, PrepareChangeNote, PrepareChangeResult, Proposal,
+    ProposalPreApplyMeta, ProposalSourceClue, RejectedProposalHint, ResubmitRejectedResult,
+    SelfCheckItem, SelfCheckResult, SplitNotePayload, SubmitChangeInput, SubmitChangeResult,
 };
 use crate::rsi;
 use super::*;
 use super::fts_and_text::{apply_text_patch, clean_inline_trigger_text, clean_summary_points, compute_proposal_origin_label, derive_fallback_summary_points, extract_leading_markdown_h1, slugify};
 
 impl SevoStore {
+    fn parse_split_payload(raw_json: &str) -> Option<SplitNotePayload> {
+        let trimmed = raw_json.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parsed = serde_json::from_str::<SplitNotePayload>(trimmed).ok()?;
+        if parsed.project.trim().is_empty() || parsed.content.trim().is_empty() {
+            return None;
+        }
+        Some(parsed)
+    }
+
+    fn get_proposal_split_payload(&self, proposal_id: &str) -> Option<SplitNotePayload> {
+        let raw: String = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(split_payload_json, '') FROM proposals WHERE id = ?1",
+                params![proposal_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self::parse_split_payload(&raw)
+    }
+
     fn resolve_proposal_file_path(
         &self,
         db_file_path: String,
@@ -54,7 +82,8 @@ impl SevoStore {
                         p.after_text, p.trigger_hint, p.status, p.reject_reason, p.revision_count,
                         p.created_at, COALESCE(p.target_type, 'note'), COALESCE(p.summary_json, '[]'),
                         COALESCE(p.auto_applied, 0), COALESCE(p.applied_at, ''),
-                        COALESCE(p.gate_hold_reason, ''), COALESCE(p.undone_at, '')
+                        COALESCE(p.gate_hold_reason, ''), COALESCE(p.undone_at, ''),
+                        p.target_pinned, COALESCE(p.target_project, ''), COALESCE(p.split_payload_json, '')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.status != 'dismissed'
@@ -85,6 +114,18 @@ impl SevoStore {
                 let applied_at: String = row.get(18)?;
                 let gate_hold_reason: String = row.get(19)?;
                 let undone_at: String = row.get(20)?;
+                let target_pinned: Option<bool> = row.get::<_, Option<i64>>(21)?.map(|v| v != 0);
+                let target_project: String = row.get(22)?;
+                let split_payload_json: String = row.get(23)?;
+                let split_spec = Self::parse_split_payload(&split_payload_json);
+                let split_target_project = split_spec
+                    .as_ref()
+                    .map(|s| s.project.trim().to_string())
+                    .unwrap_or_default();
+                let split_target_title = split_spec
+                    .as_ref()
+                    .map(|s| s.title.trim().to_string())
+                    .unwrap_or_default();
                 let target_file_path = if target_type == "skill" {
                     self.data_dir
                         .join("skills")
@@ -144,6 +185,10 @@ impl SevoStore {
                     summary_points,
                     origin_label,
                     source_clues,
+                    target_pinned,
+                    target_project,
+                    split_target_project,
+                    split_target_title,
                 })
             })
             .map_err(|e| format!("映射建议列表失败: {e}"))?;
@@ -262,7 +307,8 @@ impl SevoStore {
                         p.created_at, p.compact_after_text, COALESCE(p.target_type, 'note'),
                         COALESCE(p.summary_json, '[]'), COALESCE(p.auto_applied, 0),
                         COALESCE(p.applied_at, ''), COALESCE(p.gate_hold_reason, ''),
-                        COALESCE(p.undone_at, '')
+                        COALESCE(p.undone_at, ''), p.target_pinned, COALESCE(p.target_project, ''),
+                        COALESCE(p.split_payload_json, '')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.id = ?1",
@@ -285,6 +331,19 @@ impl SevoStore {
                     let applied_at: String = row.get(19)?;
                     let gate_hold_reason: String = row.get(20)?;
                     let undone_at: String = row.get(21)?;
+                    let target_pinned: Option<bool> =
+                        row.get::<_, Option<i64>>(22)?.map(|v| v != 0);
+                    let target_project: String = row.get(23)?;
+                    let split_payload_json: String = row.get(24)?;
+                    let split_spec = Self::parse_split_payload(&split_payload_json);
+                    let split_target_project = split_spec
+                        .as_ref()
+                        .map(|s| s.project.trim().to_string())
+                        .unwrap_or_default();
+                    let split_target_title = split_spec
+                        .as_ref()
+                        .map(|s| s.title.trim().to_string())
+                        .unwrap_or_default();
                     let target_file_path = if target_type == "skill" {
                         self.data_dir
                             .join("skills")
@@ -349,6 +408,10 @@ impl SevoStore {
                             summary_points,
                             origin_label,
                             source_clues: source_clues.clone(),
+                            target_pinned,
+                            target_project,
+                            split_target_project,
+                            split_target_title,
                         },
                         row.get::<_, String>(15)?,
                         target_slug,
@@ -815,14 +878,28 @@ impl SevoStore {
                 )
             };
             let summary_prefix = if auto_applied { "自主生效" } else { "采纳建议" };
+            let target_proj = if !proposal.target_project.trim().is_empty() {
+                proposal.target_project.trim()
+            } else {
+                proposal.project.as_str()
+            };
             let created_note = self.create_note_internal(
-                &proposal.project,
+                target_proj,
                 &proposal.title,
                 &final_content,
                 Some(&preferred_slug),
                 &format!("{summary_prefix}：{}", proposal.title),
                 Some(&proposal.trigger_hint),
             )?;
+            if proposal.target_pinned == Some(true) {
+                self.conn
+                    .execute(
+                        "UPDATE notes SET pinned = 1 WHERE id = ?1",
+                        params![created_note.id],
+                    )
+                    .map_err(|e| format!("设置新增笔记置顶失败: {e}"))?;
+            }
+            let created_note = self.read_note(&created_note.id)?;
             let now = now_str();
             self.conn
                 .execute(
@@ -834,7 +911,8 @@ impl SevoStore {
                          applied_at = ?3,
                          gate_hold_reason = '',
                          undone_at = '',
-                         pre_apply_text = ''
+                         pre_apply_text = '',
+                         pre_apply_meta_json = ''
                      WHERE id = ?4",
                     params![created_note.id, auto_flag, now, proposal.id],
                 )
@@ -951,12 +1029,20 @@ impl SevoStore {
             });
         }
 
+        let has_meta_mutation = proposal.target_pinned.is_some()
+            || (!proposal.target_project.trim().is_empty()
+                && proposal.target_project.trim() != note.project);
         let updated_content = if proposal.before_text.is_empty() {
             if proposal.after_text.trim().is_empty() {
-                return Err("待替换原文与新内容不能同时为空".to_string());
+                if has_meta_mutation {
+                    note.content.clone()
+                } else {
+                    return Err("待替换原文与新内容不能同时为空".to_string());
+                }
+            } else {
+                let base = note.content.trim_end_matches('\n');
+                format!("{base}\n\n{}\n", proposal.after_text.trim_end())
             }
-            let base = note.content.trim_end_matches('\n');
-            format!("{base}\n\n{}\n", proposal.after_text.trim_end())
         } else {
             apply_text_patch(&note.content, &proposal.before_text, &proposal.after_text)?
         };
@@ -979,6 +1065,16 @@ impl SevoStore {
                 |row| row.get(0),
             )
             .unwrap_or_default();
+        let mut pre_apply_meta = ProposalPreApplyMeta {
+            prev_pinned: note.pinned,
+            prev_project: note.project.clone(),
+            prev_trigger_hint: raw_db_hint.clone(),
+            prev_title: note.title.clone(),
+            created_split_note_id: String::new(),
+            merged_split_note_id: String::new(),
+            merged_split_prev_content: String::new(),
+        };
+
         let trimmed_raw_hint = clean_inline_trigger_text(&raw_db_hint);
         let existing_is_empty_or_default = trimmed_raw_hint.is_empty()
             || trimmed_raw_hint == "查阅该项目相关实现时"
@@ -988,22 +1084,50 @@ impl SevoStore {
         let should_update_trigger = !clean_proposal_hint.is_empty()
             && (proposal.kind != "修正"
                 || existing_is_empty_or_default
-                || !proposal.before_text.trim().is_empty());
+                || !proposal.before_text.trim().is_empty()
+                || has_meta_mutation);
 
         self.write_note_file(Path::new(&note.file_path), &updated_content)?;
+
+        let next_pinned_int: i64 = match proposal.target_pinned {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => {
+                if note.pinned {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
 
         if should_update_trigger {
             self.conn
                 .execute(
-                    "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, trigger_hint = ?5, exposed_count = 0 WHERE id = ?6",
-                    params![effective_title, updated_content, next_version, now, clean_proposal_hint, note.id],
+                    "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, trigger_hint = ?5, pinned = ?6, exposed_count = 0 WHERE id = ?7",
+                    params![
+                        effective_title,
+                        updated_content,
+                        next_version,
+                        now,
+                        clean_proposal_hint,
+                        next_pinned_int,
+                        note.id
+                    ],
                 )
                 .map_err(|e| format!("更新笔记失败: {e}"))?;
         } else {
             self.conn
                 .execute(
-                    "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, exposed_count = 0 WHERE id = ?5",
-                    params![effective_title, updated_content, next_version, now, note.id],
+                    "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, pinned = ?5, exposed_count = 0 WHERE id = ?6",
+                    params![
+                        effective_title,
+                        updated_content,
+                        next_version,
+                        now,
+                        next_pinned_int,
+                        note.id
+                    ],
                 )
                 .map_err(|e| format!("更新笔记失败: {e}"))?;
         }
@@ -1031,23 +1155,118 @@ impl SevoStore {
             )
             .map_err(|e| format!("记录历史快照失败: {e}"))?;
 
+        let mut final_note_id = note.id.clone();
+        let target_proj_clean = proposal.target_project.trim();
+        if !target_proj_clean.is_empty() && target_proj_clean != note.project {
+            let moved_note = self.move_note_project(&note.id, target_proj_clean)?;
+            final_note_id = moved_note.id;
+        }
+
+        if let Some(split_spec) = self.get_proposal_split_payload(&proposal.id) {
+            let sp_proj = split_spec.project.trim();
+            let sp_title = if split_spec.title.trim().is_empty() {
+                format!("{}（{}）", note.title.trim(), sp_proj)
+            } else {
+                split_spec.title.trim().to_string()
+            };
+            let sp_hint = clean_inline_trigger_text(&split_spec.trigger_hint);
+            let sp_content_raw = split_spec.content.trim();
+            let existing_split_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM notes
+                     WHERE scope = 'personal'
+                       AND project = ?1
+                       AND LOWER(TRIM(title)) = LOWER(TRIM(?2))
+                       AND id != ?3
+                     LIMIT 1",
+                    params![sp_proj, sp_title, final_note_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("检查拆分目标同标题笔记失败: {e}"))?;
+
+            if let Some(existing_id) = existing_split_id {
+                let existing_split = self.read_note(&existing_id)?;
+                pre_apply_meta.merged_split_note_id = existing_split.id.clone();
+                pre_apply_meta.merged_split_prev_content = existing_split.content.clone();
+                let append_body = if sp_content_raw.trim_start().starts_with("# ") {
+                    sp_content_raw
+                        .lines()
+                        .skip(1)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .trim()
+                        .to_string()
+                } else {
+                    sp_content_raw.to_string()
+                };
+                let merged_content = if append_body.is_empty() {
+                    existing_split.content.clone()
+                } else {
+                    format!(
+                        "{}\n\n{}\n",
+                        existing_split.content.trim_end_matches('\n'),
+                        append_body
+                    )
+                };
+                self.save_note(
+                    &existing_split.id,
+                    &existing_split.title,
+                    &merged_content,
+                    Some(&format!("从《{}》拆分合并", note.title)),
+                )?;
+                if !sp_hint.is_empty() && existing_split.trigger_hint.trim().is_empty() {
+                    let _ = self.update_note_trigger(&existing_split.id, &sp_hint);
+                }
+            } else {
+                let final_split_content = if sp_content_raw.trim_start().starts_with('#') {
+                    format!("{}\n", sp_content_raw.trim_end())
+                } else {
+                    format!("# {sp_title}\n\n{}\n", sp_content_raw.trim_end())
+                };
+                let created_split = self.create_note_internal(
+                    sp_proj,
+                    &sp_title,
+                    &final_split_content,
+                    None,
+                    &format!("从《{}》拆分剥离", note.title),
+                    (!sp_hint.is_empty()).then_some(sp_hint.as_str()),
+                )?;
+                pre_apply_meta.created_split_note_id = created_split.id;
+            }
+        }
+
+        let pre_apply_meta_json = serde_json::to_string(&pre_apply_meta)
+            .map_err(|e| format!("序列化提案前序元数据快照失败: {e}"))?;
+
         self.conn
             .execute(
                 "UPDATE proposals
                  SET status = 'approved',
+                     target_note_id = ?1,
                      needs_rewrite = 0,
-                     auto_applied = ?1,
-                     applied_at = ?2,
+                     auto_applied = ?2,
+                     applied_at = ?3,
                      gate_hold_reason = '',
                      undone_at = '',
-                     pre_apply_text = ?3
-                 WHERE id = ?4",
-                params![auto_flag, now, pre_apply_text, proposal.id],
+                     pre_apply_text = ?4,
+                     pre_apply_meta_json = ?5
+                 WHERE id = ?6",
+                params![
+                    final_note_id,
+                    auto_flag,
+                    now,
+                    pre_apply_text,
+                    pre_apply_meta_json,
+                    proposal.id
+                ],
             )
             .map_err(|e| format!("更新建议状态失败: {e}"))?;
 
-        self.clear_personal_note_tombstone(&note.project, &note.slug)?;
-        self.clear_stale_anchor_dismissal(&note.id);
+        let final_note = self.read_note(&final_note_id)?;
+        self.clear_personal_note_tombstone(&final_note.project, &final_note.slug)?;
+        self.clear_stale_anchor_dismissal(&final_note_id);
         let sibling_pending: Vec<(String, String)> = self
             .conn
             .prepare(
@@ -1059,7 +1278,7 @@ impl SevoStore {
                    AND id NOT LIKE 'prop-sync-%'",
             )
             .and_then(|mut stmt| {
-                stmt.query_map(params![note.id, proposal.id], |row| {
+                stmt.query_map(params![final_note_id, proposal.id], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()
@@ -1072,12 +1291,12 @@ impl SevoStore {
                     .execute("DELETE FROM proposals WHERE id = ?1", params![other_id]);
             }
         }
-        self.clear_note_auto_heal_fingerprints(&note.id);
+        self.clear_note_auto_heal_fingerprints(&final_note_id);
 
         self.maybe_auto_sync_skills();
 
         let (updated_proposal, _, _) = self.get_proposal_raw(proposal_id)?;
-        let updated_note = self.read_note(&note.id)?;
+        let updated_note = self.read_note(&final_note_id)?;
         Ok(ApproveResult {
             proposal: updated_proposal,
             updated_note,
@@ -1183,11 +1402,19 @@ impl SevoStore {
             return Ok(());
         }
 
-        if proposal.after_text.trim().is_empty() {
+        let split_spec = self.get_proposal_split_payload(&proposal.id);
+
+        if proposal.after_text.trim().is_empty()
+            && proposal.target_pinned.is_none()
+            && proposal.target_project.trim().is_empty()
+        {
             return Err("提案生成正文为空".to_string());
         }
 
         if proposal.target_note_id.trim().is_empty() {
+            if proposal.after_text.trim().is_empty() {
+                return Err("提案生成正文为空".to_string());
+            }
             let final_content = if proposal.after_text.trim_start().starts_with('#') {
                 format!("{}\n", proposal.after_text.trim_end())
             } else {
@@ -1208,6 +1435,27 @@ impl SevoStore {
             if non_empty_lines < 2 {
                 return Err("提案生成正文为空".to_string());
             }
+            if proposal.target_pinned == Some(true) {
+                let eff_proj = if !proposal.target_project.trim().is_empty() {
+                    proposal.target_project.trim()
+                } else {
+                    proposal.project.trim()
+                };
+                let pinned_count: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM notes WHERE scope = 'personal' AND project = ?1 AND pinned = 1",
+                        params![eff_proj],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                if pinned_count >= 5 {
+                    return Err("当前项目置顶条目已满，需确认后再置顶".to_string());
+                }
+                if char_count > 420 {
+                    return Err("置顶笔记需精炼在 420 字以内".to_string());
+                }
+            }
             return Ok(());
         }
 
@@ -1218,25 +1466,67 @@ impl SevoStore {
             return Err("目标个人笔记不存在或为只读副本".to_string());
         }
 
+        let has_meta_mutation = proposal.target_pinned.is_some()
+            || (!proposal.target_project.trim().is_empty()
+                && proposal.target_project.trim() != note.project);
         let updated_content = if proposal.before_text.is_empty() {
-            let base = note.content.trim_end_matches('\n');
-            format!("{base}\n\n{}\n", proposal.after_text.trim_end())
+            if proposal.after_text.trim().is_empty() && has_meta_mutation {
+                note.content.clone()
+            } else {
+                let base = note.content.trim_end_matches('\n');
+                format!("{base}\n\n{}\n", proposal.after_text.trim_end())
+            }
         } else {
             apply_text_patch(&note.content, &proposal.before_text, &proposal.after_text)
                 .map_err(|_| "目标笔记原文已变动，补丁未能自动对齐".to_string())?
         };
         let before_chars = note.content.chars().count();
         let after_chars = updated_content.chars().count();
-        let is_structured_refinement = after_chars >= 120
-            && updated_content.trim_start().starts_with("# ")
-            && updated_content
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .count()
-                >= 3;
-        if before_chars >= 200 && after_chars * 100 < before_chars * 55 && !is_structured_refinement
-        {
-            return Err("笔记正文缩减超过安全阈值，已挂起防误删".to_string());
+        if let Some(ref sp) = split_spec {
+            let split_chars = sp.content.trim().chars().count();
+            if updated_content.trim().is_empty() || split_chars == 0 {
+                return Err("拆分后原笔记与衍生笔记均不能为空".to_string());
+            }
+            if after_chars > 550 || split_chars > 550 {
+                return Err("拆分后原笔记或衍生笔记超出 550 字精炼上限，需确认后生效".to_string());
+            }
+            if before_chars >= 200 && (after_chars + split_chars) * 100 < before_chars * 55 {
+                return Err("笔记正文缩减超过安全阈值，已挂起防误删".to_string());
+            }
+        } else {
+            let is_structured_refinement = after_chars >= 120
+                && updated_content.trim_start().starts_with("# ")
+                && updated_content
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count()
+                    >= 3;
+            if before_chars >= 200 && after_chars * 100 < before_chars * 55 && !is_structured_refinement
+            {
+                return Err("笔记正文缩减超过安全阈值，已挂起防误删".to_string());
+            }
+        }
+        if proposal.target_pinned == Some(true) {
+            let eff_proj = if !proposal.target_project.trim().is_empty() {
+                proposal.target_project.trim()
+            } else {
+                note.project.as_str()
+            };
+            let pinned_count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM notes
+                     WHERE scope = 'personal' AND project = ?1 AND pinned = 1 AND id != ?2",
+                    params![eff_proj, note.id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if pinned_count >= 5 {
+                return Err("当前项目置顶条目已满，需确认后再置顶".to_string());
+            }
+            if after_chars > 420 {
+                return Err("置顶笔记需精炼在 420 字以内".to_string());
+            }
         }
         if after_chars > 650 && !(before_chars > 650 && after_chars < before_chars) {
             return Err("修订后笔记超出 650 字精炼上限".to_string());
@@ -1300,16 +1590,21 @@ impl SevoStore {
             return Err("仅支持撤回已生效且尚未撤回的提案".to_string());
         }
 
-        let stored_pre_apply: String = self
+        let (stored_pre_apply, stored_pre_meta_json): (String, String) = self
             .conn
             .query_row(
-                "SELECT COALESCE(pre_apply_text, '') FROM proposals WHERE id = ?1",
+                "SELECT COALESCE(pre_apply_text, ''), COALESCE(pre_apply_meta_json, '') FROM proposals WHERE id = ?1",
                 params![proposal_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|e| format!("查询提案前序快照失败: {e}"))?
             .unwrap_or_default();
+        let pre_apply_meta: Option<ProposalPreApplyMeta> = if stored_pre_meta_json.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str(&stored_pre_meta_json).ok()
+        };
         let snapshot_text = if stored_pre_apply.is_empty() && proposal.kind != "新增" {
             proposal.before_text.clone()
         } else {
@@ -1542,17 +1837,42 @@ impl SevoStore {
                     return Err("共享只读副本不支持直接撤回修改".to_string());
                 }
                 let next_version = note.version + 1;
-                let restored_title = extract_leading_markdown_h1(&snapshot_text)
+                let restored_title = pre_apply_meta
+                    .as_ref()
+                    .map(|m| m.prev_title.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| t.to_string())
+                    .or_else(|| extract_leading_markdown_h1(&snapshot_text))
                     .unwrap_or_else(|| note.title.clone());
                 self.write_note_file(Path::new(&note.file_path), &snapshot_text)?;
-                self.conn
-                    .execute(
-                        "UPDATE notes
-                         SET title = ?1, content = ?2, version = ?3, updated_at = ?4
-                         WHERE id = ?5",
-                        params![restored_title, snapshot_text, next_version, now, note.id],
-                    )
-                    .map_err(|e| format!("恢复笔记上一版本失败: {e}"))?;
+                if let Some(ref meta) = pre_apply_meta {
+                    let prev_pinned_int: i64 = if meta.prev_pinned { 1 } else { 0 };
+                    self.conn
+                        .execute(
+                            "UPDATE notes
+                             SET title = ?1, content = ?2, version = ?3, updated_at = ?4, pinned = ?5, trigger_hint = ?6
+                             WHERE id = ?7",
+                            params![
+                                restored_title,
+                                snapshot_text,
+                                next_version,
+                                now,
+                                prev_pinned_int,
+                                meta.prev_trigger_hint,
+                                note.id
+                            ],
+                        )
+                        .map_err(|e| format!("恢复笔记上一版本失败: {e}"))?;
+                } else {
+                    self.conn
+                        .execute(
+                            "UPDATE notes
+                             SET title = ?1, content = ?2, version = ?3, updated_at = ?4
+                             WHERE id = ?5",
+                            params![restored_title, snapshot_text, next_version, now, note.id],
+                        )
+                        .map_err(|e| format!("恢复笔记上一版本失败: {e}"))?;
+                }
                 self.upsert_fts(
                     &note.id,
                     &note.scope,
@@ -1567,12 +1887,24 @@ impl SevoStore {
                         params![note.id, next_version, snapshot_text, now],
                     )
                     .map_err(|e| format!("记录撤回快照失败: {e}"))?;
+                if let Some(ref meta) = pre_apply_meta {
+                    let prev_proj = meta.prev_project.trim();
+                    if !prev_proj.is_empty() && prev_proj != note.project {
+                        self.move_note_project(&note.id, prev_proj)?;
+                    }
+                }
             } else {
-                let project = if proposal.project.trim().is_empty() {
-                    "通用"
-                } else {
-                    proposal.project.trim()
-                };
+                let project = pre_apply_meta
+                    .as_ref()
+                    .map(|m| m.prev_project.trim())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| {
+                        if proposal.project.trim().is_empty() {
+                            "通用"
+                        } else {
+                            proposal.project.trim()
+                        }
+                    });
                 let slug = if !target_slug.trim().is_empty() {
                     slugify(&target_slug)
                 } else if let Some(rest) = proposal
@@ -1586,13 +1918,24 @@ impl SevoStore {
                 };
                 let disk_path = self.note_disk_path("personal", project, &slug);
                 self.write_note_file(&disk_path, &snapshot_text)?;
-                let restored_title = extract_leading_markdown_h1(&snapshot_text)
+                let restored_title = pre_apply_meta
+                    .as_ref()
+                    .map(|m| m.prev_title.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| t.to_string())
+                    .or_else(|| extract_leading_markdown_h1(&snapshot_text))
                     .unwrap_or_else(|| proposal.title.clone());
-                let restored_hint = if !proposal.trigger_hint.trim().is_empty() {
+                let restored_hint = if let Some(ref meta) = pre_apply_meta {
+                    meta.prev_trigger_hint.clone()
+                } else if !proposal.trigger_hint.trim().is_empty() {
                     clean_inline_trigger_text(&proposal.trigger_hint)
                 } else {
                     derive_default_trigger_hint(&restored_title, &snapshot_text)
                 };
+                let restored_pinned: i64 = pre_apply_meta
+                    .as_ref()
+                    .map(|m| if m.prev_pinned { 1 } else { 0 })
+                    .unwrap_or(0);
                 let max_rev: u32 = self
                     .conn
                     .query_row(
@@ -1608,7 +1951,7 @@ impl SevoStore {
                         "INSERT OR REPLACE INTO notes (
                             id, scope, project, slug, title, content, file_path,
                             version, updated_at, trigger_hint, pinned, hit_count, exposed_count, last_hit_at
-                         ) VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, '')",
+                         ) VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, '')",
                         params![
                             proposal.target_note_id,
                             project,
@@ -1618,7 +1961,8 @@ impl SevoStore {
                             path_str,
                             next_version,
                             now,
-                            restored_hint
+                            restored_hint,
+                            restored_pinned
                         ],
                     )
                     .map_err(|e| format!("重建笔记记录失败: {e}"))?;
@@ -1637,6 +1981,59 @@ impl SevoStore {
                     )
                     .map_err(|e| format!("记录撤回快照失败: {e}"))?;
                 self.clear_personal_note_tombstone(project, &slug)?;
+            }
+            if let Some(ref meta) = pre_apply_meta {
+                let split_created_id = meta.created_split_note_id.trim();
+                if !split_created_id.is_empty() {
+                    if let Ok(split_note) = self.read_note(split_created_id) {
+                        if split_note.scope == "personal" {
+                            match fs::remove_file(Path::new(&split_note.file_path)) {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                                Err(err) => {
+                                    return Err(format!("删除拆分衍生笔记磁盘文件失败: {err}"))
+                                }
+                            }
+                            self.conn
+                                .execute(
+                                    "DELETE FROM notes_fts WHERE note_id = ?1",
+                                    params![split_note.id],
+                                )
+                                .map_err(|e| format!("清理衍生笔记全文索引失败: {e}"))?;
+                            self.conn
+                                .execute(
+                                    "DELETE FROM revisions WHERE note_id = ?1",
+                                    params![split_note.id],
+                                )
+                                .map_err(|e| format!("清理衍生笔记版本历史失败: {e}"))?;
+                            self.conn
+                                .execute(
+                                    "DELETE FROM team_inbox WHERE note_id = ?1",
+                                    params![split_note.id],
+                                )
+                                .map_err(|e| format!("清理衍生笔记协作队列失败: {e}"))?;
+                            self.conn
+                                .execute(
+                                    "DELETE FROM notes WHERE id = ?1",
+                                    params![split_note.id],
+                                )
+                                .map_err(|e| format!("删除拆分衍生笔记记录失败: {e}"))?;
+                        }
+                    }
+                }
+                let merged_id = meta.merged_split_note_id.trim();
+                if !merged_id.is_empty() && !meta.merged_split_prev_content.is_empty() {
+                    if let Ok(merged_note) = self.read_note(merged_id) {
+                        if merged_note.scope == "personal" {
+                            let _ = self.save_note(
+                                &merged_note.id,
+                                &merged_note.title,
+                                &meta.merged_split_prev_content,
+                                Some("撤回拆分合并并恢复原笔记"),
+                            );
+                        }
+                    }
+                }
             }
             let _ = self.record_dismissal_feedback(
                 &proposal.project,
@@ -1877,6 +2274,31 @@ impl SevoStore {
         let summary_json = serde_json::to_string(&cleaned_summary)
             .map_err(|e| format!("序列化提案改动要点失败: {e}"))?;
 
+        let target_pinned_db: Option<i64> = input.target_pinned.map(|b| if b { 1 } else { 0 });
+        let target_project_clean = input
+            .target_project
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let split_payload_json = if let Some(ref sp) = input.split_note {
+            let sp_proj = sp.project.trim().to_string();
+            let sp_content = sp.content.trim().to_string();
+            if sp_proj.is_empty() || sp_content.is_empty() {
+                return Err("拆分笔记的目标项目与正文均不能为空".to_string());
+            }
+            let normalized = SplitNotePayload {
+                project: sp_proj,
+                title: sp.title.trim().to_string(),
+                trigger_hint: clean_inline_trigger_text(&sp.trigger_hint),
+                content: sp_content,
+            };
+            serde_json::to_string(&normalized)
+                .map_err(|e| format!("序列化拆分笔记载荷失败: {e}"))?
+        } else {
+            String::new()
+        };
+
         if let Some((_, existing_rev)) = existing_pending {
             self.conn
                 .execute(
@@ -1895,7 +2317,10 @@ impl SevoStore {
                          needs_rewrite = 0,
                          gate_hold_reason = '',
                          revision_count = ?10,
-                         created_at = ?11
+                         created_at = ?11,
+                         target_pinned = ?12,
+                         target_project = ?13,
+                         split_payload_json = ?14
                      WHERE id = ?1",
                     params![
                         proposal_id,
@@ -1908,7 +2333,10 @@ impl SevoStore {
                         clean_trigger_hint,
                         summary_json,
                         existing_rev + 1,
-                        now
+                        now,
+                        target_pinned_db,
+                        target_project_clean,
+                        split_payload_json
                     ],
                 )
                 .map_err(|e| format!("更新同目标待审建议失败: {e}"))?;
@@ -1918,8 +2346,9 @@ impl SevoStore {
                     "INSERT INTO proposals (
                         id, kind, title, project, target_note_id, target_slug,
                         source_context, before_text, after_text, compact_after_text, trigger_hint,
-                        summary_json, status, reject_reason, needs_rewrite, revision_count, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, 'pending', NULL, 0, 0, ?12)",
+                        summary_json, status, reject_reason, needs_rewrite, revision_count, created_at,
+                        target_pinned, target_project, split_payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, 'pending', NULL, 0, 0, ?12, ?13, ?14, ?15)",
                     params![
                         proposal_id,
                         kind,
@@ -1932,7 +2361,10 @@ impl SevoStore {
                         after_text,
                         clean_trigger_hint,
                         summary_json,
-                        now
+                        now,
+                        target_pinned_db,
+                        target_project_clean,
+                        split_payload_json
                     ],
                 )
                 .map_err(|e| format!("写入待处理建议失败: {e}"))?;

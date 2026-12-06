@@ -426,6 +426,7 @@
                 anchors: vec!["ios/Sources/ModelDialClient.swift".to_string()],
                 signal_kind: Some("troubleshooting".to_string()),
                 project_path: None,
+                ..Default::default()
             })
             .unwrap();
         let mut clue_with_link = clue;
@@ -463,7 +464,7 @@
             &[],
             &["clue-old-1:note-old-1".to_string()],
         );
-        assert!(prompt.contains("四态整篇归并"));
+        assert!(prompt.contains("整篇归并 + 投递/拆分/升格"));
         assert!(prompt.contains("严禁错归 `通用`"));
         assert!(prompt.contains("整篇完整新版 Markdown"));
         assert!(prompt.contains("同项目与通用其余已有笔记目录"));
@@ -1261,4 +1262,140 @@
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_step2_find_contaminated_global_note_candidates_zero_hardcode() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-curator-step2-scope-{}",
+            std::process::id()
+        ));
+        let alpha_repo = base.join("alpha-client");
+        let sevo_repo = base.join("sevo");
+        let data_dir = base.join("data");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(alpha_repo.join("src")).unwrap();
+        fs::create_dir_all(sevo_repo.join("src")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(alpha_repo.join("src").join("alpha_entry.ts"), "export {};\n").unwrap();
+        fs::write(alpha_repo.join("src").join("shared.ts"), "export {};\n").unwrap();
+        fs::write(sevo_repo.join("src").join("shared.ts"), "export {};\n").unwrap();
+
+        let store = SevoStore::open(data_dir.clone()).unwrap();
+        store
+            .add_project_path("alpha-client", &alpha_repo.to_string_lossy())
+            .unwrap();
+        store
+            .add_project_path("sevo", &sevo_repo.to_string_lossy())
+            .unwrap();
+
+        let n_clean = store
+            .create_note(
+                "通用",
+                "跨项目编码约定",
+                "# 跨项目编码约定\n\n- 调用 `sevo_read` 或检查 `src/shared.ts` 时先核对参数。\n",
+            )
+            .unwrap();
+        let n_mention = store
+            .create_note(
+                "通用",
+                "启动超时排查",
+                "# 启动超时排查\n\n- 排查 alpha-client 本地启动阻塞时检查端口。\n",
+            )
+            .unwrap();
+        let n_path = store
+            .create_note(
+                "通用",
+                "入口校验路径",
+                "# 入口校验路径\n\n- 修改 `src/alpha_entry.ts` 后必须重新生成。\n",
+            )
+            .unwrap();
+
+        let candidates = find_contaminated_global_note_candidates(&store);
+        assert!(
+            !candidates.iter().any(|c| c.note_id == n_clean.id),
+            "snake_case `sevo_read` and multi-repo `src/shared.ts` must NOT falsely trigger: {candidates:?}"
+        );
+        let c_mention = candidates
+            .iter()
+            .find(|c| c.note_id == n_mention.id)
+            .expect("explicit project mention in [通用] must be detected");
+        assert!(c_mention
+            .matched_projects
+            .iter()
+            .any(|p| p == "alpha-client"));
+
+        let c_path = candidates
+            .iter()
+            .find(|c| c.note_id == n_path.id)
+            .expect("exclusive repo file path in [通用] must be detected");
+        assert!(c_path.matched_projects.iter().any(|p| p == "alpha-client"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_step2_extended_self_heal_and_curator_causal_strategies() {
+        // 1. parse_self_heal_output validates re_route, split_scope, promote_skill
+        let valid_reroute = r#"{"decision":"re_route","title":"归位至 alpha-client","trigger_hint":"修改 alpha-client 时查阅","scene":"仅适用 alpha-client","target_project":"alpha-client","pinned":true,"before_text":"old","after_text":"new"}"#;
+        let parsed_rr = parse_self_heal_output(valid_reroute).unwrap();
+        assert_eq!(parsed_rr.decision, "re_route");
+        assert_eq!(parsed_rr.target_project, "alpha-client");
+        assert_eq!(parsed_rr.pinned, Some(true));
+
+        let invalid_reroute_empty = r#"{"decision":"re_route","title":"缺少目标项目","trigger_hint":"测试","scene":"无效","target_project":"","before_text":"old","after_text":"new"}"#;
+        assert!(parse_self_heal_output(invalid_reroute_empty).is_err());
+
+        let valid_split = r#"{"decision":"split_scope","title":"拆分规则","trigger_hint":"提交前","scene":"剥离专属条款","before_text":"old","after_text":"clean","split_note":{"project":"alpha-client","title":"专属构建","trigger_hint":"构建 alpha-client 时查阅","content":"内容"}}"#;
+        let parsed_sp = parse_self_heal_output(valid_split).unwrap();
+        assert_eq!(parsed_sp.decision, "split_scope");
+        assert_eq!(parsed_sp.split_note.as_ref().unwrap().project, "alpha-client");
+
+        let invalid_split_missing = r#"{"decision":"split_scope","title":"缺少 split_note","trigger_hint":"提交前","scene":"缺字段","before_text":"old","after_text":"clean"}"#;
+        assert!(parse_self_heal_output(invalid_split_missing).is_err());
+
+        let valid_promote = r#"{"decision":"promote_skill","title":"升格为门禁 Skill","trigger_hint":"发版前","scene":"纯文本三次踩坑失效","before_text":"","after_text":"","skill_draft":{"slug":"release-gate","title":"发版门禁","trigger_hint":"发版前自动检查门禁","skill_markdown":"---\nname: release-gate\ndescription: 发版前自动检查门禁\n---\n\n# 流程\n1. 执行校验\n"}}"#;
+        let parsed_sk = parse_self_heal_output(valid_promote).unwrap();
+        assert_eq!(parsed_sk.decision, "promote_skill");
+        assert_eq!(parsed_sk.skill_draft.as_ref().unwrap().slug, "release-gate");
+
+        // 2. Curator prompt injects causal contact diagnosis labels
+        let clue = Clue {
+            id: "clue-causal-1".to_string(),
+            source: "mcp".to_string(),
+            canonical_thread_id: Some("sess-1".to_string()),
+            project_path: None,
+            project: "alpha-client".to_string(),
+            signal_kind: "用户纠正".to_string(),
+            title: "反复踩坑纠正".to_string(),
+            summary: "摘要".to_string(),
+            anchors: vec![],
+            snippet: String::new(),
+            triage_status: "triaged".to_string(),
+            triage_priority: 4,
+            triage_reason: String::new(),
+            related_note_id: String::new(),
+            related_skill_slug: String::new(),
+            status: "pending".to_string(),
+            proposal_id: None,
+            created_at: "2026-12-06 10:00:00".to_string(),
+        };
+        let mut hints = std::collections::HashMap::new();
+        hints.insert(
+            "clue-causal-1".to_string(),
+            "[因果接触：已置顶或已点阅全文仍复发 · 命中笔记=n-1]".to_string(),
+        );
+        let prompt = super::triage_and_curate::build_curator_prompt_with_causal_context(
+            &[clue],
+            &[],
+            &[],
+            &[],
+            &[],
+            "",
+            "",
+            &hints,
+        );
+        assert!(prompt.contains("[因果接触：已置顶或已点阅全文仍复发 · 命中笔记=n-1]"));
+        assert!(prompt.contains("promote_skill"));
+        assert!(prompt.contains("split_scope"));
     }

@@ -969,6 +969,21 @@ export function PendingView({
                         {proposal.originLabel && (
                           <Badge tone="zinc">来源 · {proposal.originLabel}</Badge>
                         )}
+                        {proposal.targetPinned === true && (
+                          <Badge tone="indigo">设为置顶</Badge>
+                        )}
+                        {proposal.targetPinned === false && (
+                          <Badge tone="zinc">取消置顶</Badge>
+                        )}
+                        {proposal.targetProject?.trim() &&
+                          proposal.targetProject.trim() !== proposal.project && (
+                            <Badge tone="sky">移至 {proposal.targetProject.trim()}</Badge>
+                          )}
+                        {proposal.splitTargetProject?.trim() && (
+                          <Badge tone="emerald">
+                            拆分至 {proposal.splitTargetProject.trim()}
+                          </Badge>
+                        )}
                         {isUndone ? (
                           <Badge tone="zinc">已撤回</Badge>
                         ) : isApproved && proposal.autoApplied ? (
@@ -984,6 +999,15 @@ export function PendingView({
                         <p className="text-xs leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
                           <span className="text-zinc-400 dark:text-zinc-500">适用场景：</span>
                           {proposal.triggerHint.trim()}
+                        </p>
+                      )}
+                      {proposal.splitTargetTitle?.trim() && (
+                        <p className="text-xs leading-5 text-pretty text-zinc-500 dark:text-zinc-400">
+                          <span className="text-zinc-400 dark:text-zinc-500">拆分新建：</span>
+                          {proposal.splitTargetProject?.trim()
+                            ? `${proposal.splitTargetProject.trim()} · `
+                            : ''}
+                          {proposal.splitTargetTitle.trim()}
                         </p>
                       )}
                     </div>

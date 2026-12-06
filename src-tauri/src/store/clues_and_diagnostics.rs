@@ -9,7 +9,8 @@ use crate::collector::{self, CollectorRoots};
 use crate::models::{
     Clue, DismissalFeedbackItem,
     DropClueInput, IngestState, NoteSummary, RsiDormantNoteItem, RsiHealthReport,
-    RsiRecurringItem, RsiSkillIssueItem, RsiStaleAnchorItem, SanitizeCluesResult, SourceCursor,
+    RsiRecurringItem, RsiSkillIssueItem, RsiStaleAnchorItem, SanitizeCluesResult,
+    SessionNoteContacts, SourceCursor,
 };
 use crate::rsi;
 use super::*;
@@ -313,15 +314,22 @@ impl SevoStore {
         let anchors_json =
             serde_json::to_string(&anchors_clean).map_err(|e| format!("序列化锚点失败: {e}"))?;
         let snippet_trimmed = truncate_chars(snippet, 1200);
+        let canonical_thread_id = input
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
 
         self.conn
             .execute(
                 "INSERT INTO clues (
                     id, source, canonical_thread_id, project_path, project, signal_kind,
                     title, summary, anchors_json, snippet, status, proposal_id, created_at
-                 ) VALUES (?1, 'mcp', NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', NULL, ?9)",
+                 ) VALUES (?1, 'mcp', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10)",
                 params![
                     id,
+                    canonical_thread_id,
                     project_path,
                     project,
                     signal_kind,
@@ -334,14 +342,11 @@ impl SevoStore {
             )
             .map_err(|e| format!("写入线索失败: {e}"))?;
 
-        let injected_note_ids = crate::agent_hub::lookup_injected_notes_for_session(
-            &self.data_dir,
-            None,
+        let contacts = self.lookup_session_note_contacts(
+            canonical_thread_id.as_deref(),
             project_path.as_deref(),
         );
-        if !injected_note_ids.is_empty() {
-            let _ = self.record_clue_injected_notes(&id, &injected_note_ids);
-        }
+        let _ = self.record_clue_session_contacts(&id, &contacts);
 
         self.get_clue(&id)
     }
@@ -867,50 +872,121 @@ impl SevoStore {
         Ok(())
     }
 
-    pub fn record_clue_injected_notes(&self, clue_id: &str, note_ids: &[String]) -> Result<(), String> {
-        let clean_cid = clue_id.trim();
-        if clean_cid.is_empty() || note_ids.is_empty() {
-            return Ok(());
-        }
-        let mut clean_ids: Vec<String> = Vec::new();
-        for nid in note_ids {
+    fn dedup_clean_note_ids(ids: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for nid in ids {
             let t = nid.trim();
-            if !t.is_empty() && !clean_ids.iter().any(|x| x == t) {
-                clean_ids.push(t.to_string());
+            if !t.is_empty() && seen.insert(t.to_string()) {
+                out.push(t.to_string());
             }
         }
-        if clean_ids.is_empty() {
+        out
+    }
+
+    pub fn record_clue_session_contacts(
+        &self,
+        clue_id: &str,
+        contacts: &SessionNoteContacts,
+    ) -> Result<(), String> {
+        let clean_cid = clue_id.trim();
+        if clean_cid.is_empty() {
             return Ok(());
         }
-        let json_str = serde_json::to_string(&clean_ids)
-            .map_err(|e| format!("序列化会话注入笔记账本失败: {e}"))?;
+        let pinned_ids = Self::dedup_clean_note_ids(&contacts.pinned_ids);
+        let read_ids = Self::dedup_clean_note_ids(&contacts.read_ids);
+        let active_set: HashSet<&str> = pinned_ids
+            .iter()
+            .chain(read_ids.iter())
+            .map(|s| s.as_str())
+            .collect();
+        let exposed_unread_ids: Vec<String> = Self::dedup_clean_note_ids(&contacts.exposed_unread_ids)
+            .into_iter()
+            .filter(|id| !active_set.contains(id.as_str()))
+            .collect();
+
+        if pinned_ids.is_empty() && read_ids.is_empty() && exposed_unread_ids.is_empty() {
+            return Ok(());
+        }
+        let pinned_json = serde_json::to_string(&pinned_ids)
+            .map_err(|e| format!("序列化会话置顶笔记账本失败: {e}"))?;
+        let exposed_json = serde_json::to_string(&exposed_unread_ids)
+            .map_err(|e| format!("序列化会话曝光未读笔记账本失败: {e}"))?;
+        let read_json = serde_json::to_string(&read_ids)
+            .map_err(|e| format!("序列化会话点阅笔记账本失败: {e}"))?;
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO clue_session_notes (clue_id, note_ids_json) VALUES (?1, ?2)",
-                params![clean_cid, json_str],
+                "INSERT OR REPLACE INTO clue_session_notes (
+                    clue_id, note_ids_json, exposed_note_ids_json, read_note_ids_json
+                 ) VALUES (?1, ?2, ?3, ?4)",
+                params![clean_cid, pinned_json, exposed_json, read_json],
             )
-            .map_err(|e| format!("写入线索因果账本失败: {e}"))?;
+            .map_err(|e| format!("写入线索三级因果账本失败: {e}"))?;
         Ok(())
     }
 
-    fn load_all_clue_injected_notes(&self) -> HashMap<String, Vec<String>> {
-        let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT clue_id, note_ids_json FROM clue_session_notes")
-        else {
+    pub fn record_clue_injected_notes(&self, clue_id: &str, note_ids: &[String]) -> Result<(), String> {
+        let clean_ids = Self::dedup_clean_note_ids(note_ids);
+        if clean_ids.is_empty() {
+            return Ok(());
+        }
+        self.record_clue_session_contacts(
+            clue_id,
+            &SessionNoteContacts {
+                pinned_ids: clean_ids,
+                read_ids: Vec::new(),
+                exposed_unread_ids: Vec::new(),
+            },
+        )
+    }
+
+    pub fn load_all_clue_session_contacts(&self) -> HashMap<String, SessionNoteContacts> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT clue_id, note_ids_json,
+                    COALESCE(exposed_note_ids_json, '[]'),
+                    COALESCE(read_note_ids_json, '[]')
+             FROM clue_session_notes",
+        ) else {
             return HashMap::new();
         };
         let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
         }) else {
             return HashMap::new();
         };
         let mut map = HashMap::new();
-        for (cid, raw) in rows.flatten() {
-            if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
-                if !ids.is_empty() {
-                    map.insert(cid, ids);
-                }
+        for (cid, raw_pinned, raw_exposed, raw_read) in rows.flatten() {
+            let pinned_ids = Self::dedup_clean_note_ids(
+                &serde_json::from_str::<Vec<String>>(&raw_pinned).unwrap_or_default(),
+            );
+            let read_ids = Self::dedup_clean_note_ids(
+                &serde_json::from_str::<Vec<String>>(&raw_read).unwrap_or_default(),
+            );
+            let active_set: HashSet<&str> = pinned_ids
+                .iter()
+                .chain(read_ids.iter())
+                .map(|s| s.as_str())
+                .collect();
+            let exposed_unread_ids: Vec<String> = Self::dedup_clean_note_ids(
+                &serde_json::from_str::<Vec<String>>(&raw_exposed).unwrap_or_default(),
+            )
+            .into_iter()
+            .filter(|id| !active_set.contains(id.as_str()))
+            .collect();
+            if !pinned_ids.is_empty() || !read_ids.is_empty() || !exposed_unread_ids.is_empty() {
+                map.insert(
+                    cid,
+                    SessionNoteContacts {
+                        pinned_ids,
+                        read_ids,
+                        exposed_unread_ids,
+                    },
+                );
             }
         }
         map
@@ -1111,12 +1187,12 @@ impl SevoStore {
         Ok(false)
     }
 
-    /// 查询某会话活跃使用的笔记 ID（event_kind IN ('pinned', 'read')），供线索采集关联上下文
-    pub fn lookup_active_notes_for_session(
+    /// 查询某会话三级笔记接触状态（`pinned_ids` / `read_ids` / `exposed_unread_ids`）
+    pub fn lookup_session_note_contacts(
         &self,
         session_hint: Option<&str>,
         cwd_hint: Option<&str>,
-    ) -> Vec<String> {
+    ) -> SessionNoteContacts {
         let sid_opt = session_hint.map(str::trim).filter(|s| !s.is_empty());
         let cwd_norm_opt = cwd_hint
             .map(str::trim)
@@ -1124,65 +1200,170 @@ impl SevoStore {
             .map(normalize_path_for_compare)
             .filter(|s| !s.is_empty());
 
-        let mut out: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        #[derive(Default)]
+        struct SessionContactAccum {
+            pinned_ids: Vec<String>,
+            pinned_seen: HashSet<String>,
+            read_ids: Vec<String>,
+            read_seen: HashSet<String>,
+            raw_exposed: Vec<String>,
+            exposed_seen: HashSet<String>,
+            min_session_rowid: Option<i64>,
+        }
+        let mut accum = SessionContactAccum::default();
 
-        let push_for_session = |target_sid: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
-            if let Ok(mut stmt) = self.conn.prepare(
-                "SELECT note_id FROM note_session_usage
-                 WHERE session_id = ?1 AND event_kind IN ('pinned', 'read')
-                 ORDER BY rowid ASC",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![target_sid], |row| row.get::<_, String>(0)) {
-                    for row in rows.flatten() {
-                        let t = row.trim();
-                        if !t.is_empty() && seen.insert(t.to_string()) {
-                            out.push(t.to_string());
+        let push_session_events =
+            |acc: &mut SessionContactAccum, target_sid: &str, only_read: bool| {
+                let Ok(mut stmt) = self.conn.prepare(
+                    "SELECT rowid, note_id, event_kind FROM note_session_usage
+                     WHERE session_id = ?1
+                     ORDER BY rowid ASC",
+                ) else {
+                    return;
+                };
+                let Ok(rows) = stmt.query_map(params![target_sid], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                }) else {
+                    return;
+                };
+                for (rowid, nid, kind) in rows.flatten() {
+                    let t = nid.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    acc.min_session_rowid = Some(match acc.min_session_rowid {
+                        Some(cur) => cur.min(rowid),
+                        None => rowid,
+                    });
+                    match kind.as_str() {
+                        "pinned" if !only_read => {
+                            if acc.pinned_seen.insert(t.to_string()) {
+                                acc.pinned_ids.push(t.to_string());
+                            }
                         }
+                        "read" => {
+                            if acc.read_seen.insert(t.to_string()) {
+                                acc.read_ids.push(t.to_string());
+                            }
+                        }
+                        "expose" if !only_read => {
+                            if acc.exposed_seen.insert(t.to_string()) {
+                                acc.raw_exposed.push(t.to_string());
+                            }
+                        }
+                        _ => {}
                     }
                 }
-            }
-        };
-
-        let find_latest_session_for_cwd = |target_cwd_norm: &str, require_colon: bool| -> Option<String> {
-            let sql = if require_colon {
-                "SELECT session_id, cwd FROM note_session_usage
-                 WHERE session_id LIKE '%:%' AND event_kind IN ('pinned', 'read') AND TRIM(cwd) != ''
-                 ORDER BY rowid DESC"
-            } else {
-                "SELECT session_id, cwd FROM note_session_usage
-                 WHERE event_kind IN ('pinned', 'read') AND TRIM(cwd) != ''
-                 ORDER BY rowid DESC"
             };
-            let mut stmt = self.conn.prepare(sql).ok()?;
+
+        let find_latest_session_for_cwd = |target_cwd_norm: &str, extra_where: &str, min_rowid: i64| -> Option<String> {
+            let sql = format!(
+                "SELECT session_id, cwd FROM note_session_usage
+                 WHERE TRIM(cwd) != '' AND rowid >= ?1 {extra_where}
+                 ORDER BY rowid DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql).ok()?;
             let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .query_map(params![min_rowid], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
                 .ok()?;
-            for row in rows.flatten() {
-                if normalize_path_for_compare(&row.1) == target_cwd_norm {
-                    return Some(row.0);
+            for (sid, cwd_val) in rows.flatten() {
+                if normalize_path_for_compare(&cwd_val) == target_cwd_norm {
+                    return Some(sid);
                 }
             }
             None
         };
 
         if let Some(sid) = sid_opt {
-            push_for_session(sid, &mut out, &mut seen);
+            push_session_events(&mut accum, sid, false);
             if let Some(ref cn) = cwd_norm_opt {
-                if let Some(agent_cwd_sid) = find_latest_session_for_cwd(cn, true) {
-                    push_for_session(&agent_cwd_sid, &mut out, &mut seen);
+                if let Some(agent_cwd_sid) =
+                    find_latest_session_for_cwd(cn, "AND session_id LIKE '%:%'", 0)
+                {
+                    if agent_cwd_sid != sid {
+                        push_session_events(&mut accum, &agent_cwd_sid, false);
+                    }
+                }
+                if accum.pinned_ids.is_empty() && accum.raw_exposed.is_empty() {
+                    if let Some(start_sid) = find_latest_session_for_cwd(
+                        cn,
+                        "AND event_kind IN ('pinned', 'expose')",
+                        0,
+                    ) {
+                        if start_sid != sid {
+                            push_session_events(&mut accum, &start_sid, false);
+                        }
+                    }
+                }
+                if accum.read_ids.is_empty() && !sid.starts_with("mcp-") {
+                    let min_id = accum.min_session_rowid.unwrap_or(0);
+                    if let Some(mcp_read_sid) = find_latest_session_for_cwd(
+                        cn,
+                        "AND session_id LIKE 'mcp-%' AND event_kind = 'read'",
+                        min_id,
+                    ) {
+                        push_session_events(&mut accum, &mcp_read_sid, true);
+                    }
+                }
+            }
+        } else if let Some(ref cn) = cwd_norm_opt {
+            if let Some(latest_sid) = find_latest_session_for_cwd(cn, "", 0) {
+                push_session_events(&mut accum, &latest_sid, false);
+            }
+            if accum.pinned_ids.is_empty() && accum.raw_exposed.is_empty() {
+                if let Some(start_sid) = find_latest_session_for_cwd(
+                    cn,
+                    "AND event_kind IN ('pinned', 'expose')",
+                    0,
+                ) {
+                    push_session_events(&mut accum, &start_sid, false);
+                }
+            }
+            if accum.read_ids.is_empty() {
+                let min_id = accum.min_session_rowid.unwrap_or(0);
+                if let Some(mcp_read_sid) = find_latest_session_for_cwd(
+                    cn,
+                    "AND session_id LIKE 'mcp-%' AND event_kind = 'read'",
+                    min_id,
+                ) {
+                    push_session_events(&mut accum, &mcp_read_sid, true);
                 }
             }
         }
 
-        if out.is_empty() {
-            if let Some(ref cn) = cwd_norm_opt {
-                if let Some(latest_sid) = find_latest_session_for_cwd(cn, false) {
-                    push_for_session(&latest_sid, &mut out, &mut seen);
-                }
+        let exposed_unread_ids = accum
+            .raw_exposed
+            .into_iter()
+            .filter(|id| !accum.pinned_seen.contains(id) && !accum.read_seen.contains(id))
+            .collect();
+
+        SessionNoteContacts {
+            pinned_ids: accum.pinned_ids,
+            read_ids: accum.read_ids,
+            exposed_unread_ids,
+        }
+    }
+
+    /// 查询某会话活跃使用的笔记 ID（`pinned` + `read`），供兼容调用与 Hook 测试使用
+    pub fn lookup_active_notes_for_session(
+        &self,
+        session_hint: Option<&str>,
+        cwd_hint: Option<&str>,
+    ) -> Vec<String> {
+        let contacts = self.lookup_session_note_contacts(session_hint, cwd_hint);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for id in contacts.pinned_ids.into_iter().chain(contacts.read_ids) {
+            if seen.insert(id.clone()) {
+                out.push(id);
             }
         }
-
         out
     }
 
@@ -1408,6 +1589,7 @@ impl SevoStore {
         self.clear_auto_heal_fingerprints_for_prefix(&format!("dupsrc:{trimmed}:"));
         self.clear_auto_heal_fingerprints_for_prefix(&format!("compact:{trimmed}:"));
         self.clear_auto_heal_fingerprints_for_prefix(&format!("dupmerge:{trimmed}:"));
+        self.clear_auto_heal_fingerprints_for_prefix(&format!("global_scope:{trimmed}:"));
         let needle = format!(":{trimmed}:");
         let raw = self
             .get_setting("auto_self_heal_fingerprints_json", "[]")
@@ -1609,8 +1791,8 @@ impl SevoStore {
             }
         }
 
-        // 2. 同类踩坑复发检测 + 命中后仍复发反向质检（先静默规范清洗存量待处理线索）
-        let clue_injected_map = self.load_all_clue_injected_notes();
+        // 2. 同类踩坑复发检测 + 三级因果状态归因（先静默规范清洗存量待处理线索）
+        let clue_contacts_map = self.load_all_clue_session_contacts();
         let mut pending_clues = self.list_clues(Some("pending"))?;
         if !pending_clues.is_empty() {
             let has_dirty_clues = pending_clues.iter().any(|clue| {
@@ -1672,17 +1854,57 @@ impl SevoStore {
                     })
                     .unwrap_or_else(|| clue.project.clone());
 
-                let mut session_injected_ids: Vec<String> = clue_injected_map
+                let mut merged_contacts = clue_contacts_map
                     .get(&clue.id)
                     .cloned()
                     .unwrap_or_default();
-                for live_id in crate::agent_hub::lookup_injected_notes_for_session(
-                    &self.data_dir,
+                let live_contacts = self.lookup_session_note_contacts(
                     clue.canonical_thread_id.as_deref(),
                     clue.project_path.as_deref(),
-                ) {
-                    if !session_injected_ids.iter().any(|x| x == &live_id) {
-                        session_injected_ids.push(live_id);
+                );
+                for id in live_contacts.pinned_ids {
+                    if !merged_contacts.pinned_ids.iter().any(|x| x == &id) {
+                        merged_contacts.pinned_ids.push(id);
+                    }
+                }
+                for id in live_contacts.read_ids {
+                    if !merged_contacts.read_ids.iter().any(|x| x == &id) {
+                        merged_contacts.read_ids.push(id);
+                    }
+                }
+                for id in live_contacts.exposed_unread_ids {
+                    if !merged_contacts.exposed_unread_ids.iter().any(|x| x == &id) {
+                        merged_contacts.exposed_unread_ids.push(id);
+                    }
+                }
+                let active_contact_set: HashSet<&str> = merged_contacts
+                    .pinned_ids
+                    .iter()
+                    .chain(merged_contacts.read_ids.iter())
+                    .map(|s| s.as_str())
+                    .collect();
+                merged_contacts
+                    .exposed_unread_ids
+                    .retain(|id| !active_contact_set.contains(id.as_str()));
+                let has_session_ledger = !merged_contacts.pinned_ids.is_empty()
+                    || !merged_contacts.read_ids.is_empty()
+                    || !merged_contacts.exposed_unread_ids.is_empty();
+
+                let mut session_candidate_notes: Vec<(String, &'static str)> = Vec::new();
+                let mut seen_cand_ids: HashSet<String> = HashSet::new();
+                for id in &merged_contacts.pinned_ids {
+                    if seen_cand_ids.insert(id.clone()) {
+                        session_candidate_notes.push((id.clone(), "pinned"));
+                    }
+                }
+                for id in &merged_contacts.read_ids {
+                    if seen_cand_ids.insert(id.clone()) {
+                        session_candidate_notes.push((id.clone(), "read"));
+                    }
+                }
+                for id in &merged_contacts.exposed_unread_ids {
+                    if seen_cand_ids.insert(id.clone()) {
+                        session_candidate_notes.push((id.clone(), "exposed_unread"));
                     }
                 }
 
@@ -1713,17 +1935,17 @@ impl SevoStore {
                     };
                     if deterministic.is_some() {
                         deterministic
-                    } else if !session_injected_ids.is_empty() {
+                    } else if !session_candidate_notes.is_empty() {
                         let core_anchors = rsi::filter_display_clue_anchors(&clue.anchors);
                         let mut causal_match = None;
                         if !core_anchors.is_empty() {
-                            'inj_outer: for inj_id in &session_injected_ids {
+                            'inj_outer: for (cand_id, cand_tier) in &session_candidate_notes {
                                 if dismissed_pairs
-                                    .contains(&format!("{}:{}", clue.id, inj_id.to_ascii_lowercase()))
+                                    .contains(&format!("{}:{}", clue.id, cand_id.to_ascii_lowercase()))
                                 {
                                     continue;
                                 }
-                                let Ok(detail) = self.read_note(inj_id) else {
+                                let Ok(detail) = self.read_note(cand_id) else {
                                     continue;
                                 };
                                 if detail.scope != "personal" {
@@ -1742,12 +1964,19 @@ impl SevoStore {
                                             || a_lower.ends_with(&format!("/{na}"))
                                     }) || content_lower.contains(&a_lower);
                                     if anchor_hit {
+                                        let tier_desc = if *cand_tier == "exposed_unread" {
+                                            format!(
+                                                "本场会话开局目录已展示该笔记但未点阅，仍发生同类纠偏/踩坑（共享核心锚点：{anchor}）"
+                                            )
+                                        } else {
+                                            format!(
+                                                "本场会话已注入该笔记但仍发生同类纠偏/踩坑（共享核心锚点：{anchor}）"
+                                            )
+                                        };
                                         causal_match = Some((
                                             detail.id,
                                             detail.title,
-                                            format!(
-                                                "本场会话已注入该笔记但仍发生同类纠偏/踩坑（共享核心锚点：{anchor}）"
-                                            ),
+                                            tier_desc,
                                             true,
                                         ));
                                         break 'inj_outer;
@@ -1774,22 +2003,32 @@ impl SevoStore {
                     let note_hit_count = meta.map(|m| m.hit_count).unwrap_or(0);
                     let note_pinned = meta.map(|m| m.pinned).unwrap_or(false);
                     let target_version = meta.map(|m| m.version).unwrap_or(0);
-                    let causal_injected = session_injected_ids.iter().any(|id| id == &note_id);
-                    if causal_injected && !reason.contains("本场会话已注入该笔记") {
-                        reason = format!("本场会话已注入该笔记但仍发生同类纠偏/踩坑（{reason}）");
-                    }
-                    let post_hit = causal_injected
-                        || meta
+                    let is_session_active = merged_contacts.pinned_ids.iter().any(|id| id == &note_id)
+                        || merged_contacts.read_ids.iter().any(|id| id == &note_id);
+                    let is_session_exposed_unread = !is_session_active
+                        && merged_contacts.exposed_unread_ids.iter().any(|id| id == &note_id);
+                    let fallback_pinned_recurred = !has_session_ledger
+                        && meta
                             .map(|m| {
-                                let hit_then_recurred = m.hit_count > 0
-                                    && !m.last_hit_at.is_empty()
-                                    && clue.created_at.as_str() >= m.last_hit_at.as_str();
-                                let pinned_anchor_recurred = m.pinned
+                                m.pinned
                                     && high_confidence_match
-                                    && clue.created_at.as_str() >= m.updated_at.as_str();
-                                hit_then_recurred || pinned_anchor_recurred
+                                    && clue.created_at.as_str() >= m.updated_at.as_str()
                             })
                             .unwrap_or(false);
+
+                    let recurrence_kind = if is_session_active || fallback_pinned_recurred {
+                        if is_session_active && !reason.contains("本场会话已注入该笔记") {
+                            reason = format!("本场会话已注入该笔记但仍发生同类纠偏/踩坑（{reason}）");
+                        }
+                        "post_hit_recurrence".to_string()
+                    } else if is_session_exposed_unread {
+                        if !reason.contains("目录已展示") {
+                            reason = format!("本场会话开局目录已展示该笔记但未点阅（{reason}）");
+                        }
+                        "exposed_unread".to_string()
+                    } else {
+                        "recall_miss".to_string()
+                    };
                     let note_excerpt = self
                         .read_note(&note_id)
                         .ok()
@@ -1805,11 +2044,7 @@ impl SevoStore {
                         project: effective_project.clone(),
                         note_title,
                         reason,
-                        recurrence_kind: if post_hit {
-                            "post_hit_recurrence".to_string()
-                        } else {
-                            "recall_miss".to_string()
-                        },
+                        recurrence_kind,
                         note_hit_count,
                         note_pinned,
                         clue_summary: clue.summary.clone(),
@@ -2105,9 +2340,14 @@ impl SevoStore {
         }
 
         recurring_pitfalls.sort_by(|a, b| {
-            let a_sev = if a.recurrence_kind == "post_hit_recurrence" { 0 } else { 1 };
-            let b_sev = if b.recurrence_kind == "post_hit_recurrence" { 0 } else { 1 };
-            a_sev.cmp(&b_sev).then_with(|| b.note_hit_count.cmp(&a.note_hit_count))
+            let sev = |kind: &str| match kind {
+                "post_hit_recurrence" => 0u8,
+                "exposed_unread" => 1u8,
+                _ => 2u8,
+            };
+            sev(&a.recurrence_kind)
+                .cmp(&sev(&b.recurrence_kind))
+                .then_with(|| b.note_hit_count.cmp(&a.note_hit_count))
         });
 
         // 沉睡条目直接由 SQLite 实时过滤查询

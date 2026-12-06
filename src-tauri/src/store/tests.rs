@@ -133,6 +133,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("platform markers no longer blocked");
         assert_eq!(submitted.proposal.status, "pending");
@@ -453,6 +454,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit fix proposal");
         let approved_fix = store
@@ -480,6 +482,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit clean new note proposal");
 
@@ -541,6 +544,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("config example should not be blocked by redaction rules");
         assert!(submitted.self_check.all_passed);
@@ -951,6 +955,7 @@
                 summary: "测试拦截不存在的绝对路径".to_string(),
                 anchors: vec![fake_abs.to_string_lossy().to_string()],
                 snippet: None,
+                ..Default::default()
             })
             .expect_err("fabricated absolute path must fail");
         assert!(err_abs.contains("锚点路径核验未通过：本地未找到"));
@@ -965,6 +970,7 @@
                 summary: "测试拦截不存在的相对路径".to_string(),
                 anchors: vec!["src/not_exists.ts".to_string()],
                 snippet: None,
+                ..Default::default()
             })
             .expect_err("fabricated relative path must fail");
         assert!(err_rel.contains("锚点路径核验未通过：本地未找到 src/not_exists.ts"));
@@ -979,6 +985,7 @@
                 summary: "核对 telemetry.ts 确认 PC 端上报字段是 pc_client_id，示例单号 13912345678".to_string(),
                 anchors: vec!["src/telemetry.ts:1".to_string(), "gateway-client-*".to_string()],
                 snippet: Some("Authorization: Bearer demo_tok; export const PC_KEY = 'pc_client_id';".to_string()),
+                ..Default::default()
             })
             .expect("valid relative anchor should pass");
         assert_eq!(clue1.status, "pending");
@@ -997,6 +1004,7 @@
                 summary: "重复摘要".to_string(),
                 anchors: vec!["src/telemetry.ts".to_string()],
                 snippet: None,
+                ..Default::default()
             })
             .expect("dedup should return existing");
         assert_eq!(dup.id, clue1.id);
@@ -1017,6 +1025,7 @@
                 force_draft: Some(false),
                 source_clue_ids: Some(vec![clue1.id.clone()]),
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit linked proposal");
 
@@ -1035,6 +1044,7 @@
                 summary: "日志索引排查命令锚点".to_string(),
                 anchors: vec!["gateway-client-*".to_string()],
                 snippet: None,
+                ..Default::default()
             })
             .expect("non-path anchor should pass");
         store.dismiss_clue(&clue2.id).expect("dismiss clue2");
@@ -1307,6 +1317,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit proposal");
         let clue = store
@@ -1318,6 +1329,7 @@
                 summary: "验证线索项目名同步更新".to_string(),
                 anchors: vec!["max_idle_conns".to_string()],
                 snippet: None,
+                ..Default::default()
             })
             .expect("drop clue");
 
@@ -1533,6 +1545,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit new proposal with trigger");
         assert_eq!(
@@ -1562,6 +1575,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit edit proposal with new trigger");
         let approved_edit = store
@@ -1910,8 +1924,22 @@
             .expect("must detect recurrence via symbol anchor even with dirty markdown anchor & worktree");
         assert_eq!(rec1.recurrence_kind, "recall_miss");
 
-        // Record a hit on p_note -> clue created_at (2099) >= last_hit_at -> must flip to post_hit_recurrence!
-        store.record_note_hits(&[p_note.id.clone()]).expect("record hit");
+        // Expose p_note in session "th-1" (without read/pin) -> must detect exposed_unread!
+        store
+            .record_session_note_exposures("th-1", "", &[p_note.id.clone()])
+            .expect("record session expose");
+        let r_exposed = store.refresh_rsi_diagnostics().expect("rsi report exposed");
+        let rec_exposed = r_exposed
+            .recurring_pitfalls
+            .iter()
+            .find(|x| x.clue_id == "clue-dirty-1" && x.note_id == p_note.id)
+            .expect("must detect exposed_unread when note appeared in catalog without read");
+        assert_eq!(rec_exposed.recurrence_kind, "exposed_unread");
+
+        // Record a read on p_note in session "th-1" -> must flip to post_hit_recurrence!
+        store
+            .record_session_note_read("th-1", "", &p_note.id)
+            .expect("record session read");
         let r2 = store.refresh_rsi_diagnostics().expect("rsi report 2");
         assert_eq!(r2.dirty_clue_count, 0);
         let rec2 = r2
@@ -2046,6 +2074,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit proposal");
         store
@@ -2587,6 +2616,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .unwrap();
         let approved_append = store.approve_proposal(&append_prop.proposal.id).unwrap();
@@ -2610,6 +2640,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .unwrap();
         let approved_rewrite = store.approve_proposal(&rewrite_prop.proposal.id).unwrap();
@@ -2640,6 +2671,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .unwrap();
         assert!(bad_anchor_sub.self_check.all_passed);
@@ -2665,6 +2697,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .unwrap();
         assert!(good_anchor_sub.self_check.warnings.is_empty());
@@ -2739,6 +2772,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("delete cleanup proposal should pass self-check");
         assert!(del_sub.self_check.all_passed);
@@ -2782,6 +2816,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .unwrap();
         store.dismiss_proposal(&noisy_prop.proposal.id).unwrap();
@@ -3119,6 +3154,7 @@
                 force_draft: None,
                 source_clue_ids: Some(vec!["clue-sup-1".to_string()]),
                 summary_points: None,
+                ..Default::default()
             })
             .expect("first submit_change");
         assert_eq!(first.proposal.revision_count, 0);
@@ -3137,6 +3173,7 @@
                 force_draft: None,
                 source_clue_ids: Some(vec!["clue-sup-2".to_string()]),
                 summary_points: None,
+                ..Default::default()
             })
             .expect("second submit_change supersedes in-place");
 
@@ -3248,6 +3285,7 @@
                 force_draft: None,
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit pending proposal");
 
@@ -3301,6 +3339,7 @@
                 force_draft: None,
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit whole-note rewrite");
 
@@ -3336,6 +3375,7 @@
                 summary: "构建后未回传 expiresAt 导致前端校验失败".to_string(),
                 anchors: vec!["src/store.rs".to_string()],
                 snippet: Some("expiresAt missing after subpath build".to_string()),
+                ..Default::default()
             })
             .expect("drop clue");
 
@@ -3356,6 +3396,7 @@
                     "新增两阶段子路径构建步骤".to_string(),
                     "补充 expiresAt 回传校验".to_string(),
                 ]),
+                ..Default::default()
             })
             .expect("submit explicit summary proposal");
 
@@ -3373,6 +3414,7 @@
                 force_draft: Some(false),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit fallback summary proposal");
 
@@ -3433,6 +3475,7 @@
                 summary: "未注入 DEPLOY_ENV 会导致静态资源校验失败".to_string(),
                 anchors: vec!["scripts/deploy_web.sh".to_string()],
                 snippet: Some("DEPLOY_ENV=prod ./scripts/deploy_web.sh".to_string()),
+                ..Default::default()
             })
             .expect("drop mcp clue");
         assert_eq!(mcp_clue.source, "mcp");
@@ -3580,6 +3623,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit prop_new")
             .proposal;
@@ -3599,6 +3643,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit prop_edit_ok")
             .proposal;
@@ -3617,6 +3662,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit prop_clean_ok")
             .proposal;
@@ -3651,6 +3697,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit prop_shrink_note")
             .proposal;
@@ -3699,6 +3746,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit prop_pinned_clean")
             .proposal;
@@ -3783,6 +3831,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit new note")
             .proposal;
@@ -3818,6 +3867,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit edit")
             .proposal;
@@ -3861,6 +3911,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit clean")
             .proposal;
@@ -3986,6 +4037,7 @@
                 summary: "s1".to_string(),
                 anchors: vec!["src/a1.rs".to_string()],
                 snippet: None,
+                ..Default::default()
             })
             .unwrap();
         let c_dismiss = store
@@ -3997,6 +4049,7 @@
                 summary: "s2".to_string(),
                 anchors: vec!["src/a2.rs".to_string()],
                 snippet: None,
+                ..Default::default()
             })
             .unwrap();
         let c_curated = store
@@ -4008,6 +4061,7 @@
                 summary: "s3".to_string(),
                 anchors: vec!["src/b1.rs".to_string()],
                 snippet: None,
+                ..Default::default()
             })
             .unwrap();
         store.dismiss_clue(&c_dismiss.id).unwrap();
@@ -4066,6 +4120,7 @@
                 force_draft: Some(true),
                 source_clue_ids: Some(vec![c_pending.id.clone()]),
                 summary_points: None,
+                ..Default::default()
             })
             .unwrap()
             .proposal;
@@ -4085,6 +4140,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .unwrap()
             .proposal;
@@ -4264,6 +4320,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit overlong new")
             .proposal;
@@ -4303,6 +4360,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit compact")
             .proposal;
@@ -4334,6 +4392,7 @@
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit over 650")
             .proposal;
@@ -4576,6 +4635,7 @@
                 force_draft: None,
                 source_clue_ids: None,
                 summary_points: None,
+                ..Default::default()
             })
             .expect("submit pending proposal")
             .proposal;
@@ -4603,4 +4663,267 @@
             r_rechecked.stale_anchors[0].missing_anchors,
             vec!["src/new_missing.ts".to_string()]
         );
+    }
+
+    #[test]
+    fn test_step2_reversible_proposal_mutations_pin_migrate_split_and_undo() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-store-step2-mutations-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let store = SevoStore::open(base.clone()).unwrap();
+
+        // 1. Seed 4 pinned notes in "mut-app" (below < 5 autonomous pin cap)
+        for idx in 1..=4 {
+            let n = store
+                .create_note(
+                    "mut-app",
+                    &format!("既有置顶{idx}"),
+                    &format!("# 既有置顶{idx}\n\n- 核心底线 {idx}。\n"),
+                )
+                .unwrap();
+            store.toggle_note_pin(&n.id, true).unwrap();
+        }
+
+        let target_pin_note = store
+            .create_note(
+                "mut-app",
+                "环境变量前置检查",
+                "# 环境变量前置检查\n\n- 本地构建前先核对 `SEVO_ENV`。\n",
+            )
+            .unwrap();
+        assert!(!target_pin_note.pinned);
+
+        // target_pinned == Some(true) with compact <= 420 body passes autonomous admission when < 5 pinned
+        let pin_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "mut-app".to_string(),
+                kind: "修正".to_string(),
+                title: "晋升置顶：环境变量前置检查".to_string(),
+                scene: "目录已展示未点阅，升为置顶底线".to_string(),
+                note_id: Some(target_pin_note.id.clone()),
+                target_slug: None,
+                before_text: Some(target_pin_note.content.clone()),
+                after_text: "# 环境变量前置检查\n\n- 构建前务必先导出 `SEVO_ENV=local`。\n"
+                    .to_string(),
+                trigger_hint: Some("".to_string()),
+                force_draft: Some(true),
+                target_pinned: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        assert_eq!(pin_prop.target_pinned, Some(true));
+        store
+            .evaluate_autonomous_admission(&pin_prop)
+            .expect("4 existing pinned + <= 420 chars must pass autonomous pin gate");
+
+        store.approve_proposal(&pin_prop.id).unwrap();
+        let pinned_after = store.read_note(&target_pin_note.id).unwrap();
+        assert!(pinned_after.pinned);
+        assert!(pinned_after.content.contains("SEVO_ENV=local"));
+
+        // Overlong body (> 420 chars) for pinned promotion must be rejected by autonomous gate
+        let mut overlong_pin = pin_prop.clone();
+        overlong_pin.after_text = format!("# 超长置顶\n\n{}", "字".repeat(430));
+        assert!(store.evaluate_autonomous_admission(&overlong_pin).is_err());
+
+        // Undo pin proposal -> restores pinned = false and previous content
+        store.undo_proposal(&pin_prop.id).unwrap();
+        let pinned_undone = store.read_note(&target_pin_note.id).unwrap();
+        assert!(!pinned_undone.pinned);
+        assert!(pinned_undone.content.contains("核对 `SEVO_ENV`"));
+
+        // Exceeding >= 5 pinned notes blocks another autonomous pin promotion
+        let n5 = store
+            .create_note("mut-app", "第五条置顶", "# 第五条置顶\n\n- 占位。\n")
+            .unwrap();
+        store.toggle_note_pin(&n5.id, true).unwrap();
+        assert!(
+            store.evaluate_autonomous_admission(&pin_prop).is_err(),
+            "5 existing pinned notes must block autonomous target_pinned promotion"
+        );
+
+        // 2. Project migration (target_project: "通用" -> "mut-app") + lossless undo
+        let migrate_note = store
+            .create_note(
+                "通用",
+                "单项目误放规范",
+                "# 单项目误放规范\n\n- 发布 mut-app 时先跑 check。\n",
+            )
+            .unwrap();
+        store
+            .update_note_trigger(&migrate_note.id, "任意开发时查阅")
+            .unwrap();
+        let old_path = store.read_note(&migrate_note.id).unwrap().file_path;
+
+        let migrate_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "通用".to_string(),
+                kind: "修正".to_string(),
+                title: "归位至 mut-app：单项目误放规范".to_string(),
+                scene: "该规范仅适用 mut-app".to_string(),
+                note_id: Some(migrate_note.id.clone()),
+                target_slug: None,
+                before_text: None,
+                after_text: "# 单项目误放规范\n\n- 修改 mut-app 发布配置前先跑校验。\n"
+                    .to_string(),
+                trigger_hint: Some("修改 mut-app 发布脚本前查阅".to_string()),
+                force_draft: Some(true),
+                target_project: Some("mut-app".to_string()),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        assert_eq!(migrate_prop.target_project, "mut-app");
+        store.approve_proposal(&migrate_prop.id).unwrap();
+
+        let moved_note = store.read_note(&migrate_note.id).unwrap();
+        assert_eq!(moved_note.project, "mut-app");
+        assert_eq!(moved_note.trigger_hint, "修改 mut-app 发布脚本前查阅");
+        assert_ne!(moved_note.file_path, old_path);
+        assert!(!std::path::Path::new(&old_path).exists());
+
+        store.undo_proposal(&migrate_prop.id).unwrap();
+        let restored_note = store.read_note(&migrate_note.id).unwrap();
+        assert_eq!(restored_note.project, "通用");
+        assert_eq!(restored_note.trigger_hint, "任意开发时查阅");
+        assert!(restored_note.content.contains("发布 mut-app 时先跑 check"));
+        assert!(std::path::Path::new(&restored_note.file_path).exists());
+
+        // 3. Split polluted [通用] note -> create new project note -> undo deletes created split note
+        let polluted_content = format!(
+            "# 通用提交与部署规范\n\n- 通用：提交代码前确保无敏感密钥残留。\n- mut-app 专属：发布 mut-app 前必须执行 {}\n",
+            "端到端测试校验".repeat(12)
+        );
+        let polluted = store
+            .create_note("通用", "通用提交与部署规范", &polluted_content)
+            .unwrap();
+        let split_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "通用".to_string(),
+                kind: "修正".to_string(),
+                title: "拆分污染：通用提交与部署规范".to_string(),
+                scene: "将 mut-app 专属部署条款拆出通用层".to_string(),
+                note_id: Some(polluted.id.clone()),
+                target_slug: None,
+                before_text: Some(polluted_content.clone()),
+                after_text: "# 通用提交与部署规范\n\n- 提交代码前确保无敏感密钥残留。\n"
+                    .to_string(),
+                trigger_hint: Some("准备提交 Git 代码前查阅".to_string()),
+                force_draft: Some(true),
+                split_note: Some(crate::models::SplitNotePayload {
+                    project: "mut-app".to_string(),
+                    title: "mut-app 发布端到端门禁".to_string(),
+                    trigger_hint: "发布 mut-app 版本前查阅".to_string(),
+                    content: "# mut-app 发布端到端门禁\n\n- 发布 mut-app 前必须执行端到端测试校验。\n"
+                        .to_string(),
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        assert_eq!(split_prop.split_target_project, "mut-app");
+        assert_eq!(split_prop.split_target_title, "mut-app 发布端到端门禁");
+
+        store
+            .evaluate_autonomous_admission(&split_prop)
+            .expect("compact split proposal should pass autonomous gate");
+
+        store.approve_proposal(&split_prop.id).unwrap();
+        let cleaned_global = store.read_note(&polluted.id).unwrap();
+        assert!(!cleaned_global.content.contains("端到端测试校验"));
+
+        let notes_after_split = store
+            .search_notes(None, Some("personal"), Some("mut-app"))
+            .unwrap();
+        let split_created = notes_after_split
+            .iter()
+            .find(|n| n.title == "mut-app 发布端到端门禁")
+            .expect("split note must be created in target project");
+
+        store.undo_proposal(&split_prop.id).unwrap();
+        let reverted_global = store.read_note(&polluted.id).unwrap();
+        assert_eq!(reverted_global.content, polluted_content);
+        assert!(
+            store.read_note(&split_created.id).is_err(),
+            "undoing a split creation proposal must delete the newly created split note"
+        );
+
+        // Verify autonomous admission rejects overlong (> 550 chars) split payload
+        let overlong_split_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "通用".to_string(),
+                kind: "修正".to_string(),
+                title: "超长拆分待测".to_string(),
+                scene: "测试超长拆分拦截".to_string(),
+                note_id: Some(polluted.id.clone()),
+                target_slug: None,
+                before_text: Some(polluted_content.clone()),
+                after_text: "# 通用提交与部署规范\n\n- 提交代码前确保无敏感密钥残留。\n"
+                    .to_string(),
+                trigger_hint: Some("准备提交 Git 代码前查阅".to_string()),
+                force_draft: Some(true),
+                split_note: Some(crate::models::SplitNotePayload {
+                    project: "mut-app".to_string(),
+                    title: "超长拆分目标".to_string(),
+                    trigger_hint: "测试".to_string(),
+                    content: format!("# 超长拆分目标\n\n{}", "超".repeat(560)),
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        assert!(
+            store
+                .evaluate_autonomous_admission(&overlong_split_prop)
+                .is_err(),
+            "split payload > 550 chars must be rejected by autonomous gate"
+        );
+        store.dismiss_proposal(&overlong_split_prop.id).unwrap();
+
+        // 4. Split merge into EXISTING same-title note -> undo reverts merged note instead of deleting
+        let existing_target = store
+            .create_note(
+                "mut-app",
+                "mut-app 发布端到端门禁",
+                "# mut-app 发布端到端门禁\n\n- 既有发版规则：核对版本号。\n",
+            )
+            .unwrap();
+        let split_merge_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "通用".to_string(),
+                kind: "修正".to_string(),
+                title: "合并拆分：通用提交与部署规范".to_string(),
+                scene: "将新增部署规则并入同名既有笔记".to_string(),
+                note_id: Some(polluted.id.clone()),
+                target_slug: None,
+                before_text: Some(polluted_content.clone()),
+                after_text: "# 通用提交与部署规范\n\n- 提交代码前确保无敏感密钥残留。\n"
+                    .to_string(),
+                trigger_hint: Some("准备提交 Git 代码前查阅".to_string()),
+                force_draft: Some(true),
+                split_note: Some(crate::models::SplitNotePayload {
+                    project: "mut-app".to_string(),
+                    title: "mut-app 发布端到端门禁".to_string(),
+                    trigger_hint: "发布 mut-app 版本前查阅".to_string(),
+                    content: "# mut-app 发布端到端门禁\n\n- 补充规则：执行集成校验。\n".to_string(),
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        store.approve_proposal(&split_merge_prop.id).unwrap();
+        let merged_after = store.read_note(&existing_target.id).unwrap();
+        assert!(merged_after.content.contains("既有发版规则"));
+        assert!(merged_after.content.contains("执行集成校验"));
+
+        store.undo_proposal(&split_merge_prop.id).unwrap();
+        let reverted_target = store.read_note(&existing_target.id).unwrap();
+        assert!(!reverted_target.content.contains("执行集成校验"));
+        assert!(reverted_target.content.contains("既有发版规则"));
+
+        let _ = fs::remove_dir_all(&base);
     }

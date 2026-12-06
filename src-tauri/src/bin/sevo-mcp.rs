@@ -36,6 +36,12 @@ fn default_mcp_session_id() -> &'static str {
     MCP_SESSION_ID.get_or_init(resolve_mcp_session_id).as_str()
 }
 
+fn current_process_cwd() -> String {
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
 fn write_json_line(out: &mut impl Write, payload: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *out, payload).map_err(io::Error::other)?;
     out.write_all(b"\n")?;
@@ -523,7 +529,8 @@ fn handle_tool_call_with_session(
             };
             match store.read_note(note_id) {
                 Ok(note) => {
-                    let _ = store.record_session_note_read(session_id, "", &note.id);
+                    let fallback_cwd = current_process_cwd();
+                    let _ = store.record_session_note_read(session_id, &fallback_cwd, &note.id);
                     Ok(tool_ok(json!(note)))
                 }
                 Err(err) => Ok(tool_err(err)),
@@ -589,6 +596,7 @@ fn handle_tool_call_with_session(
                 force_draft: args.get("force_draft").and_then(|v| v.as_bool()),
                 source_clue_ids: optional_str_vec(args, "source_clue_ids"),
                 summary_points: optional_str_vec(args, "summary_points"),
+                ..Default::default()
             };
             match store.submit_change(input) {
                 Ok(res) => Ok(tool_ok(json!(res))),
@@ -612,7 +620,14 @@ fn handle_tool_call_with_session(
         }
         "sevo_drop_clue" => {
             let project = optional_str(args, "project").unwrap_or_default();
-            let project_path = optional_str(args, "project_path");
+            let fallback_cwd = current_process_cwd();
+            let project_path = optional_str(args, "project_path")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let trimmed = fallback_cwd.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                });
             if project.trim().is_empty()
                 && project_path
                     .as_deref()
@@ -642,6 +657,7 @@ fn handle_tool_call_with_session(
                 summary,
                 anchors,
                 snippet: optional_str(args, "snippet"),
+                session_id: Some(session_id.to_string()),
             };
             match store.drop_clue(input) {
                 Ok(clue) => Ok(tool_ok(json!(clue))),
@@ -772,18 +788,24 @@ fn process_request_with_session(store: &SevoStore, session_id: &str, req: &Value
 }
 
 fn validate_schema_value(schema: &Value, val: &Value, path: &str) -> Result<(), String> {
+    let matches_single_type = |expected: &str| match expected {
+        "object" => val.is_object(),
+        "array" => val.is_array(),
+        "string" => val.is_string(),
+        "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
+        "number" => val.is_number(),
+        "boolean" => val.is_boolean(),
+        "null" => val.is_null(),
+        _ => true,
+    };
     if let Some(expected_type) = schema.get("type").and_then(Value::as_str) {
-        let type_ok = match expected_type {
-            "object" => val.is_object(),
-            "array" => val.is_array(),
-            "string" => val.is_string(),
-            "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
-            "number" => val.is_number(),
-            "boolean" => val.is_boolean(),
-            _ => true,
-        };
-        if !type_ok {
+        if !matches_single_type(expected_type) {
             return Err(format!("字段 `{path}` 类型错误，期望 {expected_type}"));
+        }
+    } else if let Some(expected_types) = schema.get("type").and_then(Value::as_array) {
+        let allowed: Vec<&str> = expected_types.iter().filter_map(Value::as_str).collect();
+        if !allowed.is_empty() && !allowed.iter().any(|t| matches_single_type(t)) {
+            return Err(format!("字段 `{path}` 类型错误，期望 {allowed:?}"));
         }
     }
 
@@ -1716,5 +1738,166 @@ mod tests {
             }]
         });
         assert!(validate_schema_value(&schema, &legacy_empty_kind, "$").is_err());
+    }
+
+    #[test]
+    fn test_step2_mcp_causal_ledger_cwd_and_three_tier_recurrence() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-mcp-step2-ledger-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let store = SevoStore::open(base.clone()).unwrap();
+
+        let proc_cwd = current_process_cwd();
+        assert!(!proc_cwd.is_empty());
+        store.add_project_path("sevo", &proc_cwd).unwrap();
+
+        let n_pinned = store
+            .create_note(
+                "sevo",
+                "置顶心跳超时规则",
+                "# 置顶心跳超时规则\n\n- 修改 `src/rsi.rs` 时必须设置重连退避。\n",
+            )
+            .unwrap();
+        store.toggle_note_pin(&n_pinned.id, true).unwrap();
+
+        let n_exposed = store
+            .create_note(
+                "sevo",
+                "按需暴露但未读规则",
+                "# 按需暴露但未读规则\n\n- 导出模块 `src/acp.rs` 必须加时间分片过滤。\n",
+            )
+            .unwrap();
+
+        let n_read = store
+            .create_note(
+                "sevo",
+                "按需点阅后仍踩坑规则",
+                "# 按需点阅后仍踩坑规则\n\n- 调用 `src/skill_hub.rs` 时严禁并发重入。\n",
+            )
+            .unwrap();
+
+        let extract_payload = |val: Value| -> Value {
+            let text = val["content"][0]["text"]
+                .as_str()
+                .expect("tool_ok JSON text payload");
+            assert!(
+                !val["isError"].as_bool().unwrap_or(false),
+                "unexpected MCP tool_err: {text}"
+            );
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("parse MCP JSON failed ({e}): {text}"))
+        };
+
+        // Step 1: sevo_bootstrap binds startup session events (pinned + exposed) for session-ledger-1
+        let boot = extract_payload(
+            handle_tool_call_with_session(
+                &store,
+                "session-ledger-1",
+                "sevo_bootstrap",
+                &json!({ "project_path": proc_cwd }),
+            )
+            .expect("sevo_bootstrap"),
+        );
+        assert_eq!(boot["resolvedProject"], "sevo");
+
+        // Step 2: sevo_read records read event with process cwd
+        let read_res = extract_payload(
+            handle_tool_call_with_session(
+                &store,
+                "session-ledger-1",
+                "sevo_read",
+                &json!({ "note_id": n_read.id }),
+            )
+            .expect("sevo_read"),
+        );
+        assert_eq!(read_res["id"], n_read.id);
+
+        // Step 3: create unexposed note AFTER bootstrap so it is genuinely missing from session exposure
+        let n_unexposed = store
+            .create_note(
+                "sevo",
+                "开局目录未覆盖规则",
+                "# 开局目录未覆盖规则\n\n- 迁移 `src/agent_catalog.rs` 时先核对 `UNEXPOSED_CATALOG_GATE` 校验。\n",
+            )
+            .unwrap();
+
+        // Step 4: sevo_drop_clue omits project_path -> resolves via current_process_cwd() and saves session snapshot
+        for (title, anchors) in [
+            ("修改 rsi 仍报错", vec!["src/rsi.rs"]),
+            ("修改 acp 漏分片", vec!["src/acp.rs"]),
+            ("调用 skill_hub 仍并发踩坑", vec!["src/skill_hub.rs"]),
+            (
+                "迁移 agent_catalog 未触发规则",
+                vec!["src/agent_catalog.rs", "UNEXPOSED_CATALOG_GATE"],
+            ),
+        ] {
+            let dropped = extract_payload(
+                handle_tool_call_with_session(
+                    &store,
+                    "session-ledger-1",
+                    "sevo_drop_clue",
+                    &json!({
+                        "title": title,
+                        "summary": format!("在 {:?} 排查过程中再次踩坑", anchors),
+                        "anchors": anchors,
+                        "signal_kind": "踩坑排障"
+                    }),
+                )
+                .expect("sevo_drop_clue"),
+            );
+            assert_eq!(dropped["project"], "sevo");
+        }
+
+        let contacts = store.lookup_session_note_contacts(Some("session-ledger-1"), Some(&proc_cwd));
+        assert!(contacts.pinned_ids.contains(&n_pinned.id));
+        assert!(contacts.read_ids.contains(&n_read.id));
+        assert!(contacts.exposed_unread_ids.contains(&n_exposed.id));
+        assert!(!contacts.exposed_unread_ids.contains(&n_read.id));
+        assert!(!contacts.exposed_unread_ids.contains(&n_pinned.id));
+
+        let clues = store.list_clues(Some("pending")).unwrap();
+        assert_eq!(clues.len(), 4);
+        assert!(clues
+            .iter()
+            .all(|c| c.canonical_thread_id.as_deref() == Some("session-ledger-1")));
+
+        let snap_map = store.load_all_clue_session_contacts();
+        for clue in &clues {
+            let snap = snap_map.get(&clue.id).expect("clue session snapshot persisted");
+            assert!(snap.pinned_ids.contains(&n_pinned.id));
+            assert!(snap.read_ids.contains(&n_read.id));
+            assert!(snap.exposed_unread_ids.contains(&n_exposed.id));
+        }
+
+        let report = store.refresh_rsi_diagnostics().expect("refresh rsi diagnostics");
+        let kind_for = |nid: &str| -> String {
+            report
+                .recurring_pitfalls
+                .iter()
+                .find(|r| r.note_id == nid)
+                .unwrap_or_else(|| panic!("missing recurring item for {nid}"))
+                .recurrence_kind
+                .clone()
+        };
+        assert_eq!(kind_for(&n_pinned.id), "post_hit_recurrence");
+        assert_eq!(kind_for(&n_read.id), "post_hit_recurrence");
+        assert_eq!(kind_for(&n_exposed.id), "exposed_unread");
+        assert_eq!(kind_for(&n_unexposed.id), "recall_miss");
+
+        // Verify priority sort: post_hit_recurrence < exposed_unread < recall_miss
+        let ranks: Vec<u8> = report
+            .recurring_pitfalls
+            .iter()
+            .map(|r| match r.recurrence_kind.as_str() {
+                "post_hit_recurrence" => 0,
+                "exposed_unread" => 1,
+                _ => 2,
+            })
+            .collect();
+        assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "unsorted ranks: {ranks:?}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
