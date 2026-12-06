@@ -7,6 +7,7 @@ import type {
   CuratorEngineConfigInput,
   CuratorEngineInfo,
   CuratorEngineTestResult,
+  EngineCooldownInfo,
   IngestState,
 } from '../types'
 import { AutomationPipelineCard } from './AutomationPipelineCard'
@@ -21,6 +22,7 @@ interface ModelsProjectsViewProps {
   activeSubTab: ModelsProjectsSubTab
   onSubTabChange: (tab: ModelsProjectsSubTab) => void
   curatorEngines: CuratorEngineInfo[]
+  engineCooldowns?: EngineCooldownInfo[]
   discoveringEngineIds?: Record<string, boolean>
   refreshingEngines: boolean
   savingEngine: boolean
@@ -46,6 +48,7 @@ interface ModelsProjectsViewProps {
   onDeleteCuratorEngine: (engineId: string) => Promise<void>
   onSetDefaultCuratorEngine: (engineId: string) => Promise<void>
   onTestCuratorEngine: (engineId: string) => Promise<CuratorEngineTestResult | null>
+  onClearEngineCooldown?: (engineId?: string) => Promise<void>
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void
 }
 
@@ -53,6 +56,7 @@ export function ModelsProjectsView({
   activeSubTab,
   onSubTabChange,
   curatorEngines,
+  engineCooldowns = [],
   discoveringEngineIds = {},
   refreshingEngines,
   savingEngine,
@@ -78,6 +82,7 @@ export function ModelsProjectsView({
   onDeleteCuratorEngine,
   onSetDefaultCuratorEngine,
   onTestCuratorEngine,
+  onClearEngineCooldown,
   onNotify,
 }: ModelsProjectsViewProps) {
   const availableEngineCount = useMemo(
@@ -264,6 +269,7 @@ export function ModelsProjectsView({
 
           <CuratorEnginePanel
             engines={curatorEngines}
+            cooldowns={engineCooldowns}
             discoveringEngineIds={discoveringEngineIds}
             refreshing={refreshingEngines}
             saving={savingEngine}
@@ -279,6 +285,7 @@ export function ModelsProjectsView({
             onDeleteEngine={onDeleteCuratorEngine}
             onSetDefaultEngine={onSetDefaultCuratorEngine}
             onTestEngine={onTestCuratorEngine}
+            onClearCooldown={onClearEngineCooldown}
           />
         </div>
       )}

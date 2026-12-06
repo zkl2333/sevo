@@ -258,20 +258,23 @@ export function DashboardView({
     () => availableEngines.find((e) => e.preferred) ?? availableEngines[0] ?? null,
     [availableEngines]
   )
+  const qualityPrimary = automationSettings?.qualitySlots?.[0]
+  const fastPrimary = automationSettings?.fastSlots?.[0] ?? qualityPrimary
+
   const qualityEngine = useMemo(() => {
-    const id = automationSettings?.qualityEngineId?.trim() || ''
+    const id = qualityPrimary?.engineId?.trim() || ''
     return (id ? availableEngines.find((e) => e.id === id) : null) ?? preferredEngine
-  }, [automationSettings?.qualityEngineId, availableEngines, preferredEngine])
+  }, [qualityPrimary?.engineId, availableEngines, preferredEngine])
   const fastEngine = useMemo(() => {
-    const id = automationSettings?.fastEngineId?.trim() || ''
+    const id = fastPrimary?.engineId?.trim() || ''
     return (id ? availableEngines.find((e) => e.id === id) : null) ?? qualityEngine
-  }, [automationSettings?.fastEngineId, availableEngines, qualityEngine])
+  }, [fastPrimary?.engineId, availableEngines, qualityEngine])
 
   const shortQuality = shortModelName(
-    automationSettings?.qualityModel?.trim() || qualityEngine?.model || qualityEngine?.label || ''
+    qualityPrimary?.model?.trim() || qualityEngine?.model || qualityEngine?.label || ''
   )
   const shortFast = shortModelName(
-    automationSettings?.fastModel?.trim() || fastEngine?.model || fastEngine?.label || ''
+    fastPrimary?.model?.trim() || fastEngine?.model || fastEngine?.label || ''
   )
 
   const runs = automationRuntime?.recentRuns ?? []

@@ -2481,10 +2481,16 @@
         // Dual-model automation settings roundtrip & clamping
         let mut settings = store.get_automation_settings().unwrap();
         settings.mode = "full_pipeline".to_string();
-        settings.quality_engine_id = "codex".to_string();
-        settings.quality_model = "gpt-5.4".to_string();
-        settings.fast_engine_id = "antigravity".to_string();
-        settings.fast_model = "gemini-2.5-flash".to_string();
+        settings.quality_slots = vec![crate::models::ModelSlotTarget {
+            engine_id: "codex".to_string(),
+            model: "gpt-5.4".to_string(),
+            reasoning_effort: "medium".to_string(),
+        }];
+        settings.fast_slots = vec![crate::models::ModelSlotTarget {
+            engine_id: "antigravity".to_string(),
+            model: "gemini-2.5-flash".to_string(),
+            reasoning_effort: "low".to_string(),
+        }];
         settings.max_triage_batches_per_run = 6;
         settings.min_clues_to_curate = 4;
         settings.max_curate_batches_per_run = 3;
@@ -2493,10 +2499,14 @@
 
         let reloaded = store.get_automation_settings().unwrap();
         assert_eq!(reloaded.mode, "full_pipeline");
-        assert_eq!(reloaded.quality_engine_id, "codex");
-        assert_eq!(reloaded.quality_model, "gpt-5.4");
-        assert_eq!(reloaded.fast_engine_id, "antigravity");
-        assert_eq!(reloaded.fast_model, "gemini-2.5-flash");
+        assert_eq!(reloaded.quality_slots.len(), 1);
+        assert_eq!(reloaded.quality_slots[0].engine_id, "codex");
+        assert_eq!(reloaded.quality_slots[0].model, "gpt-5.4");
+        assert_eq!(reloaded.quality_slots[0].reasoning_effort, "medium");
+        assert_eq!(reloaded.fast_slots.len(), 1);
+        assert_eq!(reloaded.fast_slots[0].engine_id, "antigravity");
+        assert_eq!(reloaded.fast_slots[0].model, "gemini-2.5-flash");
+        assert_eq!(reloaded.fast_slots[0].reasoning_effort, "low");
         assert_eq!(reloaded.max_triage_batches_per_run, 6);
         assert_eq!(reloaded.min_clues_to_curate, 4);
         assert_eq!(reloaded.max_curate_batches_per_run, 3);
@@ -5308,4 +5318,95 @@
         assert!(!store.has_auto_heal_fingerprint(&fp_dupsrc));
         assert!(!store.has_auto_heal_fingerprint(&format!("global_scope:{}:v2", note.id)));
         assert!(!store.has_auto_heal_fingerprint(&format!("compact:{}:v2", note.id)));
+    }
+
+    #[test]
+    fn test_automation_settings_legacy_scalar_migration_and_slot_sanitization() {
+        let tmp = TempDirGuard::new("legacy-slot-migration");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        // 1. Legacy JSON with qualityEngineId / fastModel (same-engine lighter override)
+        let legacy_json = serde_json::json!({
+            "mode": "full_pipeline",
+            "scanIntervalMins": 20,
+            "autoSyncEnabled": true,
+            "autoSyncIntervalMins": 15,
+            "qualityEngineId": "kimi",
+            "qualityModel": "kimi-k2",
+            "qualityReasoningEffort": "high",
+            "fastEngineId": "",
+            "fastModel": "kimi-flash",
+            "fastReasoningEffort": "low",
+            "maxTriageBatchesPerRun": 4,
+            "minCluesToCurate": 3,
+            "maxCurateBatchesPerRun": 2,
+            "maxPendingProposals": 10
+        })
+        .to_string();
+        store
+            .set_setting("automation_settings", &legacy_json)
+            .expect("write legacy json");
+
+        let migrated = store.get_automation_settings().expect("read migrated");
+        assert_eq!(migrated.quality_slots.len(), 1);
+        assert_eq!(migrated.quality_slots[0].engine_id, "kimi");
+        assert_eq!(migrated.quality_slots[0].model, "kimi-k2");
+        assert_eq!(migrated.quality_slots[0].reasoning_effort, "high");
+
+        assert_eq!(migrated.fast_slots.len(), 1);
+        assert_eq!(migrated.fast_slots[0].engine_id, "kimi");
+        assert_eq!(migrated.fast_slots[0].model, "kimi-flash");
+        assert_eq!(migrated.fast_slots[0].reasoning_effort, "low");
+
+        // 2. Save normalizes, dedups, and caps to 3 slots without writing legacy scalar keys
+        let mut to_save = migrated.clone();
+        to_save.quality_slots = vec![
+            crate::models::ModelSlotTarget {
+                engine_id: " kimi ".to_string(),
+                model: " kimi-k2 ".to_string(),
+                reasoning_effort: "high".to_string(),
+            },
+            crate::models::ModelSlotTarget {
+                engine_id: "".to_string(),
+                model: "ignored".to_string(),
+                reasoning_effort: String::new(),
+            },
+            crate::models::ModelSlotTarget {
+                engine_id: "KIMI".to_string(),
+                model: "kimi-k2".to_string(),
+                reasoning_effort: "low".to_string(),
+            },
+            crate::models::ModelSlotTarget {
+                engine_id: "deepseek".to_string(),
+                model: "deepseek-chat".to_string(),
+                reasoning_effort: "none".to_string(),
+            },
+            crate::models::ModelSlotTarget {
+                engine_id: "ollama".to_string(),
+                model: "qwen2.5".to_string(),
+                reasoning_effort: String::new(),
+            },
+            crate::models::ModelSlotTarget {
+                engine_id: "extra-4th".to_string(),
+                model: "m4".to_string(),
+                reasoning_effort: String::new(),
+            },
+        ];
+        store.save_automation_settings(&to_save).unwrap();
+        let raw_saved = store.get_setting("automation_settings", "").unwrap();
+        assert!(!raw_saved.contains("qualityEngineId"));
+        assert!(!raw_saved.contains("fastEngineId"));
+
+        let reloaded = store.get_automation_settings().unwrap();
+        assert_eq!(reloaded.quality_slots.len(), 3);
+        assert_eq!(reloaded.quality_slots[0].engine_id, "kimi");
+        assert_eq!(reloaded.quality_slots[1].engine_id, "deepseek");
+        assert_eq!(reloaded.quality_slots[1].reasoning_effort, "off");
+        assert_eq!(reloaded.quality_slots[2].engine_id, "ollama");
+
+        // 3. set_default_curator_engine updates quality_slots[0].engine_id
+        store.set_default_curator_engine("codex").unwrap();
+        let after_default = store.get_automation_settings().unwrap();
+        assert_eq!(after_default.quality_slots[0].engine_id, "codex");
+        assert_eq!(after_default.quality_slots.len(), 3);
     }

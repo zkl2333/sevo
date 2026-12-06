@@ -13,11 +13,13 @@ import type {
   CuratorEngineTestResult,
   DiscoveredRepo,
   DropClueInput,
+  EngineCooldownInfo,
   ImportFileInput,
   ImportMcpsResult,
   IngestSourceStatus,
   IngestState,
   McpServerConfigInput,
+  ModelSlotTarget,
   NoteDetail,
   NoteRevision,
   NoteSummary,
@@ -287,14 +289,34 @@ let automationSettingsDb: AutomationSettings = {
   scanIntervalMins: 15,
   autoSyncEnabled: true,
   autoSyncIntervalMins: 10,
-  qualityEngineId: '',
-  qualityModel: '',
-  fastEngineId: '',
-  fastModel: '',
+  qualitySlots: [],
+  fastSlots: [],
   maxTriageBatchesPerRun: 4,
   minCluesToCurate: 3,
   maxCurateBatchesPerRun: 2,
   maxPendingProposals: 10,
+}
+
+let engineCooldownsDb: EngineCooldownInfo[] = []
+
+function sanitizeBrowserSlots(raw: unknown): ModelSlotTarget[] {
+  if (!Array.isArray(raw)) return []
+  const out: ModelSlotTarget[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    const slot = item as Partial<ModelSlotTarget> | null
+    const engineId = String(slot?.engineId ?? '').trim()
+    if (!engineId) continue
+    const model = String(slot?.model ?? '').trim()
+    const reasoningEffort = String(slot?.reasoningEffort ?? '').trim()
+    const key = `${engineId.toLowerCase()}::${model.toLowerCase()}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push({ engineId, model, reasoningEffort })
+      if (out.length >= 3) break
+    }
+  }
+  return out
 }
 
 const automationRunLogsDb: AutomationRunLog[] = []
@@ -2021,9 +2043,16 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       }))
     }
     case 'set_default_curator_engine': {
-      const targetId = String(args.engineId ?? '')
+      const targetId = String(args.engineId ?? '').trim()
       for (const e of curatorEnginesMock) {
         e.preferred = e.id === targetId && e.available
+      }
+      if (targetId) {
+        const rest = automationSettingsDb.qualitySlots.slice(1)
+        automationSettingsDb = {
+          ...automationSettingsDb,
+          qualitySlots: [{ engineId: targetId, model: '', reasoningEffort: '' }, ...rest].slice(0, 3),
+        }
       }
       return curatorEnginesMock.map((e) => ({
         ...e,
@@ -2327,7 +2356,11 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
     case 'cancel_curate':
       return true
     case 'get_automation_settings':
-      return { ...automationSettingsDb }
+      return {
+        ...automationSettingsDb,
+        qualitySlots: automationSettingsDb.qualitySlots.map((s) => ({ ...s })),
+        fastSlots: automationSettingsDb.fastSlots.map((s) => ({ ...s })),
+      }
     case 'save_automation_settings': {
       const next = args.settings as AutomationSettings
       const rawMode = String(next?.mode ?? '')
@@ -2342,16 +2375,18 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         scanIntervalMins: Math.min(Math.max(Number(next?.scanIntervalMins) || 15, 5), 24 * 60),
         autoSyncEnabled: Boolean(next?.autoSyncEnabled),
         autoSyncIntervalMins: Math.min(Math.max(Number(next?.autoSyncIntervalMins) || 10, 5), 24 * 60),
-        qualityEngineId: String(next?.qualityEngineId ?? '').trim(),
-        qualityModel: String(next?.qualityModel ?? '').trim(),
-        fastEngineId: String(next?.fastEngineId ?? '').trim(),
-        fastModel: String(next?.fastModel ?? '').trim(),
+        qualitySlots: sanitizeBrowserSlots(next?.qualitySlots),
+        fastSlots: sanitizeBrowserSlots(next?.fastSlots),
         maxTriageBatchesPerRun: Math.min(Math.max(Number(next?.maxTriageBatchesPerRun) || 4, 1), 20),
         minCluesToCurate: Math.min(Math.max(Number(next?.minCluesToCurate) || 3, 1), 20),
         maxCurateBatchesPerRun: Math.min(Math.max(Number(next?.maxCurateBatchesPerRun) || 2, 1), 10),
         maxPendingProposals: Math.min(Math.max(Number(next?.maxPendingProposals) || 10, 1), 50),
       }
-      return { ...automationSettingsDb }
+      return {
+        ...automationSettingsDb,
+        qualitySlots: automationSettingsDb.qualitySlots.map((s) => ({ ...s })),
+        fastSlots: automationSettingsDb.fastSlots.map((s) => ({ ...s })),
+      }
     }
     case 'get_automation_runtime': {
       const pendingClues = cluesDb.filter((c) => c.status === 'pending')
@@ -2370,6 +2405,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
     }
     case 'run_automation_pipeline_now': {
       const now = new Date().toLocaleString('zh-CN', { hour12: false })
+      const qualityPrimary = automationSettingsDb.qualitySlots[0]
+      const fastPrimary = automationSettingsDb.fastSlots[0] ?? qualityPrimary
       automationRunLogsDb.unshift({
         id: `run-${Date.now()}`,
         startedAt: now,
@@ -2383,21 +2420,35 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         proposalsCreated: 0,
         autoAppliedCount: 0,
         gateHeldCount: 0,
-        fastEngineUsed: automationSettingsDb.fastEngineId || 'mock-fast',
-        qualityEngineUsed: automationSettingsDb.qualityEngineId || 'mock-quality',
+        fastEngineUsed: fastPrimary?.engineId || 'mock-fast',
+        qualityEngineUsed: qualityPrimary?.engineId || 'mock-quality',
         error: '',
       })
       return true
     }
     case 'stop_automation_pipeline':
       return false
+    case 'list_engine_cooldowns': {
+      const nowSecs = Math.floor(Date.now() / 1000)
+      return engineCooldownsDb.filter((c) => c.cooldownUntil > nowSecs)
+    }
+    case 'clear_engine_cooldown': {
+      const eid = String(args.engineId ?? '').trim().toLowerCase()
+      engineCooldownsDb = eid
+        ? engineCooldownsDb.filter((c) => c.engineId.toLowerCase() !== eid)
+        : []
+      const nowSecs = Math.floor(Date.now() / 1000)
+      return engineCooldownsDb.filter((c) => c.cooldownUntil > nowSecs)
+    }
     case 'test_model_slot': {
       const role = String(args.role ?? 'quality')
-      const eid =
+      const slot =
         role === 'fast'
-          ? automationSettingsDb.fastEngineId || automationSettingsDb.qualityEngineId || 'antigravity'
-          : automationSettingsDb.qualityEngineId || 'antigravity'
-      const m = role === 'fast' ? automationSettingsDb.fastModel : automationSettingsDb.qualityModel
+          ? automationSettingsDb.fastSlots[0] ?? automationSettingsDb.qualitySlots[0]
+          : automationSettingsDb.qualitySlots[0]
+      const eid = slot?.engineId || 'antigravity'
+      const m = slot?.model || ''
+      engineCooldownsDb = engineCooldownsDb.filter((c) => c.engineId.toLowerCase() !== eid.toLowerCase())
       return {
         engineId: eid,
         ok: true,
@@ -2408,7 +2459,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         currentModel: m || 'default',
         availableModels: [],
         latencyMs: 120,
-        message: `模型槽位（${role === 'fast' ? '快模型' : '高质量模型'}）预览连通正常（120ms）`,
+        message: `模型槽位${role === 'fast' ? ' · 快模型' : ' · 主力模型'}预览连通正常 · 120ms`,
       } satisfies CuratorEngineTestResult
     }
     case 'restore_clue': {
@@ -2439,11 +2490,12 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           dismissedCount += 1
         }
       })
+      const fastPrimary = automationSettingsDb.fastSlots[0] ?? automationSettingsDb.qualitySlots[0]
       return {
         scannedCount: batch.length,
         keptCount,
         dismissedCount,
-        engineUsed: automationSettingsDb.fastEngineId || 'mock-fast',
+        engineUsed: fastPrimary?.engineId || 'mock-fast',
         warnings: [],
       } satisfies TriageResult
     }

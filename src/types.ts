@@ -307,6 +307,7 @@ export interface TriageResult {
   keptCount: number
   dismissedCount: number
   engineUsed: string
+  switchedFrom?: string | null
   warnings: string[]
 }
 
@@ -315,6 +316,7 @@ export interface CurateResult {
   createdProposalCount: number
   dismissedCount: number
   engineUsed: string
+  switchedFrom?: string | null
   createdProposalIds: string[]
   warnings: string[]
 }
@@ -345,17 +347,29 @@ export interface TriageProgressEvent {
 export type AutomationMode = 'manual' | 'full_pipeline' | 'autonomous'
 export type ReasoningEffort = '' | 'off' | 'low' | 'medium' | 'high' | string
 
+export interface ModelSlotTarget {
+  engineId: string
+  model: string
+  reasoningEffort?: ReasoningEffort
+}
+
+export interface EngineCooldownInfo {
+  engineId: string
+  model: string
+  kind: string
+  reason: string
+  consecutiveFailures: number
+  cooldownUntil: number
+  updatedAt: number
+}
+
 export interface AutomationSettings {
   mode: AutomationMode
   scanIntervalMins: number
   autoSyncEnabled: boolean
   autoSyncIntervalMins: number
-  qualityEngineId: string
-  qualityModel: string
-  qualityReasoningEffort?: ReasoningEffort
-  fastEngineId: string
-  fastModel: string
-  fastReasoningEffort?: ReasoningEffort
+  qualitySlots: ModelSlotTarget[]
+  fastSlots: ModelSlotTarget[]
   maxTriageBatchesPerRun: number
   minCluesToCurate: number
   maxCurateBatchesPerRun: number

@@ -76,14 +76,24 @@ export function cleanRunErrorText(raw: string): { clean: string; hasRawHtml: boo
     .replace(/OpenAI 兼容 API 返回 HTTP 503[^\n]*/i, '上游模型服务暂不可用 · HTTP 503')
 
   let hint: string | undefined
-  if (/504|gateway\s*time-?out|timed?\s*out|超时/i.test(trimmed)) {
+  if (/quota_exhausted|insufficient_quota|usage\s*limit|hit\s*your\s*limit|out\s*of\s*credits|credit\s*balance|额度已用尽|402/i.test(trimmed)) {
+    hint = '当前模型连接额度已用尽，系统已拉长冷却并优先切换至备用模型，也可在模型设置中更换连接。'
+  } else if (/ACP_SILENT_EMPTY|未返回文本或结构化结果|返回内容为空|服务无响应/i.test(trimmed)) {
+    hint = '模型进程未返回有效正文，常见于上游限流静默拦截，系统已切换备用或进入短冷却。'
+  } else if (/stopReason=refusal|拒绝响应/i.test(trimmed)) {
+    hint = '模型触发安全策略拒绝响应本次请求，可尝试切换备用模型或调整思考级别。'
+  } else if (/stopReason=max_tokens/i.test(trimmed)) {
+    hint = '单批输出触及最大长度截断，建议减少单批处理条数后重试。'
+  } else if (/504|gateway\s*time-?out|timed?\s*out|超时/i.test(trimmed)) {
     hint = '上游模型网关响应超时，通常是中转站瞬时拥堵或单批请求较重。可稍后重试，或在「模型连接」中调低快模型思考级别。'
   } else if (/502|503|bad\s*gateway|service\s*unavailable/i.test(trimmed)) {
     hint = '上游模型服务暂时不可用，稍等片刻后重试即可恢复。'
-  } else if (/429|rate\s*limit|too\s*many\s*requests/i.test(trimmed)) {
-    hint = '触发了接口速率限制，建议调大巡检周期或减少单轮快筛批次数。'
-  } else if (/401|403|unauthorized|invalid.*key|api\s*key/i.test(trimmed)) {
-    hint = '模型 API Key 鉴权未通过，请前往「模型与引擎」核对密钥与接口地址。'
+  } else if (/429|529|rate\s*limit|too\s*many\s*requests|overloaded|请求限流/i.test(trimmed)) {
+    hint = '触发了接口速率限制，若已配置备用模型会自动切换；也可调大巡检周期或减少单轮批次数。'
+  } else if (/401|403|-32000|unauthorized|invalid.*key|not logged in|api\s*key|鉴权失败/i.test(trimmed)) {
+    hint = '模型连接鉴权未通过，请前往「模型与引擎」核对登录状态、密钥与接口地址。'
+  } else if (/404|model_not_found|model not found|模型不可用/i.test(trimmed)) {
+    hint = '所选模型 ID 不存在或当前连接无权访问，请在「模型与引擎」更换可用模型。'
   }
 
   return { clean, hasRawHtml, hint }

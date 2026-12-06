@@ -12,6 +12,7 @@ import type {
   CuratorEngineInfo,
   CuratorEngineTestResult,
   CuratorModelOption,
+  EngineCooldownInfo,
   IngestState,
   Overview,
   P2pState,
@@ -64,6 +65,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [proposals, setProposals] = useState<Proposal[]>([])
   const [clues, setClues] = useState<Clue[]>([])
   const [curatorEngines, setCuratorEngines] = useState<CuratorEngineInfo[]>([])
+  const [engineCooldowns, setEngineCooldowns] = useState<EngineCooldownInfo[]>([])
   const [discoveringEngineIds, setDiscoveringEngineIds] = useState<Record<string, boolean>>({})
   const [refreshingEngines, setRefreshingEngines] = useState(false)
   const [savingEngine, setSavingEngine] = useState(false)
@@ -280,12 +282,22 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     }
   }, [])
 
+  const refreshEngineCooldowns = useCallback(async () => {
+    try {
+      const next = await api.listEngineCooldowns()
+      setEngineCooldowns((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+    } catch {
+      // 忽略静默拉取异常
+    }
+  }, [])
+
   useEffect(() => {
     void refreshAll(false)
     void api
       .listCuratorEngines()
       .then((engines) => setCuratorEngines(engines))
       .catch(() => {})
+    void refreshEngineCooldowns()
     void api
       .getAutomationSettings()
       .then((s) => setAutomationSettings(s))
@@ -296,15 +308,16 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       .catch(() => {})
     void refreshAgentHubState()
     void refreshRsiReport(true)
-  }, [refreshAll, refreshAgentHubState, refreshRsiReport])
+  }, [refreshAll, refreshAgentHubState, refreshEngineCooldowns, refreshRsiReport])
 
   useEffect(() => {
     const nowRunning = Boolean(automationRuntime?.running)
     if (prevAutomationRunningRef.current && !nowRunning) {
       void refreshRsiReport(true)
+      void refreshEngineCooldowns()
     }
     prevAutomationRunningRef.current = nowRunning
-  }, [automationRuntime?.running, refreshRsiReport])
+  }, [automationRuntime?.running, refreshEngineCooldowns, refreshRsiReport])
 
   // 总编流式进度 & 快模型初筛进度事件订阅（仅 Tauri 桌面端）
   useEffect(() => {
@@ -567,6 +580,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       ])
       if (refreshedEngines) setCuratorEngines(refreshedEngines)
       if (rt) setAutomationRuntime(rt)
+      void refreshEngineCooldowns()
     } catch (err) {
       setAutomationSettings(prev)
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -612,6 +626,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
         const refreshed = await api.listCuratorEngines().catch(() => null)
         if (refreshed) setCuratorEngines(refreshed)
       }
+      void refreshEngineCooldowns()
       return res
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -1245,6 +1260,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     try {
       const next = await api.listCuratorEngines()
       setCuratorEngines(next)
+      void refreshEngineCooldowns()
       const ready = next.filter((e) => e.available).length
       showToast(`已重新探测提炼引擎：${ready} / ${next.length} 项就绪`, 'info')
     } catch (err) {
@@ -1289,6 +1305,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     try {
       const next = await api.saveCuratorEngine(config)
       setCuratorEngines(next)
+      void refreshEngineCooldowns()
       showToast(`已保存提炼引擎「${config.label}」`, 'success')
       void handleDiscoverEngineModels(config.id)
       return true
@@ -1344,6 +1361,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
           setCuratorEngines(refreshed)
         }
       }
+      void refreshEngineCooldowns()
       return res
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -1353,11 +1371,22 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     }
   }
 
+  const handleClearEngineCooldown = async (engineId?: string) => {
+    try {
+      const next = await api.clearEngineCooldown(engineId)
+      setEngineCooldowns(next)
+      showToast(engineId ? '已解除冷却状态，下轮将立即重试' : '已清除全部冷却记录', 'info')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
   return {
     overview,
     proposals,
     clues,
     curatorEngines,
+    engineCooldowns,
     discoveringEngineIds,
     refreshingEngines,
     savingEngine,
@@ -1458,5 +1487,6 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     handleDeleteCuratorEngine,
     handleSetDefaultCuratorEngine,
     handleTestCuratorEngine,
+    handleClearEngineCooldown,
   }
 }

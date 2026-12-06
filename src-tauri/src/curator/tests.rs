@@ -348,10 +348,16 @@
             .expect("save openai_api engine");
 
         let mut auto = store.get_automation_settings().unwrap();
-        auto.quality_engine_id = "primary-test".to_string();
-        auto.quality_model = "claude-sonnet-4-5".to_string();
-        auto.fast_engine_id = "deepseek-api".to_string();
-        auto.fast_model = "deepseek-chat".to_string();
+        auto.quality_slots = vec![crate::models::ModelSlotTarget {
+            engine_id: "primary-test".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
+            reasoning_effort: String::new(),
+        }];
+        auto.fast_slots = vec![crate::models::ModelSlotTarget {
+            engine_id: "deepseek-api".to_string(),
+            model: "deepseek-chat".to_string(),
+            reasoning_effort: String::new(),
+        }];
         store.save_automation_settings(&auto).expect("save auto");
 
         let quality = resolve_quality_engine(&store, None).expect("resolve quality engine");
@@ -365,12 +371,23 @@
         assert_eq!(fast.base_url, "https://api.deepseek.com/v1");
 
         // Same-engine lighter model override still works cleanly
-        auto.fast_engine_id = String::new();
-        auto.fast_model = "gemini-flash-lite".to_string();
+        auto.fast_slots = vec![crate::models::ModelSlotTarget {
+            engine_id: "primary-test".to_string(),
+            model: "gemini-flash-lite".to_string(),
+            reasoning_effort: "low".to_string(),
+        }];
         store.save_automation_settings(&auto).expect("save same-engine fast");
         let fast2 = resolve_fast_engine(&store).expect("resolve same-engine fast");
         assert_eq!(fast2.id, "primary-test");
         assert_eq!(fast2.model, "gemini-flash-lite");
+        assert_eq!(fast2.reasoning_effort, "low");
+
+        // Empty fast_slots automatically follows quality_slots
+        auto.fast_slots.clear();
+        store.save_automation_settings(&auto).expect("save follow quality");
+        let fast3 = resolve_fast_engine(&store).expect("resolve follow quality fast");
+        assert_eq!(fast3.id, "primary-test");
+        assert_eq!(fast3.model, "claude-sonnet-4-5");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1639,4 +1656,404 @@
                 ))));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_classify_engine_failure_priority_and_retry_after() {
+        // 1. 429 + quota_exhausted -> QuotaExhausted (NOT RateLimited), default 6h
+        let c_quota = classify_engine_failure("HTTP 429 Too Many Requests: quota_exhausted for weekly usage");
+        assert_eq!(c_quota.kind, EngineFailureKind::QuotaExhausted);
+        assert_eq!(c_quota.kind_code, "quota_exhausted");
+        assert!(c_quota.should_fallback);
+        assert!(c_quota.should_cooldown);
+        assert_eq!(c_quota.scope, CooldownScope::Engine);
+        assert_eq!(c_quota.cooldown_duration_secs(1), 6 * 3600);
+
+        // 2. token limit / context_length_exceeded -> ContextOverflow (must precede QuotaExhausted)
+        for msg in [
+            "OpenAI 返回 HTTP 400: context_length_exceeded",
+            "prompt is too long: 210000 tokens",
+            "maximum context length is 128000",
+            "HTTP 413 Payload Too Large",
+            "exceeded token limit for this request",
+        ] {
+            let c = classify_engine_failure(msg);
+            assert_eq!(c.kind, EngineFailureKind::ContextOverflow, "failed on: {msg}");
+            assert!(!c.should_fallback);
+            assert!(!c.should_cooldown);
+        }
+
+        // 3. ACP_SILENT_EMPTY -> SilentEmpty with 5m -> 15m -> 60m ladder
+        let c_silent = classify_engine_failure(
+            "ACP_SILENT_EMPTY: session/prompt 未返回文本或结构化结果 (stopReason=end_turn)",
+        );
+        assert_eq!(c_silent.kind, EngineFailureKind::SilentEmpty);
+        assert!(c_silent.should_fallback);
+        assert!(c_silent.should_cooldown);
+        assert_eq!(c_silent.cooldown_duration_secs(1), 5 * 60);
+        assert_eq!(c_silent.cooldown_duration_secs(2), 15 * 60);
+        assert_eq!(c_silent.cooldown_duration_secs(3), 60 * 60);
+
+        // 4. Cancelled -> never fallback, never cooldown
+        for msg in [
+            "已手动取消本次提炼",
+            "ACP session/prompt 被服务端中止 (stopReason=cancelled)",
+        ] {
+            let c = classify_engine_failure(msg);
+            assert_eq!(c.kind, EngineFailureKind::Cancelled);
+            assert!(!c.should_fallback);
+            assert!(!c.should_cooldown);
+        }
+
+        // 5. AuthFailed vs 403 usage limit
+        let c_auth = classify_engine_failure("JSON-RPC -32000: authentication failed (401)");
+        assert_eq!(c_auth.kind, EngineFailureKind::AuthFailed);
+        assert_eq!(c_auth.cooldown_duration_secs(1), 6 * 3600);
+
+        let c_403_quota = classify_engine_failure("HTTP 403 Forbidden: monthly usage limit reached");
+        assert_eq!(c_403_quota.kind, EngineFailureKind::QuotaExhausted);
+
+        // 6. Unavailable model 404 (EngineModel scope) vs missing binary (Engine scope)
+        let c_404 = classify_engine_failure("OpenAI 兼容 API 返回 HTTP 404: model_not_found");
+        assert_eq!(c_404.kind, EngineFailureKind::Unavailable);
+        assert_eq!(c_404.scope, CooldownScope::EngineModel);
+        assert_eq!(c_404.cooldown_duration_secs(1), 6 * 3600);
+
+        let c_missing = classify_engine_failure("启动本机 CLI 进程失败: No such file or directory");
+        assert_eq!(c_missing.kind, EngineFailureKind::Unavailable);
+        assert_eq!(c_missing.scope, CooldownScope::Engine);
+
+        // 7. RateLimited without quota
+        let c_rl = classify_engine_failure("HTTP 429 Too Many Requests: rate_limit exceeded");
+        assert_eq!(c_rl.kind, EngineFailureKind::RateLimited);
+        assert_eq!(c_rl.cooldown_duration_secs(1), 5 * 60);
+
+        // 8. Resets in / Retry-After parsing and 12h cap
+        assert_eq!(parse_retry_after_secs("⚠ Quota exhausted. Resets in 2h 30m"), Some(2 * 3600 + 30 * 60));
+        assert_eq!(parse_retry_after_secs("HTTP 429 [Retry-After: 120]"), Some(120));
+        assert_eq!(parse_retry_after_secs("⚠ Resets in 48h"), Some(12 * 3600));
+
+        let c_banner = classify_engine_failure("⚠ Antigravity quota reached. Resets in 2h 30m");
+        assert_eq!(c_banner.kind, EngineFailureKind::QuotaExhausted);
+        assert_eq!(c_banner.cooldown_duration_secs(1), 2 * 3600 + 30 * 60);
+
+        // 9. ProviderOrNetwork ladder 3m -> 10m -> 30m
+        let c_net = classify_engine_failure("OpenAI 兼容 API 返回 HTTP 503: Service Unavailable");
+        assert_eq!(c_net.kind, EngineFailureKind::ProviderOrNetwork);
+        assert_eq!(c_net.cooldown_duration_secs(1), 3 * 60);
+        assert_eq!(c_net.cooldown_duration_secs(2), 10 * 60);
+        assert_eq!(c_net.cooldown_duration_secs(3), 30 * 60);
+
+        // 10. FormatParseError & Other do not cooldown
+        let c_parse = classify_engine_failure("快模型初筛返回格式解析失败：missing field");
+        assert_eq!(c_parse.kind, EngineFailureKind::FormatParseError);
+        assert!(!c_parse.should_cooldown);
+
+        let c_other = classify_engine_failure("unexpected internal invariant notice");
+        assert_eq!(c_other.kind, EngineFailureKind::Other);
+        assert!(!c_other.should_cooldown);
+        assert!(c_other.should_fallback);
+    }
+
+    #[test]
+    fn test_engine_cooldown_store_half_open_all_cooling_and_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-cooldown-store-test-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = SevoStore::open(dir.clone()).expect("open test store");
+        let existing_bin = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .to_string();
+
+        for (eid, label) in [
+            ("eng-a", "引擎 A"),
+            ("eng-b", "引擎 B"),
+            ("eng-c", "引擎 C"),
+        ] {
+            store
+                .save_curator_engine_override(&CuratorEngineConfigInput {
+                    id: eid.to_string(),
+                    label: label.to_string(),
+                    protocol: "acp".to_string(),
+                    command: existing_bin.clone(),
+                    args: vec!["--acp".to_string()],
+                    env: BTreeMap::new(),
+                    model: "m1".to_string(),
+                    base_url: String::new(),
+                    api_key: String::new(),
+                    enabled: true,
+                    note: String::new(),
+                })
+                .unwrap();
+        }
+        store
+            .save_automation_settings(&crate::models::AutomationSettings {
+                quality_slots: vec![
+                    crate::models::ModelSlotTarget {
+                        engine_id: "eng-a".to_string(),
+                        model: "m1".to_string(),
+                        reasoning_effort: String::new(),
+                    },
+                    crate::models::ModelSlotTarget {
+                        engine_id: "eng-b".to_string(),
+                        model: "m1".to_string(),
+                        reasoning_effort: String::new(),
+                    },
+                    crate::models::ModelSlotTarget {
+                        engine_id: "eng-c".to_string(),
+                        model: "m1".to_string(),
+                        reasoning_effort: String::new(),
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let t0 = chrono::Utc::now().timestamp();
+        let rl_class = classify_engine_failure("HTTP 429 rate_limit");
+        let quota_class = classify_engine_failure("quota_exhausted");
+        let net_class = classify_engine_failure("HTTP 503 service unavailable");
+
+        // 1. Write cooldown for eng-a (5m) and persist check
+        let cd_a = EngineCooldownStore::record_failure_at(&store, "eng-a", "m1", &rl_class, t0)
+            .expect("record eng-a cooldown");
+        assert_eq!(cd_a.consecutive_failures, 1);
+        assert_eq!(cd_a.cooldown_until, t0 + 300);
+
+        let active = EngineCooldownStore::list_active_at(&store, t0 + 10);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].engine_id, "eng-a");
+
+        // 2. Before expiry (t0 + 60): eng-a skipped, eng-b selected first
+        let chain = resolve_slot_chain(&store, SlotRole::Quality, None).unwrap();
+        let (ordered_skip, skipped_reason) =
+            super::fallback::order_candidates_for_dispatch(&chain, &active, t0 + 60);
+        assert_eq!(ordered_skip[0].id, "eng-b");
+        assert!(skipped_reason.is_some());
+
+        // 3. After expiry (t0 + 301): half-open probe keeps entry and prioritizes eng-a again
+        let entries_after_expiry = EngineCooldownStore::load_entries_at(&store, t0 + 301);
+        assert_eq!(entries_after_expiry.len(), 1);
+        let (ordered_probe, skipped_none) =
+            super::fallback::order_candidates_for_dispatch(&chain, &entries_after_expiry, t0 + 301);
+        assert_eq!(ordered_probe[0].id, "eng-a");
+        assert!(skipped_none.is_none());
+
+        // 3a. Half-open probe fails again -> escalates to failure #2 (15m) and falls back in same round
+        let cd_a2 =
+            EngineCooldownStore::record_failure_at(&store, "eng-a", "m1", &rl_class, t0 + 301)
+                .expect("record 2nd failure");
+        assert_eq!(cd_a2.consecutive_failures, 2);
+        assert_eq!(cd_a2.cooldown_until, t0 + 301 + 900);
+
+        // 4. All cooling fallback: eng-a (t0+1201), eng-b (t0+300+21600), eng-c (t0+305+180)
+        // Earliest cooldown_until is eng-c!
+        EngineCooldownStore::record_failure_at(&store, "eng-b", "m1", &quota_class, t0 + 300);
+        EngineCooldownStore::record_failure_at(&store, "eng-c", "m1", &net_class, t0 + 305);
+        let all_entries = EngineCooldownStore::load_entries_at(&store, t0 + 310);
+        let (ordered_all_cooling, _) =
+            super::fallback::order_candidates_for_dispatch(&chain, &all_entries, t0 + 310);
+        assert_eq!(ordered_all_cooling.len(), 1);
+        assert_eq!(ordered_all_cooling[0].id, "eng-c");
+
+        // 5. Success clears cooldown; manual clear works too
+        EngineCooldownStore::record_success_at(&store, "eng-c", "m1", t0 + 320);
+        let after_c_ok = EngineCooldownStore::list_active_at(&store, t0 + 320);
+        assert!(!after_c_ok.iter().any(|e| e.engine_id == "eng-c"));
+
+        EngineCooldownStore::clear(&store, Some("eng-a")).unwrap();
+        let after_clear_a = EngineCooldownStore::list_active_at(&store, t0 + 320);
+        assert_eq!(after_clear_a.len(), 1);
+        assert_eq!(after_clear_a[0].engine_id, "eng-b");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_invoke_with_fallback_mock_acp_silent_empty_and_preferred_override() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-fallback-acp-test-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let acp_script_path = dir.join("mock-fallback-acp.py");
+        let acp_script = r#"#!/usr/bin/env python3
+import json, sys
+
+mode = "ok"
+for arg in sys.argv[1:]:
+    if arg.startswith("--mode="):
+        mode = arg.split("=", 1)[1]
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp", "version": "1.0.0"},
+                "agentCapabilities": {}
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"sessionId": "sess-fb-1"}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method in ("session/set_config_option", "session/set_model"):
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"ok": True}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        if mode == "silent":
+            # Simulate kimi 429 silent empty end_turn -> ACP_SILENT_EMPTY
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"stopReason": "end_turn"}
+            }) + "\n")
+        else:
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"stopReason": "end_turn", "text": "{\"ok\":true,\"from\":\"backup\"}"}
+            }) + "\n")
+        sys.stdout.flush()
+"#;
+        fs::write(&acp_script_path, acp_script).unwrap();
+        let mut perms = fs::metadata(&acp_script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&acp_script_path, perms).unwrap();
+
+        let store_dir = dir.join("sevo-data");
+        let store = SevoStore::open(store_dir.clone()).unwrap();
+        let script_str = acp_script_path.to_string_lossy().to_string();
+
+        store
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "primary-silent-acp".to_string(),
+                label: "主用静默 ACP".to_string(),
+                protocol: "acp".to_string(),
+                command: script_str.clone(),
+                args: vec!["--mode=silent".to_string()],
+                env: BTreeMap::new(),
+                model: "kimi-k2".to_string(),
+                base_url: String::new(),
+                api_key: String::new(),
+                enabled: true,
+                note: String::new(),
+            })
+            .unwrap();
+        store
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "backup-ok-acp".to_string(),
+                label: "备用正常 ACP".to_string(),
+                protocol: "acp".to_string(),
+                command: script_str,
+                args: vec!["--mode=ok".to_string()],
+                env: BTreeMap::new(),
+                model: "backup-v1".to_string(),
+                base_url: String::new(),
+                api_key: String::new(),
+                enabled: true,
+                note: String::new(),
+            })
+            .unwrap();
+        store
+            .save_automation_settings(&crate::models::AutomationSettings {
+                fast_slots: vec![
+                    crate::models::ModelSlotTarget {
+                        engine_id: "primary-silent-acp".to_string(),
+                        model: "kimi-k2".to_string(),
+                        reasoning_effort: String::new(),
+                    },
+                    crate::models::ModelSlotTarget {
+                        engine_id: "backup-ok-acp".to_string(),
+                        model: "backup-v1".to_string(),
+                        reasoning_effort: String::new(),
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let workdir = dir.join("work");
+        fs::create_dir_all(&workdir).unwrap();
+        let schema_path = workdir.join("schema.json");
+        let schema_compact = r#"{"type":"object","properties":{"ok":{"type":"boolean"}}}"#;
+        fs::write(&schema_path, schema_compact).unwrap();
+
+        // 1. Auto fallback: primary returns ACP_SILENT_EMPTY -> same-round switch to backup-ok-acp
+        let out = super::fallback::invoke_with_fallback(
+            &store_dir,
+            &store,
+            SlotRole::Fast,
+            None,
+            &workdir,
+            &schema_path,
+            schema_compact,
+            "ping",
+            None,
+            None,
+        )
+        .expect("fallback should succeed on backup-ok-acp");
+        assert_eq!(out.engine_used.id, "backup-ok-acp");
+        assert!(out.raw_stdout.contains("backup"));
+        assert!(
+            out.switched_from
+                .as_deref()
+                .unwrap_or("")
+                .contains("primary-silent-acp"),
+            "unexpected switched_from: {:?}",
+            out.switched_from
+        );
+
+        let cooldowns = EngineCooldownStore::list_active(&store);
+        assert_eq!(cooldowns.len(), 1);
+        assert_eq!(cooldowns[0].engine_id, "primary-silent-acp");
+        assert_eq!(cooldowns[0].kind, "silent_empty");
+
+        // 2. Explicit preferred_engine disables fallback chain -> errors directly on primary-silent-acp
+        let explicit_err = super::fallback::invoke_with_fallback(
+            &store_dir,
+            &store,
+            SlotRole::Fast,
+            Some("primary-silent-acp"),
+            &workdir,
+            &schema_path,
+            schema_compact,
+            "ping",
+            None,
+            None,
+        )
+        .expect_err("explicit preferred engine must not fallback");
+        assert!(explicit_err.contains("ACP_SILENT_EMPTY"), "{explicit_err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }

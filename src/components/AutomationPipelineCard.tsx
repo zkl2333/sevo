@@ -53,18 +53,22 @@ function phaseLabel(phase: string, running: boolean): { text: string; tone: 'zin
 
 function formatSlotSummary(
   engines: CuratorEngineInfo[],
-  engineId: string,
-  model: string,
+  slots: { engineId: string; model: string }[],
   fallbackEngine: CuratorEngineInfo | null,
   fallbackModel: string
 ): string {
   const available = engines.filter((e) => e.available)
+  const primary = slots[0]
+  const engineId = primary?.engineId?.trim() || ''
+  const model = primary?.model?.trim() || ''
   const resolved =
     (engineId ? available.find((e) => e.id === engineId) : null) ?? fallbackEngine
   if (!resolved) return '未配置'
   const effectiveModel = model || (!engineId && fallbackModel ? fallbackModel : resolved.model)
   const shortModel = effectiveModel ? effectiveModel.split('/').pop() : ''
-  return shortModel ? `${resolved.label} · ${shortModel}` : resolved.label
+  const base = shortModel ? `${resolved.label} · ${shortModel}` : resolved.label
+  const backupCount = Math.max(0, slots.filter((s) => s.engineId.trim()).length - 1)
+  return backupCount > 0 ? `${base} +${backupCount} 备用` : base
 }
 
 export function AutomationPipelineCard({
@@ -83,14 +87,19 @@ export function AutomationPipelineCard({
   const [showLogs, setShowLogs] = useState(false)
   const [showTuning, setShowTuning] = useState(false)
 
+  const qualitySlots = settings?.qualitySlots ?? []
+  const fastSlots = settings?.fastSlots ?? []
+  const qualityPrimary = qualitySlots[0]
+
   const qualityEngine = useMemo(() => {
     const avail = engines.filter((e) => e.available)
-    if (settings?.qualityEngineId) {
-      const found = avail.find((e) => e.id === settings.qualityEngineId)
+    const id = qualityPrimary?.engineId?.trim() || ''
+    if (id) {
+      const found = avail.find((e) => e.id === id)
       if (found) return found
     }
     return avail.find((e) => e.preferred) ?? avail[0] ?? null
-  }, [engines, settings?.qualityEngineId])
+  }, [engines, qualityPrimary?.engineId])
 
   if (!settings) return null
 
@@ -101,17 +110,15 @@ export function AutomationPipelineCard({
 
   const qualityText = formatSlotSummary(
     engines,
-    settings.qualityEngineId,
-    settings.qualityModel,
+    qualitySlots,
     qualityEngine,
     ''
   )
   const fastText = formatSlotSummary(
     engines,
-    settings.fastEngineId,
-    settings.fastModel,
+    fastSlots.length > 0 ? fastSlots : qualitySlots,
     qualityEngine,
-    settings.qualityModel
+    qualityPrimary?.model || ''
   )
 
   const autoEnabled = settings.mode !== 'manual'

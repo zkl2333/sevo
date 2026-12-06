@@ -715,10 +715,12 @@ pub fn list_curator_engines(store: &SevoStore) -> Result<Vec<CuratorEngineInfo>,
         });
     }
 
-    // Resolve active preferred/default engine (aligned with AutomationSettings.quality_engine_id)
+    // Resolve active preferred/default engine (aligned with AutomationSettings.quality_slots[0])
     let auto_quality_id = store
         .get_automation_settings()
-        .map(|s| s.quality_engine_id)
+        .ok()
+        .and_then(|s| s.quality_slots.into_iter().next())
+        .map(|slot| slot.engine_id)
         .unwrap_or_default();
     let effective_default_id = if !auto_quality_id.trim().is_empty() {
         auto_quality_id
@@ -1109,11 +1111,22 @@ async fn invoke_http_api_async(
                     .await
                     .map_err(|e| (0u16, format!("请求 Anthropic API 失败: {e}")))?;
                 let status = resp.status();
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" [Retry-After: {s}]"))
+                    .unwrap_or_default();
                 let text = resp.text().await.unwrap_or_default();
                 if !status.is_success() {
                     return Err((
                         status.as_u16(),
-                        format!("Anthropic API 返回 HTTP {status}: {}", summarize_http_error_body(&text)),
+                        format!(
+                            "Anthropic API 返回 HTTP {status}: {}{retry_after}",
+                            summarize_http_error_body(&text)
+                        ),
                     ));
                 }
                 let parsed: Value = serde_json::from_str(&text)
@@ -1212,12 +1225,20 @@ async fn invoke_http_api_async(
                     .await
                     .map_err(|e| (0u16, format!("请求 OpenAI 兼容 API 失败: {e}")))?;
                 let status = resp.status();
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" [Retry-After: {s}]"))
+                    .unwrap_or_default();
                 let text = resp.text().await.unwrap_or_default();
                 if !status.is_success() {
                     return Err((
                         status.as_u16(),
                         format!(
-                            "OpenAI 兼容 API 返回 HTTP {status}: {}",
+                            "OpenAI 兼容 API 返回 HTTP {status}: {}{retry_after}",
                             summarize_http_error_body(&text)
                         ),
                     ));
@@ -1401,10 +1422,17 @@ pub fn test_curator_engine(
 
 pub fn test_model_slot(data_dir: PathBuf, role: &str) -> Result<CuratorEngineTestResult, String> {
     let store = SevoStore::open(data_dir.clone())?;
-    let chosen = match role.trim() {
-        "fast" => resolve_fast_engine(&store)?,
-        _ => resolve_quality_engine(&store, None)?,
+    let slot_role = match role.trim() {
+        "fast" => SlotRole::Fast,
+        _ => SlotRole::Quality,
     };
+    let chosen = resolve_slot_chain(&store, slot_role, None)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            "尚未检测到可用的模型连接，请在「采集与接入 → 模型与引擎」中配置本机 CLI 或 HTTP API"
+                .to_string()
+        })?;
     let model_override = if chosen.model.trim().is_empty() {
         None
     } else {
@@ -1432,6 +1460,7 @@ fn test_curator_engine_with_model(
                 if !models.is_empty() {
                     let _ = store.save_curator_engine_models_cache(&target.id, &models);
                 }
+                let _ = EngineCooldownStore::clear(&store, Some(&target.id));
                 let latency_ms = start.elapsed().as_millis() as u64;
                 let active_model = model_override
                     .map(str::to_string)
@@ -1501,6 +1530,7 @@ fn test_curator_engine_with_model(
                 if !info.available_models.is_empty() {
                     let _ = store.save_curator_engine_models_cache(&target.id, &info.available_models);
                 }
+                let _ = EngineCooldownStore::clear(&store, Some(&target.id));
                 let latency_ms = start.elapsed().as_millis() as u64;
                 let name = if info.agent_name.is_empty() {
                     target.label.clone()
@@ -1549,6 +1579,7 @@ fn test_curator_engine_with_model(
     } else {
         match probe_binary_version(&bin_path, &target.env) {
             Some(ver) => {
+                let _ = EngineCooldownStore::clear(&store, Some(&target.id));
                 let latency_ms = start.elapsed().as_millis() as u64;
                 Ok(CuratorEngineTestResult {
                     engine_id: target.id,
@@ -1869,78 +1900,33 @@ pub fn resolve_quality_engine(
     store: &SevoStore,
     engine_override: Option<&str>,
 ) -> Result<CuratorEngineInfo, String> {
-    let settings = store.get_automation_settings().unwrap_or_default();
-    let engines = list_curator_engines(store)?;
-
-    let explicit = engine_override.map(str::trim).filter(|s| !s.is_empty());
-    let mut chosen = if let Some(req_id) = explicit {
-        engines
-            .iter()
-            .find(|e| e.id.eq_ignore_ascii_case(req_id) && e.available)
-            .cloned()
-            .ok_or_else(|| format!("指定的模型连接 `{req_id}` 不可用，请检查配置与本机状态"))?
-    } else if !settings.quality_engine_id.trim().is_empty() {
-        engines
-            .iter()
-            .find(|e| e.id.eq_ignore_ascii_case(settings.quality_engine_id.trim()) && e.available)
-            .cloned()
-            .or_else(|| engines.iter().find(|e| e.preferred && e.available).cloned())
-            .or_else(|| engines.iter().find(|e| e.available).cloned())
-            .ok_or_else(|| {
-                "尚未检测到可用的模型连接，请在「采集与接入 → 模型与引擎」中配置本机 CLI 或 HTTP API"
-                    .to_string()
-            })?
-    } else {
-        engines
-            .iter()
-            .find(|e| e.preferred && e.available)
-            .cloned()
-            .or_else(|| engines.iter().find(|e| e.available).cloned())
-            .ok_or_else(|| {
-                "尚未检测到可用的模型连接，请在「采集与接入 → 模型与引擎」中配置本机 CLI 或 HTTP API"
-                    .to_string()
-            })?
-    };
-
-    if explicit.is_none() && !settings.quality_model.trim().is_empty() {
-        chosen.model = settings.quality_model.trim().to_string();
-    }
-    if explicit.is_none() && !settings.quality_reasoning_effort.trim().is_empty() {
-        chosen.reasoning_effort = settings.quality_reasoning_effort.trim().to_string();
-    }
-    Ok(chosen)
+    let chain = resolve_slot_chain(store, SlotRole::Quality, engine_override)?;
+    let now = chrono::Utc::now().timestamp();
+    let cooldowns = EngineCooldownStore::load_entries_at(store, now);
+    let (ordered, _) = super::fallback::order_candidates_for_dispatch(&chain, &cooldowns, now);
+    ordered
+        .into_iter()
+        .next()
+        .or_else(|| chain.into_iter().next())
+        .ok_or_else(|| {
+            "尚未检测到可用的模型连接，请在「采集与接入 → 模型与引擎」中配置本机 CLI 或 HTTP API"
+                .to_string()
+        })
 }
 
-/// 解析「快模型（批量初筛）」槽位：读取 `fast_engine_id + fast_model`；未指定连接时自动复用高质量模型连接。
+/// 解析「快模型（批量初筛）」槽位：按 `fast_slots`（为空时跟随 `quality_slots`）返回当前首项可用连接。
 pub fn resolve_fast_engine(store: &SevoStore) -> Result<CuratorEngineInfo, String> {
-    let settings = store.get_automation_settings().unwrap_or_default();
-    let engines = list_curator_engines(store)?;
-
-    let mut chosen = if !settings.fast_engine_id.trim().is_empty() {
-        engines
-            .iter()
-            .find(|e| e.id.eq_ignore_ascii_case(settings.fast_engine_id.trim()) && e.available)
-            .cloned()
-            .or_else(|| resolve_quality_engine(store, None).ok())
-    } else {
-        resolve_quality_engine(store, None).ok()
-    }
-    .ok_or_else(|| {
-        "尚未检测到可用的模型连接，请在「采集与接入 → 模型与引擎」中配置本机 CLI 或 HTTP API"
-            .to_string()
-    })?;
-
-    if !settings.fast_model.trim().is_empty() {
-        chosen.model = settings.fast_model.trim().to_string();
-    } else if settings.fast_engine_id.trim().is_empty() && !settings.quality_model.trim().is_empty()
-    {
-        chosen.model = settings.quality_model.trim().to_string();
-    }
-    if !settings.fast_reasoning_effort.trim().is_empty() {
-        chosen.reasoning_effort = settings.fast_reasoning_effort.trim().to_string();
-    } else if settings.fast_engine_id.trim().is_empty() {
-        chosen.reasoning_effort = settings.quality_reasoning_effort.trim().to_string();
-    }
-    Ok(chosen)
+    let chain = resolve_slot_chain(store, SlotRole::Fast, None)?;
+    let now = chrono::Utc::now().timestamp();
+    let cooldowns = EngineCooldownStore::load_entries_at(store, now);
+    let (ordered, _) = super::fallback::order_candidates_for_dispatch(&chain, &cooldowns, now);
+    ordered
+        .into_iter()
+        .next()
+        .or_else(|| chain.into_iter().next())
+        .ok_or_else(|| {
+            "尚未检测到可用的模型连接，请在「采集与接入 → 模型与引擎」中配置本机 CLI 或 HTTP API"
+                .to_string()
+        })
 }
 

@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
     AutomationRunLog, AutomationSettings, CuratorEngineConfigInput, CuratorModelOption,
-    Overview,
+    ModelSlotTarget, Overview,
 };
 #[cfg(test)]
 use crate::seed::{seed_notes, seed_proposals};
@@ -1056,7 +1056,7 @@ impl SevoStore {
         }
     }
 
-    fn get_setting(&self, key: &str, default_val: &str) -> Result<String, String> {
+    pub(crate) fn get_setting(&self, key: &str, default_val: &str) -> Result<String, String> {
         let val: Option<String> = self
             .conn
             .query_row(
@@ -1069,7 +1069,7 @@ impl SevoStore {
         Ok(val.unwrap_or_else(|| default_val.to_string()))
     }
 
-    fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+    pub(crate) fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
         self.conn
             .execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -1240,13 +1240,118 @@ impl SevoStore {
     }
 
 
+    fn normalize_reasoning_effort(raw: &str) -> String {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => "off".to_string(),
+            "low" => "low".to_string(),
+            "medium" => "medium".to_string(),
+            "high" => "high".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn sanitize_slot_chain(slots: &[ModelSlotTarget]) -> Vec<ModelSlotTarget> {
+        let mut out: Vec<ModelSlotTarget> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for slot in slots {
+            let engine_id = slot.engine_id.trim().to_string();
+            if engine_id.is_empty() {
+                continue;
+            }
+            let model = slot.model.trim().to_string();
+            let reasoning_effort = Self::normalize_reasoning_effort(&slot.reasoning_effort);
+            let key = (engine_id.to_ascii_lowercase(), model.to_ascii_lowercase());
+            if seen.insert(key) {
+                out.push(ModelSlotTarget {
+                    engine_id,
+                    model,
+                    reasoning_effort,
+                });
+                if out.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     pub fn get_automation_settings(&self) -> Result<AutomationSettings, String> {
         let raw = self.get_setting("automation_settings", "")?;
         if raw.trim().is_empty() {
             return Ok(AutomationSettings::default());
         }
+        let val: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(_) => return Ok(AutomationSettings::default()),
+        };
         let mut settings: AutomationSettings =
-            serde_json::from_str(&raw).unwrap_or_else(|_| AutomationSettings::default());
+            serde_json::from_value(val.clone()).unwrap_or_else(|_| AutomationSettings::default());
+
+        // 一次性平滑读取迁移：将旧版标量字段迁入 quality_slots / fast_slots
+        if val.get("qualitySlots").is_none() {
+            let q_id = val
+                .get("qualityEngineId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !q_id.is_empty() {
+                let q_model = val
+                    .get("qualityModel")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let q_effort = val
+                    .get("qualityReasoningEffort")
+                    .and_then(|v| v.as_str())
+                    .map(Self::normalize_reasoning_effort)
+                    .unwrap_or_default();
+                settings.quality_slots = vec![ModelSlotTarget {
+                    engine_id: q_id.to_string(),
+                    model: q_model,
+                    reasoning_effort: q_effort,
+                }];
+            }
+        }
+
+        if val.get("fastSlots").is_none() {
+            let f_id = val
+                .get("fastEngineId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let f_model = val
+                .get("fastModel")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let f_effort = val
+                .get("fastReasoningEffort")
+                .and_then(|v| v.as_str())
+                .map(Self::normalize_reasoning_effort)
+                .unwrap_or_default();
+            if !f_id.is_empty() {
+                settings.fast_slots = vec![ModelSlotTarget {
+                    engine_id: f_id.to_string(),
+                    model: f_model,
+                    reasoning_effort: f_effort,
+                }];
+            } else if (!f_model.is_empty() || !f_effort.is_empty())
+                && !settings.quality_slots.is_empty()
+            {
+                let base_id = settings.quality_slots[0].engine_id.clone();
+                settings.fast_slots = vec![ModelSlotTarget {
+                    engine_id: base_id,
+                    model: f_model,
+                    reasoning_effort: f_effort,
+                }];
+            }
+        }
+
+        settings.quality_slots = Self::sanitize_slot_chain(&settings.quality_slots);
+        settings.fast_slots = Self::sanitize_slot_chain(&settings.fast_slots);
+
         if settings.mode == "triage_only" {
             settings.mode = "autonomous".to_string();
         } else if !matches!(
@@ -1265,27 +1370,19 @@ impl SevoStore {
             _ => "manual",
         }
         .to_string();
-        let quality_engine_id = settings.quality_engine_id.trim().to_string();
-        let normalize_effort = |raw: &str| -> String {
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "off" | "none" => "off".to_string(),
-                "low" => "low".to_string(),
-                "medium" => "medium".to_string(),
-                "high" => "high".to_string(),
-                _ => String::new(),
-            }
-        };
+        let quality_slots = Self::sanitize_slot_chain(&settings.quality_slots);
+        let fast_slots = Self::sanitize_slot_chain(&settings.fast_slots);
+        let primary_quality_id = quality_slots
+            .first()
+            .map(|s| s.engine_id.clone())
+            .unwrap_or_default();
         let clamped = AutomationSettings {
             mode,
             scan_interval_mins: settings.scan_interval_mins.clamp(5, 24 * 60),
             auto_sync_enabled: settings.auto_sync_enabled,
             auto_sync_interval_mins: settings.auto_sync_interval_mins.clamp(5, 24 * 60),
-            quality_engine_id: quality_engine_id.clone(),
-            quality_model: settings.quality_model.trim().to_string(),
-            quality_reasoning_effort: normalize_effort(&settings.quality_reasoning_effort),
-            fast_engine_id: settings.fast_engine_id.trim().to_string(),
-            fast_model: settings.fast_model.trim().to_string(),
-            fast_reasoning_effort: normalize_effort(&settings.fast_reasoning_effort),
+            quality_slots,
+            fast_slots,
             max_triage_batches_per_run: settings.max_triage_batches_per_run.clamp(1, 20),
             min_clues_to_curate: settings.min_clues_to_curate.clamp(1, 20),
             max_curate_batches_per_run: settings.max_curate_batches_per_run.clamp(1, 10),
@@ -1294,8 +1391,8 @@ impl SevoStore {
         let raw = serde_json::to_string(&clamped)
             .map_err(|e| format!("序列化后台自动化设置失败: {e}"))?;
         self.set_setting("automation_settings", &raw)?;
-        if !quality_engine_id.is_empty() {
-            let _ = self.set_setting("curator_default_engine", &quality_engine_id);
+        if !primary_quality_id.is_empty() {
+            let _ = self.set_setting("curator_default_engine", &primary_quality_id);
         }
         Ok(())
     }
@@ -1465,7 +1562,23 @@ impl SevoStore {
         let clean = engine_id.trim();
         self.set_setting("curator_default_engine", clean)?;
         if let Ok(mut auto) = self.get_automation_settings() {
-            auto.quality_engine_id = clean.to_string();
+            if clean.is_empty() {
+                if !auto.quality_slots.is_empty() {
+                    auto.quality_slots.remove(0);
+                }
+            } else if auto.quality_slots.is_empty() {
+                auto.quality_slots.push(ModelSlotTarget {
+                    engine_id: clean.to_string(),
+                    model: String::new(),
+                    reasoning_effort: String::new(),
+                });
+            } else if !auto.quality_slots[0].engine_id.eq_ignore_ascii_case(clean) {
+                auto.quality_slots[0] = ModelSlotTarget {
+                    engine_id: clean.to_string(),
+                    model: String::new(),
+                    reasoning_effort: String::new(),
+                };
+            }
             let _ = self.save_automation_settings(&auto);
         }
         Ok(())

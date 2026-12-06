@@ -16,7 +16,8 @@ use crate::models::{
 use crate::skill_hub;
 use crate::store::{parse_local_datetime, truncate_chars, SevoStore};
 use super::*;
-use super::engines::{invoke_curator_cli, resolve_fast_engine, resolve_quality_engine, save_editor_error_log};
+use super::engines::{resolve_fast_engine, resolve_quality_engine, save_editor_error_log};
+use super::fallback::{invoke_with_fallback, FallbackChunkCallback, SlotRole};
 use super::skills_and_projects::sanitize_generated_skill_slug;
 
 pub(crate) fn normalize_whole_note_merge_fields(
@@ -1087,23 +1088,22 @@ pub fn curate_clues_with_cli(
 
     // 流式分块回调：将引擎原始输出增量推送到前端
     let total_chars = Arc::new(AtomicUsize::new(0));
-    let on_chunk: Option<StreamChunkCallback> = progress.as_ref().map(|sink| {
+    let on_chunk: Option<FallbackChunkCallback> = progress.as_ref().map(|sink| {
         let sink = sink.clone();
         let run_id = run_id.clone();
-        let engine_label = engine_label.clone();
         let total_chars = total_chars.clone();
-        Arc::new(move |chunk: &str| {
+        Arc::new(move |active_engine_label: &str, chunk: &str| {
             let total = total_chars.fetch_add(chunk.chars().count(), Ordering::SeqCst)
                 + chunk.chars().count();
             sink(CurateProgressEvent {
                 run_id: run_id.clone(),
                 phase: "streaming".to_string(),
-                engine: engine_label.clone(),
+                engine: active_engine_label.to_string(),
                 message: "正在流式生成审编结果…".to_string(),
                 chunk: chunk.to_string(),
                 total_chars: total,
             });
-        }) as StreamChunkCallback
+        }) as FallbackChunkCallback
     });
 
     emit_phase(
@@ -1113,26 +1113,26 @@ pub fn curate_clues_with_cli(
         0,
     );
 
-    let (raw_stdout, raw_stderr) = match invoke_curator_cli(
-        &chosen_engine,
+    let inv_out = invoke_with_fallback(
+        &data_dir,
+        &store,
+        SlotRole::Quality,
+        engine.as_deref(),
         &temp_dir,
         &schema_path,
         &schema_compact,
         &prompt,
         on_chunk,
         cancel.clone(),
-    ) {
-        Ok(out) => out,
-        Err(err) => {
-            if !err.contains("已手动取消") {
-                save_editor_error_log(&data_dir, &chosen_engine.id, &err);
-            }
-            return Err(err);
-        }
-    };
+    )?;
+    let chosen_engine = inv_out.engine_used;
+    let engine_used = inv_out.engine_display;
+    let switched_from = inv_out.switched_from;
+    let raw_stdout = inv_out.raw_stdout;
+    let raw_stderr = inv_out.raw_stderr;
 
     emit_phase(
-        &engine_label,
+        &engine_used,
         "parsing",
         "引擎输出完成，正在校验并落盘提案…",
         total_chars.load(Ordering::SeqCst),
@@ -1157,6 +1157,9 @@ pub fn curate_clues_with_cli(
     let mut created_proposal_ids: Vec<String> = Vec::new();
     let mut dismissed_count = 0usize;
     let mut warnings: Vec<String> = Vec::new();
+    if let Some(ref from) = switched_from {
+        warnings.push(format!("主用 {from} 受限，已自动切换至 {engine_used}"));
+    }
 
     for action in parsed.actions {
         let valid_cids: Vec<String> = action
@@ -1426,17 +1429,12 @@ pub fn curate_clues_with_cli(
         }
     }
 
-    let engine_used = if chosen_engine.model.trim().is_empty() {
-        chosen_engine.id
-    } else {
-        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
-    };
-
     Ok(CurateResult {
         processed_count: processed_ids.len(),
         created_proposal_count: created_proposal_ids.len(),
         dismissed_count,
         engine_used,
+        switched_from,
         created_proposal_ids,
         warnings,
     })
@@ -1706,6 +1704,7 @@ pub fn triage_pending_clues_with_progress(
                 kept_count: 0,
                 dismissed_count: pre_dismissed_count,
                 engine_used: "rule-filter".to_string(),
+                switched_from: None,
                 warnings: Vec::new(),
             });
         }
@@ -1843,8 +1842,11 @@ pub fn triage_pending_clues_with_progress(
         30,
     );
 
-    let (raw_out, raw_err) = match invoke_curator_cli(
-        &chosen_engine,
+    let inv_out = match invoke_with_fallback(
+        &data_dir,
+        &store,
+        SlotRole::Fast,
+        None,
         &tmp_dir,
         &schema_path,
         &schema_compact,
@@ -1854,11 +1856,15 @@ pub fn triage_pending_clues_with_progress(
     ) {
         Ok(res) => res,
         Err(err) => {
-            save_editor_error_log(&data_dir, &chosen_engine.id, &err);
             emit("error", &engine_used, err.clone(), 0, batch_total, 0, 0, 100);
             return Err(err);
         }
     };
+    let chosen_engine = inv_out.engine_used;
+    let engine_used = inv_out.engine_display;
+    let switched_from = inv_out.switched_from;
+    let raw_out = inv_out.raw_stdout;
+    let raw_err = inv_out.raw_stderr;
 
     emit(
         "parsing",
@@ -1894,6 +1900,9 @@ pub fn triage_pending_clues_with_progress(
     let mut kept_count = 0usize;
     let mut dismissed_count = 0usize;
     let mut warnings = Vec::new();
+    if let Some(ref from) = switched_from {
+        warnings.push(format!("主用 {from} 受限，已自动切换至 {engine_used}"));
+    }
 
     for dec in parsed.decisions {
         let cid = dec.clue_id.trim();
@@ -2009,6 +2018,7 @@ pub fn triage_pending_clues_with_progress(
         kept_count,
         dismissed_count: total_dismissed,
         engine_used,
+        switched_from,
         warnings,
     })
 }

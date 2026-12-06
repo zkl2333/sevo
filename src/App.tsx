@@ -662,6 +662,7 @@ export default function App() {
               activeSubTab={settingsSubTab}
               onSubTabChange={setSettingsSubTab}
               curatorEngines={ws.curatorEngines}
+              engineCooldowns={ws.engineCooldowns}
               discoveringEngineIds={ws.discoveringEngineIds}
               refreshingEngines={ws.refreshingEngines}
               savingEngine={ws.savingEngine}
@@ -687,6 +688,7 @@ export default function App() {
               onDeleteCuratorEngine={ws.handleDeleteCuratorEngine}
               onSetDefaultCuratorEngine={ws.handleSetDefaultCuratorEngine}
               onTestCuratorEngine={ws.handleTestCuratorEngine}
+              onClearEngineCooldown={ws.handleClearEngineCooldown}
               onNotify={showToast}
             />
           )}

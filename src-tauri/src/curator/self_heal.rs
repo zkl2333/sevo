@@ -17,7 +17,8 @@ use crate::rsi;
 use crate::skill_hub;
 use crate::store::{truncate_chars, SevoStore};
 use super::*;
-use super::engines::{invoke_curator_cli, resolve_quality_engine, save_editor_error_log};
+use super::engines::{resolve_quality_engine, save_editor_error_log};
+use super::fallback::{invoke_with_fallback, resolve_slot_chain, SlotRole};
 use super::skills_and_projects::sanitize_generated_skill_slug;
 use super::triage_and_curate::{
     collect_repo_agent_docs_digest, extract_json_object_slice, normalize_whole_note_merge_fields,
@@ -1122,7 +1123,7 @@ pub fn self_heal_rsi_note(
         return Err("共享只读副本不支持直接修订，请在原个人笔记中修订后推送".to_string());
     }
 
-    let chosen_engine = resolve_quality_engine(&store, preferred_engine)?;
+    let _ = resolve_slot_chain(&store, SlotRole::Quality, preferred_engine)?;
 
     // 收集该项目绑定的有效本地目录，便于引擎核对当前真实源码
     let mut repo_dirs: Vec<String> = Vec::new();
@@ -1476,19 +1477,23 @@ pub fn self_heal_rsi_note(
     let schema_path = temp_dir.join("self_heal_schema.json");
     fs::write(&schema_path, &schema_pretty).map_err(|e| format!("写入 Schema 文件失败: {e}"))?;
 
-    let (raw_stdout, raw_stderr) = invoke_curator_cli(
-        &chosen_engine,
+    let inv_out = invoke_with_fallback(
+        &data_dir,
+        &store,
+        SlotRole::Quality,
+        preferred_engine,
         &temp_dir,
         &schema_path,
         &schema_compact,
         &prompt,
         None,
         None,
-    )
-    .map_err(|err| {
-        save_editor_error_log(&data_dir, &chosen_engine.id, &err);
-        err
-    })?;
+    )?;
+    let chosen_engine = inv_out.engine_used;
+    let engine_used = inv_out.engine_display;
+    let switched_from = inv_out.switched_from;
+    let raw_stdout = inv_out.raw_stdout;
+    let raw_stderr = inv_out.raw_stderr;
 
     let parsed = parse_self_heal_output(&raw_stdout).map_err(|err| {
         save_editor_error_log(
@@ -1498,12 +1503,6 @@ pub fn self_heal_rsi_note(
         );
         format!("{err}（原始输出已保存至 logs/editor_last_error.txt）")
     })?;
-
-    let engine_used = if chosen_engine.model.trim().is_empty() {
-        chosen_engine.id.clone()
-    } else {
-        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
-    };
     let decision = parsed.decision.trim().to_ascii_lowercase();
     let record_fingerprint = || match heal_kind {
         "stale_anchor" => {
@@ -1573,6 +1572,7 @@ pub fn self_heal_rsi_note(
             title: note.title,
             project: note.project,
             engine_used,
+            switched_from,
             action: "still_valid".to_string(),
             summary,
         });
@@ -1631,6 +1631,7 @@ pub fn self_heal_rsi_note(
             title: proposal.title,
             project: proposal.project,
             engine_used,
+            switched_from,
             action: "promote_skill".to_string(),
             summary: scene,
         });
@@ -1685,6 +1686,7 @@ pub fn self_heal_rsi_note(
             title: submit_res.proposal.title,
             project: sec.project.clone(),
             engine_used,
+            switched_from,
             action: "delete_proposed".to_string(),
             summary: scene,
         });
@@ -1751,6 +1753,7 @@ pub fn self_heal_rsi_note(
             title: submit_res.proposal.title,
             project: note.project,
             engine_used,
+            switched_from,
             action: "delete_proposed".to_string(),
             summary: scene,
         });
@@ -1915,6 +1918,7 @@ pub fn self_heal_rsi_note(
         title: submit_res.proposal.title,
         project: note.project,
         engine_used,
+        switched_from,
         action: result_action.to_string(),
         summary: scene,
     })
@@ -2095,6 +2099,7 @@ pub struct AutoSelfHealPassResult {
     pub auto_rolled_back_count: usize,
     pub verified_count: usize,
     pub engine_used: String,
+    pub switched_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2104,6 +2109,7 @@ pub struct ObservationAuditPassResult {
     pub refined_count: usize,
     pub ignored_count: usize,
     pub engine_used: String,
+    pub switched_from: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2265,7 +2271,7 @@ fn run_observation_audit_pass_with_store(
         return Ok(out);
     }
 
-    if let Ok(chosen_engine) = resolve_quality_engine(store, None) {
+    if resolve_slot_chain(store, SlotRole::Quality, None).is_ok() {
         let _guard = SingleFlightGuard::acquire_labeled("复核近期自动变更")?;
         let schema = observation_audit_schema();
         let schema_pretty = serde_json::to_string_pretty(&schema)
@@ -2284,12 +2290,6 @@ fn run_observation_audit_pass_with_store(
         fs::write(&schema_path, &schema_pretty)
             .map_err(|e| format!("写入观察复核 Schema 文件失败: {e}"))?;
 
-        out.engine_used = if chosen_engine.model.trim().is_empty() {
-            chosen_engine.id.clone()
-        } else {
-            format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
-        };
-
         let mut rolled_back_proposals: HashSet<String> = HashSet::new();
         let mut audited = 0usize;
 
@@ -2302,8 +2302,11 @@ fn run_observation_audit_pass_with_store(
             }
 
             let prompt = build_observation_audit_prompt(&cand);
-            let (raw_stdout, raw_stderr) = match invoke_curator_cli(
-                &chosen_engine,
+            let inv_out = match invoke_with_fallback(
+                data_dir,
+                store,
+                SlotRole::Quality,
+                None,
                 &temp_dir,
                 &schema_path,
                 &schema_compact,
@@ -2313,13 +2316,19 @@ fn run_observation_audit_pass_with_store(
             ) {
                 Ok(res) => res,
                 Err(err) => {
-                    save_editor_error_log(data_dir, &chosen_engine.id, &err);
                     if audited == 0 {
                         return Err(err);
                     }
                     break;
                 }
             };
+            let chosen_engine = inv_out.engine_used;
+            out.engine_used = inv_out.engine_display;
+            if inv_out.switched_from.is_some() {
+                out.switched_from = inv_out.switched_from;
+            }
+            let raw_stdout = inv_out.raw_stdout;
+            let raw_stderr = inv_out.raw_stderr;
 
             let parsed = match parse_observation_audit_output(&raw_stdout) {
                 Ok(p) => p,
@@ -2485,12 +2494,14 @@ pub fn run_autonomous_rsi_self_heal_pass(
     let mut obs_rolled_back = 0usize;
     let mut obs_verified = 0usize;
     let mut obs_engine_used = String::new();
+    let mut obs_switched_from = None;
     if let Ok(audit_res) =
         run_observation_audit_pass_with_store(&data_dir, &store, max_items.max(4), cancel.clone())
     {
         obs_rolled_back = audit_res.rolled_back_count;
         obs_verified = audit_res.verified_count;
         obs_engine_used = audit_res.engine_used;
+        obs_switched_from = audit_res.switched_from;
     }
 
     let has_quality_engine = resolve_quality_engine(&store, None).is_ok();
@@ -2499,6 +2510,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
             auto_rolled_back_count: obs_rolled_back,
             verified_count: obs_verified,
             engine_used: obs_engine_used,
+            switched_from: obs_switched_from,
             ..Default::default()
         });
     }
@@ -2512,6 +2524,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
             auto_rolled_back_count: obs_rolled_back,
             verified_count: obs_verified,
             engine_used: obs_engine_used,
+            switched_from: obs_switched_from,
             ..Default::default()
         });
     }
@@ -2809,6 +2822,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
         auto_rolled_back_count: obs_rolled_back,
         verified_count: obs_verified,
         engine_used: obs_engine_used,
+        switched_from: obs_switched_from,
         ..Default::default()
     };
     let mut processed = 0usize;
@@ -2866,6 +2880,9 @@ pub fn run_autonomous_rsi_self_heal_pass(
                 store.record_auto_heal_fingerprint(&fp);
                 if !heal_res.engine_used.is_empty() {
                     out.engine_used = heal_res.engine_used;
+                }
+                if heal_res.switched_from.is_some() {
+                    out.switched_from = heal_res.switched_from;
                 }
                 if heal_res.action == "still_valid" {
                     out.silent_resolved_count += 1;

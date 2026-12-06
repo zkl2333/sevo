@@ -15,7 +15,8 @@ use crate::rsi;
 use crate::skill_hub;
 use crate::store::{truncate_chars, SevoStore};
 use super::*;
-use super::engines::{invoke_curator_cli, resolve_quality_engine, save_editor_error_log};
+use super::engines::save_editor_error_log;
+use super::fallback::{invoke_with_fallback, resolve_slot_chain, SlotRole};
 use super::triage_and_curate::{extract_json_object_slice, strip_code_fences};
 
 #[derive(Debug, Deserialize)]
@@ -180,7 +181,7 @@ pub fn self_heal_rsi_skill(
     let store = SevoStore::open(data_dir.clone())?;
     let clean_slug = slug.trim().to_ascii_lowercase();
     let detail = skill_hub::read_workflow_skill(&data_dir, &clean_slug)?;
-    let chosen_engine = resolve_quality_engine(&store, preferred_engine)?;
+    let _ = resolve_slot_chain(&store, SlotRole::Quality, preferred_engine)?;
 
     let mut repo_dirs: Vec<String> = Vec::new();
     if let Ok(groups) = store.list_project_mappings() {
@@ -290,19 +291,23 @@ pub fn self_heal_rsi_skill(
     let schema_path = temp_dir.join("skill_heal_schema.json");
     fs::write(&schema_path, &schema_pretty).map_err(|e| format!("写入 Schema 文件失败: {e}"))?;
 
-    let (raw_stdout, raw_stderr) = invoke_curator_cli(
-        &chosen_engine,
+    let inv_out = invoke_with_fallback(
+        &data_dir,
+        &store,
+        SlotRole::Quality,
+        preferred_engine,
         &temp_dir,
         &schema_path,
         &schema_compact,
         &prompt,
         None,
         None,
-    )
-    .map_err(|err| {
-        save_editor_error_log(&data_dir, &chosen_engine.id, &err);
-        err
-    })?;
+    )?;
+    let chosen_engine = inv_out.engine_used;
+    let engine_used = inv_out.engine_display;
+    let switched_from = inv_out.switched_from;
+    let raw_stdout = inv_out.raw_stdout;
+    let raw_stderr = inv_out.raw_stderr;
 
     let parsed = parse_skill_heal_output(&raw_stdout).map_err(|err| {
         save_editor_error_log(
@@ -358,17 +363,12 @@ pub fn self_heal_rsi_skill(
         },
     )?;
 
-    let engine_used = if chosen_engine.model.trim().is_empty() {
-        chosen_engine.id
-    } else {
-        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
-    };
-
     Ok(SelfHealResult {
         proposal_id: proposal.id,
         title: proposal.title,
         project: proposal.project,
         engine_used,
+        switched_from,
         action: "updated".to_string(),
         summary: scene,
     })
@@ -383,7 +383,7 @@ pub fn synthesize_workflow_skill(
 ) -> Result<SelfHealResult, String> {
     let _guard = SingleFlightGuard::acquire_labeled("总结工作流 Skill")?;
     let store = SevoStore::open(data_dir.clone())?;
-    let chosen_engine = resolve_quality_engine(&store, preferred_engine)?;
+    let _ = resolve_slot_chain(&store, SlotRole::Quality, preferred_engine)?;
 
     let project_filter = project
         .map(str::trim)
@@ -494,19 +494,23 @@ pub fn synthesize_workflow_skill(
     let schema_path = temp_dir.join("skill_synth_schema.json");
     fs::write(&schema_path, &schema_pretty).map_err(|e| format!("写入 Schema 文件失败: {e}"))?;
 
-    let (raw_stdout, raw_stderr) = invoke_curator_cli(
-        &chosen_engine,
+    let inv_out = invoke_with_fallback(
+        &data_dir,
+        &store,
+        SlotRole::Quality,
+        preferred_engine,
         &temp_dir,
         &schema_path,
         &schema_compact,
         &prompt,
         None,
         None,
-    )
-    .map_err(|err| {
-        save_editor_error_log(&data_dir, &chosen_engine.id, &err);
-        err
-    })?;
+    )?;
+    let chosen_engine = inv_out.engine_used;
+    let engine_used = inv_out.engine_display;
+    let switched_from = inv_out.switched_from;
+    let raw_stdout = inv_out.raw_stdout;
+    let raw_stderr = inv_out.raw_stderr;
 
     let parsed = parse_synthesize_skill_output(&raw_stdout).map_err(|err| {
         save_editor_error_log(
@@ -584,17 +588,12 @@ pub fn synthesize_workflow_skill(
         },
     )?;
 
-    let engine_used = if chosen_engine.model.trim().is_empty() {
-        chosen_engine.id
-    } else {
-        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
-    };
-
     Ok(SelfHealResult {
         proposal_id: proposal.id,
         title: proposal.title,
         project: proposal.project,
         engine_used,
+        switched_from,
         action: if kind == "新增" {
             "created".to_string()
         } else {
@@ -812,7 +811,7 @@ pub fn suggest_project_organization(
         });
     }
 
-    let chosen_engine = resolve_quality_engine(&store, engine.as_deref())?;
+    let _ = resolve_slot_chain(&store, SlotRole::Quality, engine.as_deref())?;
 
     let mapped_names: HashSet<&str> = mappings.iter().map(|g| g.project.as_str()).collect();
     let unmapped_projects: Vec<&String> = all_projects
@@ -869,21 +868,22 @@ pub fn suggest_project_organization(
     fs::write(&schema_path, &schema_compact)
         .map_err(|e| format!("写入项目整理 Schema 失败: {e}"))?;
 
-    let (raw_out, raw_err) = match invoke_curator_cli(
-        &chosen_engine,
+    let inv_out = invoke_with_fallback(
+        &data_dir,
+        &store,
+        SlotRole::Quality,
+        engine.as_deref(),
         &tmp_dir,
         &schema_path,
         &schema_compact,
         &prompt,
         None,
         None,
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            save_editor_error_log(&data_dir, &chosen_engine.id, &err);
-            return Err(err);
-        }
-    };
+    )?;
+    let chosen_engine = inv_out.engine_used;
+    let engine_used = inv_out.engine_display;
+    let raw_out = inv_out.raw_stdout;
+    let raw_err = inv_out.raw_stderr;
 
     let parsed = match parse_project_organize_output(&raw_out) {
         Ok(p) => p,
@@ -903,12 +903,6 @@ pub fn suggest_project_organization(
 
     let suggestions =
         sanitize_project_organize_suggestions(parsed.suggestions, &discovered_repos, &existing_project_set);
-
-    let engine_used = if chosen_engine.model.trim().is_empty() {
-        chosen_engine.id
-    } else {
-        format!("{} ({})", chosen_engine.id, chosen_engine.model.trim())
-    };
 
     let summary = if !parsed.summary.trim().is_empty() {
         truncate_chars(parsed.summary.trim(), 120)

@@ -549,6 +549,8 @@ pub struct TriageResult {
     pub kept_count: usize,
     pub dismissed_count: usize,
     pub engine_used: String,
+    #[serde(default)]
+    pub switched_from: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -559,6 +561,8 @@ pub struct CurateResult {
     pub created_proposal_count: usize,
     pub dismissed_count: usize,
     pub engine_used: String,
+    #[serde(default)]
+    pub switched_from: Option<String>,
     pub created_proposal_ids: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -893,6 +897,30 @@ fn default_max_pending_proposals() -> u32 {
     10
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSlotTarget {
+    #[serde(default)]
+    pub engine_id: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineCooldownInfo {
+    pub engine_id: String,
+    #[serde(default)]
+    pub model: String,
+    pub kind: String,
+    pub reason: String,
+    pub consecutive_failures: u32,
+    pub cooldown_until: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationSettings {
@@ -907,24 +935,12 @@ pub struct AutomationSettings {
     pub auto_sync_enabled: bool,
     #[serde(default = "default_sync_interval_mins")]
     pub auto_sync_interval_mins: u32,
-    /// 高质量模型（主力总编）引擎 ID；空表示自动选首个可用引擎
+    /// 高质量模型（主力总编）有序槽位链：第 0 项为主力，最多 3 项；空表示自动选首个可用连接
     #[serde(default)]
-    pub quality_engine_id: String,
-    /// 高质量模型 ID（空表示跟随引擎默认模型）
+    pub quality_slots: Vec<ModelSlotTarget>,
+    /// 快模型（批量初筛）有序槽位链：最多 3 项；为空表示跟随主力模型链
     #[serde(default)]
-    pub quality_model: String,
-    /// 高质量模型思考级别：`""`（默认）| `"off"` | `"low"` | `"medium"` | `"high"`
-    #[serde(default)]
-    pub quality_reasoning_effort: String,
-    /// 快模型（批量初筛）引擎 ID；空表示与高质量模型共用同一引擎
-    #[serde(default)]
-    pub fast_engine_id: String,
-    /// 快模型 ID（空表示跟随所选引擎默认模型）
-    #[serde(default)]
-    pub fast_model: String,
-    /// 快模型思考级别：`""`（默认）| `"off"` | `"low"` | `"medium"` | `"high"`
-    #[serde(default)]
-    pub fast_reasoning_effort: String,
+    pub fast_slots: Vec<ModelSlotTarget>,
     /// 单轮清仓最多连续执行的快模型初筛批次数（每批最多 25 条）
     #[serde(default = "default_max_triage_batches_per_run")]
     pub max_triage_batches_per_run: u32,
@@ -946,12 +962,8 @@ impl Default for AutomationSettings {
             scan_interval_mins: default_scan_interval_mins(),
             auto_sync_enabled: true,
             auto_sync_interval_mins: default_sync_interval_mins(),
-            quality_engine_id: String::new(),
-            quality_model: String::new(),
-            quality_reasoning_effort: String::new(),
-            fast_engine_id: String::new(),
-            fast_model: String::new(),
-            fast_reasoning_effort: String::new(),
+            quality_slots: Vec::new(),
+            fast_slots: Vec::new(),
             max_triage_batches_per_run: default_max_triage_batches_per_run(),
             min_clues_to_curate: default_min_clues_to_curate(),
             max_curate_batches_per_run: default_max_curate_batches_per_run(),
@@ -1101,6 +1113,8 @@ pub struct SelfHealResult {
     pub title: String,
     pub project: String,
     pub engine_used: String,
+    #[serde(default)]
+    pub switched_from: Option<String>,
     #[serde(default)]
     pub action: String,
     #[serde(default)]

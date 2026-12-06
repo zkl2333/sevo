@@ -369,10 +369,16 @@ fn test_e2e_dual_http_engines_triage_curate_and_restore() {
     // Configure symmetric dual model slots
     let settings = AutomationSettings {
         mode: "full_pipeline".to_string(),
-        quality_engine_id: "api-anthropic-e2e".to_string(),
-        quality_model: "claude-sonnet-4-6".to_string(),
-        fast_engine_id: "api-deepseek-e2e".to_string(),
-        fast_model: "deepseek-chat".to_string(),
+        quality_slots: vec![sevo_lib::models::ModelSlotTarget {
+            engine_id: "api-anthropic-e2e".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            reasoning_effort: String::new(),
+        }],
+        fast_slots: vec![sevo_lib::models::ModelSlotTarget {
+            engine_id: "api-deepseek-e2e".to_string(),
+            model: "deepseek-chat".to_string(),
+            reasoning_effort: String::new(),
+        }],
         ..AutomationSettings::default()
     };
     store.save_automation_settings(&settings).unwrap();
@@ -726,8 +732,11 @@ fn test_e2e_stale_anchor_three_state_self_heal() {
     store
         .save_automation_settings(&AutomationSettings {
             mode: "full_pipeline".to_string(),
-            quality_engine_id: "api-anthropic-stale-test".to_string(),
-            quality_model: "claude-sonnet-4-6".to_string(),
+            quality_slots: vec![sevo_lib::models::ModelSlotTarget {
+                engine_id: "api-anthropic-stale-test".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                reasoning_effort: String::new(),
+            }],
             ..AutomationSettings::default()
         })
         .unwrap();
@@ -953,8 +962,11 @@ fn test_autonomous_rsi_self_heal_pass_dedups_note_across_recurrence_and_dormant(
     store
         .save_automation_settings(&AutomationSettings {
             mode: "autonomous".to_string(),
-            quality_engine_id: "api-anthropic-dedup-test".to_string(),
-            quality_model: "claude-sonnet-4-6".to_string(),
+            quality_slots: vec![sevo_lib::models::ModelSlotTarget {
+                engine_id: "api-anthropic-dedup-test".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                reasoning_effort: String::new(),
+            }],
             ..AutomationSettings::default()
         })
         .unwrap();
@@ -1152,8 +1164,11 @@ fn test_e2e_observation_regression_auto_rollback_and_unrelated_promotion() {
     store
         .save_automation_settings(&AutomationSettings {
             mode: "autonomous".to_string(),
-            quality_engine_id: "api-anthropic-obs-e2e".to_string(),
-            quality_model: "claude-sonnet-4-6".to_string(),
+            quality_slots: vec![sevo_lib::models::ModelSlotTarget {
+                engine_id: "api-anthropic-obs-e2e".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                reasoning_effort: String::new(),
+            }],
             max_pending_proposals: 1,
             ..AutomationSettings::default()
         })

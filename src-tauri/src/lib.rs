@@ -26,11 +26,11 @@ use tauri::{Emitter, Manager, State};
 use crate::models::{
     ApproveResult, AutomationRunLog, AutomationRuntimeState, AutomationSettings, BootstrapPack,
     Clue, CurateProgressEvent, CurateResult, CuratorEngineConfigInput, CuratorEngineInfo,
-    CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DropClueInput, ImportFileInput, IngestState,
-    NoteDetail, NoteRevision, NoteSummary, Overview, P2pState, PairingTicketInfo,
-    ProjectOrganizePlan, ProjectRuleGroup, Proposal, PublishResult, RsiHealthReport,
-    SanitizeCluesResult, ScanSessionsResult, SelfCheckResult, SelfHealResult, SkillSyncState,
-    SyncPeerResult, TeamInboxItem, TeamState, TriageResult,
+    CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DropClueInput, EngineCooldownInfo,
+    ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary, Overview, P2pState,
+    PairingTicketInfo, ProjectOrganizePlan, ProjectRuleGroup, Proposal, PublishResult,
+    RsiHealthReport, SanitizeCluesResult, ScanSessionsResult, SelfCheckResult, SelfHealResult,
+    SkillSyncState, SyncPeerResult, TeamInboxItem, TeamState, TriageResult,
 };
 use crate::p2p::P2pManager;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -609,8 +609,22 @@ fn save_automation_settings(
 ) -> Result<AutomationSettings, String> {
     let saved = {
         let store = lock_store(&state)?;
+        let prev = store.get_automation_settings().ok();
         store.save_automation_settings(&settings)?;
-        store.get_automation_settings()?
+        let next = store.get_automation_settings()?;
+        if let Some(prev_cfg) = prev {
+            if prev_cfg.quality_slots != next.quality_slots {
+                for slot in prev_cfg.quality_slots.iter().chain(next.quality_slots.iter()) {
+                    let _ = curator::EngineCooldownStore::clear(&store, Some(&slot.engine_id));
+                }
+            }
+            if prev_cfg.fast_slots != next.fast_slots {
+                for slot in prev_cfg.fast_slots.iter().chain(next.fast_slots.iter()) {
+                    let _ = curator::EngineCooldownStore::clear(&store, Some(&slot.engine_id));
+                }
+            }
+        }
+        next
     };
     state.automation.reset_backoff();
     state.automation.wake_notify.notify_one();
@@ -851,7 +865,9 @@ async fn save_curator_engine(
     let automation = state.automation.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         let store = SevoStore::open(data_dir)?;
+        let eid = config.id.clone();
         store.save_curator_engine_override(&config)?;
+        let _ = curator::EngineCooldownStore::clear(&store, Some(&eid));
         curator::list_curator_engines(&store)
     })
     .await
@@ -929,6 +945,23 @@ async fn test_model_slot(
     tauri::async_runtime::spawn_blocking(move || curator::test_model_slot(data_dir, &role))
         .await
         .map_err(|e| format!("测试模型槽位异常: {e}"))?
+}
+
+#[tauri::command]
+fn list_engine_cooldowns(state: State<AppState>) -> Result<Vec<EngineCooldownInfo>, String> {
+    let store = lock_store(&state)?;
+    Ok(curator::EngineCooldownStore::list_active(&store))
+}
+
+#[tauri::command]
+fn clear_engine_cooldown(
+    state: State<AppState>,
+    engine_id: Option<String>,
+) -> Result<Vec<EngineCooldownInfo>, String> {
+    let store = lock_store(&state)?;
+    curator::EngineCooldownStore::clear(&store, engine_id.as_deref())?;
+    state.automation.reset_backoff();
+    Ok(curator::EngineCooldownStore::list_active(&store))
 }
 
 #[tauri::command]
@@ -1135,10 +1168,17 @@ async fn triage_clues(
             finished_at: finished_at.clone(),
             trigger: "manual_triage".to_string(),
             ok: true,
-            summary: format!(
-                "手动初筛 {} 条（留 {} / 归 {}）",
-                r.scanned_count, r.kept_count, r.dismissed_count
-            ),
+            summary: if r.switched_from.is_some() {
+                format!(
+                    "手动初筛 {} 条（留 {} / 归 {}） · 主用受限已切备用",
+                    r.scanned_count, r.kept_count, r.dismissed_count
+                )
+            } else {
+                format!(
+                    "手动初筛 {} 条（留 {} / 归 {}）",
+                    r.scanned_count, r.kept_count, r.dismissed_count
+                )
+            },
             scanned_added: 0,
             triaged_kept: r.kept_count,
             triaged_dismissed: r.dismissed_count,
@@ -1254,13 +1294,23 @@ async fn curate_clues(
             finished_at: finished_at.clone(),
             trigger: "manual_curate".to_string(),
             ok: true,
-            summary: if r.created_proposal_count > 0 {
-                format!(
-                    "手动提炼 {} 条线索 · 生成 {} 条待审提案",
-                    r.processed_count, r.created_proposal_count
-                )
-            } else {
-                format!("手动提炼 {} 条线索 · 归档 {} 条无需成稿", r.processed_count, r.dismissed_count)
+            summary: {
+                let base = if r.created_proposal_count > 0 {
+                    format!(
+                        "手动提炼 {} 条线索 · 生成 {} 条待审提案",
+                        r.processed_count, r.created_proposal_count
+                    )
+                } else {
+                    format!(
+                        "手动提炼 {} 条线索 · 归档 {} 条无需成稿",
+                        r.processed_count, r.dismissed_count
+                    )
+                };
+                if r.switched_from.is_some() {
+                    format!("{base} · 主用受限已切备用")
+                } else {
+                    base
+                }
             },
             scanned_added: 0,
             triaged_kept: 0,
@@ -1970,6 +2020,7 @@ pub fn run() {
                             let mut auto_rolled_back_count = 0usize;
                             let mut fast_engine_used = String::new();
                             let mut quality_engine_used = String::new();
+                            let mut fallback_switched = false;
                             let mut pause_note = String::new();
                             let mut run_error = String::new();
                             let mut busy_yielded = false;
@@ -2077,6 +2128,9 @@ pub fn run() {
                                             if !res.engine_used.is_empty() {
                                                 fast_engine_used = res.engine_used;
                                             }
+                                            if res.switched_from.is_some() {
+                                                fallback_switched = true;
+                                            }
                                             let _ = auto_app.emit("sevo:refresh", "auto");
                                             if res.kept_count == 0 && res.dismissed_count == 0 {
                                                 break;
@@ -2146,6 +2200,9 @@ pub fn run() {
                                         && quality_engine_used.is_empty()
                                     {
                                         quality_engine_used = audit_res.engine_used;
+                                    }
+                                    if audit_res.switched_from.is_some() {
+                                        fallback_switched = true;
                                     }
                                     if audit_res.rolled_back_count > 0
                                         || audit_res.verified_count > 0
@@ -2266,6 +2323,9 @@ pub fn run() {
                                             if !res.engine_used.is_empty() {
                                                 quality_engine_used = res.engine_used;
                                             }
+                                            if res.switched_from.is_some() {
+                                                fallback_switched = true;
+                                            }
                                             if settings.mode == "autonomous" {
                                                 run_autonomous_gate(
                                                     &store_auto,
@@ -2352,6 +2412,9 @@ pub fn run() {
                                         {
                                             quality_engine_used = heal_res.engine_used;
                                         }
+                                        if heal_res.switched_from.is_some() {
+                                            fallback_switched = true;
+                                        }
                                         if settings.mode == "autonomous" {
                                             run_autonomous_gate(
                                                 &store_auto,
@@ -2398,6 +2461,9 @@ pub fn run() {
                             }
                             if auto_rolled_back_count > 0 {
                                 parts.push(format!("自动回退 {auto_rolled_back_count} 项"));
+                            }
+                            if fallback_switched {
+                                parts.push("主用受限已切备用".to_string());
                             }
                             if !pause_note.is_empty() {
                                 parts.push(pause_note.clone());
@@ -2674,6 +2740,8 @@ pub fn run() {
             discover_curator_engine_models,
             test_curator_engine,
             test_model_slot,
+            list_engine_cooldowns,
+            clear_engine_cooldown,
             triage_clues,
             curate_clues,
             cancel_curate,

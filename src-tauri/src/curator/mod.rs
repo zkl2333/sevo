@@ -215,6 +215,7 @@ pub(super) fn apply_no_window(cmd: &mut Command) {
 }
 
 mod engines;
+mod fallback;
 mod triage_and_curate;
 mod self_heal;
 mod skills_and_projects;
@@ -224,6 +225,11 @@ mod tests;
 pub use engines::{
     discover_curator_engine_models, list_curator_engines, resolve_fast_engine,
     resolve_quality_engine, test_curator_engine, test_model_slot,
+};
+pub use fallback::{
+    classify_engine_failure, parse_retry_after_secs, resolve_slot_chain,
+    CooldownScope, EngineCooldownStore, EngineFailureClassification, EngineFailureKind,
+    FallbackInvocationOutput, SlotRole,
 };
 pub use triage_and_curate::{
     build_curator_json_schema, clue_is_in_note_micro_edit_cooldown, clue_is_routed_to_managed_skill,

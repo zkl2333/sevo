@@ -16,6 +16,7 @@ import type {
   CustomAgentInput,
   DiscoveredRepo,
   DropClueInput,
+  EngineCooldownInfo,
   ImportFileInput,
   ImportMcpsResult,
   IngestState,
@@ -177,6 +178,12 @@ export const api = {
     callCommand<CuratorEngineTestResult>('test_curator_engine', { engineId }),
   testModelSlot: (role: 'quality' | 'fast') =>
     callCommand<CuratorEngineTestResult>('test_model_slot', { role }),
+  listEngineCooldowns: () =>
+    callCommand<EngineCooldownInfo[]>('list_engine_cooldowns'),
+  clearEngineCooldown: (engineId?: string) =>
+    callCommand<EngineCooldownInfo[]>('clear_engine_cooldown', {
+      engineId: engineId ?? null,
+    }),
   triageClues: (clueIds?: string[], project?: string, maxBatch?: number, runId?: string) =>
     callCommand<TriageResult>('triage_clues', {
       clueIds: clueIds ?? null,

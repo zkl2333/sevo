@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import {
+  ArrowUp,
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Globe,
   Loader2,
   Pencil,
@@ -23,6 +25,8 @@ import type {
   CuratorEngineInfo,
   CuratorEngineProtocol,
   CuratorEngineTestResult,
+  EngineCooldownInfo,
+  ModelSlotTarget,
 } from '../types'
 import { Subheading } from './ui/heading'
 import { UiSelect } from './ui/select'
@@ -31,6 +35,7 @@ import { HelpTip } from './ui/tooltip'
 
 interface CuratorEnginePanelProps {
   engines: CuratorEngineInfo[]
+  cooldowns?: EngineCooldownInfo[]
   discoveringEngineIds?: Record<string, boolean>
   refreshing: boolean
   saving: boolean
@@ -46,6 +51,7 @@ interface CuratorEnginePanelProps {
   onDeleteEngine: (engineId: string) => Promise<void>
   onSetDefaultEngine: (engineId: string) => Promise<void>
   onTestEngine: (engineId: string) => Promise<CuratorEngineTestResult | null>
+  onClearCooldown?: (engineId?: string) => Promise<void>
 }
 
 interface EditorDraft {
@@ -231,8 +237,39 @@ function formatEnvText(env: Record<string, string>): string {
     .join('\n')
 }
 
+function formatCooldownRemaining(cooldownUntil: number, nowSecs: number): string {
+  const diff = Math.max(60, cooldownUntil - nowSecs)
+  if (diff >= 3600) {
+    return `约 ${Math.ceil(diff / 3600)} 小时后重试`
+  }
+  return `约 ${Math.max(1, Math.ceil(diff / 60))} 分钟后重试`
+}
+
+function findActiveCooldown(
+  cooldowns: EngineCooldownInfo[],
+  engineId: string,
+  model: string | undefined,
+  nowSecs: number
+): EngineCooldownInfo | null {
+  const eid = engineId.trim().toLowerCase()
+  if (!eid) return null
+  const m = (model || '').trim().toLowerCase()
+  let best: EngineCooldownInfo | null = null
+  for (const cd of cooldowns) {
+    if (cd.cooldownUntil <= nowSecs) continue
+    if (cd.engineId.trim().toLowerCase() !== eid) continue
+    const cdModel = (cd.model || '').trim().toLowerCase()
+    if (cdModel && cdModel !== m) continue
+    if (!best || cd.cooldownUntil > best.cooldownUntil) {
+      best = cd
+    }
+  }
+  return best
+}
+
 export function CuratorEnginePanel({
   engines,
+  cooldowns = [],
   discoveringEngineIds = {},
   refreshing,
   saving,
@@ -247,6 +284,7 @@ export function CuratorEnginePanel({
   onSaveEngine,
   onDeleteEngine,
   onTestEngine,
+  onClearCooldown,
 }: CuratorEnginePanelProps) {
   const [draft, setDraft] = useState<EditorDraft | null>(null)
   const [showUnavailable, setShowUnavailable] = useState(false)
@@ -254,9 +292,19 @@ export function CuratorEnginePanel({
   const [slotTestResults, setSlotTestResults] = useState<
     Partial<Record<'quality' | 'fast', CuratorEngineTestResult>>
   >({})
-  const [qualityModelDraft, setQualityModelDraft] = useState<string | null>(null)
-  const [fastModelDraft, setFastModelDraft] = useState<string | null>(null)
+  const [modelDrafts, setModelDrafts] = useState<Record<string, string | null>>({})
+  const [nowSecs, setNowSecs] = useState(() => Math.floor(Date.now() / 1000))
+  const [clearingCooldownId, setClearingCooldownId] = useState<string | null>(null)
   const attemptedDiscoverRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    setNowSecs(Math.floor(Date.now() / 1000))
+    if (cooldowns.length === 0) return
+    const timer = window.setInterval(() => {
+      setNowSecs(Math.floor(Date.now() / 1000))
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [cooldowns])
 
   const availableEngines = useMemo(() => engines.filter((e) => e.available), [engines])
   const readyEngines = useMemo(
@@ -269,23 +317,26 @@ export function CuratorEnginePanel({
   )
   const availableCount = availableEngines.length
 
+  const qualitySlots = automation?.qualitySlots ?? []
+  const fastSlots = automation?.fastSlots ?? []
+
   const effectiveQualityEngine = useMemo(() => {
-    const id = automation?.qualityEngineId?.trim() || ''
+    const id = qualitySlots[0]?.engineId?.trim() || ''
     if (id) {
       const found = availableEngines.find((e) => e.id === id)
       if (found) return found
     }
     return availableEngines.find((e) => e.preferred) ?? availableEngines[0] ?? null
-  }, [automation?.qualityEngineId, availableEngines])
+  }, [qualitySlots, availableEngines])
 
   const effectiveFastEngine = useMemo(() => {
-    const id = automation?.fastEngineId?.trim() || ''
+    const id = fastSlots[0]?.engineId?.trim() || ''
     if (id) {
       const found = availableEngines.find((e) => e.id === id)
       if (found) return found
     }
     return effectiveQualityEngine
-  }, [automation?.fastEngineId, availableEngines, effectiveQualityEngine])
+  }, [fastSlots, availableEngines, effectiveQualityEngine])
 
   useEffect(() => {
     if (!onDiscoverModels) return
@@ -304,17 +355,44 @@ export function CuratorEnginePanel({
     }
   }, [engines, effectiveQualityEngine?.id, effectiveFastEngine?.id, onDiscoverModels])
 
-  const commitSlotModel = (role: 'quality' | 'fast', nextModel: string) => {
-    if (role === 'quality') setQualityModelDraft(null)
-    else setFastModelDraft(null)
+  const updateRoleSlots = (role: 'quality' | 'fast', nextSlots: ModelSlotTarget[]) => {
     if (!automation || !onUpdateAutomation) return
-    const clean = nextModel.trim()
-    const current = role === 'quality' ? automation.qualityModel || '' : automation.fastModel || ''
-    if (clean === current) return
+    const trimmed = nextSlots.slice(0, 3)
     if (role === 'quality') {
-      onUpdateAutomation({ ...automation, qualityModel: clean })
+      onUpdateAutomation({ ...automation, qualitySlots: trimmed })
     } else {
-      onUpdateAutomation({ ...automation, fastModel: clean })
+      onUpdateAutomation({ ...automation, fastSlots: trimmed })
+    }
+  }
+
+  const getBaseSlotsForEdit = (role: 'quality' | 'fast'): ModelSlotTarget[] => {
+    const raw = role === 'quality' ? qualitySlots : fastSlots
+    if (raw.length > 0) {
+      return raw.map((s) => ({ ...s }))
+    }
+    const baseEngine = role === 'quality' ? effectiveQualityEngine : effectiveFastEngine
+    if (!baseEngine) return []
+    return [{ engineId: baseEngine.id, model: '', reasoningEffort: '' }]
+  }
+
+  const commitSlotModel = (role: 'quality' | 'fast', idx: number, nextModel: string) => {
+    const key = `${role}-${idx}`
+    setModelDrafts((prev) => ({ ...prev, [key]: null }))
+    const base = getBaseSlotsForEdit(role)
+    if (!base[idx]) return
+    const clean = nextModel.trim()
+    if (clean === (base[idx].model || '')) return
+    base[idx] = { ...base[idx], model: clean }
+    updateRoleSlots(role, base)
+  }
+
+  const handleClearCooldownClick = async (engineId: string) => {
+    if (!onClearCooldown) return
+    setClearingCooldownId(engineId)
+    try {
+      await onClearCooldown(engineId)
+    } finally {
+      setClearingCooldownId(null)
     }
   }
 
@@ -437,24 +515,318 @@ export function CuratorEnginePanel({
     }
   }
 
-  const renderSlotCard = (role: 'quality' | 'fast') => {
-    if (!automation || !onUpdateAutomation) return null
+  const renderSlotRow = (
+    role: 'quality' | 'fast',
+    idx: number,
+    slot: ModelSlotTarget | null,
+    isFollowingQuality: boolean
+  ) => {
     const isQuality = role === 'quality'
-    const engineIdVal = isQuality ? automation.qualityEngineId || '' : automation.fastEngineId || ''
-    const modelVal = isQuality ? automation.qualityModel || '' : automation.fastModel || ''
-    const effortVal = isQuality
-      ? automation.qualityReasoningEffort || ''
-      : automation.fastReasoningEffort || ''
-    const resolvedEngine = isQuality ? effectiveQualityEngine : effectiveFastEngine
-    const modelDraft = isQuality ? qualityModelDraft : fastModelDraft
-    const setModelDraft = isQuality ? setQualityModelDraft : setFastModelDraft
-    const isTestingThis = testingSlot === role
-    const slotRes = slotTestResults[role]
+    const isPrimary = idx === 0
+    const engineIdVal = isFollowingQuality ? '' : slot?.engineId || ''
+    const resolvedEngine = isFollowingQuality
+      ? effectiveQualityEngine
+      : availableEngines.find((e) => e.id === engineIdVal) ??
+        (isPrimary && isQuality ? effectiveQualityEngine : null)
+    const modelVal = isFollowingQuality ? '' : slot?.model || ''
+    const effortVal = isFollowingQuality ? '' : slot?.reasoningEffort || ''
+    const draftKey = `${role}-${idx}`
+    const modelDraft = modelDrafts[draftKey] ?? null
     const cachedModels = resolvedEngine?.availableModels ?? []
     const isDiscoveringThis = Boolean(
       resolvedEngine && discoveringEngineIds[resolvedEngine.id] && cachedModels.length === 0
     )
     const isCustomModel = Boolean(modelVal && !cachedModels.some((m) => m.id === modelVal))
+    const rowCooldown =
+      resolvedEngine && !isFollowingQuality
+        ? findActiveCooldown(cooldowns, resolvedEngine.id, modelVal || resolvedEngine.model, nowSecs)
+        : null
+
+    const handleEngineChange = (val: string) => {
+      if (!isQuality && isPrimary && !val) {
+        updateRoleSlots('fast', [])
+        return
+      }
+      const picked = availableEngines.find((e) => e.id === val)
+      const base = getBaseSlotsForEdit(role)
+      const existingEffort = base[idx]?.reasoningEffort || ''
+      base[idx] = {
+        engineId: val,
+        model: picked?.model || '',
+        reasoningEffort: existingEffort,
+      }
+      updateRoleSlots(role, base)
+    }
+
+    const handleModelChange = (val: string) => {
+      if (val === '__custom__') {
+        setModelDrafts((prev) => ({ ...prev, [draftKey]: modelVal }))
+        return
+      }
+      const base = getBaseSlotsForEdit(role)
+      if (!base[idx]) return
+      base[idx] = { ...base[idx], model: val }
+      updateRoleSlots(role, base)
+    }
+
+    const handleEffortChange = (val: string) => {
+      const base = getBaseSlotsForEdit(role)
+      if (!base[idx]) return
+      base[idx] = { ...base[idx], reasoningEffort: val }
+      updateRoleSlots(role, base)
+    }
+
+    const handleMoveUp = () => {
+      const base = getBaseSlotsForEdit(role)
+      if (idx <= 0 || idx >= base.length) return
+      const tmp = base[idx - 1]
+      base[idx - 1] = base[idx]
+      base[idx] = tmp
+      updateRoleSlots(role, base)
+    }
+
+    const handleRemove = () => {
+      const base = getBaseSlotsForEdit(role)
+      base.splice(idx, 1)
+      updateRoleSlots(role, base)
+    }
+
+    return (
+      <div
+        key={draftKey}
+        className={clsx(
+          'space-y-1.5',
+          !isPrimary && 'rounded-lg border border-zinc-200/75 dark:border-zinc-700/70 bg-white/70 dark:bg-zinc-900/55 p-2.5'
+        )}
+      >
+        {!isPrimary && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+              备用 {idx}
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={savingAutomation}
+                onClick={handleMoveUp}
+                title={idx === 1 ? '设为主用' : '上移一位'}
+                className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10.5px] font-medium text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-40"
+              >
+                <ArrowUp className="size-3" strokeWidth={2} />
+                <span>{idx === 1 ? '设为主用' : '上移'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={savingAutomation}
+                onClick={handleRemove}
+                title="移除此备用模型"
+                aria-label="移除备用模型"
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-zinc-400 hover:bg-red-50 dark:hover:bg-red-950/50 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40"
+              >
+                <X className="size-3" strokeWidth={2} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+          <div className="space-y-1 sm:col-span-4">
+            {isPrimary && (
+              <span className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                模型连接
+              </span>
+            )}
+            <UiSelect
+              ariaLabel={
+                isPrimary
+                  ? isQuality
+                    ? '选择高质量模型连接'
+                    : '选择快模型连接'
+                  : `选择备用 ${idx} 模型连接`
+              }
+              size="xs"
+              disabled={savingAutomation || availableEngines.length === 0}
+              value={isPrimary && isQuality ? resolvedEngine?.id ?? '' : engineIdVal}
+              onValueChange={handleEngineChange}
+              className="w-full bg-white dark:bg-zinc-900"
+              options={
+                !isQuality && isPrimary
+                  ? [
+                      {
+                        value: '',
+                        label: effectiveQualityEngine
+                          ? `跟随主力模型 · ${effectiveQualityEngine.label}`
+                          : '跟随主力模型',
+                      },
+                      ...availableEngines.map((e) => ({
+                        value: e.id,
+                        label: e.label,
+                        description: protocolLabel(e.protocol),
+                      })),
+                    ]
+                  : availableEngines.length > 0
+                    ? availableEngines.map((e) => ({
+                        value: e.id,
+                        label: e.label,
+                        description: protocolLabel(e.protocol),
+                      }))
+                    : [{ value: '', label: '请先配置模型连接' }]
+              }
+            />
+          </div>
+
+          <div className="space-y-1 sm:col-span-5">
+            {isPrimary && (
+              <span className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                指定模型
+              </span>
+            )}
+            {isDiscoveringThis && modelDraft === null ? (
+              <div className="flex h-7 w-full items-center gap-1.5 rounded-md border border-zinc-200/85 dark:border-zinc-700/85 bg-white dark:bg-zinc-900 px-2 text-[11.5px] text-zinc-500 dark:text-zinc-400">
+                <Loader2 className="size-3 shrink-0 animate-spin" strokeWidth={2} />
+                <span className="truncate">正在读取模型列表…</span>
+              </div>
+            ) : cachedModels.length > 0 && modelDraft === null ? (
+              <UiSelect
+                ariaLabel={
+                  isPrimary
+                    ? isQuality
+                      ? '选择高质量具体模型'
+                      : '选择快模型具体模型'
+                    : `选择备用 ${idx} 具体模型`
+                }
+                size="xs"
+                disabled={savingAutomation || !resolvedEngine}
+                value={isCustomModel ? '__custom__' : modelVal}
+                onValueChange={handleModelChange}
+                className="w-full bg-white dark:bg-zinc-900 font-mono"
+                options={[
+                  {
+                    value: '',
+                    label: resolvedEngine?.model
+                      ? `默认 · ${resolvedEngine.model}`
+                      : '跟随连接默认',
+                  },
+                  ...cachedModels.map((m) => ({
+                    value: m.id,
+                    label: m.label !== m.id ? m.label : m.id,
+                    description: m.label !== m.id ? m.id : undefined,
+                  })),
+                  ...(isCustomModel
+                    ? [{ value: '__custom__', label: `自定义 · ${modelVal}` }]
+                    : []),
+                  { value: '__custom__', label: '手填模型 ID…' },
+                ]}
+              />
+            ) : (
+              <input
+                type="text"
+                disabled={savingAutomation || !resolvedEngine}
+                value={modelDraft !== null ? modelDraft : modelVal}
+                onFocus={() => setModelDrafts((prev) => ({ ...prev, [draftKey]: modelVal }))}
+                onChange={(e) =>
+                  setModelDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
+                }
+                onBlur={(e) => commitSlotModel(role, idx, e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur()
+                  else if (e.key === 'Escape')
+                    setModelDrafts((prev) => ({ ...prev, [draftKey]: null }))
+                }}
+                placeholder={
+                  resolvedEngine?.model
+                    ? `默认：${resolvedEngine.model}`
+                    : isQuality
+                      ? '留空跟随默认，或手填模型 ID'
+                      : '如 deepseek-chat / flash / qwen2.5'
+                }
+                className="h-7 w-full rounded-md border border-zinc-200/85 dark:border-zinc-700/85 bg-white dark:bg-zinc-900 px-2 font-mono text-[11.5px] text-zinc-800 dark:text-zinc-200 focus:border-zinc-400 dark:focus:border-zinc-600 focus:outline-none disabled:opacity-45"
+              />
+            )}
+          </div>
+
+          <div className="space-y-1 sm:col-span-3">
+            {isPrimary && (
+              <span className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                思考级别
+              </span>
+            )}
+            <UiSelect
+              ariaLabel={
+                isPrimary
+                  ? isQuality
+                    ? '选择高质量模型思考级别'
+                    : '选择快模型思考级别'
+                  : `选择备用 ${idx} 思考级别`
+              }
+              size="xs"
+              disabled={savingAutomation || !resolvedEngine}
+              value={effortVal}
+              onValueChange={handleEffortChange}
+              className="w-full bg-white dark:bg-zinc-900"
+              options={[
+                { value: '', label: '默认', description: '跟随模型默认' },
+                { value: 'off', label: '关闭', description: '不启用深度思考' },
+                { value: 'low', label: '低', description: '轻量快速推理' },
+                { value: 'medium', label: '中', description: '平衡速度与质量' },
+                { value: 'high', label: '高', description: '深度复杂分析' },
+              ]}
+            />
+          </div>
+        </div>
+
+        {rowCooldown && resolvedEngine && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-amber-500/10 px-2 py-1 text-[11px] text-amber-800 dark:text-amber-300">
+            <span className="inline-flex items-center gap-1.5">
+              <Clock className="size-3 shrink-0" strokeWidth={2} />
+              <span>
+                {rowCooldown.reason} · {formatCooldownRemaining(rowCooldown.cooldownUntil, nowSecs)}
+              </span>
+            </span>
+            {onClearCooldown && (
+              <button
+                type="button"
+                disabled={clearingCooldownId === resolvedEngine.id}
+                onClick={() => void handleClearCooldownClick(resolvedEngine.id)}
+                className="font-medium underline underline-offset-2 hover:opacity-80 disabled:opacity-45"
+              >
+                立即重试
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const handleAddBackup = (role: 'quality' | 'fast') => {
+    const base = getBaseSlotsForEdit(role)
+    if (base.length >= 3) return
+    const usedIds = new Set(base.map((s) => s.engineId.toLowerCase()))
+    const nextEngine =
+      availableEngines.find((e) => !usedIds.has(e.id.toLowerCase())) ??
+      availableEngines[0] ??
+      null
+    if (!nextEngine) return
+    base.push({
+      engineId: nextEngine.id,
+      model: nextEngine.model || '',
+      reasoningEffort: role === 'fast' ? 'low' : '',
+    })
+    updateRoleSlots(role, base)
+  }
+
+  const renderSlotCard = (role: 'quality' | 'fast') => {
+    if (!automation || !onUpdateAutomation) return null
+    const isQuality = role === 'quality'
+    const rawSlots = isQuality ? qualitySlots : fastSlots
+    const isFollowingQuality = !isQuality && rawSlots.length === 0
+    const primarySlot = rawSlots[0] ?? null
+    const backupSlots = rawSlots.slice(1, 3)
+    const resolvedEngine = isQuality ? effectiveQualityEngine : effectiveFastEngine
+    const isTestingThis = testingSlot === role
+    const slotRes = slotTestResults[role]
+    const canAddBackup = availableEngines.length > 0 && rawSlots.length < 3
 
     return (
       <div className="flex flex-col gap-3 rounded-xl border border-zinc-200/75 dark:border-zinc-800/75 bg-zinc-50/70 dark:bg-zinc-800/45 p-3.5">
@@ -495,154 +867,32 @@ export function CuratorEnginePanel({
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
-          <div className="space-y-1 sm:col-span-4">
-            <span className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-              模型连接
-            </span>
-            <UiSelect
-              ariaLabel={isQuality ? '选择高质量模型连接' : '选择快模型连接'}
-              size="xs"
-              disabled={savingAutomation || availableEngines.length === 0}
-              value={isQuality ? resolvedEngine?.id ?? '' : engineIdVal}
-              onValueChange={(val) => {
-                if (isQuality) {
-                  const picked = availableEngines.find((e) => e.id === val)
-                  onUpdateAutomation({
-                    ...automation,
-                    qualityEngineId: val,
-                    qualityModel: picked?.model || '',
-                  })
-                } else {
-                  const picked = availableEngines.find((e) => e.id === val)
-                  onUpdateAutomation({
-                    ...automation,
-                    fastEngineId: val,
-                    fastModel: val ? picked?.model || '' : '',
-                  })
-                }
-              }}
-              className="w-full bg-white dark:bg-zinc-900"
-              options={
-                isQuality
-                  ? availableEngines.length > 0
-                    ? availableEngines.map((e) => ({
-                        value: e.id,
-                        label: e.label,
-                        description: protocolLabel(e.protocol),
-                      }))
-                    : [{ value: '', label: '请先配置模型连接' }]
-                  : [
-                      {
-                        value: '',
-                        label: effectiveQualityEngine
-                          ? `跟随主力模型 · ${effectiveQualityEngine.label}`
-                          : '跟随主力模型',
-                      },
-                      ...availableEngines.map((e) => ({
-                        value: e.id,
-                        label: e.label,
-                        description: protocolLabel(e.protocol),
-                      })),
-                    ]
-              }
-            />
-          </div>
+        {renderSlotRow(role, 0, primarySlot, isFollowingQuality)}
 
-          <div className="space-y-1 sm:col-span-5">
-            <span className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-              指定模型
-            </span>
-            {isDiscoveringThis && modelDraft === null ? (
-              <div className="flex h-7 w-full items-center gap-1.5 rounded-md border border-zinc-200/85 dark:border-zinc-700/85 bg-white dark:bg-zinc-900 px-2 text-[11.5px] text-zinc-500 dark:text-zinc-400">
-                <Loader2 className="size-3 shrink-0 animate-spin" strokeWidth={2} />
-                <span className="truncate">正在读取模型列表…</span>
-              </div>
-            ) : cachedModels.length > 0 && modelDraft === null ? (
-              <UiSelect
-                ariaLabel={isQuality ? '选择高质量具体模型' : '选择快模型具体模型'}
-                size="xs"
-                disabled={savingAutomation || !resolvedEngine}
-                value={isCustomModel ? '__custom__' : modelVal}
-                onValueChange={(val) => {
-                  if (val === '__custom__') {
-                    setModelDraft(modelVal)
-                  } else if (isQuality) {
-                    onUpdateAutomation({ ...automation, qualityModel: val })
-                  } else {
-                    onUpdateAutomation({ ...automation, fastModel: val })
-                  }
-                }}
-                className="w-full bg-white dark:bg-zinc-900 font-mono"
-                options={[
-                  {
-                    value: '',
-                    label: resolvedEngine?.model
-                      ? `默认 · ${resolvedEngine.model}`
-                      : '跟随连接默认',
-                  },
-                  ...cachedModels.map((m) => ({
-                    value: m.id,
-                    label: m.label !== m.id ? m.label : m.id,
-                    description: m.label !== m.id ? m.id : undefined,
-                  })),
-                  ...(isCustomModel
-                    ? [{ value: '__custom__', label: `自定义 · ${modelVal}` }]
-                    : []),
-                  { value: '__custom__', label: '手填模型 ID…' },
-                ]}
-              />
-            ) : (
-              <input
-                type="text"
-                disabled={savingAutomation || !resolvedEngine}
-                value={modelDraft !== null ? modelDraft : modelVal}
-                onFocus={() => setModelDraft(modelVal)}
-                onChange={(e) => setModelDraft(e.target.value)}
-                onBlur={(e) => commitSlotModel(role, e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') e.currentTarget.blur()
-                  else if (e.key === 'Escape') setModelDraft(null)
-                }}
-                placeholder={
-                  resolvedEngine?.model
-                    ? `默认：${resolvedEngine.model}`
-                    : isQuality
-                      ? '留空跟随默认，或手填模型 ID'
-                      : '如 deepseek-chat / flash / qwen2.5'
-                }
-                className="h-7 w-full rounded-md border border-zinc-200/85 dark:border-zinc-700/85 bg-white dark:bg-zinc-900 px-2 font-mono text-[11.5px] text-zinc-800 dark:text-zinc-200 focus:border-zinc-400 dark:focus:border-zinc-600 focus:outline-none disabled:opacity-45"
-              />
+        {backupSlots.length > 0 && (
+          <div className="space-y-2 border-t border-zinc-200/65 dark:border-zinc-700/65 pt-2.5">
+            {backupSlots.map((bSlot, offset) => renderSlotRow(role, offset + 1, bSlot, false))}
+          </div>
+        )}
+
+        {canAddBackup && (
+          <div className="flex items-center justify-between pt-0.5">
+            <button
+              type="button"
+              disabled={savingAutomation}
+              onClick={() => handleAddBackup(role)}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 transition-colors hover:bg-zinc-200/55 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-45"
+            >
+              <Plus className="size-3" strokeWidth={2} />
+              <span>添加备用模型</span>
+            </button>
+            {backupSlots.length > 0 && (
+              <span className="text-[10.5px] text-zinc-400 dark:text-zinc-500">
+                主用受限时自动顺延切换
+              </span>
             )}
           </div>
-
-          <div className="space-y-1 sm:col-span-3">
-            <span className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-              思考级别
-            </span>
-            <UiSelect
-              ariaLabel={isQuality ? '选择高质量模型思考级别' : '选择快模型思考级别'}
-              size="xs"
-              disabled={savingAutomation || !resolvedEngine}
-              value={effortVal}
-              onValueChange={(val) => {
-                if (isQuality) {
-                  onUpdateAutomation({ ...automation, qualityReasoningEffort: val })
-                } else {
-                  onUpdateAutomation({ ...automation, fastReasoningEffort: val })
-                }
-              }}
-              className="w-full bg-white dark:bg-zinc-900"
-              options={[
-                { value: '', label: '默认', description: '跟随模型默认' },
-                { value: 'off', label: '关闭', description: '不启用深度思考' },
-                { value: 'low', label: '低', description: '轻量快速推理' },
-                { value: 'medium', label: '中', description: '平衡速度与质量' },
-                { value: 'high', label: '高', description: '深度复杂分析' },
-              ]}
-            />
-          </div>
-        </div>
+        )}
 
         {slotRes && (
           <div
@@ -889,8 +1139,13 @@ export function CuratorEnginePanel({
     const isEditing = draft && !draft.isNew && draft.id === engine.id
     const testRes = testResults[engine.id]
     const isHttp = isHttpProtocol(engine.protocol)
-    const isUsedByQuality = effectiveQualityEngine?.id === engine.id
-    const isUsedByFast = effectiveFastEngine?.id === engine.id
+    const isUsedByQuality =
+      effectiveQualityEngine?.id === engine.id ||
+      qualitySlots.some((s) => s.engineId === engine.id)
+    const isUsedByFast =
+      effectiveFastEngine?.id === engine.id ||
+      fastSlots.some((s) => s.engineId === engine.id)
+    const engineCooldown = findActiveCooldown(cooldowns, engine.id, engine.model, nowSecs)
     const endpointSummary = isHttp
       ? engine.baseUrl || engine.binaryPath
       : [engine.command, ...engine.args].filter(Boolean).join(' ')
@@ -953,6 +1208,15 @@ export function CuratorEnginePanel({
                   {engine.availableModels.length} 个模型
                 </span>
               )}
+
+              {engineCooldown && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/12 px-1.5 py-[3px] text-[10.5px] leading-none font-medium text-amber-800 dark:text-amber-300">
+                  <Clock className="size-2.5 shrink-0" strokeWidth={2} />
+                  <span>
+                    {engineCooldown.reason} · {formatCooldownRemaining(engineCooldown.cooldownUntil, nowSecs)}
+                  </span>
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11.5px] leading-4 text-zinc-500 dark:text-zinc-400">
@@ -980,6 +1244,17 @@ export function CuratorEnginePanel({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {engineCooldown && onClearCooldown && (
+              <button
+                type="button"
+                disabled={clearingCooldownId === engine.id || saving}
+                onClick={() => void handleClearCooldownClick(engine.id)}
+                className="inline-flex h-7 items-center justify-center rounded-md px-2 text-xs leading-none font-medium text-amber-700 dark:text-amber-300 transition-[background-color,color] duration-150 hover:bg-amber-500/12 disabled:opacity-40"
+              >
+                立即重试
+              </button>
+            )}
+
             {(isHttp ? Boolean(engine.baseUrl) : Boolean(engine.binaryPath)) && (
               <button
                 type="button"
