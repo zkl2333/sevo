@@ -17,6 +17,11 @@ use crate::rsi;
 use super::*;
 use super::fts_and_text::{apply_text_patch, clean_inline_trigger_text, clean_summary_points, compute_proposal_origin_label, derive_fallback_summary_points, extract_leading_markdown_h1, slugify};
 
+pub(crate) const AUTO_ADMIT_NEW_NOTE_MAX_CHARS: usize = 750;
+pub(crate) const AUTO_ADMIT_EDIT_NOTE_MAX_CHARS: usize = 850;
+pub(crate) const AUTO_ADMIT_PINNED_NOTE_MAX_CHARS: usize = 420;
+pub(crate) const SELF_HEAL_BLOAT_THRESHOLD_CHARS: usize = 750;
+
 impl SevoStore {
     fn parse_split_payload(raw_json: &str) -> Option<SplitNotePayload> {
         let trimmed = raw_json.trim();
@@ -1726,8 +1731,8 @@ impl SevoStore {
                 )
             };
             let char_count = final_content.chars().count();
-            if char_count > 550 {
-                return Err("新增笔记超出 550 字精炼上限".to_string());
+            if char_count > AUTO_ADMIT_NEW_NOTE_MAX_CHARS {
+                return Err(format!("新增笔记超出 {AUTO_ADMIT_NEW_NOTE_MAX_CHARS} 字精炼上限"));
             }
             let non_empty_lines = final_content
                 .lines()
@@ -1753,8 +1758,8 @@ impl SevoStore {
                 if pinned_count >= 5 {
                     return Err("当前项目置顶条目已满，需确认后再置顶".to_string());
                 }
-                if char_count > 420 {
-                    return Err("置顶笔记需精炼在 420 字以内".to_string());
+                if char_count > AUTO_ADMIT_PINNED_NOTE_MAX_CHARS {
+                    return Err(format!("置顶笔记需精炼在 {AUTO_ADMIT_PINNED_NOTE_MAX_CHARS} 字以内"));
                 }
             }
             return Ok(());
@@ -1788,8 +1793,8 @@ impl SevoStore {
             if updated_content.trim().is_empty() || split_chars == 0 {
                 return Err("拆分后原笔记与衍生笔记均不能为空".to_string());
             }
-            if after_chars > 550 || split_chars > 550 {
-                return Err("拆分后原笔记或衍生笔记超出 550 字精炼上限，需确认后生效".to_string());
+            if after_chars > AUTO_ADMIT_NEW_NOTE_MAX_CHARS || split_chars > AUTO_ADMIT_NEW_NOTE_MAX_CHARS {
+                return Err(format!("拆分后原笔记或衍生笔记超出 {AUTO_ADMIT_NEW_NOTE_MAX_CHARS} 字精炼上限，需确认后生效"));
             }
             if before_chars >= 200 && (after_chars + split_chars) * 100 < before_chars * 55 {
                 return Err("笔记正文缩减超过安全阈值，已挂起防误删".to_string());
@@ -1825,12 +1830,14 @@ impl SevoStore {
             if pinned_count >= 5 {
                 return Err("当前项目置顶条目已满，需确认后再置顶".to_string());
             }
-            if after_chars > 420 {
-                return Err("置顶笔记需精炼在 420 字以内".to_string());
+            if after_chars > AUTO_ADMIT_PINNED_NOTE_MAX_CHARS {
+                return Err(format!("置顶笔记需精炼在 {AUTO_ADMIT_PINNED_NOTE_MAX_CHARS} 字以内"));
             }
         }
-        if after_chars > 650 && !(before_chars > 650 && after_chars < before_chars) {
-            return Err("修订后笔记超出 650 字精炼上限".to_string());
+        if after_chars > AUTO_ADMIT_EDIT_NOTE_MAX_CHARS
+            && !(before_chars > AUTO_ADMIT_EDIT_NOTE_MAX_CHARS && after_chars < before_chars)
+        {
+            return Err(format!("修订后笔记超出 {AUTO_ADMIT_EDIT_NOTE_MAX_CHARS} 字精炼上限"));
         }
         if after_chars > 12_000 {
             return Err("笔记正文超出长度上限".to_string());

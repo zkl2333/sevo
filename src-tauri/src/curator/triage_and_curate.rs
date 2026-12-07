@@ -14,7 +14,11 @@ use crate::models::{
     SubmitChangeInput, TriageProgressEvent, TriageResult,
 };
 use crate::skill_hub;
-use crate::store::{parse_local_datetime, truncate_chars, SevoStore};
+use crate::store::{
+    apply_text_patch, parse_local_datetime, truncate_chars, SevoStore,
+    AUTO_ADMIT_EDIT_NOTE_MAX_CHARS, AUTO_ADMIT_NEW_NOTE_MAX_CHARS,
+    AUTO_ADMIT_PINNED_NOTE_MAX_CHARS,
+};
 use super::*;
 use super::engines::{resolve_fast_engine, resolve_quality_engine, save_editor_error_log};
 use super::fallback::{invoke_with_fallback, FallbackChunkCallback, SlotRole};
@@ -595,8 +599,8 @@ pub(super) fn build_curator_prompt_with_causal_context(
     prompt.push_str("## 审编规则（整篇归并 + 投递/拆分/升格：propose | re_route | split_scope | promote_skill | dismiss）\n");
     prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！凡仅复述当前仓库函数签名、结构体字段、目录树或配置默认值（读代码即知且无隐蔽陷阱），以及可由编译器、类型检查或单测直接拦截且不涉跨会话外部环境陷阱的局部规则，也一律 `decision: \"dismiss\"`。**凡已被绑定仓库 `AGENTS.md / CLAUDE.md` 或本机已托管 `Skill` 明确涵盖的模块职责、流程或规范，一律判 `decision: \"dismiss\"`（修订已有笔记时同步删去已被仓库文档覆盖的重复段落），严禁把仓库自带文档重复抄入笔记库。**若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 填 `\"不适用\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
     prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如特定业务模块、专有页面组件或特定仓库内部约定等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
-    prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤450 字），`trigger_hint` 用一句简短的话（≤38 字）概括**动手前的前置动作条件**（严禁写「遇某某报错后查阅」）。若属模型事先意识不到的隐式环境底线，可精炼至 ≤200 字并设可选字段 `pinned: true`。\n");
-    prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤550 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比；遇到复发坑点或规则修订时，保持整篇精炼高密度，优先点明根因边界而非叠加感叹号、重复警告或长篇叮嘱。若复发线索标记为 `exposed_unread`，重点把 `trigger_hint` 改写为动手前的前置条件，或将隐式环境陷阱精炼至 ≤200 字并设 `pinned: true`；若线索仅需调整置顶状态，可用可选字段 `pinned: true/false`。\n");
+    prompt.push_str("3. **ADD（`decision: \"propose\"`, `kind: \"新增\"`）**：仅在下方全文与目录中**完全没有**同主题笔记时新建；`target_note_id` 与 `before_text` 均传 `\"\"`，`after_text` 输出精炼高密度 Markdown（含 `# 标题`，≤550 字），`trigger_hint` 用一句简短的话（≤38 字）概括**动手前的前置动作条件**（严禁写「遇某某报错后查阅」）。若属模型事先意识不到的隐式环境底线，可精炼至 ≤200 字并设可选字段 `pinned: true`。\n");
+    prompt.push_str("4. **UPDATE（`decision: \"propose\"`, `kind: \"修正\"`）— 整篇归并，禁止手抄子串**：命中已有同主题笔记时指定 `target_note_id`，**不要再摘抄局部片段填 `before_text`（`before_text` 统一传 `\"\"`）**，直接在 `after_text` 中输出将新知识融入原笔记、合并重复项、删去过时语句后的**整篇完整新版 Markdown（含 `# 标题`，总长 ≤650 字）**，并给出概括**整篇笔记**适用场景的 `trigger_hint`（≤38 字）。修订已有中文笔记时，未涉变更的段落尽量保持原表述，避免制造冗余改动对比；遇到复发坑点或规则修订时，保持整篇精炼高密度，优先点明根因边界而非叠加感叹号、重复警告或长篇叮嘱。若复发线索标记为 `exposed_unread`，重点把 `trigger_hint` 改写为动手前的前置条件，或将隐式环境陷阱精炼至 ≤200 字并设 `pinned: true`；若线索仅需调整置顶状态，可用可选字段 `pinned: true/false`。\n");
     prompt.push_str("5. **RE-ROUTE / SPLIT-SCOPE / PROMOTE-SKILL（按三级接触诊断定向修正）**：\n   - **`decision: \"re_route\"`**：原笔记误放在 `[通用]` 或错归他项目，在 `target_note_id` 填原笔记 ID、`target_project` 填目标项目名（可选在 `after_text` 优化正文）；\n   - **`decision: \"split_scope\"`**：`[通用]` 笔记混杂了某具体项目的专属规则或源码路径，在 `target_note_id` 填原笔记 ID、`after_text` 写净化后的纯通用正文，并在 `split_note: { project, title, trigger_hint, content }` 中填剥离出的项目专属笔记；\n   - **`decision: \"promote_skill\"`**：针对 `post_hit_recurrence`（已读或置顶仍复发）且属多步固定流程或可执行校验门禁的规则（纯文本叮嘱已触顶失灵），在 `skill_draft: { slug, title, trigger_hint, skill_markdown }` 中输出含 YAML frontmatter 与明确验证步骤的托管 Skill 草案！\n");
     prompt.push_str("6. **DELETE（`decision: \"propose\"`, `kind: \"清理\"`）**：当新事实证明某篇旧笔记已完全过时、错误或已被新机制彻底取代应当移除时，指定 `target_note_id`，`before_text` 传 `\"\"`，`after_text` 传 `\"\"`，生成整篇清理归档提案！\n");
     prompt.push_str("7. **写作规范**：结论先行、保留真实源码路径/字段名/日志索引；每条待处理线索 ID 必须恰好归入某一条动作的 `source_clue_ids` 中。\n");
@@ -774,6 +778,325 @@ pub(crate) fn parse_curator_output(raw: &str) -> Result<CuratorOutput, String> {
     }
 
     Err("未能从本机 CLI 输出中解析出合法的 JSON 审编结果".to_string())
+}
+
+static COMPRESS_TEMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+#[derive(Debug, Deserialize)]
+struct CompressedNotePayload {
+    #[serde(default)]
+    content: String,
+}
+
+fn parse_compressed_note_content(raw: &str) -> Option<String> {
+    let trimmed = strip_code_fences(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(content_val) = val.get("content") {
+            if let Some(s) = content_val.as_str() {
+                let s_trim = s.trim();
+                if s_trim.starts_with('{') || s_trim.starts_with("```") {
+                    if let Some(nested) = parse_compressed_note_content(s_trim) {
+                        return Some(nested);
+                    }
+                }
+                if !s_trim.is_empty() {
+                    return Some(s_trim.to_string());
+                }
+            } else if content_val.is_object() {
+                if let Ok(parsed) = serde_json::from_value::<CompressedNotePayload>(content_val.clone()) {
+                    let clean = parsed.content.trim();
+                    if !clean.is_empty() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+        for key in ["structured_output", "result", "response", "output", "text", "message"] {
+            if let Some(inner) = val.get(key) {
+                if let Some(inner_str) = inner.as_str() {
+                    if let Some(parsed) = parse_compressed_note_content(inner_str) {
+                        return Some(parsed);
+                    }
+                } else if inner.is_object() {
+                    if let Ok(parsed) = serde_json::from_value::<CompressedNotePayload>(inner.clone()) {
+                        let clean = parsed.content.trim();
+                        if !clean.is_empty() {
+                            return Some(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(slice) = extract_json_object_slice(trimmed) {
+        if slice != trimmed {
+            if let Some(parsed) = parse_compressed_note_content(slice) {
+                return Some(parsed);
+            }
+        }
+    }
+
+    None
+}
+
+pub(super) fn compress_overlong_note_markdown(
+    store: &SevoStore,
+    preferred_engine: Option<&str>,
+    title: &str,
+    draft_markdown: &str,
+    target_max_chars: usize,
+    hard_limit_chars: usize,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Option<String> {
+    let draft_chars = draft_markdown.chars().count();
+    if draft_chars <= hard_limit_chars || draft_chars > 12_000 {
+        return None;
+    }
+    if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+        return None;
+    }
+
+    let data_dir = store.data_dir();
+    let seq = COMPRESS_TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let temp_dir = data_dir
+        .join("temp")
+        .join(format!("compress-{}-{seq}", Local::now().timestamp_millis()));
+    if fs::create_dir_all(&temp_dir).is_err() {
+        return None;
+    }
+    let _temp_guard = TempDirGuard {
+        path: temp_dir.clone(),
+    };
+
+    let schema = json!({
+        "type": "object",
+        "required": ["content"],
+        "additionalProperties": false,
+        "properties": {
+            "content": { "type": "string" }
+        }
+    });
+    let schema_pretty = serde_json::to_string_pretty(&schema).ok()?;
+    let schema_compact = serde_json::to_string(&schema).ok()?;
+    let schema_path = temp_dir.join("compress_schema.json");
+    if fs::write(&schema_path, &schema_pretty).is_err() {
+        return None;
+    }
+
+    let prompt = format!(
+        "<!-- {INTERNAL_RUN_MARKER} -->\n\
+你是 Sevo 知识库精炼编辑。下方是一篇超出字数上限的经验笔记草稿（当前 {draft_chars} 字，硬上限 {hard_limit_chars} 字）。\n\
+请在不丢失技术精确度的前提下，将其压缩为高密度 Markdown 卡片，仅输出纯 JSON 对象 `{{\"content\": \"...\"}}`：\n\
+1. 必须保留 `# 标题`（可微调但保持原意）、核心结论、适用触发条件、真实源码路径/字段名/命令参数。\n\
+2. 删去冗余背景铺垫、重复举例、过程感叹与客套话，合并同类条目。\n\
+3. 正文总字符数严格压至 **≤ {target_max_chars} 字**（绝不能超过 {hard_limit_chars} 字），至少保留 2 行有效内容。\n\n\
+标题参考：{title}\n\
+待压缩草稿：\n```markdown\n{draft_markdown}\n```\n"
+    );
+
+    let inv_out = invoke_with_fallback(
+        data_dir,
+        store,
+        SlotRole::Quality,
+        preferred_engine,
+        &temp_dir,
+        &schema_path,
+        &schema_compact,
+        &prompt,
+        None,
+        cancel.cloned(),
+    )
+    .ok()?;
+
+    let extracted = parse_compressed_note_content(&inv_out.raw_stdout)?;
+    let clean = extracted.trim();
+    if !clean.starts_with("# ") {
+        return None;
+    }
+    let non_empty_lines = clean.lines().filter(|line| !line.trim().is_empty()).count();
+    if non_empty_lines < 2 {
+        return None;
+    }
+    let normalized = format!("{clean}\n");
+    let count = normalized.chars().count();
+    if count < 80 || count > hard_limit_chars {
+        return None;
+    }
+    Some(normalized)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn auto_compress_note_drafts(
+    store: &SevoStore,
+    preferred_engine: Option<&str>,
+    title: &str,
+    kind: &str,
+    note_id: &str,
+    pinned: Option<bool>,
+    before_text: &mut String,
+    after_text: &mut String,
+    split_note_opt: &mut Option<SplitNotePayload>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Vec<String> {
+    let mut notices = Vec::new();
+    if kind == "清理" {
+        return notices;
+    }
+
+    let existing_content = if note_id.trim().is_empty() {
+        None
+    } else {
+        store.read_note(note_id.trim()).ok().map(|n| n.content)
+    };
+
+    if let Some(ref mut sp) = split_note_opt {
+        let target = 580usize;
+        let hard = AUTO_ADMIT_NEW_NOTE_MAX_CHARS;
+        if let Some(ref orig) = existing_content {
+            let updated = if before_text.is_empty() {
+                if after_text.trim().is_empty() {
+                    orig.clone()
+                } else {
+                    format!("{}\n\n{}\n", orig.trim_end_matches('\n'), after_text.trim_end())
+                }
+            } else {
+                apply_text_patch(orig, before_text, after_text).unwrap_or_else(|_| after_text.clone())
+            };
+            let orig_chars = updated.chars().count();
+            if orig_chars > hard {
+                if let Some(compressed) = compress_overlong_note_markdown(
+                    store,
+                    preferred_engine,
+                    title,
+                    &updated,
+                    target,
+                    hard,
+                    cancel,
+                ) {
+                    let new_chars = compressed.chars().count();
+                    *before_text = orig.clone();
+                    *after_text = compressed;
+                    notices.push(format!(
+                        "提案《{title}》原笔记正文超 {hard} 字（{orig_chars} 字），已自动精简至 {new_chars} 字"
+                    ));
+                }
+            }
+        }
+        let sp_title = if sp.title.trim().is_empty() {
+            title
+        } else {
+            sp.title.trim()
+        };
+        let sp_draft = if sp.content.trim_start().starts_with('#') {
+            format!("{}\n", sp.content.trim_end())
+        } else {
+            format!("# {sp_title}\n\n{}\n", sp.content.trim_end())
+        };
+        let sp_orig_chars = sp_draft.chars().count();
+        if sp_orig_chars > hard {
+            if let Some(compressed) = compress_overlong_note_markdown(
+                store,
+                preferred_engine,
+                sp_title,
+                &sp_draft,
+                target,
+                hard,
+                cancel,
+            ) {
+                let new_chars = compressed.chars().count();
+                sp.content = compressed;
+                notices.push(format!(
+                    "提案《{title}》拆分衍生笔记超 {hard} 字（{sp_orig_chars} 字），已自动精简至 {new_chars} 字"
+                ));
+            }
+        }
+        return notices;
+    }
+
+    if kind == "新增" || existing_content.is_none() {
+        let (target, hard) = if pinned == Some(true) {
+            (340usize, AUTO_ADMIT_PINNED_NOTE_MAX_CHARS)
+        } else {
+            (580usize, AUTO_ADMIT_NEW_NOTE_MAX_CHARS)
+        };
+        let draft = if after_text.trim_start().starts_with('#') {
+            format!("{}\n", after_text.trim_end())
+        } else {
+            format!("# {}\n\n{}\n", title.trim(), after_text.trim_end())
+        };
+        let orig_chars = draft.chars().count();
+        if orig_chars > hard {
+            if let Some(compressed) = compress_overlong_note_markdown(
+                store,
+                preferred_engine,
+                title,
+                &draft,
+                target,
+                hard,
+                cancel,
+            ) {
+                let new_chars = compressed.chars().count();
+                *after_text = compressed;
+                notices.push(format!(
+                    "提案《{title}》新增初稿超 {hard} 字（{orig_chars} 字），已自动精简至 {new_chars} 字"
+                ));
+            }
+        }
+        return notices;
+    }
+
+    if let Some(orig) = existing_content {
+        let updated = if before_text.is_empty() {
+            if after_text.trim().is_empty() {
+                orig.clone()
+            } else {
+                format!("{}\n\n{}\n", orig.trim_end_matches('\n'), after_text.trim_end())
+            }
+        } else {
+            apply_text_patch(&orig, before_text, after_text).unwrap_or_else(|_| after_text.clone())
+        };
+        let before_chars = orig.chars().count();
+        let after_chars = updated.chars().count();
+        let (target, hard, needs_compress) = if pinned == Some(true) {
+            (
+                340usize,
+                AUTO_ADMIT_PINNED_NOTE_MAX_CHARS,
+                after_chars > AUTO_ADMIT_PINNED_NOTE_MAX_CHARS,
+            )
+        } else {
+            let hard = AUTO_ADMIT_EDIT_NOTE_MAX_CHARS;
+            (
+                680usize,
+                hard,
+                after_chars > hard && !(before_chars > hard && after_chars < before_chars),
+            )
+        };
+        if needs_compress {
+            if let Some(compressed) = compress_overlong_note_markdown(
+                store,
+                preferred_engine,
+                title,
+                &updated,
+                target,
+                hard,
+                cancel,
+            ) {
+                let new_chars = compressed.chars().count();
+                *before_text = orig;
+                *after_text = compressed;
+                notices.push(format!(
+                    "提案《{title}》修订初稿超 {hard} 字（{after_chars} 字），已自动精简至 {new_chars} 字"
+                ));
+            }
+        }
+    }
+
+    notices
 }
 
 
@@ -1347,7 +1670,7 @@ pub fn curate_clues_with_cli(
                         None
                     }
                 };
-                let split_note_opt = action.split_note.as_ref().and_then(|sp| {
+                let mut split_note_opt = action.split_note.as_ref().and_then(|sp| {
                     if !sp.project.trim().is_empty() && !sp.content.trim().is_empty() {
                         Some(SplitNotePayload {
                             project: sp.project.trim().to_string(),
@@ -1380,6 +1703,19 @@ pub fn curate_clues_with_cli(
                     before_text = norm_before;
                     after_text = norm_after;
                 }
+
+                warnings.extend(auto_compress_note_drafts(
+                    &store,
+                    engine.as_deref(),
+                    &title,
+                    &kind,
+                    &note_id,
+                    action.pinned,
+                    &mut before_text,
+                    &mut after_text,
+                    &mut split_note_opt,
+                    cancel.as_ref(),
+                ));
 
                 let make_input = |force_draft: bool| SubmitChangeInput {
                     project: project.clone(),

@@ -15,14 +15,17 @@ use crate::models::{
 };
 use crate::rsi;
 use crate::skill_hub;
-use crate::store::{truncate_chars, SevoStore};
+use crate::store::{
+    truncate_chars, SevoStore, AUTO_ADMIT_PINNED_NOTE_MAX_CHARS,
+    SELF_HEAL_BLOAT_THRESHOLD_CHARS,
+};
 use super::*;
 use super::engines::{resolve_quality_engine, save_editor_error_log};
 use super::fallback::{invoke_with_fallback, resolve_slot_chain, SlotRole};
 use super::skills_and_projects::sanitize_generated_skill_slug;
 use super::triage_and_curate::{
-    collect_repo_agent_docs_digest, extract_json_object_slice, normalize_whole_note_merge_fields,
-    scan_repo_agent_docs,
+    auto_compress_note_drafts, collect_repo_agent_docs_digest, extract_json_object_slice,
+    normalize_whole_note_merge_fields, scan_repo_agent_docs,
 };
 
 #[derive(Debug, Deserialize)]
@@ -1082,7 +1085,12 @@ pub(crate) fn find_bloat_note_candidates(store: &SevoStore) -> Vec<BloatNoteCand
             continue;
         };
         let char_count = detail.content.chars().count();
-        if char_count <= 480 {
+        let bloat_threshold = if detail.pinned {
+            AUTO_ADMIT_PINNED_NOTE_MAX_CHARS
+        } else {
+            SELF_HEAL_BLOAT_THRESHOLD_CHARS
+        };
+        if char_count <= bloat_threshold {
             continue;
         }
         let fp = build_bloat_compact_fingerprint(&detail.id, detail.version);
@@ -1787,7 +1795,7 @@ pub fn self_heal_rsi_note(
         return Err("re_route 必须指定不同于原项目的 target_project".to_string());
     }
 
-    let split_note_opt = if decision == "split_scope" {
+    let mut split_note_opt = if decision == "split_scope" {
         let sp = parsed
             .split_note
             .as_ref()
@@ -1826,12 +1834,30 @@ pub fn self_heal_rsi_note(
     if after_text.is_empty() {
         return Err("AI 引擎未生成有效修订内容，请重试".to_string());
     }
-    let (before_text, after_text) = normalize_whole_note_merge_fields(
+    let (mut before_text, mut after_text) = normalize_whole_note_merge_fields(
         &store,
         "修正",
         &note.id,
         raw_before,
         &after_text,
+    );
+
+    let effective_pinned = if heal_kind == "bloat_compact" && note.pinned {
+        Some(true)
+    } else {
+        parsed.pinned
+    };
+    let _ = auto_compress_note_drafts(
+        &store,
+        preferred_engine,
+        &title,
+        "修正",
+        &note.id,
+        effective_pinned,
+        &mut before_text,
+        &mut after_text,
+        &mut split_note_opt,
+        None,
     );
 
     let make_input = |force_draft: bool| SubmitChangeInput {
@@ -2799,7 +2825,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
             });
         }
 
-        // Priority 6: 超长臃肿笔记（> 480 字，含置顶与非置顶）自动脱水瘦身
+        // Priority 6: 超长臃肿笔记（置顶 > 420 字 / 非置顶 > 750 字）自动脱水瘦身
         for bloat in find_bloat_note_candidates(&store) {
             if seen_note_ids.contains(&bloat.note_id) {
                 continue;

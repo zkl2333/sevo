@@ -382,11 +382,25 @@ export function DashboardView({
 
   const modeMeta = modeBadgeInfo(automationSettings?.mode)
   const isRunning = Boolean(aiBusy || scanningSessions)
+  const maxPendingLimit = automationSettings?.maxPendingProposals ?? 10
+  const isPausedByPendingCap =
+    automationSettings?.mode !== 'manual' && pendingProposals.length >= maxPendingLimit
+  const isPaused =
+    !isRunning && (isPausedByPendingCap || automationRuntime?.phase === 'paused')
+  const pauseReason = isPausedByPendingCap
+    ? `待确认已满 ${pendingProposals.length}/${maxPendingLimit}`
+    : automationRuntime?.detail?.trim() || ''
+  const headerStatusText =
+    automationSettings?.mode === 'manual'
+      ? '手动整理模式'
+      : isPaused && isPausedByPendingCap
+        ? `待确认已满 ${pendingProposals.length}/${maxPendingLimit}，后台提炼已暂停`
+        : isPaused
+          ? '后台整理已暂停'
+          : '后台自动整理维护中'
   const confirmCount = pendingProposals.length + queuedInbox.length
-  const firstConfirmTitle =
-    pendingProposals[0]?.gateHoldReason?.trim()
-      ? `${pendingProposals[0].title} · ${pendingProposals[0].gateHoldReason}`
-      : pendingProposals[0]?.title || queuedInbox[0]?.title || ''
+  const firstConfirmTitle = pendingProposals[0]?.title || queuedInbox[0]?.title || ''
+  const firstConfirmReason = pendingProposals[0]?.gateHoldReason?.trim() || ''
 
   const lastScannedShort = formatShortTime(ingestState?.lastScannedAt)
   const nextRunText = automationRuntime?.nextRunAt
@@ -402,7 +416,7 @@ export function DashboardView({
         <div className="min-w-0 space-y-0.5">
           <Heading>总览</Heading>
           <p className="text-[13px] leading-5 text-pretty text-muted-foreground">
-            后台自动整理维护中 · {totalNotes} 篇笔记与 {workflowSkills} 项 Skill 已在编程会话中点阅{' '}
+            {headerStatusText} · {totalNotes} 篇笔记与 {workflowSkills} 项 Skill 已在编程会话中点阅{' '}
             {totalHits.toLocaleString()} 次。
           </p>
         </div>
@@ -435,9 +449,20 @@ export function DashboardView({
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-2.5 text-xs text-amber-950 dark:border-amber-400/25 dark:bg-amber-500/[0.10] dark:text-amber-100">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <span className="size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
-            <span className="truncate font-medium">
-              有 {confirmCount} 项修改需要你确认 · {firstConfirmTitle}
-            </span>
+            <span className="shrink-0 font-medium">有 {confirmCount} 项待确认</span>
+            {firstConfirmTitle && (
+              <>
+                <span className="shrink-0 text-amber-700/50 dark:text-amber-200/45" aria-hidden="true">
+                  ·
+                </span>
+                <span className="min-w-0 truncate">{firstConfirmTitle}</span>
+              </>
+            )}
+            {firstConfirmReason && (
+              <span className="hidden min-w-0 truncate text-amber-800/80 dark:text-amber-200/80 sm:inline">
+                — {firstConfirmReason}
+              </span>
+            )}
           </div>
           <Button
             variant="outline"
@@ -451,7 +476,7 @@ export function DashboardView({
         </div>
       )}
 
-      {/* 顶部核心卡片：自动闭环一览 */}
+      {/* 顶部核心卡片：运行状态 */}
       <Card>
         <CardContent className="space-y-4 pt-4">
           {/* 卡片顶栏 */}
@@ -464,12 +489,20 @@ export function DashboardView({
                     ? 'animate-pulse bg-sky-500'
                     : automationSettings?.mode === 'manual'
                       ? 'bg-zinc-400'
-                      : 'bg-emerald-500'
+                      : isPaused
+                        ? 'bg-amber-500'
+                        : 'bg-emerald-500'
                 )}
                 aria-hidden="true"
               />
-              <h2 className="text-[14px] font-semibold text-foreground">自动闭环一览</h2>
+              <h2 className="text-[14px] font-semibold text-foreground">运行状态</h2>
               <Badge tone={modeMeta.tone}>{modeMeta.label}</Badge>
+              {isPaused && <Badge tone="amber">已暂停</Badge>}
+              {isPaused && pauseReason && (
+                <span className="text-[12px] text-amber-700 dark:text-amber-300">
+                  {pauseReason}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">

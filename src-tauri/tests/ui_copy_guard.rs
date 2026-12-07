@@ -11,6 +11,7 @@ const BANNED_JARGON: &[&str] = &[
     "代谢",
     "因果账本",
     "因果链",
+    "自动闭环",
 ];
 
 const DEPRECATED_TERMS: &[&str] = &[

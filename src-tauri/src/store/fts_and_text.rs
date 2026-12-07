@@ -857,7 +857,7 @@ pub fn text_highly_similar(a: &str, b: &str) -> bool {
     union > 0 && (inter * 100 >= union * 75)
 }
 
-pub(super) fn apply_text_patch(content: &str, before_text: &str, after_text: &str) -> Result<String, String> {
+pub(crate) fn apply_text_patch(content: &str, before_text: &str, after_text: &str) -> Result<String, String> {
     if !content.contains(before_text) {
         return Err("原笔记内容已变化，未找到待替换片段".to_string());
     }

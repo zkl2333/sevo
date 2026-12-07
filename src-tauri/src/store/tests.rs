@@ -4321,9 +4321,35 @@
             .add_project_path("demo-app", &repo_dir.to_string_lossy())
             .expect("bind repo");
 
-        // 1. New note > 550 chars must be rejected by evaluate_autonomous_admission
-        let overlong_new = format!("# 超长新增笔记\n\n{}\n", "这是一段凑字数的冗长背景描述。".repeat(45));
-        assert!(overlong_new.chars().count() > 550);
+        // 1. New note > 750 chars must be rejected by evaluate_autonomous_admission, while 680 chars is allowed
+        let allowed_new = format!("# 适度精炼新增笔记\n\n{}\n", "这是一段真实高密度避坑说明与路径记录。".repeat(36));
+        let allowed_new_len = allowed_new.chars().count();
+        assert!((600..=750).contains(&allowed_new_len), "allowed_new_len={allowed_new_len}");
+        let prop_allowed_new = store
+            .submit_change(SubmitChangeInput {
+                project: "demo-app".to_string(),
+                kind: "新增".to_string(),
+                title: "适度精炼新增笔记".to_string(),
+                scene: "测试 750 上限内新增放行".to_string(),
+                note_id: None,
+                target_slug: Some("allowed-new".to_string()),
+                before_text: None,
+                after_text: allowed_new,
+                trigger_hint: Some("测试新增放行".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+                ..Default::default()
+            })
+            .expect("submit allowed new")
+            .proposal;
+        store
+            .evaluate_autonomous_admission(&prop_allowed_new)
+            .expect("new note <= 750 chars must pass autonomous admission");
+        store.dismiss_proposal(&prop_allowed_new.id).unwrap();
+
+        let overlong_new = format!("# 超长新增笔记\n\n{}\n", "这是一段凑字数的冗长背景描述。".repeat(55));
+        assert!(overlong_new.chars().count() > 750);
         let prop_overlong = store
             .submit_change(SubmitChangeInput {
                 project: "demo-app".to_string(),
@@ -4344,8 +4370,8 @@
             .proposal;
         let err_new = store
             .evaluate_autonomous_admission(&prop_overlong)
-            .expect_err("new note > 550 chars must be rejected");
-        assert!(err_new.contains("550"));
+            .expect_err("new note > 750 chars must be rejected");
+        assert!(err_new.contains("750"), "err_new={err_new}");
 
         // 2. 1200-char bloated note compacted to 240-char structured refinement must PASS admission
         let bloated_body = format!(
@@ -4386,7 +4412,7 @@
             .evaluate_autonomous_admission(&prop_compact)
             .expect("structured slim refinement >= 120 chars must pass autonomous admission");
 
-        // 2b. Normal note growing > 650 chars must be rejected, while > 650 note slimming down (e.g. 1100 -> 700) is allowed
+        // 2b. Normal note growing > 850 chars must be rejected, while <= 850 chars (e.g. 780) is allowed
         let small_note = store
             .create_note(
                 "demo-app",
@@ -4394,9 +4420,35 @@
                 "# 普通短笔记\n\n- 原始简短条目一\n- 原始简短条目二\n",
             )
             .expect("create small note");
-        let over_650 = format!("# 普通短笔记\n\n{}\n", "扩展内容超出六百五十字限制。".repeat(55));
-        assert!(over_650.chars().count() > 650);
-        let prop_over_650 = store
+        let within_850 = format!("# 普通短笔记\n\n{}\n", "补充真实排障边界，控制在八百五十字以内。".repeat(38));
+        let within_850_len = within_850.chars().count();
+        assert!((700..=850).contains(&within_850_len), "within_850_len={within_850_len}");
+        let prop_within_850 = store
+            .submit_change(SubmitChangeInput {
+                project: "demo-app".to_string(),
+                kind: "修正".to_string(),
+                title: "适度扩写".to_string(),
+                scene: "测试修订上限放行".to_string(),
+                note_id: Some(small_note.id.clone()),
+                target_slug: None,
+                before_text: Some(small_note.content.clone()),
+                after_text: within_850,
+                trigger_hint: None,
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+                ..Default::default()
+            })
+            .expect("submit within 850")
+            .proposal;
+        store
+            .evaluate_autonomous_admission(&prop_within_850)
+            .expect("edit <= 850 chars must pass autonomous admission");
+        store.dismiss_proposal(&prop_within_850.id).unwrap();
+
+        let over_850 = format!("# 普通短笔记\n\n{}\n", "扩展内容超出八百五十字限制。".repeat(65));
+        assert!(over_850.chars().count() > 850);
+        let prop_over_850 = store
             .submit_change(SubmitChangeInput {
                 project: "demo-app".to_string(),
                 kind: "修正".to_string(),
@@ -4405,19 +4457,19 @@
                 note_id: Some(small_note.id.clone()),
                 target_slug: None,
                 before_text: Some(small_note.content.clone()),
-                after_text: over_650,
+                after_text: over_850,
                 trigger_hint: None,
                 force_draft: Some(true),
                 source_clue_ids: None,
                 summary_points: None,
                 ..Default::default()
             })
-            .expect("submit over 650")
+            .expect("submit over 850")
             .proposal;
-        let err_650 = store
-            .evaluate_autonomous_admission(&prop_over_650)
-            .expect_err("edit growing past 650 chars must be rejected");
-        assert!(err_650.contains("650"));
+        let err_850 = store
+            .evaluate_autonomous_admission(&prop_over_850)
+            .expect_err("edit growing past 850 chars must be rejected");
+        assert!(err_850.contains("850"), "err_850={err_850}");
 
         // 3. bootstrap_project isolates non-pinned notes with missing path or missing symbol,
         //    keeps pinned notes, and ranks hit notes ahead of dormant zero-hit notes
@@ -4870,7 +4922,7 @@
             "undoing a split creation proposal must delete the newly created split note"
         );
 
-        // Verify autonomous admission rejects overlong (> 550 chars) split payload
+        // Verify autonomous admission rejects overlong (> 750 chars) split payload
         let overlong_split_prop = store
             .submit_change(SubmitChangeInput {
                 project: "通用".to_string(),
@@ -4888,18 +4940,16 @@
                     project: "mut-app".to_string(),
                     title: "超长拆分目标".to_string(),
                     trigger_hint: "测试".to_string(),
-                    content: format!("# 超长拆分目标\n\n{}", "超".repeat(560)),
+                    content: format!("# 超长拆分目标\n\n{}", "超".repeat(760)),
                 }),
                 ..Default::default()
             })
             .unwrap()
             .proposal;
-        assert!(
-            store
-                .evaluate_autonomous_admission(&overlong_split_prop)
-                .is_err(),
-            "split payload > 550 chars must be rejected by autonomous gate"
-        );
+        let err_split = store
+            .evaluate_autonomous_admission(&overlong_split_prop)
+            .expect_err("split payload > 750 chars must be rejected by autonomous gate");
+        assert!(err_split.contains("750"), "err_split={err_split}");
         store.dismiss_proposal(&overlong_split_prop.id).unwrap();
 
         // 4. Split merge into EXISTING same-title note -> undo reverts merged note instead of deleting

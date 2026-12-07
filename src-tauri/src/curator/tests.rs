@@ -1195,21 +1195,48 @@
             "expected duplicate pair for modeldial: {pairs:?}"
         );
 
-        // 5. Bloat > 480 chars candidate (including pinned!)
+        // 5. Bloat threshold alignment: pinned > 420 is bloat, non-pinned <= 750 is NOT bloat, non-pinned > 750 IS bloat
         let bloated_text = format!(
             "# 臃肿置顶红线\n\n{}\n",
-            "这是一段超长且可进一步脱水精炼的规则细节说明。".repeat(25)
+            "这是一段超长且可进一步脱水精炼的规则细节说明。".repeat(22)
         );
-        assert!(bloated_text.chars().count() > 480);
+        assert!(bloated_text.chars().count() > 420);
         let n_bloat = store
             .create_note("my-proj", "臃肿置顶红线", &bloated_text)
             .unwrap();
         store.toggle_note_pin(&n_bloat.id, true).unwrap();
 
+        let normal_620 = format!(
+            "# 中等篇幅非置顶笔记\n\n{}\n",
+            "这是一段六百字左右、允许自动入库的普通避坑笔记。".repeat(26)
+        );
+        let normal_620_len = normal_620.chars().count();
+        assert!((550..=750).contains(&normal_620_len), "len={normal_620_len}");
+        let n_normal_620 = store
+            .create_note("my-proj", "中等篇幅非置顶笔记", &normal_620)
+            .unwrap();
+
+        let bloat_800 = format!(
+            "# 超长非置顶笔记\n\n{}\n",
+            "这是一段超过七百五十字的非置顶臃肿笔记内容示例。".repeat(36)
+        );
+        assert!(bloat_800.chars().count() > 750);
+        let n_bloat_800 = store
+            .create_note("my-proj", "超长非置顶笔记", &bloat_800)
+            .unwrap();
+
         let bloats = find_bloat_note_candidates(&store);
         assert!(
-            bloats.iter().any(|b| b.note_id == n_bloat.id && b.char_count > 480),
+            bloats.iter().any(|b| b.note_id == n_bloat.id && b.char_count > 420),
             "expected bloated pinned note candidate: {bloats:?}"
+        );
+        assert!(
+            !bloats.iter().any(|b| b.note_id == n_normal_620.id),
+            "non-pinned note <= 750 chars must NOT be marked bloated: {bloats:?}"
+        );
+        assert!(
+            bloats.iter().any(|b| b.note_id == n_bloat_800.id && b.char_count > 750),
+            "non-pinned note > 750 chars must be marked bloated: {bloats:?}"
         );
         assert!(!bloats.iter().any(|b| b.note_id == n_skill_dup.id));
 
@@ -1576,12 +1603,12 @@
             .add_project_path("alpha-proj", &repo_dir.to_string_lossy())
             .unwrap();
 
-        // 构造一篇处于 [通用] 且带有 alpha-proj 提及的超长笔记 (>480字)
+        // 构造一篇处于 [通用] 且带有 alpha-proj 提及的超长笔记 (>750字)
         let body_v1 = format!(
             "# 跨项目接口排查规范\n\n- 排查 alpha-proj 请求超时前先核对网关超时参数。\n{}\n",
-            "补充保留跨项目通用排查细则以避免误判。".repeat(25)
+            "补充保留跨项目通用排查细则以避免误判。".repeat(45)
         );
-        assert!(body_v1.chars().count() > 480);
+        assert!(body_v1.chars().count() > 750);
         let note = store
             .create_note("通用", "跨项目接口排查规范", &body_v1)
             .unwrap();
@@ -1599,12 +1626,12 @@
         store.record_auto_heal_fingerprint(&fp_scope_v1);
         store.record_auto_heal_fingerprint(&fp_compact_v1);
 
-        // 无关联线索的自愈提案生效（例如仍留在 通用 但脱水到 500 字左右以便探针仍覆盖测试不重触发）
+        // 无关联线索的自愈提案生效（例如仍留在 通用 但脱水到 800 字左右以便探针仍覆盖测试不重触发）
         let body_v2 = format!(
             "# 跨项目接口排查规范\n\n- 排查 alpha-proj 与通用网关请求超时前先核对参数。\n{}\n",
-            "保留跨项目核心通用排查要点。".repeat(32)
+            "保留跨项目核心通用排查要点。".repeat(52)
         );
-        assert!(body_v2.chars().count() > 480);
+        assert!(body_v2.chars().count() > 750 && body_v2.chars().count() < body_v1.chars().count());
         store
             .submit_change(SubmitChangeInput {
                 project: "通用".to_string(),
@@ -2569,6 +2596,9 @@ while True:
         assert!(prompt.contains("updated_at: `"));
         assert!(prompt.contains("发生时间: `2026-12-05 10:00:00`"));
         assert!(prompt.contains("发生时间: `2026-11-10 10:00:00`"));
+        assert!(prompt.contains("≤550 字"));
+        assert!(prompt.contains("≤650 字"));
+        assert!(prompt.contains("≤200 字"));
 
         let triage_prompt = build_triage_prompt(&json!({
             "current_time": "2026-12-07 16:00:00",
@@ -2584,6 +2614,225 @@ while True:
         assert!(triage_prompt.contains("已过时历史记录"));
         assert!(triage_prompt.contains("2026-11-10 10:00:00"));
         assert!(triage_prompt.contains("current_time"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_overlong_note_auto_compress_retry_admits_or_falls_back() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-compress-retry-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Mock OpenAI server returns valid compressed JSON (<= 750 chars) -> auto-admits!
+        let compressed_md = "# 精简后的高密度避坑笔记\n\n- 根因边界：修改 `src-tauri/src/store/proposals.rs` 准入字数上限时，须同步对齐 `self_heal.rs` 的臃肿扫描阈值，避免刚入库即触发瘦身。\n- 校验命令：修改后运行 `cargo test --manifest-path src-tauri/Cargo.toml` 验证。\n";
+        let payload_ok = json!({
+            "choices": [{
+                "message": {
+                    "content": json!({ "content": compressed_md }).to_string()
+                }
+            }]
+        })
+        .to_string();
+        let (ok_url, _h_ok) = spawn_raw_mock_openai_server(move |_body| {
+            (200, "application/json", vec![payload_ok.as_bytes().to_vec()])
+        });
+
+        let store = SevoStore::open(base.join("data-ok")).expect("open store");
+        store
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "mock-compress-ok".to_string(),
+                label: "Mock Compress OK".to_string(),
+                protocol: "openai_api".to_string(),
+                command: String::new(),
+                args: vec![],
+                env: BTreeMap::new(),
+                model: "mock-model".to_string(),
+                base_url: ok_url,
+                api_key: "sk-mock".to_string(),
+                enabled: true,
+                note: String::new(),
+            })
+            .unwrap();
+        store
+            .save_automation_settings(&crate::models::AutomationSettings {
+                quality_slots: vec![crate::models::ModelSlotTarget {
+                    engine_id: "mock-compress-ok".to_string(),
+                    model: "mock-model".to_string(),
+                    reasoning_effort: String::new(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let overlong_draft = format!(
+            "# 精简后的高密度避坑笔记\n\n{}\n",
+            "这是一段包含大量背景铺垫和重复说明的超长新增草稿正文。".repeat(32)
+        );
+        assert!(overlong_draft.chars().count() > 750);
+
+        let mut before_text = String::new();
+        let mut after_text = overlong_draft.clone();
+        let mut split_opt = None;
+        let notices = auto_compress_note_drafts(
+            &store,
+            Some("mock-compress-ok"),
+            "精简后的高密度避坑笔记",
+            "新增",
+            "",
+            None,
+            &mut before_text,
+            &mut after_text,
+            &mut split_opt,
+            None,
+        );
+        assert_eq!(notices.len(), 1, "expected compression notice: {notices:?}");
+        assert!(after_text.chars().count() <= 750);
+        assert!(after_text.trim_start().starts_with("# "));
+
+        store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "精简后的高密度避坑笔记".to_string(),
+                scene: "测试超字数自动一次压缩直接准入".to_string(),
+                note_id: None,
+                target_slug: None,
+                before_text: None,
+                after_text: after_text.clone(),
+                trigger_hint: Some("调整字数上限前查阅".to_string()),
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let (applied, held) = store.process_autonomous_proposals().unwrap();
+        assert_eq!((applied, held), (1, 0), "compressed note must auto-admit");
+
+        // 2. Mock server returns STILL-overlong content -> safely falls back and held by 750 gate
+        let still_overlong = format!("# 依然超长\n\n{}\n", "压缩后仍然超长的输出。".repeat(75));
+        assert!(still_overlong.chars().count() > 750);
+        let payload_over = json!({
+            "choices": [{
+                "message": {
+                    "content": json!({ "content": still_overlong }).to_string()
+                }
+            }]
+        })
+        .to_string();
+        let (over_url, _h_over) = spawn_raw_mock_openai_server(move |_body| {
+            (200, "application/json", vec![payload_over.as_bytes().to_vec()])
+        });
+        let store_over = SevoStore::open(base.join("data-over")).expect("open store_over");
+        store_over
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "mock-compress-over".to_string(),
+                label: "Mock Compress Over".to_string(),
+                protocol: "openai_api".to_string(),
+                command: String::new(),
+                args: vec![],
+                env: BTreeMap::new(),
+                model: "mock-model".to_string(),
+                base_url: over_url,
+                api_key: "sk-mock".to_string(),
+                enabled: true,
+                note: String::new(),
+            })
+            .unwrap();
+        let mut after_over = overlong_draft.clone();
+        let notices_over = auto_compress_note_drafts(
+            &store_over,
+            Some("mock-compress-over"),
+            "依然超长",
+            "新增",
+            "",
+            None,
+            &mut String::new(),
+            &mut after_over,
+            &mut None,
+            None,
+        );
+        assert!(notices_over.is_empty());
+        assert_eq!(after_over, overlong_draft);
+        let prop_over = store_over
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "依然超长".to_string(),
+                scene: "测试压缩仍超限兜底挂起".to_string(),
+                note_id: None,
+                target_slug: None,
+                before_text: None,
+                after_text: after_over,
+                trigger_hint: Some("测试兜底".to_string()),
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        let (applied2, held2) = store_over.process_autonomous_proposals().unwrap();
+        assert_eq!((applied2, held2), (0, 1));
+        let updated_prop_over = store_over
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == prop_over.id)
+            .unwrap();
+        assert!(updated_prop_over.gate_hold_reason.contains("750"));
+
+        // 3. Mock server fails (HTTP 500) -> safely falls back and held by 750 gate
+        let (err_url, _h_err) = spawn_raw_mock_openai_server(move |_body| {
+            (500, "application/json", vec![br#"{"error":"boom"}"#.to_vec()])
+        });
+        let store_err = SevoStore::open(base.join("data-err")).expect("open store_err");
+        store_err
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "mock-compress-err".to_string(),
+                label: "Mock Compress Err".to_string(),
+                protocol: "openai_api".to_string(),
+                command: String::new(),
+                args: vec![],
+                env: BTreeMap::new(),
+                model: "mock-model".to_string(),
+                base_url: err_url,
+                api_key: "sk-mock".to_string(),
+                enabled: true,
+                note: String::new(),
+            })
+            .unwrap();
+        let mut after_err = overlong_draft.clone();
+        let notices_err = auto_compress_note_drafts(
+            &store_err,
+            Some("mock-compress-err"),
+            "压缩失败兜底",
+            "新增",
+            "",
+            None,
+            &mut String::new(),
+            &mut after_err,
+            &mut None,
+            None,
+        );
+        assert!(notices_err.is_empty());
+        assert_eq!(after_err, overlong_draft);
+        store_err
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "压缩失败兜底".to_string(),
+                scene: "测试压缩失败兜底挂起".to_string(),
+                note_id: None,
+                target_slug: None,
+                before_text: None,
+                after_text: after_err,
+                trigger_hint: Some("测试兜底".to_string()),
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let (applied3, held3) = store_err.process_autonomous_proposals().unwrap();
+        assert_eq!((applied3, held3), (0, 1));
 
         let _ = fs::remove_dir_all(&base);
     }
