@@ -70,12 +70,14 @@ export function AppShell({
   sidebar,
   mobileTitle = 'Sevo',
   macOverlay = false,
+  outerTitleBar = false,
   topChrome,
   children,
 }: React.PropsWithChildren<{
   sidebar: React.ReactNode
   mobileTitle?: string
   macOverlay?: boolean
+  outerTitleBar?: boolean
   topChrome?: React.ReactNode
 }>) {
   const [mobileOpen, setMobileOpen] = useState(false)
@@ -146,7 +148,12 @@ export function AppShell({
       </header>
 
       {/* Main content pane */}
-      <main className="relative flex min-h-0 flex-1 flex-col lg:min-w-0 lg:pt-2 lg:pr-2 lg:pb-2">
+      <main
+        className={cn(
+          'relative flex min-h-0 flex-1 flex-col lg:min-w-0 lg:pr-2 lg:pb-2',
+          outerTitleBar ? 'lg:pt-0' : 'lg:pt-2'
+        )}
+      >
         {macOverlay && (
           <div
             data-tauri-drag-region

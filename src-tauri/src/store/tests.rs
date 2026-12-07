@@ -5410,3 +5410,99 @@
         assert_eq!(after_default.quality_slots[0].engine_id, "codex");
         assert_eq!(after_default.quality_slots.len(), 3);
     }
+
+    #[test]
+    fn test_upsert_project_identity_skips_noop_update() {
+        let tmp = TempDirGuard::new("identity-noop-skip");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let inserted = store
+            .upsert_project_identity(
+                "github.com/acme/sevo-demo",
+                "sevo-demo",
+                true,
+                Some("2025-01-01 00:00:00"),
+            )
+            .expect("initial insert");
+        assert!(inserted);
+
+        let before_ts: String = store
+            .conn
+            .query_row(
+                "SELECT updated_at FROM project_identities WHERE repo_identity = 'github.com/acme/sevo-demo'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query initial updated_at");
+        assert_eq!(before_ts, "2025-01-01 00:00:00");
+
+        // Re-upserting identical (repo_identity, project, manual) with updated_at = None
+        // uses now_str() > before_ts, yet must NOT perform a pointless WAL write.
+        let changed = store
+            .upsert_project_identity("github.com/acme/sevo-demo", "sevo-demo", true, None)
+            .expect("second identical upsert");
+        assert!(!changed);
+
+        let after_ts: String = store
+            .conn
+            .query_row(
+                "SELECT updated_at FROM project_identities WHERE repo_identity = 'github.com/acme/sevo-demo'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query after updated_at");
+        assert_eq!(after_ts, "2025-01-01 00:00:00");
+
+        // Changing project or manual with newer timestamp still updates normally
+        let updated = store
+            .upsert_project_identity("github.com/acme/sevo-demo", "sevo-renamed", true, None)
+            .expect("project rename upsert");
+        assert!(updated);
+        let renamed_proj: String = store
+            .conn
+            .query_row(
+                "SELECT project FROM project_identities WHERE repo_identity = 'github.com/acme/sevo-demo'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query renamed project");
+        assert_eq!(renamed_proj, "sevo-renamed");
+    }
+
+    #[test]
+    fn test_sevo_store_open_idempotent_and_rebuilds_after_db_delete() {
+        let tmp = TempDirGuard::new("store-open-idempotent");
+        let data_dir = tmp.path.join("sevo-data");
+
+        let store1 = SevoStore::open(data_dir.clone()).expect("first open");
+        let note = store1
+            .create_note("sevo", "幂等打开测试", "# 幂等打开测试\n\n- 验证多次打开与删库重建。\n")
+            .expect("create note");
+        drop(store1);
+
+        // Second open on same path skips full schema re-init and still reads/writes cleanly
+        let store2 = SevoStore::open(data_dir.clone()).expect("second open");
+        let loaded = store2.read_note(&note.id).expect("read note after reopen");
+        assert_eq!(loaded.title, "幂等打开测试");
+        drop(store2);
+
+        // Delete sevo.db (and WAL/SHM sidecars if any) and reopen: must recreate schema & tables
+        let db_path = data_dir.join("sevo.db");
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(data_dir.join("sevo.db-wal"));
+        let _ = fs::remove_file(data_dir.join("sevo.db-shm"));
+        assert!(!db_path.exists());
+
+        let store3 = SevoStore::open(data_dir.clone()).expect("reopen after db delete");
+        let tables_count: i64 = store3
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'notes'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check notes table exists");
+        assert_eq!(tables_count, 1);
+        let ov = store3.get_overview().expect("overview on rebuilt db");
+        assert_eq!(ov.personal_note_count, 0);
+    }

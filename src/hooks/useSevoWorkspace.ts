@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { api, isTauriRuntime } from '../api'
 import type {
   AgentHubState,
@@ -116,6 +117,13 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   const [projectVersion, setProjectVersion] = useState(0)
 
   const refreshingRef = useRef(false)
+  const lightRefreshingRef = useRef(false)
+  const tauriVisibleRef = useRef(true)
+  const effectiveVisibleRef = useRef(
+    typeof document !== 'undefined' ? document.visibilityState !== 'hidden' : true
+  )
+  const lastResumeRefreshAtRef = useRef(0)
+  const dirtyWhileHiddenRef = useRef(false)
   const discoveringEngineIdsRef = useRef<Set<string>>(new Set())
   const prevAutomationRunningRef = useRef(false)
   const activeCurateRunIdRef = useRef<string | null>(null)
@@ -291,6 +299,119 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     }
   }, [])
 
+  const syncWindowHiddenAttr = useCallback(() => {
+    const visible =
+      tauriVisibleRef.current &&
+      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+    if (typeof document !== 'undefined') {
+      if (visible) {
+        delete document.documentElement.dataset.windowHidden
+      } else {
+        document.documentElement.dataset.windowHidden = 'true'
+      }
+    }
+    return visible
+  }, [])
+
+  const refreshLight = useCallback(async () => {
+    if (refreshingRef.current || lightRefreshingRef.current) return
+    if (!syncWindowHiddenAttr()) return
+    lightRefreshingRef.current = true
+    try {
+      const [ov, props, rt] = await Promise.all([
+        api.getOverview(),
+        api.listProposals(),
+        api.getAutomationRuntime().catch(() => null),
+      ])
+      setOverview((prev) => (JSON.stringify(prev) === JSON.stringify(ov) ? prev : ov))
+      setProposals((prev) => (JSON.stringify(prev) === JSON.stringify(props) ? prev : props))
+      if (rt) {
+        setAutomationRuntime((prev) => (JSON.stringify(prev) === JSON.stringify(rt) ? prev : rt))
+      }
+    } catch {
+      // 前台兜底轻刷新静默容错，不打断用户当前操作
+    } finally {
+      lightRefreshingRef.current = false
+    }
+  }, [syncWindowHiddenAttr])
+
+  const refreshTabSlice = useCallback(
+    async (tab: 'dashboard' | 'records' | 'knowledge' | 'skills' | 'tools' | 'sync' | 'settings') => {
+      try {
+        if (tab === 'dashboard') {
+          await refreshAgentHubState()
+        } else if (tab === 'records') {
+          const [props, clueList] = await Promise.all([
+            api.listProposals(),
+            api.listClues(),
+          ])
+          setProposals((prev) => (JSON.stringify(prev) === JSON.stringify(props) ? prev : props))
+          setClues((prev) => (JSON.stringify(prev) === JSON.stringify(clueList) ? prev : clueList))
+        } else if (tab === 'skills') {
+          const [skillState, nextProjects] = await Promise.all([
+            api.getSkillSyncState().catch(() => null),
+            api.listProjects().catch(() => null),
+          ])
+          if (skillState) {
+            setSkillSyncState((prev) =>
+              JSON.stringify(prev) === JSON.stringify(skillState) ? prev : skillState
+            )
+          }
+          if (nextProjects) {
+            setProjects((prev) =>
+              JSON.stringify(prev) === JSON.stringify(nextProjects) ? prev : nextProjects
+            )
+          }
+        } else if (tab === 'tools') {
+          const [nextIngest] = await Promise.all([
+            api.getIngestState().catch(() => null),
+            refreshAgentHubState(),
+          ])
+          if (nextIngest) {
+            setIngestState((prev) =>
+              JSON.stringify(prev) === JSON.stringify(nextIngest) ? prev : nextIngest
+            )
+          }
+        } else if (tab === 'sync') {
+          const [team, nextP2p, nextProjects] = await Promise.all([
+            api.getTeamState().catch(() => null),
+            api.getP2pState().catch(() => null),
+            api.listProjects().catch(() => null),
+          ])
+          if (team) {
+            setTeamState((prev) => (JSON.stringify(prev) === JSON.stringify(team) ? prev : team))
+          }
+          if (nextP2p) {
+            setP2pState((prev) => (JSON.stringify(prev) === JSON.stringify(nextP2p) ? prev : nextP2p))
+          }
+          if (nextProjects) {
+            setProjects((prev) =>
+              JSON.stringify(prev) === JSON.stringify(nextProjects) ? prev : nextProjects
+            )
+          }
+        } else if (tab === 'settings') {
+          const [nextIngest, nextMappings] = await Promise.all([
+            api.getIngestState().catch(() => null),
+            api.listProjectMappings().catch(() => null),
+          ])
+          if (nextIngest) {
+            setIngestState((prev) =>
+              JSON.stringify(prev) === JSON.stringify(nextIngest) ? prev : nextIngest
+            )
+          }
+          if (nextMappings) {
+            setProjectMappings((prev) =>
+              JSON.stringify(prev) === JSON.stringify(nextMappings) ? prev : nextMappings
+            )
+          }
+        }
+      } catch {
+        // 切换页签时的轻刷新静默容错
+      }
+    },
+    [refreshAgentHubState]
+  )
+
   useEffect(() => {
     void refreshAll(false)
     void api
@@ -355,47 +476,151 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
   }, [])
 
   useEffect(() => {
-    const onFocus = () => {
-      void refreshAll(true)
-      refreshAutomationRuntimeQuietly()
+    let disposed = false
+    let pollTimer: number | null = null
+
+    const stopPolling = () => {
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer)
+        pollTimer = null
+      }
     }
-    const timer = window.setInterval(() => {
+
+    const startPolling = () => {
+      if (pollTimer !== null || !syncWindowHiddenAttr()) return
+      pollTimer = window.setInterval(() => {
+        if (syncWindowHiddenAttr()) {
+          void refreshLight()
+        }
+      }, 30_000)
+    }
+
+    const triggerResumeRefresh = () => {
+      const now = Date.now()
+      const hadPendingBackendRefresh = dirtyWhileHiddenRef.current
+      if (!hadPendingBackendRefresh && now - lastResumeRefreshAtRef.current < 1500) {
+        return
+      }
+      lastResumeRefreshAtRef.current = now
+      dirtyWhileHiddenRef.current = false
       void refreshAll(true)
       refreshAutomationRuntimeQuietly()
-    }, 4000)
+      if (hadPendingBackendRefresh) {
+        void refreshRsiReport(true)
+        void refreshAgentHubState()
+      }
+    }
+
+    const applyVisibilityChange = () => {
+      const prevVisible = effectiveVisibleRef.current
+      const nextVisible = syncWindowHiddenAttr()
+      effectiveVisibleRef.current = nextVisible
+      if (nextVisible) {
+        startPolling()
+        if (!prevVisible) {
+          triggerResumeRefresh()
+        }
+      } else {
+        stopPolling()
+      }
+    }
+
+    const onVisibilityChange = () => {
+      applyVisibilityChange()
+    }
+
+    const onFocus = () => {
+      if (syncWindowHiddenAttr()) {
+        triggerResumeRefresh()
+      }
+    }
+
+    if (syncWindowHiddenAttr()) {
+      startPolling()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
     window.addEventListener('focus', onFocus)
 
     let unlistenTray: (() => void) | undefined
     let unlistenAuto: (() => void) | undefined
+    let unlistenVisibility: (() => void) | undefined
     if (isTauriRuntime()) {
+      const currentWin = getCurrentWindow()
+      void Promise.all([currentWin.isVisible(), currentWin.isMinimized()])
+        .then(([visible, minimized]) => {
+          if (disposed) return
+          tauriVisibleRef.current = visible && !minimized
+          applyVisibilityChange()
+        })
+        .catch(() => {})
+
+      void listen<boolean>('sevo:window-visibility', (event) => {
+        tauriVisibleRef.current = Boolean(event.payload)
+        applyVisibilityChange()
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn()
+          } else {
+            unlistenVisibility = fn
+          }
+        })
+        .catch(() => {})
+
       void listen<string>('sevo:refresh', () => {
+        if (!syncWindowHiddenAttr()) {
+          dirtyWhileHiddenRef.current = true
+          return
+        }
         void refreshAll(true)
         void refreshRsiReport(true)
         void refreshAgentHubState()
-        void api.getAutomationRuntime().then((rt) => setAutomationRuntime(rt)).catch(() => {})
+        refreshAutomationRuntimeQuietly()
       })
         .then((fn) => {
-          unlistenTray = fn
+          if (disposed) {
+            fn()
+          } else {
+            unlistenTray = fn
+          }
         })
         .catch(() => {})
+
       void listen<AutomationRuntimeState>('sevo:automation-status', (event) => {
         if (event.payload) {
           setAutomationRuntime(event.payload)
         }
       })
         .then((fn) => {
-          unlistenAuto = fn
+          if (disposed) {
+            fn()
+          } else {
+            unlistenAuto = fn
+          }
         })
         .catch(() => {})
     }
 
     return () => {
-      window.clearInterval(timer)
+      disposed = true
+      stopPolling()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       window.removeEventListener('focus', onFocus)
       unlistenTray?.()
       unlistenAuto?.()
+      unlistenVisibility?.()
+      if (typeof document !== 'undefined') {
+        delete document.documentElement.dataset.windowHidden
+      }
     }
-  }, [refreshAll, refreshAgentHubState, refreshAutomationRuntimeQuietly, refreshRsiReport])
+  }, [
+    refreshAgentHubState,
+    refreshAll,
+    refreshAutomationRuntimeQuietly,
+    refreshLight,
+    refreshRsiReport,
+    syncWindowHiddenAttr,
+  ])
 
   const handleApprove = async (proposalId: string) => {
     setBusyId(proposalId)
@@ -1439,6 +1664,7 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
     loadError,
     projectVersion,
     refreshAll,
+    refreshTabSlice,
     refreshAgentHubState,
     handleApprove,
     handleUndoProposal,

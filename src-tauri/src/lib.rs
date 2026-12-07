@@ -309,13 +309,25 @@ fn lock_store<'a>(state: &'a State<'a, AppState>) -> Result<std::sync::MutexGuar
 }
 
 #[tauri::command]
-fn get_overview(state: State<AppState>) -> Result<Overview, String> {
-    lock_store(&state)?.get_overview()
+async fn get_overview(state: State<'_, AppState>) -> Result<Overview, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.get_overview()
+    })
+    .await
+    .map_err(|e| format!("后台读取概览失败: {e}"))?
 }
 
 #[tauri::command]
-fn list_proposals(state: State<AppState>) -> Result<Vec<Proposal>, String> {
-    lock_store(&state)?.list_proposals()
+async fn list_proposals(state: State<'_, AppState>) -> Result<Vec<Proposal>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.list_proposals()
+    })
+    .await
+    .map_err(|e| format!("后台读取提案列表失败: {e}"))?
 }
 
 #[tauri::command]
@@ -358,13 +370,19 @@ async fn undo_proposal(
 }
 
 #[tauri::command]
-fn search_notes(
-    state: State<AppState>,
+async fn search_notes(
+    state: State<'_, AppState>,
     query: Option<String>,
     scope: Option<String>,
     project: Option<String>,
 ) -> Result<Vec<NoteSummary>, String> {
-    lock_store(&state)?.search_notes(query.as_deref(), scope.as_deref(), project.as_deref())
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.search_notes(query.as_deref(), scope.as_deref(), project.as_deref())
+    })
+    .await
+    .map_err(|e| format!("后台检索笔记失败: {e}"))?
 }
 
 #[tauri::command]
@@ -400,8 +418,14 @@ fn bootstrap_project(
 }
 
 #[tauri::command]
-fn get_skill_sync_state(state: State<AppState>) -> Result<SkillSyncState, String> {
-    lock_store(&state)?.get_skill_sync_state()
+async fn get_skill_sync_state(state: State<'_, AppState>) -> Result<SkillSyncState, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.get_skill_sync_state()
+    })
+    .await
+    .map_err(|e| format!("后台读取 Skill 同步状态失败: {e}"))?
 }
 
 #[tauri::command]
@@ -465,8 +489,14 @@ fn promote_to_team(
 }
 
 #[tauri::command]
-fn get_team_state(state: State<AppState>) -> Result<TeamState, String> {
-    lock_store(&state)?.get_team_state()
+async fn get_team_state(state: State<'_, AppState>) -> Result<TeamState, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.get_team_state()
+    })
+    .await
+    .map_err(|e| format!("后台读取项目共享状态失败: {e}"))?
 }
 
 #[tauri::command]
@@ -509,8 +539,14 @@ fn publish_team_release(
 }
 
 #[tauri::command]
-fn list_projects(state: State<AppState>) -> Result<Vec<String>, String> {
-    lock_store(&state)?.list_projects()
+async fn list_projects(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.list_projects()
+    })
+    .await
+    .map_err(|e| format!("后台读取项目列表失败: {e}"))?
 }
 
 #[tauri::command]
@@ -552,8 +588,17 @@ fn clear_approved_proposals(state: State<AppState>) -> Result<usize, String> {
 }
 
 #[tauri::command]
-fn list_clues(state: State<AppState>, status: Option<String>) -> Result<Vec<Clue>, String> {
-    lock_store(&state)?.list_clues(status.as_deref())
+async fn list_clues(
+    state: State<'_, AppState>,
+    status: Option<String>,
+) -> Result<Vec<Clue>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        store.list_clues(status.as_deref())
+    })
+    .await
+    .map_err(|e| format!("后台读取线索列表失败: {e}"))?
 }
 
 #[tauri::command]
@@ -632,9 +677,17 @@ fn save_automation_settings(
 }
 
 #[tauri::command]
-fn get_automation_runtime(state: State<AppState>) -> Result<AutomationRuntimeState, String> {
-    let store = lock_store(&state)?;
-    Ok(state.automation.snapshot_with_store(&store))
+async fn get_automation_runtime(
+    state: State<'_, AppState>,
+) -> Result<AutomationRuntimeState, String> {
+    let data_dir = state.data_dir.clone();
+    let automation = state.automation.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        Ok(automation.snapshot_with_store(&store))
+    })
+    .await
+    .map_err(|e| format!("后台读取流水线状态失败: {e}"))?
 }
 
 #[tauri::command]
@@ -948,9 +1001,16 @@ async fn test_model_slot(
 }
 
 #[tauri::command]
-fn list_engine_cooldowns(state: State<AppState>) -> Result<Vec<EngineCooldownInfo>, String> {
-    let store = lock_store(&state)?;
-    Ok(curator::EngineCooldownStore::list_active(&store))
+async fn list_engine_cooldowns(
+    state: State<'_, AppState>,
+) -> Result<Vec<EngineCooldownInfo>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir)?;
+        Ok(curator::EngineCooldownStore::list_active(&store))
+    })
+    .await
+    .map_err(|e| format!("后台读取引擎冷却状态失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1745,6 +1805,7 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        let _ = window.emit("sevo:window-visibility", true);
     }
 }
 
@@ -1798,6 +1859,7 @@ pub fn run() {
     let quitting_window = quitting.clone();
     let quitting_tray = quitting.clone();
     let quitting_upd = quitting.clone();
+    let minimized_window = Arc::new(AtomicBool::new(false));
 
     let builder = tauri::Builder::default();
     // 单实例锁：重复启动时聚焦已有窗口，避免多进程争抢 SQLite 与 P2P 端口
@@ -1823,6 +1885,7 @@ pub fn run() {
             if relaunch_hidden {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
+                    let _ = window.emit("sevo:window-visibility", false);
                 }
                 updater_bg.set_window_visible(false);
             } else {
@@ -2684,14 +2747,24 @@ pub fn run() {
             let _tray = tray_builder.build(app)?;
             Ok(())
         })
-        .on_window_event(move |window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(move |window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 if !quitting_window.load(Ordering::SeqCst) {
                     api.prevent_close();
                     let _ = window.hide();
+                    let _ = window.emit("sevo:window-visibility", false);
                     updater_window.set_window_visible(false);
                 }
             }
+            tauri::WindowEvent::Resized(_) => {
+                if let Ok(is_min) = window.is_minimized() {
+                    let was_min = minimized_window.swap(is_min, Ordering::SeqCst);
+                    if is_min != was_min && window.is_visible().unwrap_or(true) {
+                        let _ = window.emit("sevo:window-visibility", !is_min);
+                    }
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_overview,

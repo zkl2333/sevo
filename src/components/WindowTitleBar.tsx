@@ -17,11 +17,14 @@ export function WindowTitleBar() {
 
     let active = true
     let unlisten: (() => void) | undefined
+    let resizeTimer: number | undefined
 
     const syncMaximized = async () => {
       try {
         const next = await getCurrentWindow().isMaximized()
-        if (active) setMaximized(next)
+        if (active) {
+          setMaximized((prev) => (prev === next ? prev : next))
+        }
       } catch {
         // 忽略非桌面环境或窗口初始化瞬间的查询异常
       }
@@ -31,7 +34,13 @@ export function WindowTitleBar() {
 
     getCurrentWindow()
       .onResized(() => {
-        void syncMaximized()
+        if (resizeTimer !== undefined) {
+          window.clearTimeout(resizeTimer)
+        }
+        resizeTimer = window.setTimeout(() => {
+          resizeTimer = undefined
+          void syncMaximized()
+        }, 120)
       })
       .then((fn) => {
         if (active) {
@@ -44,6 +53,9 @@ export function WindowTitleBar() {
 
     return () => {
       active = false
+      if (resizeTimer !== undefined) {
+        window.clearTimeout(resizeTimer)
+      }
       unlisten?.()
     }
   }, [inTauri, useMacOverlayBar])
@@ -53,7 +65,7 @@ export function WindowTitleBar() {
     void getCurrentWindow()
       .toggleMaximize()
       .then(() => getCurrentWindow().isMaximized())
-      .then((next) => setMaximized(next))
+      .then((next) => setMaximized((prev) => (prev === next ? prev : next)))
       .catch(() => {})
   }
 
@@ -76,7 +88,7 @@ export function WindowTitleBar() {
   }
 
   return (
-    <header className="flex h-9 shrink-0 select-none items-center justify-between">
+    <header className="flex h-8 shrink-0 select-none items-center justify-between bg-sidebar">
       <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
 
       <div className="flex h-full shrink-0 items-center">
@@ -85,7 +97,7 @@ export function WindowTitleBar() {
           onClick={handleMinimize}
           aria-label="最小化"
           title="最小化"
-          className="inline-flex h-9 w-11 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground"
+          className="inline-flex h-8 w-11 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground"
         >
           <svg className="size-3" viewBox="0 0 12 12" fill="none" aria-hidden="true">
             <path d="M2 6h8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
@@ -97,7 +109,7 @@ export function WindowTitleBar() {
           onClick={handleToggleMaximize}
           aria-label={maximized ? '还原' : '最大化'}
           title={maximized ? '还原' : '最大化'}
-          className="inline-flex h-9 w-11 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground"
+          className="inline-flex h-8 w-11 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-accent hover:text-foreground"
         >
           {maximized ? (
             <svg className="size-3" viewBox="0 0 12 12" fill="none" aria-hidden="true">
@@ -137,7 +149,7 @@ export function WindowTitleBar() {
           onClick={handleClose}
           aria-label="关闭"
           title="关闭"
-          className="inline-flex h-9 w-11 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-red-500 hover:text-white active:bg-red-600"
+          className="inline-flex h-8 w-11 cursor-pointer items-center justify-center text-muted-foreground transition-[background-color,color] duration-150 hover:bg-red-500 hover:text-white active:bg-red-600"
         >
           <svg className="size-3" viewBox="0 0 12 12" fill="none" aria-hidden="true">
             <path

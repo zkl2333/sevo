@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   AlertCircle,
@@ -78,12 +78,15 @@ export default function App() {
   const updater = useUpdater(showToast)
   const ws = useSevoWorkspace(showToast)
   const { theme, cycleTheme } = useTheme()
+  const didMountTabRef = useRef(false)
 
   useEffect(() => {
-    if (tab === 'dashboard') {
-      void ws.refreshAgentHubState()
+    if (!didMountTabRef.current) {
+      didMountTabRef.current = true
+      return
     }
-  }, [tab, ws.refreshAgentHubState])
+    void ws.refreshTabSlice(tab)
+  }, [tab, ws.refreshTabSlice])
 
   const handleOpenProjectMapping = useCallback(() => {
     setSettingsSubTab('projects')
@@ -134,6 +137,7 @@ export default function App() {
 
   const inTauri = isTauriRuntime()
   const useMacOverlayBar = isMacOverlayTitleBar()
+  const useWinOuterBar = inTauri && !useMacOverlayBar
   const themeTitle =
     theme === 'light'
       ? '当前外观：浅色，点击切换深色'
@@ -201,35 +205,41 @@ export default function App() {
 
   return (
     <TooltipProvider>
-      <div className="flex h-screen flex-col overflow-clip border border-border bg-background text-foreground">
+      <div
+        className={
+          useWinOuterBar
+            ? 'flex h-screen flex-col overflow-clip bg-sidebar text-foreground shadow-[inset_0_0_0_1px_var(--border)]'
+            : 'flex h-screen flex-col overflow-clip border border-border bg-background text-foreground'
+        }
+      >
+        {useWinOuterBar && <WindowTitleBar />}
         <AppShell
           macOverlay={useMacOverlayBar}
-          topChrome={inTauri && !useMacOverlayBar ? <WindowTitleBar /> : undefined}
+          outerTitleBar={useWinOuterBar}
           sidebar={
             <Sidebar>
-              {useMacOverlayBar ? (
-                <div data-tauri-drag-region className="h-[38px] shrink-0" />
-              ) : inTauri ? (
-                <div data-tauri-drag-region className="h-9 shrink-0" />
-              ) : null}
-              <SidebarBody className={useMacOverlayBar || inTauri ? 'pt-1' : 'pt-2'}>
+              {useMacOverlayBar && <div data-tauri-drag-region className="h-[38px] shrink-0" />}
+              <SidebarBody className={useMacOverlayBar ? 'pt-1' : 'pt-2'}>
                 <div
                   data-tauri-drag-region
                   className="mb-4 flex items-center justify-between gap-2 px-2 select-none"
                 >
-                  <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
+                  <div
+                    data-tauri-drag-region
+                    className="pointer-events-none flex min-w-0 items-center gap-2"
+                  >
                     <img
                       src={appIcon}
                       alt=""
                       aria-hidden="true"
                       draggable={false}
-                      className="size-5 shrink-0 rounded-[5px] object-cover ring-1 ring-black/10 dark:ring-white/15"
+                      className="pointer-events-none size-5 shrink-0 rounded-[5px] object-cover ring-1 ring-black/10 dark:ring-white/15"
                     />
-                    <span className="truncate text-[13.5px] font-semibold tracking-tight text-foreground">
+                    <span className="pointer-events-none truncate text-[13.5px] font-semibold tracking-tight text-foreground">
                       Sevo
                     </span>
                     {!inTauri && (
-                      <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                      <span className="pointer-events-none rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                         预览
                       </span>
                     )}

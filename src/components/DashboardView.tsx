@@ -464,7 +464,7 @@ export function DashboardView({
                     ? 'animate-pulse bg-sky-500'
                     : automationSettings?.mode === 'manual'
                       ? 'bg-zinc-400'
-                      : 'animate-pulse bg-emerald-500'
+                      : 'bg-emerald-500'
                 )}
                 aria-hidden="true"
               />

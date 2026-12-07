@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -17,6 +19,39 @@ use crate::skill_sync::inspect_synced_skills;
 static PROPOSAL_SEQ: AtomicU64 = AtomicU64::new(1);
 static CLUE_SEQ: AtomicU64 = AtomicU64::new(1);
 static SESSION_USAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+static INITIALIZED_DB_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static OVERVIEW_OBS_REFRESH_AT: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+
+const OVERVIEW_OBS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+fn initialized_db_paths() -> &'static Mutex<HashSet<PathBuf>> {
+    INITIALIZED_DB_PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn canonical_db_key(data_dir: &Path) -> PathBuf {
+    fs::canonicalize(data_dir)
+        .unwrap_or_else(|_| data_dir.to_path_buf())
+        .join("sevo.db")
+}
+
+pub(super) fn mark_observation_refreshed(data_dir: &Path) {
+    let key = canonical_db_key(data_dir);
+    let map = OVERVIEW_OBS_REFRESH_AT.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(key, Instant::now());
+    }
+}
+
+fn should_refresh_observations_in_overview(data_dir: &Path) -> bool {
+    let key = canonical_db_key(data_dir);
+    let map = OVERVIEW_OBS_REFRESH_AT.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(last) = guard.get(&key) {
+            return last.elapsed() >= OVERVIEW_OBS_REFRESH_INTERVAL;
+        }
+    }
+    true
+}
 
 pub const DORMANT_EXPOSURE_THRESHOLD: u32 = 25;
 
@@ -223,12 +258,22 @@ impl SevoStore {
             .map_err(|e| format!("创建协作笔记目录失败: {e}"))?;
 
         let db_path = data_dir.join("sevo.db");
+        let cache_key = canonical_db_key(&data_dir);
+        let db_already_existed = db_path.exists();
+        if !db_already_existed {
+            if let Ok(mut set) = initialized_db_paths().lock() {
+                set.remove(&cache_key);
+            }
+        }
+        let needs_init = !db_already_existed
+            || initialized_db_paths()
+                .lock()
+                .map(|set| !set.contains(&cache_key))
+                .unwrap_or(true);
+
         let conn = Connection::open(&db_path).map_err(|e| format!("打开数据库失败: {e}"))?;
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA journal_mode = WAL;",
-        )
-        .map_err(|e| format!("配置 SQLite 并发模式失败: {e}"))?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| format!("配置 SQLite 超时失败: {e}"))?;
 
         let store = Self {
             data_dir,
@@ -236,8 +281,17 @@ impl SevoStore {
             skills_dir_override,
             home_override,
         };
-        store.init_schema()?;
-        store.init_default_settings()?;
+        if needs_init {
+            store
+                .conn
+                .execute_batch("PRAGMA journal_mode = WAL;")
+                .map_err(|e| format!("配置 SQLite 并发模式失败: {e}"))?;
+            store.init_schema()?;
+            store.init_default_settings()?;
+            if let Ok(mut set) = initialized_db_paths().lock() {
+                set.insert(cache_key);
+            }
+        }
         Ok(store)
     }
 
@@ -1081,7 +1135,9 @@ impl SevoStore {
     }
 
     pub fn get_overview(&self) -> Result<Overview, String> {
-        let _ = self.refresh_proposal_observations();
+        if should_refresh_observations_in_overview(&self.data_dir) {
+            let _ = self.refresh_proposal_observations();
+        }
         let pending_count: i64 = self
             .conn
             .query_row(

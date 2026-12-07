@@ -164,3 +164,10 @@
     height: 0;
   }
 }
+
+:root[data-window-hidden="true"] *,
+:root[data-window-hidden="true"] *::before,
+:root[data-window-hidden="true"] *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}

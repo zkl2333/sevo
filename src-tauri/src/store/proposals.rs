@@ -2501,6 +2501,7 @@ impl SevoStore {
     pub fn refresh_proposal_observations(
         &self,
     ) -> Result<(ObservationRefreshSummary, Vec<ObservationRegressionCandidate>), String> {
+        mark_observation_refreshed(&self.data_dir);
         let mut stmt = self
             .conn
             .prepare(

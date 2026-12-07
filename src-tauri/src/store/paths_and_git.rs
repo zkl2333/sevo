@@ -1133,15 +1133,15 @@ impl SevoStore {
                 Ok(true)
             }
             Some((old_proj, old_manual, old_ts)) => {
+                if old_proj == clean_project && old_manual == manual {
+                    return Ok(false);
+                }
                 let incoming_wins = match (manual, old_manual) {
                     (true, false) => true,
                     (false, true) => false,
                     _ => ts >= old_ts,
                 };
                 if !incoming_wins {
-                    return Ok(false);
-                }
-                if old_proj == clean_project && old_manual == manual && old_ts >= ts {
                     return Ok(false);
                 }
                 self.conn
