@@ -92,6 +92,10 @@ pub(super) fn scan_markdown_topic_card_file(
         return;
     }
 
+    if *remaining_budget == 0 {
+        return;
+    }
+
     let Ok(raw) = fs::read_to_string(&canonical) else {
         return;
     };
@@ -953,18 +957,22 @@ pub(super) fn scan_claude_memory(
     }
 
     if projects_dir.is_dir() {
-        let mut proj_entries: Vec<PathBuf> = fs::read_dir(&projects_dir)
+        let window_ms = if allow_zero_backfill {
+            SINGLE_SOURCE_BACKFILL_WINDOW_MS
+        } else {
+            COLD_START_WINDOW_MS
+        };
+        let cutoff_ms = now_ms - window_ms;
+
+        let mut topic_cards: Vec<(i64, PathBuf, String, String)> = Vec::new();
+        let proj_entries: Vec<PathBuf> = fs::read_dir(&projects_dir)
             .ok()
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
             .collect();
-        proj_entries.sort();
         for proj_dir in proj_entries {
-            if *remaining_budget == 0 {
-                break;
-            }
             if !proj_dir.is_dir() || has_sevo_managed_marker(&proj_dir) {
                 continue;
             }
@@ -980,35 +988,46 @@ pub(super) fn scan_claude_memory(
             let mut mem_files = Vec::new();
             collect_md_files_under(&mem_dir, 2, &mut mem_files);
             for file in mem_files {
-                if *remaining_budget == 0 {
-                    break;
-                }
                 let fname = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 // MEMORY.md in Claude project memory dir is purely a link index of sibling topic cards
                 if fname.eq_ignore_ascii_case("MEMORY.md") {
                     continue;
                 }
+                let Some(canonical) = resolve_rule_file_safely(&file) else {
+                    continue;
+                };
+                let Some((mtime_ms, _)) = file_mtime_and_size(&canonical) else {
+                    continue;
+                };
                 let rel = file
                     .strip_prefix(root)
                     .map(|p| format!("~/.claude/{}", p.to_string_lossy().replace('\\', "/")))
                     .unwrap_or_else(|_| file.to_string_lossy().to_string());
-                scan_markdown_topic_card_file(
-                    store,
-                    "claude_memory",
-                    &file,
-                    &rel,
-                    &project,
-                    None,
-                    "外部记忆",
-                    "Claude 记忆",
-                    "Claude 记忆更新",
-                    now_ms,
-                    allow_zero_backfill,
-                    remaining_budget,
-                    dedup,
-                    &mut stat,
-                );
+                topic_cards.push((mtime_ms, file, rel, project.clone()));
             }
+        }
+        topic_cards.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+        for (mtime_ms, file, rel, project) in topic_cards {
+            if mtime_ms >= cutoff_ms && *remaining_budget == 0 {
+                break;
+            }
+            scan_markdown_topic_card_file(
+                store,
+                "claude_memory",
+                &file,
+                &rel,
+                &project,
+                None,
+                "外部记忆",
+                "Claude 记忆",
+                "Claude 记忆更新",
+                now_ms,
+                allow_zero_backfill,
+                remaining_budget,
+                dedup,
+                &mut stat,
+            );
         }
     }
 
@@ -1267,21 +1286,25 @@ pub(super) fn scan_zcode_memory(
     }
 
     if projects_dir.is_dir() {
+        let window_ms = if allow_zero_backfill {
+            SINGLE_SOURCE_BACKFILL_WINDOW_MS
+        } else {
+            COLD_START_WINDOW_MS
+        };
+        let cutoff_ms = now_ms - window_ms;
+
         let session_dir_map = load_zcode_session_dir_map(root);
         let identities = store.list_project_identities().unwrap_or_default();
-        let mut proj_entries: Vec<PathBuf> = fs::read_dir(&projects_dir)
+        let mut topic_cards: Vec<(i64, PathBuf, String, String)> = Vec::new();
+        let proj_entries: Vec<PathBuf> = fs::read_dir(&projects_dir)
             .ok()
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
             .collect();
-        proj_entries.sort();
 
         for proj_dir in proj_entries {
-            if *remaining_budget == 0 {
-                break;
-            }
             if !proj_dir.is_dir() || has_sevo_managed_marker(&proj_dir) {
                 continue;
             }
@@ -1300,17 +1323,34 @@ pub(super) fn scan_zcode_memory(
             let mut mem_files = Vec::new();
             collect_md_files_under(&mem_dir, 2, &mut mem_files);
             for file in mem_files {
-                if *remaining_budget == 0 {
-                    break;
-                }
                 let fname = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 // MEMORY.md in ZCode project memory dir is purely a link index of sibling topic cards
                 if fname.eq_ignore_ascii_case("MEMORY.md") {
                     continue;
                 }
+                let Some(canonical) = resolve_rule_file_safely(&file) else {
+                    continue;
+                };
+                let Some((mtime_ms, _)) = file_mtime_and_size(&canonical) else {
+                    continue;
+                };
+                let rel = file
+                    .strip_prefix(root)
+                    .map(|p| format!("~/.zcode/{}", p.to_string_lossy().replace('\\', "/")))
+                    .unwrap_or_else(|_| file.to_string_lossy().to_string());
+                topic_cards.push((mtime_ms, file, rel, slug_fallback.clone()));
+            }
+        }
+        topic_cards.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
 
-                let mut resolved_project = slug_fallback.clone();
-                let mut resolved_path: Option<String> = None;
+        for (mtime_ms, file, rel, slug_fallback) in topic_cards {
+            if mtime_ms >= cutoff_ms && *remaining_budget == 0 {
+                break;
+            }
+
+            let mut resolved_project = slug_fallback;
+            let mut resolved_path: Option<String> = None;
+            if mtime_ms >= cutoff_ms {
                 if let Ok(raw_head) = fs::read_to_string(&file) {
                     if let Some(sid) = extract_zcode_origin_session_id(&raw_head) {
                         if let Some(sess_dir) = session_dir_map.get(&sid) {
@@ -1324,29 +1364,24 @@ pub(super) fn scan_zcode_memory(
                         }
                     }
                 }
-
-                let rel = file
-                    .strip_prefix(root)
-                    .map(|p| format!("~/.zcode/{}", p.to_string_lossy().replace('\\', "/")))
-                    .unwrap_or_else(|_| file.to_string_lossy().to_string());
-
-                scan_markdown_topic_card_file(
-                    store,
-                    "zcode_memory",
-                    &file,
-                    &rel,
-                    &resolved_project,
-                    resolved_path.as_deref(),
-                    "外部记忆",
-                    "ZCode 记忆",
-                    "ZCode 记忆更新",
-                    now_ms,
-                    allow_zero_backfill,
-                    remaining_budget,
-                    dedup,
-                    &mut stat,
-                );
             }
+
+            scan_markdown_topic_card_file(
+                store,
+                "zcode_memory",
+                &file,
+                &rel,
+                &resolved_project,
+                resolved_path.as_deref(),
+                "外部记忆",
+                "ZCode 记忆",
+                "ZCode 记忆更新",
+                now_ms,
+                allow_zero_backfill,
+                remaining_budget,
+                dedup,
+                &mut stat,
+            );
         }
     }
 

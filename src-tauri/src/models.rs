@@ -407,6 +407,8 @@ pub struct Clue {
     pub proposal_id: Option<String>,
     pub created_at: String,
     #[serde(default)]
+    pub occurred_at: String,
+    #[serde(default)]
     pub triage_status: String,
     #[serde(default)]
     pub triage_priority: u8,
@@ -416,6 +418,17 @@ pub struct Clue {
     pub related_note_id: String,
     #[serde(default)]
     pub related_skill_slug: String,
+}
+
+impl Clue {
+    pub fn effective_occurred_at(&self) -> &str {
+        let occ = self.occurred_at.trim();
+        if !occ.is_empty() {
+            occ
+        } else {
+            self.created_at.trim()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

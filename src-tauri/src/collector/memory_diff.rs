@@ -1115,6 +1115,7 @@ pub(super) fn process_memory_items(
             final_anchors
         };
 
+        let occurred_at = crate::store::format_ms_as_local_datetime(mtime_ms);
         if let Ok(Some(_)) = store.insert_memory_clue(
             source,
             &canonical_hash_id,
@@ -1125,6 +1126,7 @@ pub(super) fn process_memory_items(
             &summary,
             &anchors,
             &snippet,
+            Some(&occurred_at),
         ) {
             added += 1;
             *remaining_budget = remaining_budget.saturating_sub(1);

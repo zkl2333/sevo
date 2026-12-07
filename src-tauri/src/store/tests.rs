@@ -2325,6 +2325,7 @@
                 "之前在 knowhub 目录下采集的线索",
                 &["src/App.tsx".to_string()],
                 "",
+                None,
             )
             .expect("insert win clue");
         let win_ids_before = win_store.list_project_identities().unwrap();
@@ -2427,6 +2428,7 @@
                 "中间过程态播报",
                 &[],
                 "",
+                None,
             )
             .unwrap()
             .unwrap();
@@ -2441,6 +2443,7 @@
                 "面向用户界面禁止出现 P2P",
                 &[],
                 "",
+                None,
             )
             .unwrap()
             .unwrap();
@@ -2455,6 +2458,7 @@
                 "需要设置 busy_timeout",
                 &[],
                 "",
+                None,
             )
             .unwrap()
             .unwrap();
@@ -2860,6 +2864,7 @@
                 "本场虽然提醒过构建规范但仍踩坑",
                 &["src-tauri/src/build_checks.rs".to_string()],
                 "用户：不要漏掉 src-tauri/src/build_checks.rs",
+                None,
             )
             .unwrap()
             .unwrap();
@@ -3501,6 +3506,7 @@
                 "会话中执行部署脚本遇到校验异常并修正参数",
                 &[repo_dir.join("scripts/deploy_web.sh").to_string_lossy().to_string()],
                 "echo script fixed",
+                None,
             )
             .expect("insert passive clue");
         assert!(
@@ -3521,6 +3527,7 @@
                 "弹窗一律使用项目封装的确认组件，不要用 window.alert",
                 &["package.json".to_string(), "src/components/Modal.tsx".to_string()],
                 "use Modal component",
+                None,
             )
             .expect("insert unrelated passive clue");
         assert!(
@@ -3983,6 +3990,7 @@
                 "需要核查签名产物",
                 &[],
                 "check signature",
+                None,
             )
             .expect("insert clue")
             .expect("clue created");
@@ -5505,4 +5513,149 @@
         assert_eq!(tables_count, 1);
         let ov = store3.get_overview().expect("overview on rebuilt db");
         assert_eq!(ov.personal_note_count, 0);
+    }
+
+    #[test]
+    fn test_evaluate_autonomous_admission_chronological_freshness_guards() {
+        let tmp = TempDirGuard::new("admission-freshness-guards");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let now = Local::now();
+
+        let target_note = store
+            .create_note(
+                "sevo",
+                "部署校验规范",
+                "# 部署校验规范\n\n- 现行规则：统一执行 pnpm build 与 cargo test。\n",
+            )
+            .expect("create target note");
+
+        // 1. Guardrail A: source clue occurred 1 day earlier than note.updated_at -> intercepted!
+        let old_clue_ts = (now - chrono::Duration::days(1))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let old_clue = store
+            .insert_collected_clue(
+                "codex",
+                Some("sess-old-1"),
+                None,
+                "sevo",
+                "踩坑排障",
+                "旧版部署命令",
+                "旧历史会话建议回退到旧脚本",
+                &["scripts/deploy.sh".to_string()],
+                "old deploy command",
+                Some(&old_clue_ts),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_clue.occurred_at, old_clue_ts);
+
+        let prop_old_overwrite = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "用旧线索修改部署校验规范".to_string(),
+                scene: "测试旧线索覆盖新笔记拦截".to_string(),
+                note_id: Some(target_note.id.clone()),
+                target_slug: None,
+                before_text: Some(target_note.content.clone()),
+                after_text: "# 部署校验规范\n\n- 旧规则：跳过测试直接构建。\n".to_string(),
+                trigger_hint: Some("修改部署流程前查阅".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: Some(vec![old_clue.id.clone()]),
+                ..Default::default()
+            })
+            .expect("submit old overwrite proposal")
+            .proposal;
+
+        let err_a = store
+            .evaluate_autonomous_admission(&prop_old_overwrite)
+            .expect_err("older clue must NOT overwrite newer note automatically");
+        assert!(err_a.contains("来源线索发生时间早于目标笔记更新时间"), "err_a={err_a}");
+
+        // 2. Guardrail B: all source clues are >= 14 days old external memory (zcode_memory) -> intercepted!
+        let stale_mem_ts = (now - chrono::Duration::days(15))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let stale_mem_clue = store
+            .insert_memory_clue(
+                "zcode_memory",
+                "memhash:stale-15d-demo",
+                None,
+                "sevo",
+                "外部记忆",
+                "ZCode 记忆：陈年打包约定",
+                "15 天前写入的外部记忆卡片",
+                &["package.json".to_string()],
+                "15d old zcode memory",
+                Some(&stale_mem_ts),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale_mem_clue.occurred_at, stale_mem_ts);
+
+        let prop_stale_mem = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "陈年外部记忆沉淀".to_string(),
+                scene: "测试超过 14 天外部记忆拦截".to_string(),
+                note_id: None,
+                target_slug: Some("stale-mem-note".to_string()),
+                before_text: None,
+                after_text: "# 陈年外部记忆\n\n- 15 天前记录的临时配置。\n".to_string(),
+                trigger_hint: Some("读取旧外部记忆时查阅".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: Some(vec![stale_mem_clue.id.clone()]),
+                ..Default::default()
+            })
+            .expect("submit stale memory proposal")
+            .proposal;
+
+        let err_b = store
+            .evaluate_autonomous_admission(&prop_stale_mem)
+            .expect_err("15d old zcode_memory clue must be held for manual review");
+        assert!(err_b.contains("超过 14 天的历史外部记忆"), "err_b={err_b}");
+
+        // 3. Normal fresh clue (occurred_at newer than note.updated_at) -> allowed!
+        let fresh_clue_ts = (now + chrono::Duration::minutes(2))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let fresh_clue = store
+            .insert_collected_clue(
+                "claude",
+                Some("sess-fresh-1"),
+                None,
+                "sevo",
+                "用户纠正",
+                "补充发布校验步骤",
+                "新增 cargo check --bins 校验要求",
+                &["src-tauri/Cargo.toml".to_string()],
+                "cargo check --bins",
+                Some(&fresh_clue_ts),
+            )
+            .unwrap()
+            .unwrap();
+
+        let prop_fresh = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "补充最新校验步骤".to_string(),
+                scene: "新线索正常修订应放行".to_string(),
+                note_id: Some(target_note.id.clone()),
+                target_slug: None,
+                before_text: Some(target_note.content.clone()),
+                after_text: "# 部署校验规范\n\n- 现行规则：统一执行 pnpm build、cargo check --bins 与 cargo test。\n".to_string(),
+                trigger_hint: Some("发版前校验时查阅".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: Some(vec![fresh_clue.id.clone()]),
+                ..Default::default()
+            })
+            .expect("submit fresh proposal")
+            .proposal;
+
+        store
+            .evaluate_autonomous_admission(&prop_fresh)
+            .expect("fresh clue revision must pass autonomous admission");
     }

@@ -459,11 +459,11 @@
             existing_notes.len()
         );
         assert!(
-            existing_notes.iter().any(|(id, _, _, _)| id == &modeldial_note.id),
+            existing_notes.iter().any(|(id, _, _, _, _)| id == &modeldial_note.id),
             "FTS5 recall must pull older ModelDial note past legacy take(6)"
         );
         assert!(
-            existing_notes.iter().any(|(id, _, _, _)| id == &mobbin_note.id),
+            existing_notes.iter().any(|(id, _, _, _, _)| id == &mobbin_note.id),
             "related_note_id must pull Mobbin note into full context"
         );
         // All 17 personal notes across zhengdian + 通用 must be represented in valid_ids and split between full + catalog
@@ -542,6 +542,7 @@
             status: "pending".to_string(),
             proposal_id: None,
             created_at: created_at.to_string(),
+            occurred_at: created_at.to_string(),
             triage_status: "keep".to_string(),
             triage_priority: priority,
             triage_reason: String::new(),
@@ -624,9 +625,9 @@
         assert_eq!(
             batch,
             vec![
+                "low-zhengdian",
                 "rec-zhengdian",
                 "mcp-zhengdian",
-                "low-zhengdian",
                 "skill-rec-other",
                 "mcp-other",
             ]
@@ -843,6 +844,7 @@
             status: "pending".to_string(),
             proposal_id: None,
             created_at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+            occurred_at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
             triage_status: "keep".to_string(),
             triage_priority: 4,
             triage_reason: String::new(),
@@ -929,6 +931,7 @@
             status: "pending".to_string(),
             proposal_id: None,
             created_at: created_at.to_string(),
+            occurred_at: String::new(),
             triage_status: "keep".to_string(),
             triage_priority: 4,
             triage_reason: String::new(),
@@ -1396,6 +1399,7 @@
             status: "pending".to_string(),
             proposal_id: None,
             created_at: "2026-12-06 10:00:00".to_string(),
+            occurred_at: "2026-12-06 10:00:00".to_string(),
         };
         let mut hints = std::collections::HashMap::new();
         hints.insert(
@@ -2459,4 +2463,127 @@ while True:
         assert!(!cls.should_cooldown);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_chronological_curation_batch_and_prompt_time_context() {
+        let mk_clue = |id: &str,
+                       project: &str,
+                       source: &str,
+                       signal_kind: &str,
+                       priority: u8,
+                       created_at: &str,
+                       occurred_at: &str| Clue {
+            id: id.to_string(),
+            source: source.to_string(),
+            canonical_thread_id: None,
+            project_path: None,
+            project: project.to_string(),
+            signal_kind: signal_kind.to_string(),
+            title: id.to_string(),
+            summary: format!("summary-{id}"),
+            anchors: vec![],
+            snippet: format!("snippet-{id}"),
+            status: "pending".to_string(),
+            proposal_id: None,
+            created_at: created_at.to_string(),
+            occurred_at: occurred_at.to_string(),
+            triage_status: "keep".to_string(),
+            triage_priority: priority,
+            triage_reason: String::new(),
+            related_note_id: String::new(),
+            related_skill_slug: String::new(),
+        };
+
+        // Same project has an older 4-pt clue (occurred last month, scanned today)
+        // and a newer 5-pt MCP clue (occurred yesterday): must dequeue last-month clue FIRST!
+        let clues = vec![
+            mk_clue(
+                "today-5pt-mcp",
+                "alpha",
+                "mcp",
+                "用户纠正",
+                5,
+                "2026-12-05 10:00:00",
+                "2026-12-05 10:00:00",
+            ),
+            mk_clue(
+                "last-month-4pt",
+                "alpha",
+                "codex",
+                "踩坑排障",
+                4,
+                "2026-12-06 10:00:00",
+                "2026-11-10 10:00:00",
+            ),
+            mk_clue(
+                "beta-low",
+                "beta",
+                "codex",
+                "踩坑排障",
+                2,
+                "2026-12-06 09:00:00",
+                "2026-11-01 09:00:00",
+            ),
+        ];
+
+        let batch = select_priority_curation_batch(&clues, 3);
+        assert_eq!(batch, vec!["last-month-4pt", "today-5pt-mcp", "beta-low"]);
+
+        let base = std::env::temp_dir().join(format!(
+            "sevo-prompt-time-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let store = SevoStore::open(base.clone()).expect("open store");
+        let note_main = store
+            .create_note("alpha", "主规范", "# 主规范\n\n- 现行规则。\n")
+            .unwrap();
+        let note_cat = store
+            .create_note("alpha", "目录规范", "# 目录规范\n\n- 辅助规则。\n")
+            .unwrap();
+        store
+            .update_note_trigger(&note_cat.id, "修改目录前查阅")
+            .unwrap();
+
+        let mut clue_linked = clues[0].clone();
+        clue_linked.related_note_id = note_main.id.clone();
+        let (existing, catalog, _) =
+            collect_curator_context_notes(&store, std::slice::from_ref(&clue_linked));
+        assert!(existing.iter().any(|(id, _, _, _, updated)| {
+            id == &note_main.id && !updated.trim().is_empty()
+        }));
+
+        let prompt = build_curator_prompt_with_causal_context(
+            &[clue_linked, clues[1].clone()],
+            &existing,
+            &catalog,
+            &[],
+            &[],
+            "",
+            "",
+            &HashMap::new(),
+        );
+        assert!(prompt.contains("当前时间:"));
+        assert!(prompt.contains("时间先后演进原则"));
+        assert!(prompt.contains("updated_at: `"));
+        assert!(prompt.contains("发生时间: `2026-12-05 10:00:00`"));
+        assert!(prompt.contains("发生时间: `2026-11-10 10:00:00`"));
+
+        let triage_prompt = build_triage_prompt(&json!({
+            "current_time": "2026-12-07 16:00:00",
+            "clues": [{
+                "clue_id": "c1",
+                "occurred_at": "2026-11-10 10:00:00"
+            }],
+            "existing_notes_index": [{
+                "note_id": note_main.id,
+                "updated_at": note_main.updated_at
+            }]
+        }));
+        assert!(triage_prompt.contains("已过时历史记录"));
+        assert!(triage_prompt.contains("2026-11-10 10:00:00"));
+        assert!(triage_prompt.contains("current_time"));
+
+        let _ = fs::remove_dir_all(&base);
     }

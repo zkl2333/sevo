@@ -209,6 +209,7 @@ export interface Clue {
   status: ClueStatus
   proposalId: string | null
   createdAt: string
+  occurredAt?: string
   triageStatus?: '' | 'keep' | 'dismissed' | string
   triagePriority?: number
   triageReason?: string

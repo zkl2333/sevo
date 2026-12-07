@@ -5,9 +5,9 @@ use std::time::UNIX_EPOCH;
 
 use rusqlite::{Connection, OpenFlags};
 
-use crate::models::ProjectMappingRecord;
+use crate::models::{ProjectMappingRecord, SourceCursor};
 use crate::store::{
-    truncate_chars, SevoStore,
+    format_ms_as_local_datetime, truncate_chars, SevoStore,
 };
 use super::*;
 
@@ -1070,6 +1070,61 @@ pub(super) fn extract_signals_from_turns_with_options(
     signals
 }
 
+/// 预处理单个文件型会话候选：
+/// 1. 在消耗预算前先对首次遇到且超过时间窗（`< cutoff_ms`）的历史文件写入 `cold_skipped: true` 游标并跳过；
+/// 2. 跳过未变更或仍处于活跃静默期内的会话；
+/// 3. 返回需要进入本轮正序扫描的 `(prev_cursor, prev_extra, should_backfill_cold)`。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_file_session_candidate(
+    store: &SevoStore,
+    source: &str,
+    locator: &str,
+    mtime_ms: i64,
+    size: i64,
+    now_ms: i64,
+    cutoff_ms: i64,
+    allow_zero_backfill: bool,
+    idle_min_secs: u64,
+) -> Option<(Option<SourceCursor>, serde_json::Value, bool)> {
+    let prev_cursor = store.get_source_cursor(source, locator).ok().flatten();
+    let prev_extra: serde_json::Value = prev_cursor
+        .as_ref()
+        .and_then(|c| serde_json::from_str(&c.extra_json).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let was_cold_skipped = prev_extra
+        .get("cold_skipped")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let should_backfill_cold = allow_zero_backfill && was_cold_skipped && mtime_ms >= cutoff_ms;
+
+    if let Some(ref cur) = prev_cursor {
+        if !should_backfill_cold && mtime_ms <= cur.mtime_ms && size == cur.byte_offset {
+            return None;
+        }
+        if was_cold_skipped && !should_backfill_cold && mtime_ms < cutoff_ms {
+            return None;
+        }
+    } else if mtime_ms < cutoff_ms {
+        let _ = store.upsert_source_cursor(&SourceCursor {
+            source: source.to_string(),
+            locator: locator.to_string(),
+            mtime_ms,
+            byte_offset: size,
+            last_seq: 0,
+            extra_json: serde_json::json!({ "cold_skipped": true }).to_string(),
+            updated_at: String::new(),
+        });
+        return None;
+    }
+
+    if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
+        return None;
+    }
+
+    Some((prev_cursor, prev_extra, should_backfill_cold))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn persist_signals(
     store: &SevoStore,
     mappings: &[ProjectMappingRecord],
@@ -1077,12 +1132,14 @@ pub(super) fn persist_signals(
     canonical_thread_id: Option<&str>,
     project_path: Option<&str>,
     signals: Vec<ExtractedSignal>,
+    occurred_at_ms: i64,
     remaining_budget: &mut usize,
 ) -> usize {
     if is_ignored_internal_project_path(project_path) {
         return 0;
     }
     let session_contacts = store.lookup_session_note_contacts(canonical_thread_id, project_path);
+    let occurred_at = format_ms_as_local_datetime(occurred_at_ms);
     let mut added = 0usize;
     for sig in signals {
         if *remaining_budget == 0 {
@@ -1104,6 +1161,7 @@ pub(super) fn persist_signals(
             &sig.summary,
             &anchors,
             &sig.snippet,
+            Some(&occurred_at),
         ) {
             let _ = store.record_clue_session_contacts(&clue.id, &session_contacts);
             added += 1;

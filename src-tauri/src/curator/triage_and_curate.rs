@@ -152,9 +152,9 @@ pub(super) fn collect_curator_context_notes(
     store: &SevoStore,
     batch: &[Clue],
 ) -> (
-    Vec<(String, String, String, String)>, // existing_notes: (id, project, title, content)
-    Vec<(String, String, String, String)>, // other_note_catalog: (id, project, title, trigger_hint)
-    HashSet<String>,                       // valid_note_ids
+    Vec<(String, String, String, String, String)>, // existing_notes: (id, project, title, content, updated_at)
+    Vec<(String, String, String, String, String)>, // other_note_catalog: (id, project, title, trigger_hint, updated_at)
+    HashSet<String>,                               // valid_note_ids
 ) {
     const MAX_FULL_NOTES: usize = 14;
     const BACKFILL_TARGET_IF_UNDER_10: usize = 12;
@@ -192,7 +192,7 @@ pub(super) fn collect_curator_context_notes(
     }
 
     let mut selected_ids: HashSet<String> = HashSet::new();
-    let mut existing_notes: Vec<(String, String, String, String)> = Vec::new();
+    let mut existing_notes: Vec<(String, String, String, String, String)> = Vec::new();
 
     fn try_add_full(
         store: &SevoStore,
@@ -200,7 +200,7 @@ pub(super) fn collect_curator_context_notes(
         max_full: usize,
         selected_ids: &mut HashSet<String>,
         valid_note_ids: &mut HashSet<String>,
-        existing_notes: &mut Vec<(String, String, String, String)>,
+        existing_notes: &mut Vec<(String, String, String, String, String)>,
     ) {
         let clean_id = note_id.trim();
         if clean_id.is_empty()
@@ -213,7 +213,13 @@ pub(super) fn collect_curator_context_notes(
             if detail.scope == "personal" {
                 selected_ids.insert(detail.id.clone());
                 valid_note_ids.insert(detail.id.clone());
-                existing_notes.push((detail.id, detail.project, detail.title, detail.content));
+                existing_notes.push((
+                    detail.id,
+                    detail.project,
+                    detail.title,
+                    detail.content,
+                    detail.updated_at,
+                ));
             }
         }
     }
@@ -285,10 +291,10 @@ pub(super) fn collect_curator_context_notes(
         }
     }
 
-    let mut other_note_catalog: Vec<(String, String, String, String)> = Vec::new();
+    let mut other_note_catalog: Vec<(String, String, String, String, String)> = Vec::new();
     for s in all_summaries {
         if !selected_ids.contains(&s.id) {
-            other_note_catalog.push((s.id, s.project, s.title, s.trigger_hint));
+            other_note_catalog.push((s.id, s.project, s.title, s.trigger_hint, s.updated_at));
         }
     }
 
@@ -515,8 +521,8 @@ pub(crate) fn collect_managed_skills_digest(data_dir: &Path, max_chars: usize) -
 #[allow(dead_code)]
 fn build_curator_prompt(
     clues: &[Clue],
-    existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
-    other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
+    existing_notes: &[(String, String, String, String, String)], // (id, project, title, snippet, updated_at)
+    other_note_catalog: &[(String, String, String, String, String)], // (id, project, title, trigger_hint, updated_at)
     dismissal_feedback: &[DismissalFeedbackItem],
 ) -> String {
     build_curator_prompt_with_rsi_feedback(
@@ -530,8 +536,8 @@ fn build_curator_prompt(
 
 pub(super) fn build_curator_prompt_with_rsi_feedback(
     clues: &[Clue],
-    existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
-    other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
+    existing_notes: &[(String, String, String, String, String)], // (id, project, title, snippet, updated_at)
+    other_note_catalog: &[(String, String, String, String, String)], // (id, project, title, trigger_hint, updated_at)
     dismissal_feedback: &[DismissalFeedbackItem],
     dismissed_rsi_pairs: &[String],
 ) -> String {
@@ -549,8 +555,8 @@ pub(super) fn build_curator_prompt_with_rsi_feedback(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_curator_prompt_with_context(
     clues: &[Clue],
-    existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
-    other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
+    existing_notes: &[(String, String, String, String, String)], // (id, project, title, snippet, updated_at)
+    other_note_catalog: &[(String, String, String, String, String)], // (id, project, title, trigger_hint, updated_at)
     dismissal_feedback: &[DismissalFeedbackItem],
     dismissed_rsi_pairs: &[String],
     repo_docs_digest: &str,
@@ -572,17 +578,20 @@ pub(super) fn build_curator_prompt_with_context(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_curator_prompt_with_causal_context(
     clues: &[Clue],
-    existing_notes: &[(String, String, String, String)], // (id, project, title, snippet)
-    other_note_catalog: &[(String, String, String, String)], // (id, project, title, trigger_hint)
+    existing_notes: &[(String, String, String, String, String)], // (id, project, title, snippet, updated_at)
+    other_note_catalog: &[(String, String, String, String, String)], // (id, project, title, trigger_hint, updated_at)
     dismissal_feedback: &[DismissalFeedbackItem],
     dismissed_rsi_pairs: &[String],
     repo_docs_digest: &str,
     managed_skills_digest: &str,
     clue_session_hints: &HashMap<String, String>,
 ) -> String {
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut prompt = String::with_capacity(8192);
     prompt.push_str(&format!("<!-- {INTERNAL_RUN_MARKER} -->\n"));
-    prompt.push_str("你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n");
+    prompt.push_str(&format!(
+        "当前时间: {now}\n你是 Sevo 知识库总编。请严格审阅下方待提炼的原始线索，仅输出符合 JSON Schema 的纯 JSON 对象，不要输出任何额外解释。\n\n"
+    ));
     prompt.push_str("## 审编规则（整篇归并 + 投递/拆分/升格：propose | re_route | split_scope | promote_skill | dismiss）\n");
     prompt.push_str("1. **NOOP（`decision: \"dismiss\"`）**：已被现有笔记覆盖、或属于已随代码修毕的一次性局部业务 Bug、特定战局坐标/Tick/测试通过率快照（如 `24/26 通过`）、未验证完毕的猜测、过程态播报与空洞复述报错，必须果断 `decision: \"dismiss\"`！凡仅复述当前仓库函数签名、结构体字段、目录树或配置默认值（读代码即知且无隐蔽陷阱），以及可由编译器、类型检查或单测直接拦截且不涉跨会话外部环境陷阱的局部规则，也一律 `decision: \"dismiss\"`。**凡已被绑定仓库 `AGENTS.md / CLAUDE.md` 或本机已托管 `Skill` 明确涵盖的模块职责、流程或规范，一律判 `decision: \"dismiss\"`（修订已有笔记时同步删去已被仓库文档覆盖的重复段落），严禁把仓库自带文档重复抄入笔记库。**若目标旧笔记已涵盖该核心规则或机制结论，本次线索仅是同义复述、另一处常规命中或无关大局的边角细节补充（既未推翻旧结论，也未暴露会导致踩坑的关键漏步），必须果断判 `decision: \"dismiss\"` 静默归档，严禁为凑字数反复微调重写已有笔记！`dismiss` 时 `kind` 填 `\"不适用\"`，其余提案字段（含 `trigger_hint`）留空字符串 `\"\"`，并在 `reason` 中简述丢弃原因。\n");
     prompt.push_str("2. **严禁错归 `通用`**：凡涉及特定项目仓库、特定业务模块（如特定业务模块、专有页面组件或特定仓库内部约定等）的经验，必须归入对应项目名，严禁塞进 `\"通用\"`；`\"通用\"` 仅限跨任何同技术栈项目都成立的纯工具/语言/协作规范。\n");
@@ -593,6 +602,7 @@ pub(super) fn build_curator_prompt_with_causal_context(
     prompt.push_str("7. **写作规范**：结论先行、保留真实源码路径/字段名/日志索引；每条待处理线索 ID 必须恰好归入某一条动作的 `source_clue_ids` 中。\n");
     prompt.push_str("8. 对照下方「用户近期忽略记录」与「用户标记无关对照对」：若线索命中同类噪音则直接 `dismiss`；被用户标记无关的对照对严禁再强行关联。\n");
     prompt.push_str("9. **改动要点（`summary_points`）**：每条非 `dismiss` 动作均应附带 2~3 条简明中文 `summary_points`（每条 ≤40 字），直接点明新增、修订、迁移、拆分或升格的核心内容（`dismiss` 时传 `[]`）。\n");
+    prompt.push_str("10. **时间先后演进原则**：严格遵循「新事实覆盖旧结论，旧线索不得回退新笔记」；当线索 `occurred_at` 早于已有目标笔记 `updated_at`（或同批中更新线索的 `occurred_at`）且内容已被后续更新取代时，必须判 `decision: \"dismiss\"`，严禁用旧历史内容覆盖/回退更新的笔记或为废弃方案新建重复笔记。\n");
 
     if !dismissal_feedback.is_empty() {
         prompt.push_str("\n## 用户近期忽略记录（同类内容请勿再提议案）\n");
@@ -635,9 +645,9 @@ pub(super) fn build_curator_prompt_with_causal_context(
     if existing_notes.is_empty() {
         prompt.push_str("- （相关项目暂无已有个人笔记，可按需使用 kind=\"新增\" 创建新笔记）\n");
     } else {
-        for (id, project, title, snippet) in existing_notes {
+        for (id, project, title, snippet, updated_at) in existing_notes {
             prompt.push_str(&format!(
-                "### [{project}] {title} (note_id: `{id}`)\n```\n{}\n```\n",
+                "### [{project}] {title} (note_id: `{id}`, updated_at: `{updated_at}`)\n```\n{}\n```\n",
                 truncate_chars(snippet, 1200)
             ));
         }
@@ -645,9 +655,9 @@ pub(super) fn build_curator_prompt_with_causal_context(
 
     if !other_note_catalog.is_empty() {
         prompt.push_str("\n## 同项目与通用其余已有笔记目录（防重复新建；命中同主题请用 kind=\"修正\" 关联对应 note_id）\n");
-        for (id, project, title, trigger_hint) in other_note_catalog {
+        for (id, project, title, trigger_hint, updated_at) in other_note_catalog {
             prompt.push_str(&format!(
-                "- [{project}] {title} (note_id: `{id}`) — {}\n",
+                "- [{project}] {title} (note_id: `{id}`, updated_at: `{updated_at}`) — {}\n",
                 truncate_chars(trigger_hint.trim(), 60)
             ));
         }
@@ -670,11 +680,12 @@ pub(super) fn build_curator_prompt_with_causal_context(
             .map(|h| format!("  - 会话接触诊断: {h}\n"))
             .unwrap_or_default();
         prompt.push_str(&format!(
-            "- **clue_id**: `{}`\n  - 来源: `{}` | 信号: `{}` | 项目: `{}`\n{}{}  - 标题: {}\n  - 摘要: {}\n  - 锚点: {}\n  - 摘录:\n```\n{}\n```\n",
+            "- **clue_id**: `{}`\n  - 来源: `{}` | 信号: `{}` | 项目: `{}` | 发生时间: `{}`\n{}{}  - 标题: {}\n  - 摘要: {}\n  - 锚点: {}\n  - 摘录:\n```\n{}\n```\n",
             clue.id,
             clue.source,
             clue.signal_kind,
             clue.project,
+            clue.effective_occurred_at(),
             related_line,
             causal_line,
             clue.title,
@@ -855,8 +866,9 @@ pub fn should_flush_kept_clues(
     }
 }
 
-/// 高价值与同项目聚批优先出队：
-/// 按 `(score DESC, created_at DESC, id ASC)` 排序，优先挑选与榜首线索同项目的线索，不足 `limit` 再按全局得分序补齐。
+/// 跨项目选高价值、同项目内严格正序演进：
+/// 1. 跨项目按 `(score DESC, effective_occurred_at DESC, created_at DESC, id ASC)` 决定项目优先级顺序；
+/// 2. 在选定项目内严格按 `(effective_occurred_at ASC, created_at ASC, id ASC)` 从旧到新出队（不足 `limit` 再按项目优先级依次正序补齐）。
 pub fn select_priority_curation_batch(clues: &[Clue], limit: usize) -> Vec<String> {
     if limit == 0 || clues.is_empty() {
         return Vec::new();
@@ -868,29 +880,42 @@ pub fn select_priority_curation_batch(clues: &[Clue], limit: usize) -> Vec<Strin
         .collect();
     ranked.sort_by(|(sa, a), (sb, b)| {
         sb.cmp(sa)
+            .then_with(|| b.effective_occurred_at().cmp(a.effective_occurred_at()))
             .then_with(|| b.created_at.cmp(&a.created_at))
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let primary_project = ranked[0].1.project.trim();
-    let mut selected = Vec::with_capacity(limit.min(ranked.len()));
-    let mut seen_ids = HashSet::new();
-
+    let mut project_order: Vec<&str> = Vec::new();
+    let mut seen_projects: HashSet<&str> = HashSet::new();
     for (_, c) in &ranked {
-        if selected.len() >= limit {
-            break;
-        }
-        if c.project.trim() == primary_project && seen_ids.insert(c.id.clone()) {
-            selected.push(c.id.clone());
+        let proj = c.project.trim();
+        if seen_projects.insert(proj) {
+            project_order.push(proj);
         }
     }
 
-    if selected.len() < limit {
-        for (_, c) in &ranked {
+    let mut selected = Vec::with_capacity(limit.min(clues.len()));
+    let mut seen_ids = HashSet::new();
+
+    for proj in project_order {
+        if selected.len() >= limit {
+            break;
+        }
+        let mut proj_clues: Vec<&Clue> = clues
+            .iter()
+            .filter(|c| c.project.trim() == proj && !seen_ids.contains(&c.id))
+            .collect();
+        proj_clues.sort_by(|a, b| {
+            a.effective_occurred_at()
+                .cmp(b.effective_occurred_at())
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for c in proj_clues {
             if selected.len() >= limit {
                 break;
             }
-            if c.project.trim() != primary_project && seen_ids.insert(c.id.clone()) {
+            if seen_ids.insert(c.id.clone()) {
                 selected.push(c.id.clone());
             }
         }
@@ -1570,6 +1595,7 @@ pub(super) fn build_triage_prompt(payload: &Value) -> String {
    - 当次任务派工单、功能需求规格书或单次发版抬号指令（如「任务：将版本号升至 x.y.z…」「某某功能规格说明」），这类属于一次性任务指令而非跨会话长期规则；\n\
    - 一次性迁移待办清单、偶发环境命令、缺乏跨会话长期复用价值的琐事；\n\
    - 与 `existing_notes_index` 中已有笔记结论完全一致且没有任何新信息（非踩坑复发）；\n\
+   - 若历史线索的 `occurred_at` 明显早于相关已有笔记的 `updated_at`，且其所述旧方案/旧路径已被更新的笔记或仓库文档推翻取代，必须判 `dismiss`（已过时历史记录）；\n\
    - 已被绑定仓库 `AGENTS.md / CLAUDE.md`（见 `repo_agent_docs_digest`）或本机已托管 `Skill`（见 `managed_skills_index`）明确涵盖的模块职责、流程或规范（除非暴露了文档未覆盖的新增暗坑或流程漏步）；\n\
    - 明显命中 `user_dismissal_preferences` 中用户反复忽略过的同类噪音。\n\
 2. 必须 `keep`（并打 1~5 分，5 分最高）：\n\
@@ -1655,12 +1681,20 @@ pub fn triage_pending_clues_with_progress(
                 .collect()
         }
         _ => {
-            let mut filtered = Vec::new();
-            for c in pending_all
+            let mut candidates: Vec<Clue> = pending_all
                 .into_iter()
                 .filter(|c| c.triage_status.trim().is_empty())
                 .filter(|c| proj_clean.map(|p| c.project == p).unwrap_or(true))
-            {
+                .collect();
+            candidates.sort_by(|a, b| {
+                a.effective_occurred_at()
+                    .cmp(b.effective_occurred_at())
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+            let mut filtered = Vec::new();
+            for c in candidates {
                 if clue_is_task_delegation_or_spec(&c) {
                     if store
                         .apply_clue_triage_with_relations(
@@ -1751,6 +1785,7 @@ pub fn triage_pending_clues_with_progress(
                         "project": n.project,
                         "title": n.title,
                         "trigger_hint": n.trigger_hint,
+                        "updated_at": n.updated_at,
                     }));
                 }
             }
@@ -1793,6 +1828,7 @@ pub fn triage_pending_clues_with_progress(
                 "clue_id": c.id,
                 "project": c.project,
                 "signal_kind": c.signal_kind,
+                "occurred_at": c.effective_occurred_at(),
                 "title": c.title,
                 "summary": c.summary,
                 "snippet_preview": truncate_chars(&c.snippet, 380),
@@ -1802,7 +1838,9 @@ pub fn triage_pending_clues_with_progress(
         .collect();
 
     let repo_docs_digest = collect_repo_agent_docs_digest(&store, &projects_in_batch, 1800);
+    let current_time = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let payload = json!({
+        "current_time": current_time,
         "clues": clues_json,
         "existing_notes_index": existing_index,
         "managed_skills_index": skills_index,

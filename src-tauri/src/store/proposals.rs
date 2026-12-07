@@ -1604,6 +1604,67 @@ impl SevoStore {
             return Err("多设备并发修改冲突，需手动确认保留版本".to_string());
         }
 
+        // 确定性时效护栏：防旧线索自动覆盖新笔记 / 防超过 14 天的陈年外部记忆自动生效
+        if let Ok(mut clue_stmt) = self
+            .conn
+            .prepare("SELECT source, COALESCE(occurred_at, '') FROM clues WHERE proposal_id = ?1")
+        {
+            if let Ok(rows_iter) = clue_stmt.query_map(params![proposal.id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                let source_rows: Vec<(String, String)> = rows_iter.flatten().collect();
+                if !source_rows.is_empty()
+                    && source_rows.iter().all(|(_, occ)| !occ.trim().is_empty())
+                {
+                    if let Some(dts) = source_rows
+                        .iter()
+                        .map(|(_, occ)| parse_local_datetime(occ))
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        if let Some(max_occurred_dt) = dts.into_iter().max() {
+                            if proposal.target_type == "note"
+                                && !proposal.target_note_id.trim().is_empty()
+                                && proposal.kind != "清理"
+                            {
+                                if let Ok(note) = self.read_note(&proposal.target_note_id) {
+                                    if let Some(note_updated_dt) =
+                                        parse_local_datetime(&note.updated_at)
+                                    {
+                                        if note_updated_dt
+                                            .signed_duration_since(max_occurred_dt)
+                                            .num_seconds()
+                                            > 60
+                                        {
+                                            return Err(
+                                                "来源线索发生时间早于目标笔记更新时间，已拦截自动覆盖"
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            let all_external_memory = source_rows.iter().all(|(src, _)| {
+                                let s = src.trim();
+                                s.ends_with("_memory") || s == "cursor_and_repo_rules"
+                            });
+                            if all_external_memory
+                                && Local::now()
+                                    .signed_duration_since(max_occurred_dt)
+                                    .num_days()
+                                    >= 14
+                            {
+                                return Err(
+                                    "来源均为超过 14 天的历史外部记忆，需人工确认是否仍有效"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if proposal.kind == "清理" {
             if proposal.target_type != "note" || proposal.target_note_id.trim().is_empty() {
                 return Err("清理提案缺少目标笔记标识".to_string());
@@ -2575,6 +2636,7 @@ impl SevoStore {
                     "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                             title, summary, anchors_json, snippet, status, proposal_id, created_at,
                             triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug,
+                            COALESCE(occurred_at, ''),
                             rowid
                      FROM clues
                      WHERE status = 'pending'
@@ -2585,7 +2647,7 @@ impl SevoStore {
             let rows = cstmt
                 .query_map([], |row| {
                     let clue = Self::parse_clue_row(row)?;
-                    let rowid: i64 = row.get(18)?;
+                    let rowid: i64 = row.get(19)?;
                     Ok((rowid, clue))
                 })
                 .map_err(|e| format!("映射观察期候选线索失败: {e}"))?;

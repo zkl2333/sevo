@@ -2386,3 +2386,534 @@ pnpm test
         assert_eq!(scan3.total_added, 0, "deletion/date-only edit must not emit clue");
         assert_eq!(store.list_clues(Some("pending")).unwrap().len(), 2);
     }
+
+    #[test]
+    fn test_cold_start_budget_exhaustion_prevents_old_session_backfill_and_scans_asc() {
+        let tmp = TestTempDir::new("cold-start-budget-asc");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let codex_root = tmp.path.join("codex");
+        let sess_dir = codex_root.join("sessions").join("2026").join("12");
+        fs::create_dir_all(&sess_dir).unwrap();
+
+        let now_sys = std::time::SystemTime::now();
+        let now_ms = Local::now().timestamp_millis();
+
+        let write_rollout = |name: &str, days_ago: u64, msg: &str| -> (PathBuf, i64) {
+            let p = sess_dir.join(format!("rollout-{name}.jsonl"));
+            let line1 = json!({
+                "timestamp": "2026-12-01T10:00:00Z",
+                "ordinal": 0,
+                "type": "session_meta",
+                "payload": { "session_id": name, "cwd": "/tmp/demo-proj" }
+            });
+            let line2 = json!({
+                "timestamp": "2026-12-01T10:00:01Z",
+                "ordinal": 1,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": msg }]
+                }
+            });
+            let line3 = json!({
+                "timestamp": "2026-12-01T10:00:02Z",
+                "ordinal": 2,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "已核实并按新约定处理完毕。" }]
+                }
+            });
+            fs::write(&p, format!("{line1}\n{line2}\n{line3}\n")).unwrap();
+            let target_time = now_sys - std::time::Duration::from_secs(days_ago * 24 * 3600);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(target_time)
+                .unwrap();
+            let (mtime_ms, _) = file_mtime_and_size(&p).unwrap();
+            (p, mtime_ms)
+        };
+
+        let (old_25d_path, _) = write_rollout(
+            "old-25d",
+            25,
+            "不对，25天前的陈年历史会话，请修改 src/legacy_25d.ts 为旧方案",
+        );
+        let (old_20d_path, _) = write_rollout(
+            "old-20d",
+            20,
+            "不对，20天前的陈年历史会话，请修改 src/legacy_20d.ts 为旧方案",
+        );
+        let (_, mtime_5d) = write_rollout(
+            "win-5d",
+            5,
+            "不对，5天前窗口内较旧会话：禁止用 localStorage 存 token，统一走 src/auth/vault.ts",
+        );
+        let (_, mtime_2d) = write_rollout(
+            "win-2d",
+            2,
+            "不对，2天前窗口内较新会话：请把超时重试次数改为 3 次，路径 src/net/retry.ts",
+        );
+
+        // Round 1: budget = 2 (fully exhausted by the 2 in-window sessions)
+        let mut budget1 = 2usize;
+        let stat1 = super::sessions_cli::scan_codex(
+            &store,
+            &[],
+            Some(&codex_root),
+            now_ms,
+            false,
+            0,
+            &mut budget1,
+        );
+        assert_eq!(stat1.added_clues, 2);
+        assert_eq!(budget1, 0);
+
+        // Both >14d sessions MUST be marked cold_skipped in Round 1 despite budget exhaustion
+        for old_p in [&old_25d_path, &old_20d_path] {
+            let loc = old_p.to_string_lossy().to_string();
+            let cur = store
+                .get_source_cursor("codex", &loc)
+                .unwrap()
+                .expect("cold_skipped cursor must exist");
+            assert!(
+                cur.extra_json.contains("\"cold_skipped\":true"),
+                "expected cold_skipped cursor for {loc}, got {}",
+                cur.extra_json
+            );
+        }
+
+        // Round 2: even with ample budget, >14d sessions must NOT leak in
+        let mut budget2 = 30usize;
+        let stat2 = super::sessions_cli::scan_codex(
+            &store,
+            &[],
+            Some(&codex_root),
+            now_ms + 5_000,
+            false,
+            0,
+            &mut budget2,
+        );
+        assert_eq!(stat2.added_clues, 0);
+
+        // Verify chronological ASC ingestion order and real occurred_at
+        let mut clues = store.list_clues(Some("pending")).unwrap();
+        // list_clues returns newest rowid DESC; reverse to check insertion order (ASC)
+        clues.reverse();
+        assert_eq!(clues.len(), 2);
+        assert_eq!(clues[0].canonical_thread_id.as_deref(), Some("win-5d"));
+        assert_eq!(clues[1].canonical_thread_id.as_deref(), Some("win-2d"));
+        assert_eq!(
+            clues[0].occurred_at,
+            crate::store::format_ms_as_local_datetime(mtime_5d)
+        );
+        assert_eq!(
+            clues[1].occurred_at,
+            crate::store::format_ms_as_local_datetime(mtime_2d)
+        );
+
+        // Companion check on topic card memory collector (mtime ASC across projects + cold_skip before budget)
+        let claude_root = tmp.path.join("claude");
+        let mem_b = claude_root.join("projects").join("proj-b").join("memory");
+        let mem_a = claude_root.join("projects").join("proj-a").join("memory");
+        fs::create_dir_all(&mem_b).unwrap();
+        fs::create_dir_all(&mem_a).unwrap();
+
+        let write_card = |dir: &Path, fname: &str, days_ago: u64, body: &str| -> (PathBuf, i64) {
+            let p = dir.join(fname);
+            fs::write(&p, body).unwrap();
+            let target_time = now_sys - std::time::Duration::from_secs(days_ago * 24 * 3600);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(target_time)
+                .unwrap();
+            let (ms, _) = file_mtime_and_size(&p).unwrap();
+            (p, ms)
+        };
+
+        let (old_card_p, _) = write_card(
+            &mem_a,
+            "a-stale-20d.md",
+            20,
+            "# 陈旧记忆\n\n## 背景\n\n20 天前的记忆卡片应被冷跳过。\n",
+        );
+        let (_, card_5d_ms) = write_card(
+            &mem_b,
+            "z-older-5d.md",
+            5,
+            "# 较旧记忆\n\n## 规则\n\n5 天前在 proj-b 写入的卡片应先于 1 天前卡片入库。\n",
+        );
+        let (_, card_1d_ms) = write_card(
+            &mem_a,
+            "a-newer-1d.md",
+            1,
+            "# 较新记忆\n\n## 规则\n\n1 天前在 proj-a 写入的卡片应在第二轮按正序入库。\n",
+        );
+
+        let mut dedup = CrossSourceDedup::load(&store);
+        let mut mem_budget1 = 1usize;
+        let mstat1 = super::memory_sources::scan_claude_memory(
+            &store,
+            &[],
+            Some(&claude_root),
+            now_ms,
+            false,
+            &mut mem_budget1,
+            &mut dedup,
+        );
+        assert_eq!(mstat1.added_clues, 1);
+        assert_eq!(mem_budget1, 0);
+
+        let old_card_loc = normalize_dir_path(&fs::canonicalize(&old_card_p).unwrap().to_string_lossy());
+        let old_card_cur = store
+            .get_source_cursor("claude_memory", &old_card_loc)
+            .unwrap()
+            .expect("stale topic card must have coldSkipped cursor");
+        assert!(old_card_cur.extra_json.contains("\"coldSkipped\":true"));
+
+        let mut mem_budget2 = 10usize;
+        let mstat2 = super::memory_sources::scan_claude_memory(
+            &store,
+            &[],
+            Some(&claude_root),
+            now_ms + 5_000,
+            false,
+            &mut mem_budget2,
+            &mut dedup,
+        );
+        assert_eq!(mstat2.added_clues, 1);
+
+        let mut mem_clues: Vec<_> = store
+            .list_clues(Some("pending"))
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.source == "claude_memory")
+            .collect();
+        mem_clues.reverse();
+        assert_eq!(mem_clues.len(), 2);
+        assert!(mem_clues[0].title.contains("较旧记忆"));
+        assert!(mem_clues[1].title.contains("较新记忆"));
+        assert_eq!(
+            mem_clues[0].occurred_at,
+            crate::store::format_ms_as_local_datetime(card_5d_ms)
+        );
+        assert_eq!(
+            mem_clues[1].occurred_at,
+            crate::store::format_ms_as_local_datetime(card_1d_ms)
+        );
+    }
+
+    #[test]
+    fn test_sqlite_cursor_and_zcode_asc_resume_after_budget_truncation() {
+        let tmp = TestTempDir::new("sqlite-asc-resume");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let now_ms: i64 = 1_796_370_000_000;
+
+        // ---------- 1. Cursor SQLite ASC + budget truncation resume ----------
+        let cursor_root = tmp.path.join("cursor");
+        fs::create_dir_all(cursor_root.join("globalStorage")).unwrap();
+        let cursor_db = cursor_root.join("globalStorage").join("state.vscdb");
+        let c_t_old = now_ms - 20 * 24 * 3600 * 1000;
+        let c_t1 = now_ms - 6 * 24 * 3600 * 1000;
+        let c_t2 = now_ms - 4 * 24 * 3600 * 1000;
+        let c_t3 = now_ms - 2 * 24 * 3600 * 1000;
+        {
+            let conn = Connection::open(&cursor_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE composerHeaders (
+                    composerId TEXT PRIMARY KEY,
+                    workspaceId TEXT,
+                    createdAt INTEGER,
+                    lastUpdatedAt INTEGER,
+                    isArchived INTEGER,
+                    isSubagent INTEGER,
+                    value TEXT
+                );
+                CREATE TABLE cursorDiskKV (
+                    key TEXT UNIQUE ON CONFLICT REPLACE,
+                    value BLOB
+                );",
+            )
+            .unwrap();
+            for (cid, ts, text) in [
+                ("comp-old", c_t_old, "不对，20天前的旧会话不应被扫描，路径 src/old.ts"),
+                ("comp-1", c_t1, "不对，第1轮应先扫最旧窗口内会话 src/step1.ts"),
+                ("comp-2", c_t2, "不对，第2轮应续扫中间会话 src/step2.ts"),
+                ("comp-3", c_t3, "不对，第3轮应续扫最新会话 src/step3.ts"),
+            ] {
+                conn.execute(
+                    "INSERT INTO composerHeaders (composerId, workspaceId, createdAt, lastUpdatedAt, isArchived, isSubagent, value)
+                     VALUES (?1, '', ?2, ?2, 0, 0, '{\"workspaceIdentifier\":{\"uri\":{\"fsPath\":\"/tmp/cursor-app\"}}}')",
+                    params![cid, ts],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+                    params![
+                        format!("bubbleId:{cid}:b1"),
+                        json!({"type":1,"bubbleId":"b1","startedAtMs":ts - 2_000,"text":text}).to_string()
+                    ],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+                    params![
+                        format!("bubbleId:{cid}:b2"),
+                        json!({"type":2,"bubbleId":"b2","startedAtMs":ts - 1_000,"text":"已按规范修正对应实现路径。"}).to_string()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        // Round 1: budget = 1 -> scans comp-1 only, stops before comp-2
+        let mut c_budget1 = 1usize;
+        let c_stat1 = super::sessions_ide::scan_cursor(
+            &store,
+            &[],
+            Some(&cursor_root),
+            now_ms,
+            false,
+            0,
+            &mut c_budget1,
+        );
+        assert_eq!(c_stat1.added_clues, 1);
+        assert_eq!(c_budget1, 0);
+        let gc1 = store
+            .get_source_cursor("cursor", "__global__")
+            .unwrap()
+            .expect("global cursor after round 1");
+        assert!(
+            gc1.last_seq < c_t2,
+            "watermark must not jump past unprocessed comp-2 ({c_t2}), got {}",
+            gc1.last_seq
+        );
+        assert_eq!(gc1.mtime_ms, 0, "global mtime_ms must stay 0 while truncated");
+
+        // Round 2 (DB mtime unchanged!): budget = 1 -> resumes at comp-2
+        let mut c_budget2 = 1usize;
+        let c_stat2 = super::sessions_ide::scan_cursor(
+            &store,
+            &[],
+            Some(&cursor_root),
+            now_ms + 5_000,
+            false,
+            0,
+            &mut c_budget2,
+        );
+        assert_eq!(c_stat2.added_clues, 1);
+
+        // Round 3 (DB mtime still unchanged!): budget = 10 -> resumes at comp-3 and completes
+        let mut c_budget3 = 10usize;
+        let c_stat3 = super::sessions_ide::scan_cursor(
+            &store,
+            &[],
+            Some(&cursor_root),
+            now_ms + 10_000,
+            false,
+            0,
+            &mut c_budget3,
+        );
+        assert_eq!(c_stat3.added_clues, 1);
+        let gc3 = store
+            .get_source_cursor("cursor", "__global__")
+            .unwrap()
+            .expect("global cursor after round 3");
+        assert_eq!(gc3.last_seq, c_t3);
+
+        // Round 4: idempotent (0 new clues)
+        let mut c_budget4 = 10usize;
+        let c_stat4 = super::sessions_ide::scan_cursor(
+            &store,
+            &[],
+            Some(&cursor_root),
+            now_ms + 15_000,
+            false,
+            0,
+            &mut c_budget4,
+        );
+        assert_eq!(c_stat4.added_clues, 0);
+
+        let mut cursor_clues: Vec<_> = store
+            .list_clues(Some("pending"))
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.source == "cursor")
+            .collect();
+        cursor_clues.reverse();
+        assert_eq!(cursor_clues.len(), 3);
+        assert_eq!(cursor_clues[0].canonical_thread_id.as_deref(), Some("comp-1"));
+        assert_eq!(cursor_clues[1].canonical_thread_id.as_deref(), Some("comp-2"));
+        assert_eq!(cursor_clues[2].canonical_thread_id.as_deref(), Some("comp-3"));
+        assert_eq!(
+            cursor_clues[0].occurred_at,
+            crate::store::format_ms_as_local_datetime(c_t1)
+        );
+        assert_eq!(
+            cursor_clues[2].occurred_at,
+            crate::store::format_ms_as_local_datetime(c_t3)
+        );
+
+        // ---------- 2. ZCode SQLite ASC + budget truncation resume ----------
+        let zcode_root = tmp.path.join("zcode");
+        let z_db = zcode_root.join("cli").join("db").join("db.sqlite");
+        fs::create_dir_all(z_db.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&z_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session (
+                    id TEXT PRIMARY KEY,
+                    parent_id TEXT,
+                    directory TEXT,
+                    path TEXT,
+                    owner_project_path TEXT,
+                    time_created INTEGER,
+                    time_updated INTEGER,
+                    time_deleted INTEGER
+                );
+                CREATE TABLE message (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT,
+                    time_created INTEGER,
+                    data TEXT,
+                    sequence INTEGER
+                );
+                CREATE TABLE part (
+                    id TEXT PRIMARY KEY,
+                    message_id TEXT,
+                    session_id TEXT,
+                    time_created INTEGER,
+                    data TEXT,
+                    sequence INTEGER
+                );",
+            )
+            .unwrap();
+            for (sid, ts, text) in [
+                ("z-old", c_t_old, "不对，20天前 ZCode 旧会话不应被扫，路径 src/z_old.ts"),
+                ("z-1", c_t1, "不对，Redis 缓存过期时间不要写死 60 秒，统一从 config/redis.ts 读取"),
+                ("z-2", c_t2, "不对，PostgreSQL 连接池最大连接数超过 50 会打爆副本，改回 db/pool.ts"),
+                ("z-3", c_t3, "不对，Vite 生产打包不要把 wasm 打包进主 chunk，请在 vite.config.ts 拆分"),
+            ] {
+                conn.execute(
+                    "INSERT INTO session (id, parent_id, directory, path, owner_project_path, time_created, time_updated, time_deleted)
+                     VALUES (?1, NULL, '/tmp/zcode-app', '/tmp/zcode-app', '/tmp/zcode-app', ?2, ?2, NULL)",
+                    params![sid, ts],
+                )
+                .unwrap();
+                let mid_u = format!("mu-{sid}");
+                let mid_a = format!("ma-{sid}");
+                conn.execute(
+                    "INSERT INTO message VALUES (?1, ?2, ?3, ?4, 1)",
+                    params![mid_u, sid, ts - 2_000, json!({"role":"user"}).to_string()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO part VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                    params![
+                        format!("pu-{sid}"),
+                        mid_u,
+                        sid,
+                        ts - 2_000,
+                        json!({"type":"text","text":text}).to_string()
+                    ],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO message VALUES (?1, ?2, ?3, ?4, 2)",
+                    params![mid_a, sid, ts - 1_000, json!({"role":"assistant"}).to_string()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO part VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                    params![
+                        format!("pa-{sid}"),
+                        mid_a,
+                        sid,
+                        ts - 1_000,
+                        json!({"type":"text","text":"确认已在对应模块按新约定修改完毕。"}).to_string()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let mut z_budget1 = 1usize;
+        let z_stat1 = super::sessions_ide::scan_zcode(
+            &store,
+            &[],
+            Some(&zcode_root),
+            now_ms,
+            false,
+            0,
+            &mut z_budget1,
+        );
+        assert_eq!(z_stat1.added_clues, 1);
+        let z_gc1 = store
+            .get_source_cursor("zcode", "__global__")
+            .unwrap()
+            .expect("zcode global cursor after round 1");
+        assert!(z_gc1.last_seq < c_t2);
+        assert_eq!(z_gc1.mtime_ms, 0);
+
+        let mut z_budget2 = 1usize;
+        let z_stat2 = super::sessions_ide::scan_zcode(
+            &store,
+            &[],
+            Some(&zcode_root),
+            now_ms + 5_000,
+            false,
+            0,
+            &mut z_budget2,
+        );
+        assert_eq!(z_stat2.added_clues, 1);
+
+        let mut z_budget3 = 10usize;
+        let z_stat3 = super::sessions_ide::scan_zcode(
+            &store,
+            &[],
+            Some(&zcode_root),
+            now_ms + 10_000,
+            false,
+            0,
+            &mut z_budget3,
+        );
+        assert_eq!(z_stat3.added_clues, 1);
+
+        let mut z_budget4 = 10usize;
+        let z_stat4 = super::sessions_ide::scan_zcode(
+            &store,
+            &[],
+            Some(&zcode_root),
+            now_ms + 15_000,
+            false,
+            0,
+            &mut z_budget4,
+        );
+        assert_eq!(z_stat4.added_clues, 0);
+
+        let mut zcode_clues: Vec<_> = store
+            .list_clues(Some("pending"))
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.source == "zcode")
+            .collect();
+        zcode_clues.reverse();
+        assert_eq!(zcode_clues.len(), 3);
+        assert_eq!(zcode_clues[0].canonical_thread_id.as_deref(), Some("z-1"));
+        assert_eq!(zcode_clues[1].canonical_thread_id.as_deref(), Some("z-2"));
+        assert_eq!(zcode_clues[2].canonical_thread_id.as_deref(), Some("z-3"));
+        assert_eq!(
+            zcode_clues[0].occurred_at,
+            crate::store::format_ms_as_local_datetime(c_t1)
+        );
+        assert_eq!(
+            zcode_clues[2].occurred_at,
+            crate::store::format_ms_as_local_datetime(c_t3)
+        );
+    }

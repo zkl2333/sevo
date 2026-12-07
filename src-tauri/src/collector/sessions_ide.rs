@@ -13,7 +13,11 @@ use crate::models::{
 };
 use crate::store::SevoStore;
 use super::*;
-use super::signal_extract::{decode_file_uri, extract_signals_from_turns, extract_signals_from_turns_with_options, file_mtime_and_size, has_nonzero_exit_code, is_session_still_active, open_sqlite_readonly, persist_signals, TurnEvent};
+use super::signal_extract::{
+    decode_file_uri, extract_signals_from_turns, extract_signals_from_turns_with_options,
+    file_mtime_and_size, has_nonzero_exit_code, is_session_still_active, open_sqlite_readonly,
+    persist_signals, prepare_file_session_candidate, TurnEvent,
+};
 
 // ==================== 1. TSpace Collector ====================
 
@@ -201,7 +205,6 @@ pub(super) fn scan_tspace(
         }
     }
 
-    let is_cold_start = store.count_source_cursors("tspace").unwrap_or(0) == 0;
     let cutoff_ms = now_ms - COLD_START_WINDOW_MS;
 
     let mut candidates: Vec<(i64, i64, String, PathBuf)> = Vec::new();
@@ -216,39 +219,39 @@ pub(super) fn scan_tspace(
             }
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut pending = Vec::new();
+    for (mtime_ms, size, session_name, snap_path) in candidates {
+        let locator = snap_path.to_string_lossy().to_string();
+        if let Some((prev_cursor, prev_extra, _)) = prepare_file_session_candidate(
+            store,
+            "tspace",
+            &locator,
+            mtime_ms,
+            size,
+            now_ms,
+            cutoff_ms,
+            false,
+            idle_min_secs,
+        ) {
+            pending.push((
+                mtime_ms,
+                size,
+                session_name,
+                snap_path,
+                locator,
+                prev_cursor,
+                prev_extra,
+            ));
+        }
+    }
+    pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.4.cmp(&b.4)));
 
     let sessions_dir = root.join("sessions");
     let delegation_paths = load_tspace_delegations(root, &workspace_paths);
     let (bot_work_sessions, bot_session_paths) = load_tspace_bot_sessions(root, &workspace_paths);
 
-    for (mtime_ms, size, session_name, snap_path) in candidates {
-        let locator = snap_path.to_string_lossy().to_string();
-        let prev_cursor = store.get_source_cursor("tspace", &locator).ok().flatten();
-
-        if let Some(ref cur) = prev_cursor {
-            if mtime_ms <= cur.mtime_ms && size == cur.byte_offset {
-                continue;
-            }
-        }
-
-        if is_cold_start && mtime_ms < cutoff_ms {
-            let _ = store.upsert_source_cursor(&SourceCursor {
-                source: "tspace".to_string(),
-                locator,
-                mtime_ms,
-                byte_offset: size,
-                last_seq: 0,
-                extra_json: json!({ "cold_skipped": true }).to_string(),
-                updated_at: String::new(),
-            });
-            continue;
-        }
-
-        if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
-            continue;
-        }
-
+    for (mtime_ms, size, session_name, snap_path, locator, _prev_cursor, prev_extra) in pending {
         if *remaining_budget == 0 {
             break;
         }
@@ -268,10 +271,6 @@ pub(super) fn scan_tspace(
             .cloned()
             .unwrap_or_default();
 
-        let prev_extra: Value = prev_cursor
-            .as_ref()
-            .and_then(|c| serde_json::from_str(&c.extra_json).ok())
-            .unwrap_or_else(|| json!({}));
         let prev_processed = prev_extra
             .get("processed_items")
             .and_then(|v| v.as_u64())
@@ -405,6 +404,7 @@ pub(super) fn scan_tspace(
                 Some(&canonical_thread_id),
                 project_path.as_deref(),
                 signals,
+                mtime_ms,
                 remaining_budget,
             );
         }
@@ -487,7 +487,6 @@ pub(super) fn scan_antigravity(
     }
 
     let workspace_map = load_antigravity_workspaces(root);
-    let is_cold_start = store.count_source_cursors("antigravity").unwrap_or(0) == 0;
     let cutoff_ms = now_ms - COLD_START_WINDOW_MS;
 
     let mut candidates: Vec<(i64, i64, String, PathBuf)> = Vec::new();
@@ -506,54 +505,55 @@ pub(super) fn scan_antigravity(
             }
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
+    let mut pending = Vec::new();
     for (mtime_ms, size, conv_id, transcript_path) in candidates {
         let locator = transcript_path.to_string_lossy().to_string();
-        let prev_cursor = store
-            .get_source_cursor("antigravity", &locator)
-            .ok()
-            .flatten();
-
-        if let Some(ref cur) = prev_cursor {
-            if mtime_ms <= cur.mtime_ms && size == cur.byte_offset {
-                continue;
-            }
-        }
-
-        if is_cold_start && mtime_ms < cutoff_ms {
-            let _ = store.upsert_source_cursor(&SourceCursor {
-                source: "antigravity".to_string(),
-                locator,
+        if let Some((prev_cursor, prev_extra, _)) = prepare_file_session_candidate(
+            store,
+            "antigravity",
+            &locator,
+            mtime_ms,
+            size,
+            now_ms,
+            cutoff_ms,
+            false,
+            idle_min_secs,
+        ) {
+            pending.push((
                 mtime_ms,
-                byte_offset: size,
-                last_seq: 0,
-                extra_json: json!({ "cold_skipped": true }).to_string(),
-                updated_at: String::new(),
-            });
-            continue;
+                size,
+                conv_id,
+                transcript_path,
+                locator,
+                prev_cursor,
+                prev_extra,
+            ));
         }
+    }
+    pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.4.cmp(&b.4)));
 
-        if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
-            continue;
-        }
-
+    for (mtime_ms, size, conv_id, transcript_path, locator, prev_cursor, prev_extra) in pending {
         if *remaining_budget == 0 {
             break;
         }
 
-        let prev_extra: Value = prev_cursor
-            .as_ref()
-            .and_then(|c| serde_json::from_str(&c.extra_json).ok())
-            .unwrap_or_else(|| json!({}));
+        let was_cold_skipped = prev_extra
+            .get("cold_skipped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut is_internal = prev_extra
             .get("internal_run")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let mut start_offset = prev_cursor
-            .as_ref()
-            .map(|c| c.byte_offset.max(0) as u64)
-            .unwrap_or(0);
+        let mut start_offset = if was_cold_skipped {
+            0
+        } else {
+            prev_cursor
+                .as_ref()
+                .map(|c| c.byte_offset.max(0) as u64)
+                .unwrap_or(0)
+        };
         if (size as u64) < start_offset {
             start_offset = 0;
             is_internal = false;
@@ -671,6 +671,7 @@ pub(super) fn scan_antigravity(
                 Some(&conv_id),
                 project_path.as_deref(),
                 signals,
+                mtime_ms,
                 remaining_budget,
             );
         }
@@ -827,7 +828,7 @@ pub(super) fn scan_cursor(
          WHERE lastUpdatedAt > ?1
            AND COALESCE(isSubagent, 0) = 0
            AND COALESCE(isArchived, 0) = 0
-         ORDER BY lastUpdatedAt DESC",
+         ORDER BY lastUpdatedAt ASC, composerId ASC",
     ) {
         Ok(s) => s,
         Err(err) => {
@@ -868,12 +869,9 @@ pub(super) fn scan_cursor(
 
     let prev_global_mtime = global_cursor.as_ref().map(|c| c.mtime_ms).unwrap_or(0);
     let mut min_deferred_ts: Option<i64> = None;
+    let mut first_unprocessed_ts: Option<i64> = None;
 
     for (composer_id, workspace_id, _created_at, last_updated_at, header_val_str) in headers {
-        if *remaining_budget == 0 {
-            break;
-        }
-
         let prev_comp = store
             .get_source_cursor("cursor", &composer_id)
             .ok()
@@ -889,6 +887,10 @@ pub(super) fn scan_cursor(
                 None => last_updated_at,
             });
             continue;
+        }
+        if *remaining_budget == 0 {
+            first_unprocessed_ts = Some(last_updated_at);
+            break;
         }
         let prev_bubble_ts = prev_comp.as_ref().map(|c| c.last_seq).unwrap_or(-1);
         let prev_extra: Value = prev_comp
@@ -1052,6 +1054,7 @@ pub(super) fn scan_cursor(
                 Some(&composer_id),
                 project_path.as_deref(),
                 signals,
+                last_updated_at,
                 remaining_budget,
             );
         }
@@ -1078,10 +1081,17 @@ pub(super) fn scan_cursor(
         });
     }
 
-    let (next_global_mtime, next_global_seq) = if let Some(deferred_ts) = min_deferred_ts {
+    let earliest_incomplete_ts = match (min_deferred_ts, first_unprocessed_ts) {
+        (Some(d), Some(u)) => Some(d.min(u)),
+        (Some(d), None) => Some(d),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    };
+
+    let (next_global_mtime, next_global_seq) = if let Some(incomplete_ts) = earliest_incomplete_ts {
         (
             prev_global_mtime,
-            deferred_ts.saturating_sub(1).max(watermark),
+            incomplete_ts.saturating_sub(1).max(watermark),
         )
     } else {
         (combined_mtime, max_updated_in_db.max(watermark))
@@ -1217,7 +1227,7 @@ pub(super) fn scan_zcode(
          WHERE time_updated > ?1
            AND parent_id IS NULL
            AND time_deleted IS NULL
-         ORDER BY time_updated DESC",
+         ORDER BY time_updated ASC, id ASC",
     ) {
         Ok(s) => s,
         Err(err) => {
@@ -1268,12 +1278,9 @@ pub(super) fn scan_zcode(
 
     let prev_global_mtime = global_cursor.as_ref().map(|c| c.mtime_ms).unwrap_or(0);
     let mut min_deferred_ts: Option<i64> = None;
+    let mut first_unprocessed_ts: Option<i64> = None;
 
     for (session_id, raw_dir, time_updated) in sessions {
-        if *remaining_budget == 0 {
-            break;
-        }
-
         let prev_sess = store
             .get_source_cursor("zcode", &session_id)
             .ok()
@@ -1289,6 +1296,10 @@ pub(super) fn scan_zcode(
                 None => time_updated,
             });
             continue;
+        }
+        if *remaining_budget == 0 {
+            first_unprocessed_ts = Some(time_updated);
+            break;
         }
         let prev_seq = prev_sess.as_ref().map(|c| c.last_seq).unwrap_or(-1);
         let prev_extra: Value = prev_sess
@@ -1460,6 +1471,7 @@ pub(super) fn scan_zcode(
                 Some(&session_id),
                 project_path_opt,
                 signals,
+                time_updated,
                 remaining_budget,
             );
         }
@@ -1478,10 +1490,17 @@ pub(super) fn scan_zcode(
         });
     }
 
-    let (next_global_mtime, next_global_seq) = if let Some(deferred_ts) = min_deferred_ts {
+    let earliest_incomplete_ts = match (min_deferred_ts, first_unprocessed_ts) {
+        (Some(d), Some(u)) => Some(d.min(u)),
+        (Some(d), None) => Some(d),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    };
+
+    let (next_global_mtime, next_global_seq) = if let Some(incomplete_ts) = earliest_incomplete_ts {
         (
             prev_global_mtime,
-            deferred_ts.saturating_sub(1).max(watermark),
+            incomplete_ts.saturating_sub(1).max(watermark),
         )
     } else {
         (combined_mtime, max_updated_in_db.max(watermark))

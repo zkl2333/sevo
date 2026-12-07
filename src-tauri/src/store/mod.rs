@@ -168,6 +168,40 @@ fn now_str() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+pub fn format_ms_as_local_datetime(ms: i64) -> String {
+    if ms <= 0 {
+        return now_str();
+    }
+    match chrono::DateTime::from_timestamp_millis(ms) {
+        Some(dt) => dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string(),
+        None => now_str(),
+    }
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("检查 {table} 表结构失败: {e}"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("读取 {table} 字段失败: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析 {table} 字段失败: {e}"))?;
+    if !cols.iter().any(|c| c == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .map_err(|e| format!("迁移 {table}.{column} 失败: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn parse_local_datetime(ts: &str) -> Option<chrono::DateTime<Local>> {
     use chrono::TimeZone;
     let naive = chrono::NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
@@ -460,6 +494,7 @@ impl SevoStore {
                     status TEXT NOT NULL DEFAULT 'pending',
                     proposal_id TEXT,
                     created_at TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL DEFAULT '',
                     triage_status TEXT NOT NULL DEFAULT '',
                     triage_priority INTEGER NOT NULL DEFAULT 0,
                     triage_reason TEXT NOT NULL DEFAULT '',
@@ -563,6 +598,7 @@ impl SevoStore {
         self.ensure_note_columns()?;
         self.ensure_proposal_columns()?;
         self.ensure_clue_columns()?;
+        ensure_column(&self.conn, "clues", "occurred_at", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_clue_session_notes_columns()?;
         self.ensure_trusted_peer_columns()?;
         self.ensure_notes_fts_columns()?;

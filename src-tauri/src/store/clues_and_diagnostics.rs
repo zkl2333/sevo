@@ -40,6 +40,7 @@ impl SevoStore {
             triage_reason: row.get::<_, String>(15).unwrap_or_default(),
             related_note_id: row.get::<_, String>(16).unwrap_or_default(),
             related_skill_slug: row.get::<_, String>(17).unwrap_or_default(),
+            occurred_at: row.get::<_, String>(18).unwrap_or_default(),
         })
     }
 
@@ -114,7 +115,8 @@ impl SevoStore {
             .prepare(
                 "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                         title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug,
+                        COALESCE(occurred_at, '')
                  FROM clues
                  WHERE source = 'mcp'
                    AND status != 'dismissed'
@@ -158,7 +160,8 @@ impl SevoStore {
             .prepare(
                 "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                         title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug,
+                        COALESCE(occurred_at, '')
                  FROM clues
                  WHERE project = ?1 AND status != 'dismissed'
                  ORDER BY rowid DESC
@@ -194,7 +197,8 @@ impl SevoStore {
             .prepare(
                 "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                         title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug,
+                        COALESCE(occurred_at, '')
                  FROM clues
                  WHERE canonical_thread_id = ?1
                  ORDER BY rowid DESC
@@ -325,8 +329,8 @@ impl SevoStore {
             .execute(
                 "INSERT INTO clues (
                     id, source, canonical_thread_id, project_path, project, signal_kind,
-                    title, summary, anchors_json, snippet, status, proposal_id, created_at
-                 ) VALUES (?1, 'mcp', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10)",
+                    title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at
+                 ) VALUES (?1, 'mcp', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?10)",
                 params![
                     id,
                     canonical_thread_id,
@@ -363,6 +367,7 @@ impl SevoStore {
         summary: &str,
         anchors: &[String],
         snippet: &str,
+        occurred_at: Option<&str>,
     ) -> Result<Option<Clue>, String> {
         let clean_title = truncate_chars(title.trim(), 80);
         let clean_summary = truncate_chars(summary.trim(), 320);
@@ -413,6 +418,10 @@ impl SevoStore {
         let seq = CLUE_SEQ.fetch_add(1, Ordering::SeqCst);
         let id = format!("clue-{source}-{}-{seq}", Local::now().timestamp_millis());
         let now = now_str();
+        let effective_occurred = occurred_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&now);
         let anchors_json =
             serde_json::to_string(&clean_anchors).map_err(|e| format!("序列化线索锚点失败: {e}"))?;
 
@@ -420,8 +429,8 @@ impl SevoStore {
             .execute(
                 "INSERT INTO clues (
                     id, source, canonical_thread_id, project_path, project, signal_kind,
-                    title, summary, anchors_json, snippet, status, proposal_id, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11)",
+                    title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11, ?12)",
                 params![
                     id,
                     source,
@@ -433,7 +442,8 @@ impl SevoStore {
                     clean_summary,
                     anchors_json,
                     clean_snippet,
-                    now
+                    now,
+                    effective_occurred
                 ],
             )
             .map_err(|e| format!("写入采集线索失败: {e}"))?;
@@ -459,6 +469,7 @@ impl SevoStore {
         summary: &str,
         anchors: &[String],
         snippet: &str,
+        occurred_at: Option<&str>,
     ) -> Result<Option<Clue>, String> {
         let clean_title = truncate_chars(title.trim(), 80);
         let clean_summary = truncate_chars(summary.trim(), 320);
@@ -481,6 +492,10 @@ impl SevoStore {
         let seq = CLUE_SEQ.fetch_add(1, Ordering::SeqCst);
         let id = format!("clue-{source}-{}-{seq}", Local::now().timestamp_millis());
         let now = now_str();
+        let effective_occurred = occurred_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&now);
         let anchors_json =
             serde_json::to_string(&clean_anchors).map_err(|e| format!("序列化线索锚点失败: {e}"))?;
 
@@ -488,8 +503,8 @@ impl SevoStore {
             .execute(
                 "INSERT INTO clues (
                     id, source, canonical_thread_id, project_path, project, signal_kind,
-                    title, summary, anchors_json, snippet, status, proposal_id, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11)",
+                    title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11, ?12)",
                 params![
                     id,
                     source,
@@ -505,7 +520,8 @@ impl SevoStore {
                     clean_summary,
                     anchors_json,
                     clean_snippet,
-                    now
+                    now,
+                    effective_occurred
                 ],
             )
             .map_err(|e| format!("写入记忆采集线索失败: {e}"))?;
@@ -663,7 +679,8 @@ impl SevoStore {
             .query_row(
                 "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                         title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug,
+                        COALESCE(occurred_at, '')
                  FROM clues WHERE id = ?1",
                 params![clue_id],
                 Self::parse_clue_row,
@@ -685,7 +702,8 @@ impl SevoStore {
                 .prepare(
                     "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                             title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                            triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                            triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug,
+                            COALESCE(occurred_at, '')
                      FROM clues
                      WHERE status = ?1
                      ORDER BY triage_priority DESC, rowid DESC",
@@ -703,7 +721,8 @@ impl SevoStore {
                 .prepare(
                     "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
                             title, summary, anchors_json, snippet, status, proposal_id, created_at,
-                            triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug
+                            triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug,
+                            COALESCE(occurred_at, '')
                      FROM clues
                      ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'curated' THEN 1 ELSE 2 END, triage_priority DESC, rowid DESC",
                 )

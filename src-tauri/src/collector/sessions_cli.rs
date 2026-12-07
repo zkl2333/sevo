@@ -12,7 +12,10 @@ use crate::models::{
 };
 use crate::store::SevoStore;
 use super::*;
-use super::signal_extract::{extract_signals_from_turns, file_mtime_and_size, has_nonzero_exit_code, is_session_still_active, persist_signals, TurnEvent};
+use super::signal_extract::{
+    extract_signals_from_turns, file_mtime_and_size, has_nonzero_exit_code, persist_signals,
+    prepare_file_session_candidate, TurnEvent,
+};
 
 // ==================== 3. Codex Collector ====================
 
@@ -93,7 +96,6 @@ pub(super) fn scan_codex(
         return stat;
     }
 
-    let is_cold_start = store.count_source_cursors("codex").unwrap_or(0) == 0;
     let window_ms = if allow_zero_backfill {
         SINGLE_SOURCE_BACKFILL_WINDOW_MS
     } else {
@@ -103,48 +105,48 @@ pub(super) fn scan_codex(
 
     let mut candidates = Vec::new();
     collect_codex_rollout_files(&sessions_dir, &mut candidates);
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
+    // 先无视剩余预算处理全部候选的冷跳过与未变更过滤，再按 mtime_ms ASC 正序消费
+    let mut pending = Vec::new();
     for (mtime_ms, size, rollout_path) in candidates {
         let locator = rollout_path.to_string_lossy().to_string();
-        let prev_cursor = store.get_source_cursor("codex", &locator).ok().flatten();
-        let prev_extra: Value = prev_cursor
-            .as_ref()
-            .and_then(|c| serde_json::from_str(&c.extra_json).ok())
-            .unwrap_or_else(|| json!({}));
-        let was_cold_skipped = prev_extra
-            .get("cold_skipped")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let should_backfill_cold = allow_zero_backfill && was_cold_skipped && mtime_ms >= cutoff_ms;
-
-        if let Some(ref cur) = prev_cursor {
-            if !should_backfill_cold && mtime_ms <= cur.mtime_ms && size == cur.byte_offset {
-                continue;
-            }
-        }
-
-        if is_cold_start && mtime_ms < cutoff_ms {
-            let _ = store.upsert_source_cursor(&SourceCursor {
-                source: "codex".to_string(),
-                locator,
+        if let Some((prev_cursor, prev_extra, should_backfill_cold)) =
+            prepare_file_session_candidate(
+                store,
+                "codex",
+                &locator,
                 mtime_ms,
-                byte_offset: size,
-                last_seq: 0,
-                extra_json: json!({ "cold_skipped": true }).to_string(),
-                updated_at: String::new(),
-            });
-            continue;
+                size,
+                now_ms,
+                cutoff_ms,
+                allow_zero_backfill,
+                idle_min_secs,
+            )
+        {
+            pending.push((
+                mtime_ms,
+                size,
+                rollout_path,
+                locator,
+                prev_cursor,
+                prev_extra,
+                should_backfill_cold,
+            ));
         }
+    }
+    pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
 
-        if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
-            continue;
-        }
-
+    for (mtime_ms, size, rollout_path, locator, prev_cursor, prev_extra, should_backfill_cold) in
+        pending
+    {
         if *remaining_budget == 0 {
             break;
         }
 
+        let was_cold_skipped = prev_extra
+            .get("cold_skipped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut cached_cwd = prev_extra
             .get("cwd")
             .and_then(|v| v.as_str())
@@ -158,7 +160,7 @@ pub(super) fn scan_codex(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let mut start_offset = if should_backfill_cold {
+        let mut start_offset = if should_backfill_cold || was_cold_skipped {
             0
         } else {
             prev_cursor
@@ -338,6 +340,7 @@ pub(super) fn scan_codex(
                 cached_session_id.as_deref(),
                 cached_cwd.as_deref(),
                 signals,
+                mtime_ms,
                 remaining_budget,
             );
         }
@@ -465,48 +468,39 @@ pub(super) fn scan_claude(
         return stat;
     }
 
-    let is_cold_start = store.count_source_cursors("claude").unwrap_or(0) == 0;
     let cutoff_ms = now_ms - COLD_START_WINDOW_MS;
 
     let mut candidates = Vec::new();
     collect_claude_session_files(&projects_dir, &mut candidates);
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
+    let mut pending = Vec::new();
     for (mtime_ms, size, session_path) in candidates {
         let locator = session_path.to_string_lossy().to_string();
-        let prev_cursor = store.get_source_cursor("claude", &locator).ok().flatten();
-
-        if let Some(ref cur) = prev_cursor {
-            if mtime_ms <= cur.mtime_ms && size == cur.byte_offset {
-                continue;
-            }
+        if let Some((prev_cursor, prev_extra, _)) = prepare_file_session_candidate(
+            store,
+            "claude",
+            &locator,
+            mtime_ms,
+            size,
+            now_ms,
+            cutoff_ms,
+            false,
+            idle_min_secs,
+        ) {
+            pending.push((mtime_ms, size, session_path, locator, prev_cursor, prev_extra));
         }
+    }
+    pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
 
-        if is_cold_start && mtime_ms < cutoff_ms {
-            let _ = store.upsert_source_cursor(&SourceCursor {
-                source: "claude".to_string(),
-                locator,
-                mtime_ms,
-                byte_offset: size,
-                last_seq: 0,
-                extra_json: json!({ "cold_skipped": true }).to_string(),
-                updated_at: String::new(),
-            });
-            continue;
-        }
-
-        if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
-            continue;
-        }
-
+    for (mtime_ms, size, session_path, locator, prev_cursor, prev_extra) in pending {
         if *remaining_budget == 0 {
             break;
         }
 
-        let prev_extra: Value = prev_cursor
-            .as_ref()
-            .and_then(|c| serde_json::from_str(&c.extra_json).ok())
-            .unwrap_or_else(|| json!({}));
+        let was_cold_skipped = prev_extra
+            .get("cold_skipped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut cached_cwd = prev_extra
             .get("cwd")
             .and_then(|v| v.as_str())
@@ -520,10 +514,14 @@ pub(super) fn scan_claude(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let mut start_offset = prev_cursor
-            .as_ref()
-            .map(|c| c.byte_offset.max(0) as u64)
-            .unwrap_or(0);
+        let mut start_offset = if was_cold_skipped {
+            0
+        } else {
+            prev_cursor
+                .as_ref()
+                .map(|c| c.byte_offset.max(0) as u64)
+                .unwrap_or(0)
+        };
         if (size as u64) < start_offset {
             start_offset = 0;
             is_internal = false;
@@ -620,6 +618,7 @@ pub(super) fn scan_claude(
                 cached_session_id.as_deref(),
                 cached_cwd.as_deref(),
                 signals,
+                mtime_ms,
                 remaining_budget,
             );
         }
@@ -770,7 +769,6 @@ pub(super) fn scan_dsh(
         return stat;
     }
 
-    let is_cold_start = store.count_source_cursors("dsh").unwrap_or(0) == 0;
     let window_ms = if allow_zero_backfill {
         SINGLE_SOURCE_BACKFILL_WINDOW_MS
     } else {
@@ -780,44 +778,39 @@ pub(super) fn scan_dsh(
 
     let mut candidates = Vec::new();
     collect_dsh_session_files(&sessions_dir, 0, &mut candidates);
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
+    let mut pending = Vec::new();
     for (mtime_ms, size, session_path) in candidates {
         let locator = session_path.to_string_lossy().to_string();
-        let prev_cursor = store.get_source_cursor("dsh", &locator).ok().flatten();
-        let prev_extra: Value = prev_cursor
-            .as_ref()
-            .and_then(|c| serde_json::from_str(&c.extra_json).ok())
-            .unwrap_or_else(|| json!({}));
-        let was_cold_skipped = prev_extra
-            .get("cold_skipped")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let should_backfill_cold = allow_zero_backfill && was_cold_skipped && mtime_ms >= cutoff_ms;
-
-        if let Some(ref cur) = prev_cursor {
-            if !should_backfill_cold && mtime_ms <= cur.mtime_ms && size == cur.byte_offset {
-                continue;
-            }
-        }
-
-        if is_cold_start && mtime_ms < cutoff_ms {
-            let _ = store.upsert_source_cursor(&SourceCursor {
-                source: "dsh".to_string(),
-                locator,
+        if let Some((prev_cursor, prev_extra, should_backfill_cold)) =
+            prepare_file_session_candidate(
+                store,
+                "dsh",
+                &locator,
                 mtime_ms,
-                byte_offset: size,
-                last_seq: 0,
-                extra_json: json!({ "cold_skipped": true }).to_string(),
-                updated_at: String::new(),
-            });
-            continue;
+                size,
+                now_ms,
+                cutoff_ms,
+                allow_zero_backfill,
+                idle_min_secs,
+            )
+        {
+            pending.push((
+                mtime_ms,
+                size,
+                session_path,
+                locator,
+                prev_cursor,
+                prev_extra,
+                should_backfill_cold,
+            ));
         }
+    }
+    pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
 
-        if is_session_still_active(now_ms, mtime_ms, idle_min_secs) {
-            continue;
-        }
-
+    for (mtime_ms, size, session_path, locator, prev_cursor, prev_extra, should_backfill_cold) in
+        pending
+    {
         if *remaining_budget == 0 {
             break;
         }
@@ -831,6 +824,10 @@ pub(super) fn scan_dsh(
 
         stat.scanned_files += 1;
 
+        let was_cold_skipped = prev_extra
+            .get("cold_skipped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut cached_cwd = prev_extra
             .get("cwd")
             .and_then(|v| v.as_str())
@@ -844,7 +841,7 @@ pub(super) fn scan_dsh(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let mut prev_line_count = if should_backfill_cold {
+        let mut prev_line_count = if should_backfill_cold || was_cold_skipped {
             0usize
         } else {
             prev_cursor
@@ -1001,6 +998,7 @@ pub(super) fn scan_dsh(
                 cached_session_id.as_deref(),
                 cached_cwd.as_deref(),
                 signals,
+                mtime_ms,
                 remaining_budget,
             );
         }
