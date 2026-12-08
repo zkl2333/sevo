@@ -251,6 +251,7 @@ mod tests;
 
 pub use paths_and_git::*;
 pub use fts_and_text::*;
+pub(crate) use fts_and_text::ERR_PATCH_TARGET_DRIFT;
 pub(crate) use proposals::{
     AUTO_ADMIT_EDIT_NOTE_MAX_CHARS, AUTO_ADMIT_NEW_NOTE_MAX_CHARS,
     AUTO_ADMIT_PINNED_NOTE_MAX_CHARS, SELF_HEAL_BLOAT_THRESHOLD_CHARS,

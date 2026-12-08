@@ -1160,7 +1160,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           createdAt: '刚刚',
         })
         notesDb.splice(nIdx, 1)
-        return { proposal: { ...p }, updatedNote: snapshot } satisfies ApproveResult
+        return { proposal: { ...p }, updatedNote: snapshot, rebasedWithModel: false } satisfies ApproveResult
       }
       if (!n) {
         if (p.kind === '新增' || p.targetType === 'skill') {
@@ -1181,6 +1181,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
               hitCount: 0,
               lastHitAt: '',
             },
+            rebasedWithModel: false,
           } satisfies ApproveResult
         }
         throw new Error(`未找到笔记: ${p.targetNoteId}`)
@@ -1200,7 +1201,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         summary: `采纳建议：${p.title}`,
         createdAt: '刚刚',
       })
-      return { proposal: { ...p }, updatedNote: { ...n } } satisfies ApproveResult
+      return { proposal: { ...p }, updatedNote: { ...n }, rebasedWithModel: false } satisfies ApproveResult
     }
     case 'undo_proposal': {
       const pid = String(args.proposalId ?? '')

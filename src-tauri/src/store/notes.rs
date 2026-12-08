@@ -273,6 +273,12 @@ impl SevoStore {
         self.clear_personal_note_tombstone(&existing.project, &existing.slug)?;
         self.clear_stale_anchor_dismissal(&existing.id);
         self.clear_note_auto_heal_fingerprints(&existing.id);
+        let _ = self.reconcile_drifted_pending_proposals_for_note(
+            &existing.id,
+            content,
+            None,
+            false,
+        );
 
         self.maybe_auto_sync_skills();
         self.read_note(note_id)

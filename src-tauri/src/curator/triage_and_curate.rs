@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::collector::{is_task_delegation_or_spec_prompt, INTERNAL_RUN_MARKER};
 use crate::models::{
-    Clue, CurateProgressEvent, CurateResult, DismissalFeedbackItem, SplitNotePayload,
+    Clue, CurateProgressEvent, CurateResult, DismissalFeedbackItem, Proposal, SplitNotePayload,
     SubmitChangeInput, TriageProgressEvent, TriageResult,
 };
 use crate::skill_hub;
@@ -928,6 +928,121 @@ pub(super) fn compress_overlong_note_markdown(
         return None;
     }
     Some(normalized)
+}
+
+pub(crate) fn build_drift_merge_prompt(
+    note_title: &str,
+    latest_note_content: &str,
+    proposal: &Proposal,
+) -> String {
+    let summary_block = if proposal.summary_points.is_empty() {
+        "（无额外摘要条目）".to_string()
+    } else {
+        proposal
+            .summary_points
+            .iter()
+            .map(|p| format!("- {}", p.trim()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let scene = if proposal.source_context.trim().is_empty() {
+        "（未提供）"
+    } else {
+        proposal.source_context.trim()
+    };
+    let old_before = if proposal.before_text.trim().is_empty() {
+        "（无旧片段，属纯追加）"
+    } else {
+        proposal.before_text.trim()
+    };
+    format!(
+        "<!-- {INTERNAL_RUN_MARKER} -->\n\
+你是 Sevo 知识库合并编辑。一条待确认修改提案所依据的旧原文已被后续更新改变，无法直接文本替换。\n\
+请基于最新笔记全文语义融合该提案意图，仅输出纯 JSON 对象 `{{\"content\": \"...\"}}`。\n\n\
+铁律：\n\
+1. 以「当前最新笔记全文」为唯一基线，完整保留最新笔记里已经存在的所有有效条目与最新修改，严禁回退或误删。\n\
+2. 将提案的新增要点与修正意图自然、去重地融合进合适位置。\n\
+3. 若提案的所有要点在最新笔记中已完整覆盖，则保留最新笔记并做最小化去重整理。\n\
+4. 输出纯 JSON `{{\"content\": \"...\"}}`，Markdown 必须以 `# ` 开头，至少 2 行有效内容，总字数控制在 40 到 12000 字（优先保持精炼，避免超过 850 字，除非最新笔记本身已超过）。\n\n\
+笔记标题：{note_title}\n\
+触发场景：{scene}\n\
+改动要点：\n{summary_block}\n\n\
+当前最新笔记全文：\n```markdown\n{latest_note_content}\n```\n\n\
+提案最初针对的旧片段：\n```markdown\n{old_before}\n```\n\n\
+提案原本想改写的新片段：\n```markdown\n{}\n```\n",
+        proposal.after_text.trim()
+    )
+}
+
+pub(crate) fn validate_merged_note_markdown(raw_content: &str) -> Result<String, String> {
+    let clean = raw_content.trim();
+    if !clean.starts_with("# ") {
+        return Err("模型返回的融合结果缺少 `# ` 标题开头".to_string());
+    }
+    let non_empty_lines = clean.lines().filter(|line| !line.trim().is_empty()).count();
+    if non_empty_lines < 2 {
+        return Err("模型返回的融合结果有效内容不足 2 行".to_string());
+    }
+    let normalized = format!("{clean}\n");
+    let count = normalized.chars().count();
+    if !(40..=12_000).contains(&count) {
+        return Err(format!(
+            "模型返回的融合结果长度异常（{count} 字，需在 40 到 12000 字之间）"
+        ));
+    }
+    Ok(normalized)
+}
+
+pub fn merge_drifted_proposal_with_latest_note(
+    store: &SevoStore,
+    preferred_engine: Option<&str>,
+    note_title: &str,
+    latest_note_content: &str,
+    proposal: &Proposal,
+) -> Result<String, String> {
+    let data_dir = store.data_dir();
+    let seq = COMPRESS_TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let temp_dir = data_dir
+        .join("temp")
+        .join(format!("drift-merge-{}-{seq}", Local::now().timestamp_millis()));
+    fs::create_dir_all(&temp_dir).map_err(|e| format!("创建模型融合临时目录失败: {e}"))?;
+    let _temp_guard = TempDirGuard {
+        path: temp_dir.clone(),
+    };
+
+    let schema = json!({
+        "type": "object",
+        "required": ["content"],
+        "additionalProperties": false,
+        "properties": {
+            "content": { "type": "string" }
+        }
+    });
+    let schema_pretty = serde_json::to_string_pretty(&schema)
+        .map_err(|e| format!("序列化融合 Schema 失败: {e}"))?;
+    let schema_compact = serde_json::to_string(&schema)
+        .map_err(|e| format!("序列化紧凑融合 Schema 失败: {e}"))?;
+    let schema_path = temp_dir.join("drift_merge_schema.json");
+    fs::write(&schema_path, &schema_pretty)
+        .map_err(|e| format!("写入融合 Schema 文件失败: {e}"))?;
+
+    let prompt = build_drift_merge_prompt(note_title, latest_note_content, proposal);
+    let inv_out = invoke_with_fallback(
+        data_dir,
+        store,
+        SlotRole::Quality,
+        preferred_engine,
+        &temp_dir,
+        &schema_path,
+        &schema_compact,
+        &prompt,
+        None,
+        None,
+    )?;
+
+    let extracted = parse_compressed_note_content(&inv_out.raw_stdout)
+        .ok_or_else(|| "未能从模型输出中解析出合法的融合笔记内容".to_string())?;
+    validate_merged_note_markdown(&extracted)
 }
 
 #[allow(clippy::too_many_arguments)]

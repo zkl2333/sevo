@@ -340,16 +340,50 @@ fn run_self_check(
 
 #[tauri::command]
 async fn approve_proposal(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     proposal_id: String,
 ) -> Result<ApproveResult, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let store = SevoStore::open(data_dir)?;
-        store.approve_proposal(&proposal_id)
+        match store.approve_proposal(&proposal_id) {
+            Ok(res) => Ok(res),
+            Err(err) if err == crate::store::ERR_PATCH_TARGET_DRIFT => {
+                let proposal = store.get_proposal(&proposal_id)?;
+                if proposal.target_type != "skill"
+                    && !proposal.target_note_id.trim().is_empty()
+                    && !(proposal.kind == "清理" && proposal.after_text.trim().is_empty())
+                {
+                    let note = store.read_note(&proposal.target_note_id)?;
+                    if note.scope == "personal" {
+                        return match curator::merge_drifted_proposal_with_latest_note(
+                            &store,
+                            None,
+                            &note.title,
+                            &note.content,
+                            &proposal,
+                        ) {
+                            Ok(merged) => store.rebase_and_approve_proposal(
+                                &proposal_id,
+                                &note.content,
+                                &merged,
+                            ),
+                            Err(merge_err) => Err(format!(
+                                "原笔记内容已变化，自动融合合并失败：{merge_err}。请检查模型连接后重试，或在知识库手动合入。"
+                            )),
+                        };
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     })
     .await
-    .map_err(|e| format!("后台审批提案异常: {e}"))?
+    .map_err(|e| format!("后台审批提案异常: {e}"))??;
+    let _ = app.emit("sevo:refresh", "approve");
+    Ok(res)
 }
 
 #[tauri::command]

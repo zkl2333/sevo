@@ -163,6 +163,7 @@ export interface TeamState {
 export interface ApproveResult {
   proposal: Proposal
   updatedNote: NoteDetail
+  rebasedWithModel?: boolean
 }
 
 export interface PublishResult {

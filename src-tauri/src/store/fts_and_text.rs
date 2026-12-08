@@ -857,22 +857,112 @@ pub fn text_highly_similar(a: &str, b: &str) -> bool {
     union > 0 && (inter * 100 >= union * 75)
 }
 
-pub(crate) fn apply_text_patch(content: &str, before_text: &str, after_text: &str) -> Result<String, String> {
-    if !content.contains(before_text) {
-        return Err("原笔记内容已变化，未找到待替换片段".to_string());
+pub(crate) const ERR_PATCH_TARGET_DRIFT: &str = "原笔记内容已变化，未找到待替换片段";
+
+fn collapse_triple_newlines(text: &str) -> String {
+    let mut collapsed = text.replace("\r\n", "\n");
+    while collapsed.contains("\n\n\n") {
+        collapsed = collapsed.replace("\n\n\n", "\n\n");
     }
-    let replaced = if after_text.trim().is_empty() {
-        let removed = content.replacen(before_text, "", 1);
-        // Collapse triple newlines left behind after line deletion
-        let mut collapsed = removed.replace("\r\n", "\n");
-        while collapsed.contains("\n\n\n") {
-            collapsed = collapsed.replace("\n\n\n", "\n\n");
-        }
-        collapsed
+    collapsed
+}
+
+pub(crate) fn apply_text_patch(content: &str, before_text: &str, after_text: &str) -> Result<String, String> {
+    // 1. 精确原样匹配
+    if content.contains(before_text) {
+        let replaced = if after_text.trim().is_empty() {
+            let removed = content.replacen(before_text, "", 1);
+            collapse_triple_newlines(&removed)
+        } else {
+            content.replacen(before_text, after_text, 1)
+        };
+        return Ok(replaced);
+    }
+
+    // 2. 换行符归一化匹配（\r\n -> \n）
+    let norm_content = content.replace("\r\n", "\n");
+    let norm_before = before_text.replace("\r\n", "\n");
+    let norm_after = after_text.replace("\r\n", "\n");
+    if norm_content.contains(&norm_before) {
+        let replaced = if norm_after.trim().is_empty() {
+            let removed = norm_content.replacen(&norm_before, "", 1);
+            collapse_triple_newlines(&removed)
+        } else {
+            norm_content.replacen(&norm_before, &norm_after, 1)
+        };
+        return Ok(replaced);
+    }
+
+    // 3. 行尾空白归一化唯一连续行匹配
+    let before_body = norm_before.strip_suffix('\n').unwrap_or(&norm_before);
+    let before_lines: Vec<&str> = before_body.split('\n').collect();
+    if !before_lines.iter().any(|l| !l.trim().is_empty()) {
+        return Err(ERR_PATCH_TARGET_DRIFT.to_string());
+    }
+
+    let had_trailing_nl = norm_content.ends_with('\n');
+    let content_body = norm_content.strip_suffix('\n').unwrap_or(&norm_content);
+    let content_lines: Vec<&str> = if content_body.is_empty() && !had_trailing_nl {
+        Vec::new()
     } else {
-        content.replacen(before_text, after_text, 1)
+        content_body.split('\n').collect()
     };
-    Ok(replaced)
+
+    if content_lines.len() < before_lines.len() {
+        return Err(ERR_PATCH_TARGET_DRIFT.to_string());
+    }
+
+    let mut match_indices = Vec::new();
+    for start in 0..=(content_lines.len() - before_lines.len()) {
+        let matched = before_lines
+            .iter()
+            .enumerate()
+            .all(|(offset, b_line)| content_lines[start + offset].trim_end() == b_line.trim_end());
+        if matched {
+            match_indices.push(start);
+            if match_indices.len() > 1 {
+                break;
+            }
+        }
+    }
+
+    if match_indices.len() != 1 {
+        return Err(ERR_PATCH_TARGET_DRIFT.to_string());
+    }
+
+    let match_start = match_indices[0];
+    let match_end = match_start + before_lines.len();
+    let mut new_lines: Vec<&str> = Vec::with_capacity(content_lines.len());
+    new_lines.extend_from_slice(&content_lines[..match_start]);
+
+    if norm_after.trim().is_empty() {
+        new_lines.extend_from_slice(&content_lines[match_end..]);
+        if new_lines.is_empty() {
+            return Ok(String::new());
+        }
+        let mut joined = new_lines.join("\n");
+        if had_trailing_nl {
+            joined.push('\n');
+        }
+        return Ok(collapse_triple_newlines(&joined));
+    }
+
+    let after_body = norm_after.strip_suffix('\n').unwrap_or(&norm_after);
+    new_lines.extend(after_body.split('\n'));
+    new_lines.extend_from_slice(&content_lines[match_end..]);
+
+    let mut joined = new_lines.join("\n");
+    if had_trailing_nl {
+        joined.push('\n');
+    }
+    Ok(joined)
+}
+
+pub(crate) fn can_apply_text_patch(content: &str, before_text: &str) -> bool {
+    if before_text.is_empty() {
+        return true;
+    }
+    apply_text_patch(content, before_text, "").is_ok()
 }
 
 #[derive(Debug, Clone)]

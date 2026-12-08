@@ -235,9 +235,9 @@ pub use fallback::{
 };
 pub use triage_and_curate::{
     build_curator_json_schema, clue_is_in_note_micro_edit_cooldown, clue_is_routed_to_managed_skill,
-    curate_clues_with_cli, select_priority_curation_batch, should_flush_kept_clues,
-    triage_pending_clues, triage_pending_clues_with_progress, AUTO_NOTE_COOLDOWN_SECS,
-    KEPT_CLUES_TAIL_FLUSH_SECS,
+    curate_clues_with_cli, merge_drifted_proposal_with_latest_note,
+    select_priority_curation_batch, should_flush_kept_clues, triage_pending_clues,
+    triage_pending_clues_with_progress, AUTO_NOTE_COOLDOWN_SECS, KEPT_CLUES_TAIL_FLUSH_SECS,
 };
 pub use self_heal::{
     build_bloat_compact_fingerprint, build_duplicate_merge_fingerprint,

@@ -5709,3 +5709,380 @@
             .evaluate_autonomous_admission(&prop_fresh)
             .expect("fresh clue revision must pass autonomous admission");
     }
+
+    #[test]
+    fn test_apply_text_patch_normalization_and_uniqueness_guard() {
+        // 1. Windows \r\n content matches \n before_text
+        let win_content = "# 标题\r\n\r\n第一行 alpha\r\n第二行 beta\r\n";
+        let unix_before = "第一行 alpha\n第二行 beta\n";
+        let unix_after = "第一行 alpha-new\n第二行 beta-new\n";
+        assert!(can_apply_text_patch(win_content, unix_before));
+        let patched_win = apply_text_patch(win_content, unix_before, unix_after)
+            .expect("CRLF content should match LF before_text");
+        assert_eq!(
+            patched_win,
+            "# 标题\n\n第一行 alpha-new\n第二行 beta-new\n"
+        );
+
+        // 2. Trailing whitespace difference with unique consecutive line match succeeds
+        let ws_content = "# 标题\n\n- 条目一   \n- 条目二\t \n- 条目三\n";
+        let clean_before = "- 条目一\n- 条目二\n";
+        let clean_after = "- 条目一已修订\n- 条目二已修订\n";
+        assert!(can_apply_text_patch(ws_content, clean_before));
+        let patched_ws = apply_text_patch(ws_content, clean_before, clean_after)
+            .expect("trailing whitespace difference should match uniquely");
+        assert_eq!(
+            patched_ws,
+            "# 标题\n\n- 条目一已修订\n- 条目二已修订\n- 条目三\n"
+        );
+
+        // 3. Multiple matches after trailing whitespace normalization -> reject with ERR_PATCH_TARGET_DRIFT
+        let dup_content = "# 标题\n\n- 重复条目   \n中间间隔\n- 重复条目\t\n";
+        let dup_before = "- 重复条目\n";
+        let dup_err = apply_text_patch(dup_content, dup_before, "- 新条目\n")
+            .expect_err("non-unique trailing-ws match must be rejected");
+        assert_eq!(dup_err, ERR_PATCH_TARGET_DRIFT);
+        assert!(!can_apply_text_patch(dup_content, dup_before));
+
+        // 4. Genuine content drift -> ERR_PATCH_TARGET_DRIFT
+        let drift_err = apply_text_patch("# 标题\n\n全新内容\n", "已不存在的旧片段", "新片段")
+            .expect_err("drifted content must return ERR_PATCH_TARGET_DRIFT");
+        assert_eq!(drift_err, ERR_PATCH_TARGET_DRIFT);
+        assert!(!can_apply_text_patch("# 标题\n\n全新内容\n", "已不存在的旧片段"));
+        assert!(can_apply_text_patch("# 标题\n\n全新内容\n", ""));
+    }
+
+    #[test]
+    fn test_approve_proposal_requeues_stale_sibling_clues_and_keeps_append() {
+        let tmp = TempDirGuard::new("approve-requeue-clues");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let note = store
+            .create_note(
+                "sevo",
+                "线索回炉测试",
+                "# 线索回炉测试\n\n旧规则 alpha。\n保留段落 beta。\n",
+            )
+            .expect("create note");
+
+        let clue = store
+            .insert_collected_clue(
+                "claude",
+                Some("sess-requeue-1"),
+                None,
+                "sevo",
+                "用户纠正",
+                "待回炉的高价值线索",
+                "总结 alpha2 的新细节",
+                &[],
+                "alpha",
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE clues SET triage_status = 'keep', triage_priority = 9 WHERE id = ?1",
+                params![clue.id],
+            )
+            .unwrap();
+
+        let prop_a = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "提案A".to_string(),
+                scene: "先采纳提案A".to_string(),
+                note_id: Some(note.id.clone()),
+                before_text: Some("旧规则 alpha。".to_string()),
+                after_text: "新规则 alphaA。".to_string(),
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+
+        // Insert sibling pending proposals targeting the same note (e.g. legacy drafts)
+        let prop_b_id = "prop-sibling-clue".to_string();
+        let prop_append_id = "prop-sibling-append".to_string();
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, status, created_at)
+                 VALUES
+                 (?1, '修正', '提案B（关联线索）', 'sevo', ?3, '', '同样修改旧规则 alpha', '旧规则 alpha。', '新规则 alphaB。', '', '', 'pending', '2026-12-08 09:01:00'),
+                 (?2, '修正', '纯追加提案C', 'sevo', ?3, '', '末尾追加条目', '', '- 新增尾部条目 gamma。', '', '', 'pending', '2026-12-08 09:02:00')",
+                params![prop_b_id, prop_append_id, note.id],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE clues SET status = 'curated', proposal_id = ?1 WHERE id = ?2",
+                params![prop_b_id, clue.id],
+            )
+            .unwrap();
+
+        store.approve_proposal(&prop_a.id).expect("approve prop_a");
+
+        // prop_b is deleted, and its linked clue is requeued with triage metadata preserved
+        let pending_ids: Vec<String> = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.status == "pending")
+            .map(|p| p.id)
+            .collect();
+        assert!(!pending_ids.contains(&prop_b_id));
+        assert!(
+            pending_ids.contains(&prop_append_id),
+            "pure-append sibling proposal must remain pending"
+        );
+
+        let requeued_clue = store.get_clue(&clue.id).expect("get clue");
+        assert_eq!(requeued_clue.status, "pending");
+        assert_eq!(requeued_clue.proposal_id, None);
+        assert_eq!(requeued_clue.triage_status, "keep");
+        assert_eq!(requeued_clue.triage_priority, 9);
+    }
+
+    #[test]
+    fn test_reconcile_drifted_proposals_on_sync_save_and_autonomous_hold() {
+        let tmp = TempDirGuard::new("reconcile-sync-save-auto");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        // 1. apply_personal_sync_snapshot fast-forward requeues clue-linked drifted proposal,
+        //    and keeps unlinked drifted proposal for user-side model merge.
+        let note_sync = store
+            .create_note("sevo", "同步测试笔记", "# 同步测试笔记\n\n旧版本内容 v1。\n")
+            .expect("create sync note");
+        let clue_sync = store
+            .insert_collected_clue(
+                "claude",
+                Some("sess-sync-requeue"),
+                None,
+                "sevo",
+                "非显然根因",
+                "同步前线索",
+                "同步前摘要",
+                &[],
+                "v1",
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let prop_sync_linked = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "有关联线索的旧提案".to_string(),
+                scene: "同步前提出".to_string(),
+                note_id: Some(note_sync.id.clone()),
+                before_text: Some("旧版本内容 v1。".to_string()),
+                after_text: "旧提案改写 v1b。".to_string(),
+                force_draft: Some(true),
+                source_clue_ids: Some(vec![clue_sync.id.clone()]),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        let prop_sync_unlinked_id = "prop-sync-unlinked-test".to_string();
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, trigger_hint, status, created_at)
+                 VALUES (?1, '修正', '无线索的旧提案', 'sevo', ?2, '', '同步前手工提出', '旧版本内容 v1。', '无线索改写 v1c。', '', '', 'pending', '2026-12-08 09:50:00')",
+                params![prop_sync_unlinked_id, note_sync.id],
+            )
+            .unwrap();
+
+        let remote_content = "# 同步测试笔记\n\n远端快进内容 v2。\n";
+        let snap = PersonalSyncSnapshot {
+            device_name: "PeerMac".to_string(),
+            notes: vec![PersonalSyncNote {
+                project: note_sync.project.clone(),
+                slug: note_sync.slug.clone(),
+                title: note_sync.title.clone(),
+                content: remote_content.to_string(),
+                content_hash: content_hash(remote_content),
+                trigger_hint: note_sync.trigger_hint.clone(),
+                pinned: note_sync.pinned,
+                version: note_sync.version + 1,
+                updated_at: "2026-12-08 10:00:00".to_string(),
+                revision_hashes: vec![content_hash(&note_sync.content)],
+            }],
+            deleted_notes: vec![],
+            project_identities: vec![],
+        };
+        store
+            .apply_personal_sync_snapshot("PeerMac", &snap)
+            .expect("apply sync fast-forward");
+
+        let clue_sync_after = store.get_clue(&clue_sync.id).unwrap();
+        assert_eq!(clue_sync_after.status, "pending");
+        assert_eq!(clue_sync_after.proposal_id, None);
+        let pending_after_sync: Vec<String> = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.status == "pending")
+            .map(|p| p.id)
+            .collect();
+        assert!(!pending_after_sync.contains(&prop_sync_linked.id));
+        assert!(pending_after_sync.contains(&prop_sync_unlinked_id));
+
+        // 2. save_note requeues clue-linked drifted proposal
+        let note_save = store
+            .create_note("sevo", "手改测试笔记", "# 手改测试笔记\n\n初始片段 old_seg。\n")
+            .expect("create save note");
+        let clue_save = store
+            .insert_collected_clue(
+                "claude",
+                Some("sess-save-requeue"),
+                None,
+                "sevo",
+                "用户纠正",
+                "手改前线索",
+                "手改前摘要",
+                &[],
+                "old_seg",
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let prop_save_linked = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "手改前提案".to_string(),
+                scene: "手改前提出".to_string(),
+                note_id: Some(note_save.id.clone()),
+                before_text: Some("初始片段 old_seg。".to_string()),
+                after_text: "提案片段 new_seg。".to_string(),
+                force_draft: Some(true),
+                source_clue_ids: Some(vec![clue_save.id.clone()]),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+        store
+            .save_note(
+                &note_save.id,
+                &note_save.title,
+                "# 手改测试笔记\n\n已被人工重写为 manual_seg。\n",
+                Some("人工重写"),
+            )
+            .expect("save_note");
+        let clue_save_after = store.get_clue(&clue_save.id).unwrap();
+        assert_eq!(clue_save_after.status, "pending");
+        assert_eq!(clue_save_after.proposal_id, None);
+        assert!(store.get_proposal(&prop_save_linked.id).is_err());
+
+        // 3. process_autonomous_proposals encountering patch drift on clue-linked proposal
+        //    requeues clue and deletes stale proposal instead of holding gate_hold_reason
+        let note_auto = store
+            .create_note("sevo", "全自动回炉笔记", "# 全自动回炉笔记\n\n现行片段 cur_seg。\n")
+            .expect("create auto note");
+        let clue_auto = store
+            .insert_collected_clue(
+                "claude",
+                Some("sess-auto-requeue"),
+                None,
+                "sevo",
+                "用户纠正",
+                "全自动回炉线索",
+                "全自动回炉摘要",
+                &[],
+                "cur_seg",
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let prop_auto_drifted = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "全自动漂移提案".to_string(),
+                scene: "直接注入漂移旧片段".to_string(),
+                note_id: Some(note_auto.id.clone()),
+                before_text: Some("早就过时的片段 missing_seg。".to_string()),
+                after_text: "新片段 auto_seg。".to_string(),
+                force_draft: Some(true),
+                source_clue_ids: Some(vec![clue_auto.id.clone()]),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+
+        // Clear unlinked prop_sync_unlinked_id before counting autonomous result
+        let _ = store.dismiss_proposal(&prop_sync_unlinked_id);
+        let (applied, held) = store
+            .process_autonomous_proposals()
+            .expect("process_autonomous_proposals");
+        assert_eq!((applied, held), (0, 0), "drifted clue-linked proposal must requeue, not hold");
+        assert!(store.get_proposal(&prop_auto_drifted.id).is_err());
+        let clue_auto_after = store.get_clue(&clue_auto.id).unwrap();
+        assert_eq!(clue_auto_after.status, "pending");
+        assert_eq!(clue_auto_after.proposal_id, None);
+    }
+
+    #[test]
+    fn test_rebase_and_approve_proposal_and_undo_and_concurrency_guard() {
+        let tmp = TempDirGuard::new("rebase-approve-undo");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let note = store
+            .create_note(
+                "sevo",
+                "融合采纳测试",
+                "# 融合采纳测试\n\n- 原始条目 A：使用 cargo test。\n",
+            )
+            .expect("create note");
+
+        let prop = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "补充 cargo check --bins".to_string(),
+                scene: "基于原始条目 A 补充门禁".to_string(),
+                note_id: Some(note.id.clone()),
+                before_text: Some("- 原始条目 A：使用 cargo test。".to_string()),
+                after_text: "- 原始条目 A：使用 cargo test 与 cargo check --bins。".to_string(),
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .proposal;
+
+        // Note gets edited concurrently so prop's before_text drifts
+        let latest_content = "# 融合采纳测试\n\n- 最新条目 A：使用 pnpm build 与 cargo test。\n";
+        store
+            .save_note(&note.id, &note.title, latest_content, Some("先行更新"))
+            .expect("update note");
+
+        let err = store
+            .approve_proposal(&prop.id)
+            .expect_err("direct approve should fail with ERR_PATCH_TARGET_DRIFT");
+        assert_eq!(err, ERR_PATCH_TARGET_DRIFT);
+
+        // Concurrency guard rejects stale expected_latest_content
+        let merged_content = "# 融合采纳测试\n\n- 最新条目 A：使用 pnpm build、cargo test 与 cargo check --bins。\n";
+        let concurrency_err = store
+            .rebase_and_approve_proposal(&prop.id, "# 融合采纳测试\n\n已过期快照\n", merged_content)
+            .expect_err("stale expected_latest_content must be rejected");
+        assert!(concurrency_err.contains("再次变化"), "err={concurrency_err}");
+
+        // Valid expected_latest_content succeeds and sets rebased_with_model = true
+        let approved = store
+            .rebase_and_approve_proposal(&prop.id, latest_content, merged_content)
+            .expect("rebase_and_approve_proposal should succeed");
+        assert!(approved.rebased_with_model);
+        assert_eq!(approved.proposal.status, "approved");
+        assert_eq!(approved.updated_note.content, merged_content);
+
+        // Undo restores accurately to latest_content (before merge, not pre-drift v1)
+        store.undo_proposal(&prop.id).expect("undo rebased proposal");
+        let restored = store.read_note(&note.id).expect("read restored note");
+        assert_eq!(restored.content, latest_content);
+    }

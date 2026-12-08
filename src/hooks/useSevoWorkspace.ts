@@ -630,7 +630,9 @@ export function useSevoWorkspace(showToast: (message: string, tone?: ToastTone) 
       showToast(
         isDeleteCleanup
           ? `已清理移除过时笔记《${res.updatedNote.title}》`
-          : `已采纳并写入《${res.updatedNote.title}》`,
+          : res.rebasedWithModel
+            ? `已结合最新笔记融合采纳《${res.updatedNote.title}》`
+            : `已采纳并写入《${res.updatedNote.title}》`,
         'success'
       )
       await refreshAll()

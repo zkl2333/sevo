@@ -15,7 +15,7 @@ use crate::models::{
 };
 use crate::rsi;
 use super::*;
-use super::fts_and_text::{apply_text_patch, clean_inline_trigger_text, clean_summary_points, compute_proposal_origin_label, derive_fallback_summary_points, extract_leading_markdown_h1, slugify};
+use super::fts_and_text::{apply_text_patch, can_apply_text_patch, clean_inline_trigger_text, clean_summary_points, compute_proposal_origin_label, derive_fallback_summary_points, extract_leading_markdown_h1, slugify};
 
 pub(crate) const AUTO_ADMIT_NEW_NOTE_MAX_CHARS: usize = 750;
 pub(crate) const AUTO_ADMIT_EDIT_NOTE_MAX_CHARS: usize = 850;
@@ -865,8 +865,135 @@ impl SevoStore {
         false
     }
 
+    pub fn get_proposal(&self, proposal_id: &str) -> Result<Proposal, String> {
+        Ok(self.get_proposal_raw(proposal_id)?.0)
+    }
+
+    pub(crate) fn requeue_proposal_clues_and_delete(&self, proposal_id: &str) -> Result<usize, String> {
+        let requeued = self
+            .conn
+            .execute(
+                "UPDATE clues
+                 SET status = 'pending',
+                     proposal_id = NULL
+                 WHERE proposal_id = ?1",
+                params![proposal_id],
+            )
+            .map_err(|e| format!("回炉提案关联线索失败: {e}"))?;
+        self.conn
+            .execute("DELETE FROM proposals WHERE id = ?1", params![proposal_id])
+            .map_err(|e| format!("清理过期提案失败: {e}"))?;
+        Ok(requeued)
+    }
+
+    pub(crate) fn reconcile_drifted_pending_proposals_for_note(
+        &self,
+        note_id: &str,
+        latest_content: &str,
+        exclude_proposal_id: Option<&str>,
+        delete_unlinked_stale: bool,
+    ) -> Result<usize, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, kind, before_text, after_text, target_pinned, COALESCE(target_project, '')
+                 FROM proposals
+                 WHERE status = 'pending'
+                   AND COALESCE(target_type, 'note') != 'skill'
+                   AND target_note_id = ?1
+                   AND (?2 IS NULL OR id != ?2)
+                   AND id NOT LIKE 'prop-sync-%'",
+            )
+            .map_err(|e| format!("查询同笔记待审提案失败: {e}"))?;
+        let rows: Vec<(String, String, String, String, Option<i64>, String)> = stmt
+            .query_map(params![note_id, exclude_proposal_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|e| format!("读取同笔记待审提案失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析同笔记待审提案失败: {e}"))?;
+
+        let mut requeued_total = 0usize;
+        for (other_id, kind, before_text, after_text, target_pinned, target_project) in rows {
+            let is_delete_cleanup = kind == "清理" && after_text.trim().is_empty();
+            let has_meta_mutation = target_pinned.is_some() || !target_project.trim().is_empty();
+            let is_invalid_empty = before_text.is_empty()
+                && after_text.trim().is_empty()
+                && !is_delete_cleanup
+                && !has_meta_mutation;
+            let is_drifted =
+                !before_text.is_empty() && !can_apply_text_patch(latest_content, &before_text);
+            if !is_invalid_empty && !is_drifted {
+                continue;
+            }
+            let linked_clues: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM clues WHERE proposal_id = ?1",
+                    params![other_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if linked_clues > 0 {
+                requeued_total += self.requeue_proposal_clues_and_delete(&other_id)?;
+            } else if delete_unlinked_stale {
+                let _ = self
+                    .conn
+                    .execute("DELETE FROM proposals WHERE id = ?1", params![other_id]);
+            }
+        }
+        Ok(requeued_total)
+    }
+
     pub fn approve_proposal(&self, proposal_id: &str) -> Result<ApproveResult, String> {
         self.approve_proposal_internal(proposal_id, false)
+    }
+
+    pub fn rebase_and_approve_proposal(
+        &self,
+        proposal_id: &str,
+        expected_latest_content: &str,
+        merged_content: &str,
+    ) -> Result<ApproveResult, String> {
+        let (proposal, _, _) = self.get_proposal_raw(proposal_id)?;
+        if proposal.status != "pending" {
+            return Err("仅支持对处于待确认状态的提案执行融合采纳".to_string());
+        }
+        if proposal.target_type == "skill" || proposal.target_note_id.trim().is_empty() {
+            return Err("该提案未关联个人笔记，无法执行融合采纳".to_string());
+        }
+        if merged_content.trim().is_empty() {
+            return Err("融合后的笔记正文不能为空".to_string());
+        }
+        let note = self.read_note(&proposal.target_note_id)?;
+        if note.scope != "personal" {
+            return Err("共享只读副本为只读文件，请先在个人笔记修改后推送".to_string());
+        }
+        if note.content != expected_latest_content {
+            return Err("融合期间笔记内容已再次变化，请重新点击采纳以基于最新版本融合".to_string());
+        }
+
+        self.conn
+            .execute(
+                "UPDATE proposals
+                 SET before_text = ?1,
+                     after_text = ?2,
+                     compact_after_text = ?3
+                 WHERE id = ?4 AND status = 'pending'",
+                params![note.content, merged_content, merged_content, proposal_id],
+            )
+            .map_err(|e| format!("更新融合后提案基线失败: {e}"))?;
+
+        let mut res = self.approve_proposal_internal(proposal_id, false)?;
+        res.rebased_with_model = true;
+        Ok(res)
     }
 
     pub fn approve_proposal_internal(
@@ -978,6 +1105,7 @@ impl SevoStore {
             return Ok(ApproveResult {
                 proposal: updated_proposal,
                 updated_note: synthetic_note,
+                rebased_with_model: false,
             });
         }
 
@@ -1002,12 +1130,14 @@ impl SevoStore {
                 return Ok(ApproveResult {
                     proposal,
                     updated_note: placeholder,
+                    rebased_with_model: false,
                 });
             }
             let note = self.read_note(&proposal.target_note_id)?;
             return Ok(ApproveResult {
                 proposal,
                 updated_note: note,
+                rebased_with_model: false,
             });
         }
 
@@ -1099,6 +1229,7 @@ impl SevoStore {
             return Ok(ApproveResult {
                 proposal: updated_proposal,
                 updated_note: created_note,
+                rebased_with_model: false,
             });
         }
 
@@ -1226,6 +1357,7 @@ impl SevoStore {
             return Ok(ApproveResult {
                 proposal: updated_proposal,
                 updated_note: placeholder_note,
+                rebased_with_model: false,
             });
         }
 
@@ -1480,30 +1612,12 @@ impl SevoStore {
 
         self.clear_personal_note_tombstone(&final_note.project, &final_note.slug)?;
         self.clear_stale_anchor_dismissal(&final_note_id);
-        let sibling_pending: Vec<(String, String)> = self
-            .conn
-            .prepare(
-                "SELECT id, before_text
-                 FROM proposals
-                 WHERE status = 'pending'
-                   AND target_note_id = ?1
-                   AND id != ?2
-                   AND id NOT LIKE 'prop-sync-%'",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map(params![final_note_id, proposal.id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap_or_default();
-        for (other_id, other_before_text) in sibling_pending {
-            if other_before_text.is_empty() || !updated_content.contains(&other_before_text) {
-                let _ = self
-                    .conn
-                    .execute("DELETE FROM proposals WHERE id = ?1", params![other_id]);
-            }
-        }
+        let _ = self.reconcile_drifted_pending_proposals_for_note(
+            &final_note_id,
+            &updated_content,
+            Some(&proposal.id),
+            true,
+        );
         let has_linked_clues: bool = self
             .conn
             .query_row(
@@ -1545,6 +1659,7 @@ impl SevoStore {
         Ok(ApproveResult {
             proposal: updated_proposal,
             updated_note,
+            rebased_with_model: false,
         })
     }
 
@@ -1878,6 +1993,22 @@ impl SevoStore {
                     auto_applied_count += 1;
                 }
                 Err(reason) => {
+                    if reason == "目标笔记原文已变动，补丁未能自动对齐"
+                        && !proposal.id.starts_with("prop-sync-")
+                    {
+                        let linked_clues: i64 = self
+                            .conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM clues WHERE proposal_id = ?1",
+                                params![proposal.id],
+                                |row| row.get(0),
+                            )
+                            .unwrap_or(0);
+                        if linked_clues > 0 {
+                            self.requeue_proposal_clues_and_delete(&proposal.id)?;
+                            continue;
+                        }
+                    }
                     self.conn
                         .execute(
                             "UPDATE proposals SET gate_hold_reason = ?1 WHERE id = ?2",

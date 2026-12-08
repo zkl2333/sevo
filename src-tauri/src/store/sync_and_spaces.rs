@@ -1548,6 +1548,13 @@ impl SevoStore {
                             )
                             .map_err(|e| format!("记录同步快进快照失败: {e}"))?;
 
+                        let _ = self.reconcile_drifted_pending_proposals_for_note(
+                            &local.id,
+                            &remote.content,
+                            None,
+                            false,
+                        );
+
                         report.updated_notes += 1;
                         notes_changed = true;
                     } else if local_contains_remote && !remote_contains_local {

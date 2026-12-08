@@ -2836,3 +2836,115 @@ while True:
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_drift_merge_prompt_validation_and_mock_merge() {
+        use crate::collector::INTERNAL_RUN_MARKER;
+
+        // 1. Pure validation boundary checks
+        assert!(validate_merged_note_markdown("").is_err());
+        assert!(validate_merged_note_markdown("无标题正文\n第二行内容足够长但是缺少一级标题前缀在这里补充字符").is_err());
+        assert!(validate_merged_note_markdown("# 只有一行标题且没有正文").is_err());
+        assert!(validate_merged_note_markdown("# 过短\n- 短").is_err());
+        let too_long = format!("# 超长\n\n{}", "超长正文".repeat(3200));
+        assert!(too_long.chars().count() > 12_000);
+        assert!(validate_merged_note_markdown(&too_long).is_err());
+
+        let valid_md = "  # 合并后的笔记\n\n- 保留最新条目的同时补充了构建门禁与测试验证规则。\n- 避免重复创建多余片段。  ";
+        let validated = validate_merged_note_markdown(valid_md).expect("valid markdown passes");
+        assert!(validated.starts_with("# 合并后的笔记\n"));
+        assert!(validated.ends_with('\n'));
+
+        // 2. Prompt builder includes all required context
+        let sample_proposal = crate::models::Proposal {
+            id: "prop-drift-1".to_string(),
+            kind: "修正".to_string(),
+            target_type: "note".to_string(),
+            target_skill_slug: String::new(),
+            title: "补充双端校验命令".to_string(),
+            project: "sevo".to_string(),
+            target_note_id: "note-1".to_string(),
+            target_file_path: String::new(),
+            source_context: "发版前需要同时检查 bins".to_string(),
+            before_text: "- 旧命令：cargo test".to_string(),
+            after_text: "- 新命令：cargo test && cargo check --bins".to_string(),
+            trigger_hint: String::new(),
+            status: "pending".to_string(),
+            reject_reason: None,
+            revision_count: 0,
+            created_at: "2026-12-08 09:00:00".to_string(),
+            auto_applied: false,
+            applied_at: String::new(),
+            gate_hold_reason: String::new(),
+            undone_at: String::new(),
+            summary_points: vec!["新增 cargo check --bins 门禁".to_string()],
+            origin_label: String::new(),
+            source_clues: vec![],
+            target_pinned: None,
+            target_project: String::new(),
+            split_target_project: String::new(),
+            split_target_title: String::new(),
+            observation_status: String::new(),
+            observed_sessions: 0,
+            rollback_reason: String::new(),
+        };
+        let prompt = build_drift_merge_prompt(
+            "校验规范",
+            "# 校验规范\n\n- 最新命令：pnpm build && cargo test\n",
+            &sample_proposal,
+        );
+        assert!(prompt.contains(INTERNAL_RUN_MARKER));
+        assert!(prompt.contains("校验规范"));
+        assert!(prompt.contains("pnpm build && cargo test"));
+        assert!(prompt.contains("- 旧命令：cargo test"));
+        assert!(prompt.contains("cargo check --bins"));
+        assert!(prompt.contains("发版前需要同时检查 bins"));
+        assert!(prompt.contains("新增 cargo check --bins 门禁"));
+
+        // 3. End-to-end merge_drifted_proposal_with_latest_note with mock OpenAI server
+        let base = std::env::temp_dir().join(format!("sevo-drift-merge-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let store = SevoStore::open(base.join("data")).expect("open store");
+
+        let merged_output = "# 校验规范\n\n- 最新命令：pnpm build、cargo test 与 cargo check --bins。\n- 保留既有流程约束。";
+        let payload = json!({
+            "choices": [{
+                "message": {
+                    "content": json!({ "content": merged_output }).to_string()
+                }
+            }]
+        })
+        .to_string();
+        let (mock_url, _handle) = spawn_raw_mock_openai_server(move |_body| {
+            (200, "application/json", vec![payload.as_bytes().to_vec()])
+        });
+        store
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "mock-drift-merge".to_string(),
+                label: "Mock Drift Merge".to_string(),
+                protocol: "openai_api".to_string(),
+                command: String::new(),
+                args: vec![],
+                env: BTreeMap::new(),
+                model: "mock-model".to_string(),
+                base_url: mock_url,
+                api_key: "sk-mock".to_string(),
+                enabled: true,
+                note: String::new(),
+            })
+            .unwrap();
+
+        let merged = merge_drifted_proposal_with_latest_note(
+            &store,
+            Some("mock-drift-merge"),
+            "校验规范",
+            "# 校验规范\n\n- 最新命令：pnpm build && cargo test\n",
+            &sample_proposal,
+        )
+        .expect("merge_drifted_proposal_with_latest_note should succeed");
+        assert!(merged.contains("cargo check --bins"));
+        assert!(merged.ends_with('\n'));
+
+        let _ = fs::remove_dir_all(&base);
+    }

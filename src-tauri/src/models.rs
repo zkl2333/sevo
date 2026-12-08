@@ -298,6 +298,8 @@ pub struct TeamState {
 pub struct ApproveResult {
     pub proposal: Proposal,
     pub updated_note: NoteDetail,
+    #[serde(default)]
+    pub rebased_with_model: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
