@@ -1834,6 +1834,7 @@ async fn sync_all_skills_multi_agent(
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         state.updater.set_window_visible(true);
+        state.updater.set_window_focused(true);
     }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -1841,6 +1842,50 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.set_focus();
         let _ = window.emit("sevo:window-visibility", true);
     }
+}
+
+fn read_main_window_activity(app: &tauri::AppHandle) -> (bool, bool) {
+    match app.get_webview_window("main") {
+        Some(w) => {
+            let visible_not_min =
+                w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false);
+            let focused = w.is_focused().unwrap_or(false);
+            (visible_not_min, focused)
+        }
+        None => (false, false),
+    }
+}
+
+fn should_install_on_quit(
+    updater: &updater::UpdaterController,
+    automation_running: bool,
+) -> bool {
+    let snap = updater.snapshot(automation_running);
+    !snap.is_dev_build
+        && snap.auto_install
+        && updater.is_ready_to_install()
+        && !snap.busy_blocked
+}
+
+fn spawn_install_on_quit_and_exit(
+    app_exit: tauri::AppHandle,
+    updater: Arc<updater::UpdaterController>,
+    p2p: Arc<P2pManager>,
+    quitting_flag: Arc<AtomicBool>,
+) {
+    tauri::async_runtime::spawn(async move {
+        if updater
+            .install_ready(&app_exit, &p2p, &quitting_flag, "on_quit", false)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        // install_ready 失败时会复位 quitting_flag，这里兜底重新置 true 防止退出被 ExitRequested 再次拦截
+        quitting_flag.store(true, Ordering::SeqCst);
+        p2p.stop_runtime().await;
+        app_exit.exit(0);
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1867,6 +1912,7 @@ pub fn run() {
     let updater_bg = updater_ctrl.clone();
     let updater_tray = updater_ctrl.clone();
     let updater_window = updater_ctrl.clone();
+    let updater_run = updater_ctrl.clone();
 
     let store = Arc::new(Mutex::new(
         SevoStore::open(data_dir.clone()).expect("初始化 Sevo 本地存储失败"),
@@ -1880,12 +1926,14 @@ pub fn run() {
     let automation_bg = automation.clone();
     let automation_upd = automation.clone();
     let automation_tray = automation.clone();
+    let automation_run = automation.clone();
 
     let p2p = Arc::new(P2pManager::new(store.clone()));
     let p2p_boot = p2p.clone();
     let p2p_tray = p2p.clone();
     let p2p_auto = p2p.clone();
     let p2p_upd = p2p.clone();
+    let p2p_run = p2p.clone();
     let store_auto = store.clone();
     let data_dir_tray = data_dir.clone();
     let data_dir_auto = data_dir.clone();
@@ -1893,6 +1941,7 @@ pub fn run() {
     let quitting_window = quitting.clone();
     let quitting_tray = quitting.clone();
     let quitting_upd = quitting.clone();
+    let quitting_run = quitting.clone();
     let minimized_window = Arc::new(AtomicBool::new(false));
 
     let builder = tauri::Builder::default();
@@ -1940,6 +1989,14 @@ pub fn run() {
                 .await;
             });
 
+            // 后台清理系统临时目录中超过 10 分钟的历史 Sevo-*-updater-* 安装包残留
+            tauri::async_runtime::spawn(async move {
+                let _ = tauri::async_runtime::spawn_blocking(
+                    updater::cleanup_stale_updater_temp_dirs,
+                )
+                .await;
+            });
+
             // 监听外部 Agent Hook（Stop / PreCompact / SessionEnd）写入的事件队列，5 秒内实时唤醒采集与清仓流
             let hook_watch_dir = data_dir_auto.clone();
             let hook_watch_auto = automation_bg.clone();
@@ -1964,7 +2021,7 @@ pub fn run() {
                 }
             });
 
-            // 后台无感升级调度器：15s 启动验活 + 冷启动静默必查 + 45m 巡检预下载 + 托盘闲置 10 分钟无任务自动静默升级
+            // 后台无感升级调度器：15s 启动验活 + 冷启动静默必查 + 45m 巡检与 ready 态无损换新包 + 双层闲置全自动静默升级
             let upd_app = app.handle().clone();
             let upd_ctrl = updater_bg.clone();
             let upd_auto = automation_upd.clone();
@@ -1979,32 +2036,37 @@ pub fn run() {
                 let is_dev = cfg!(debug_assertions);
                 let mut first_round = true;
                 loop {
+                    let (visible_not_min, focused) = read_main_window_activity(&upd_app);
+                    upd_ctrl.sync_window_activity(visible_not_min, focused);
+
                     if !is_dev {
                         if first_round {
                             first_round = false;
                             upd_ctrl
                                 .wait_for_wake_or(std::time::Duration::from_millis(15_000))
                                 .await;
+                            let (visible_not_min, focused) = read_main_window_activity(&upd_app);
+                            upd_ctrl.sync_window_activity(visible_not_min, focused);
                             if upd_ctrl.should_check_on_cold_start() {
                                 let _ = upd_ctrl
                                     .check_for_updates(&upd_app, false, upd_auto.is_running())
                                     .await;
                             }
                         }
-                        if !upd_ctrl.is_ready_to_install() && upd_ctrl.next_delay_ms() == 0 {
+                        if upd_ctrl.next_delay_ms() == 0 {
                             let _ = upd_ctrl
                                 .check_for_updates(&upd_app, false, upd_auto.is_running())
                                 .await;
                         }
 
-                        // 若更新包已下载验签就绪，检查是否满足托盘闲置 10 分钟全自动静默升级护栏
+                        // 若更新包已下载验签就绪，检查是否满足隐藏/最小化 10 分钟或后台失焦 15 分钟全自动静默升级护栏
                         if upd_ctrl.is_ready_to_install() {
-                            let window_visible = upd_app
-                                .get_webview_window("main")
-                                .and_then(|w| w.is_visible().ok())
-                                .unwrap_or(true);
-                            if upd_ctrl.should_auto_install_now(window_visible, upd_auto.is_running())
-                            {
+                            let (visible_not_min, focused) = read_main_window_activity(&upd_app);
+                            if upd_ctrl.should_auto_install_now(
+                                visible_not_min,
+                                focused,
+                                upd_auto.is_running(),
+                            ) {
                                 let _ = upd_ctrl
                                     .install_ready(
                                         &upd_app,
@@ -2741,31 +2803,15 @@ pub fn run() {
                         let upd_quit = updater_tray.clone();
                         let auto_quit = automation_tray.clone();
                         let quit_flag = quitting_tray.clone();
-                        tauri::async_runtime::spawn(async move {
-                            // 退出即升（Install on Quit）：若更新包已验签就绪且无后台任务，静默完成替换再退出
-                            let snap = upd_quit.snapshot(auto_quit.is_running());
-                            if !snap.is_dev_build
-                                && snap.auto_install
-                                && upd_quit.is_ready_to_install()
-                                && !snap.busy_blocked
-                            {
-                                if upd_quit
-                                    .install_ready(
-                                        &app_exit,
-                                        &p2p_stop,
-                                        &quit_flag,
-                                        "on_quit",
-                                        false,
-                                    )
-                                    .await
-                                    .is_ok()
-                                {
-                                    return;
-                                }
-                            }
-                            p2p_stop.stop_runtime().await;
-                            app_exit.exit(0);
-                        });
+                        // 退出即升（Install on Quit）：若更新包已验签就绪且无后台任务，静默完成替换再退出
+                        if should_install_on_quit(&upd_quit, auto_quit.is_running()) {
+                            spawn_install_on_quit_and_exit(app_exit, upd_quit, p2p_stop, quit_flag);
+                        } else {
+                            tauri::async_runtime::spawn(async move {
+                                p2p_stop.stop_runtime().await;
+                                app_exit.exit(0);
+                            });
+                        }
                     }
                     _ => {}
                 });
@@ -2793,10 +2839,17 @@ pub fn run() {
             tauri::WindowEvent::Resized(_) => {
                 if let Ok(is_min) = window.is_minimized() {
                     let was_min = minimized_window.swap(is_min, Ordering::SeqCst);
-                    if is_min != was_min && window.is_visible().unwrap_or(true) {
-                        let _ = window.emit("sevo:window-visibility", !is_min);
+                    if is_min != was_min {
+                        let is_visible = window.is_visible().unwrap_or(true);
+                        if is_visible {
+                            let _ = window.emit("sevo:window-visibility", !is_min);
+                        }
+                        updater_window.set_window_visible(!is_min && is_visible);
                     }
                 }
+            }
+            tauri::WindowEvent::Focused(focused) => {
+                updater_window.set_window_focused(*focused);
             }
             _ => {}
         })
@@ -2905,11 +2958,27 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("构建 Sevo 桌面应用失败");
 
-    app.run(|_app_handle, _event| {
+    app.run(move |app_handle, event| match event {
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { .. } = _event {
-            show_main_window(_app_handle);
+        tauri::RunEvent::Reopen { .. } => {
+            show_main_window(app_handle);
         }
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            if quitting_run.load(Ordering::SeqCst) {
+                return;
+            }
+            if should_install_on_quit(&updater_run, automation_run.is_running()) {
+                api.prevent_exit();
+                quitting_run.store(true, Ordering::SeqCst);
+                spawn_install_on_quit_and_exit(
+                    app_handle.clone(),
+                    updater_run.clone(),
+                    p2p_run.clone(),
+                    quitting_run.clone(),
+                );
+            }
+        }
+        _ => {}
     });
 }
 

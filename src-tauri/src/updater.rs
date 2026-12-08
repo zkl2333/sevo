@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -18,8 +18,10 @@ pub const CHECK_INTERVAL_MS: u64 = 45 * 60 * 1000;
 pub const BACKOFF_MINUTES: [u64; 3] = [5, 30, 120];
 /// 稍后提醒静音时长：24 小时
 pub const SNOOZE_DURATION_MS: i64 = 24 * 60 * 60 * 1000;
-/// 托盘隐藏连续闲置多久后触发全自动静默升级：10 分钟
+/// 窗口不可见或最小化连续闲置多久后触发全自动静默升级：10 分钟
 pub const AUTO_INSTALL_IDLE_SECS: u64 = 10 * 60;
+/// 窗口虽可见但连续失去焦点多久后触发全自动静默升级：15 分钟
+pub const AUTO_INSTALL_UNFOCUSED_IDLE_SECS: u64 = 15 * 60;
 /// 升级前数据库快照保留份数
 pub const MAX_PRE_UPGRADE_BACKUPS: usize = 3;
 
@@ -119,6 +121,7 @@ struct UpdaterInner {
     error_detail: String,
     cached: Option<CachedUpdate>,
     window_hidden_since: Option<Instant>,
+    window_unfocused_since: Option<Instant>,
 }
 
 pub struct UpdaterController {
@@ -127,7 +130,16 @@ pub struct UpdaterController {
     is_dev_build: bool,
     inner: Mutex<UpdaterInner>,
     installing_guard: AtomicBool,
+    rechecking_while_ready: AtomicBool,
     wake_notify: tokio::sync::Notify,
+}
+
+struct AtomicFlagReset<'a>(&'a AtomicBool);
+
+impl Drop for AtomicFlagReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl UpdaterController {
@@ -155,8 +167,10 @@ impl UpdaterController {
                 error_detail: String::new(),
                 cached: None,
                 window_hidden_since: None,
+                window_unfocused_since: None,
             }),
             installing_guard: AtomicBool::new(false),
+            rechecking_while_ready: AtomicBool::new(false),
             wake_notify: tokio::sync::Notify::new(),
         }
     }
@@ -176,9 +190,47 @@ impl UpdaterController {
         if let Ok(mut guard) = self.inner.lock() {
             if visible {
                 guard.window_hidden_since = None;
-            } else if guard.window_hidden_since.is_none() {
-                guard.window_hidden_since = Some(Instant::now());
+            } else {
+                let now = Instant::now();
+                guard.window_hidden_since.get_or_insert(now);
+                guard.window_unfocused_since.get_or_insert(now);
             }
+        }
+    }
+
+    pub fn set_window_focused(&self, focused: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if focused {
+                guard.window_unfocused_since = None;
+                guard.window_hidden_since = None;
+            } else {
+                guard.window_unfocused_since.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    fn apply_window_activity(
+        guard: &mut UpdaterInner,
+        visible_not_minimized: bool,
+        focused: bool,
+        now: Instant,
+    ) {
+        if !visible_not_minimized {
+            guard.window_hidden_since.get_or_insert(now);
+        } else {
+            guard.window_hidden_since = None;
+        }
+        if focused {
+            guard.window_unfocused_since = None;
+            guard.window_hidden_since = None;
+        } else {
+            guard.window_unfocused_since.get_or_insert(now);
+        }
+    }
+
+    pub fn sync_window_activity(&self, visible_not_minimized: bool, focused: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            Self::apply_window_activity(&mut guard, visible_not_minimized, focused, Instant::now());
         }
     }
 
@@ -291,7 +343,7 @@ impl UpdaterController {
         };
         if matches!(
             guard.phase.as_str(),
-            "downloading" | "ready" | "installing" | "unsupported"
+            "checking" | "downloading" | "installing" | "unsupported"
         ) {
             return CHECK_INTERVAL_MS;
         }
@@ -330,22 +382,35 @@ impl UpdaterController {
             )
     }
 
-    pub fn should_auto_install_now(&self, window_visible: bool, automation_running: bool) -> bool {
+    pub fn should_auto_install_now(
+        &self,
+        window_visible_not_minimized: bool,
+        window_focused: bool,
+        automation_running: bool,
+    ) -> bool {
         let busy = automation_running || curator::is_curator_busy();
-        let Ok(guard) = self.inner.lock() else {
+        let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
+        let now = Instant::now();
+        Self::apply_window_activity(&mut guard, window_visible_not_minimized, window_focused, now);
         let hidden_secs = guard
             .window_hidden_since
-            .map(|since| since.elapsed().as_secs())
+            .map(|since| now.saturating_duration_since(since).as_secs())
+            .unwrap_or(0);
+        let unfocused_secs = guard
+            .window_unfocused_since
+            .map(|since| now.saturating_duration_since(since).as_secs())
             .unwrap_or(0);
         let skipped = is_version_skipped(&guard.prefs, &guard.version);
         should_auto_install_idle(
             &guard.phase,
             guard.prefs.auto_install,
             self.is_dev_build,
-            window_visible,
+            window_visible_not_minimized,
             hidden_secs,
+            window_focused,
+            unfocused_secs,
             busy,
             skipped,
         )
@@ -357,23 +422,124 @@ impl UpdaterController {
         manual: bool,
         automation_running: bool,
     ) -> Result<UpdateStateSnapshot, String> {
-        {
+        let ready_recheck_version = {
             let mut guard = self.inner.lock().map_err(|_| "更新状态锁异常".to_string())?;
-            // 已就绪或正在下载/安装/检查时直接返回当前快照，不覆盖 ready 状态
             if matches!(
                 guard.phase.as_str(),
-                "checking" | "downloading" | "ready" | "installing"
+                "checking" | "downloading" | "installing"
             ) {
                 drop(guard);
                 return Ok(self.snapshot(automation_running));
             }
-            guard.phase = "checking".to_string();
-            guard.error_reason.clear();
-            guard.error_message.clear();
-            guard.error_detail.clear();
-            guard.prefs.attempted_at = Some(now_ms());
-            save_prefs(&self.data_dir, &guard.prefs);
+            if guard.phase == "ready" {
+                if self
+                    .rechecking_while_ready
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    drop(guard);
+                    return Ok(self.snapshot(automation_running));
+                }
+                guard.prefs.attempted_at = Some(now_ms());
+                save_prefs(&self.data_dir, &guard.prefs);
+                Some(guard.version.clone())
+            } else {
+                guard.phase = "checking".to_string();
+                guard.error_reason.clear();
+                guard.error_message.clear();
+                guard.error_detail.clear();
+                guard.prefs.attempted_at = Some(now_ms());
+                save_prefs(&self.data_dir, &guard.prefs);
+                None
+            }
+        };
+
+        if let Some(ready_version) = ready_recheck_version {
+            let _recheck_guard = AtomicFlagReset(&self.rechecking_while_ready);
+            let updater = match app.updater() {
+                Ok(u) => u,
+                Err(_) => {
+                    self.record_ready_recheck_failure();
+                    self.emit_state(app, automation_running);
+                    return Ok(self.snapshot(automation_running));
+                }
+            };
+
+            match updater.check().await {
+                Ok(Some(new_update)) => {
+                    let new_version = new_update.version.clone();
+                    let new_date = new_update.date.map(|d| d.to_string()).unwrap_or_default();
+                    let new_body = new_update.body.clone().unwrap_or_default();
+
+                    let should_download = {
+                        if let Ok(mut guard) = self.inner.lock() {
+                            if guard.phase == "ready" {
+                                guard.prefs.checked_at = Some(now_ms());
+                                guard.prefs.failures = 0;
+                                save_prefs(&self.data_dir, &guard.prefs);
+                                if new_version == ready_version {
+                                    false
+                                } else {
+                                    let skipped =
+                                        !manual && is_version_skipped(&guard.prefs, &new_version);
+                                    !skipped && (guard.prefs.auto_download || manual)
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+
+                    if should_download {
+                        match new_update.download(|_, _| {}, || {}).await {
+                            Ok(bytes) => {
+                                if let Ok(mut guard) = self.inner.lock() {
+                                    if guard.phase == "ready" {
+                                        let byte_len = bytes.len() as u64;
+                                        guard.version = new_version;
+                                        guard.date = new_date;
+                                        guard.body = new_body;
+                                        guard.downloaded_bytes = byte_len;
+                                        guard.total_bytes = Some(byte_len);
+                                        guard.cached = Some(CachedUpdate {
+                                            update: new_update,
+                                            downloaded_bytes: Some(bytes),
+                                        });
+                                        guard.prefs.failures = 0;
+                                        save_prefs(&self.data_dir, &guard.prefs);
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                self.record_ready_recheck_failure();
+                            }
+                        }
+                    }
+
+                    self.emit_state(app, automation_running);
+                    return Ok(self.snapshot(automation_running));
+                }
+                Ok(None) => {
+                    if let Ok(mut guard) = self.inner.lock() {
+                        if guard.phase == "ready" {
+                            guard.prefs.checked_at = Some(now_ms());
+                            guard.prefs.failures = 0;
+                            save_prefs(&self.data_dir, &guard.prefs);
+                        }
+                    }
+                    self.emit_state(app, automation_running);
+                    return Ok(self.snapshot(automation_running));
+                }
+                Err(_) => {
+                    self.record_ready_recheck_failure();
+                    self.emit_state(app, automation_running);
+                    return Ok(self.snapshot(automation_running));
+                }
+            }
         }
+
         self.emit_state(app, automation_running);
 
         let updater = match app.updater() {
@@ -683,19 +849,30 @@ impl UpdaterController {
         }
     }
 
+    fn record_ready_recheck_failure(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.phase == "ready" {
+                guard.prefs.attempted_at = Some(now_ms());
+                guard.prefs.failures = guard.prefs.failures.saturating_add(1);
+                save_prefs(&self.data_dir, &guard.prefs);
+            }
+        }
+    }
+
     fn record_error(&self, app: &AppHandle, stage: &str, raw_err: &str, automation_running: bool) {
         let (reason, friendly) = classify_updater_error(raw_err, stage);
         if let Ok(mut guard) = self.inner.lock() {
-            // 若已有下载就绪的包，除非是 install 阶段失败，否则保持 ready 不被临时网络错误覆盖
+            // 若已有下载就绪的包，除非是 install 阶段失败，否则保持 ready 不被临时网络错误覆盖，
+            // 但仍需更新 attempted_at 与 failures 以触发指数退避。
             if guard.phase != "ready" || stage == "install" {
                 guard.phase = "error".to_string();
                 guard.error_reason = reason.to_string();
                 guard.error_message = friendly;
                 guard.error_detail = raw_err.to_string();
-                guard.prefs.attempted_at = Some(now_ms());
-                guard.prefs.failures = guard.prefs.failures.saturating_add(1);
-                save_prefs(&self.data_dir, &guard.prefs);
             }
+            guard.prefs.attempted_at = Some(now_ms());
+            guard.prefs.failures = guard.prefs.failures.saturating_add(1);
+            save_prefs(&self.data_dir, &guard.prefs);
         }
         self.emit_state(app, automation_running);
     }
@@ -764,23 +941,28 @@ pub fn next_check_delay_ms(
     }
 }
 
-/// 判断托盘闲置自动升级的所有安全护栏条件
+/// 判断双层闲置自动升级的所有安全护栏条件：
+/// 1. 窗口不可见或最小化连续满 10 分钟；
+/// 2. 窗口虽可见但连续失去焦点满 15 分钟。
+#[allow(clippy::too_many_arguments)]
 pub fn should_auto_install_idle(
     phase: &str,
     auto_install: bool,
     is_dev_build: bool,
     window_visible: bool,
     hidden_since_secs: u64,
+    window_focused: bool,
+    unfocused_since_secs: u64,
     busy: bool,
     skipped: bool,
 ) -> bool {
-    phase == "ready"
-        && auto_install
-        && !is_dev_build
-        && !window_visible
-        && hidden_since_secs >= AUTO_INSTALL_IDLE_SECS
-        && !busy
-        && !skipped
+    if phase != "ready" || !auto_install || is_dev_build || busy || skipped {
+        return false;
+    }
+    let hidden_idle = !window_visible && hidden_since_secs >= AUTO_INSTALL_IDLE_SECS;
+    let unfocused_idle =
+        !window_focused && unfocused_since_secs >= AUTO_INSTALL_UNFOCUSED_IDLE_SECS;
+    hidden_idle || unfocused_idle
 }
 
 /// 错误归类：区分位置权限（macOS 只读 DMG / App Translocation）、网络、下载验签、安装
@@ -923,6 +1105,55 @@ fn prepare_windows_mcp_binary_for_upgrade_in_dir(dir: &Path) {
     }
 }
 
+/// 启动时清理系统临时目录中超过 10 分钟的历史 `Sevo-*-updater-*` 安装包残留
+pub fn cleanup_stale_updater_temp_dirs() {
+    let _ = cleanup_stale_updater_temp_dirs_in(
+        &std::env::temp_dir(),
+        SystemTime::now(),
+        Duration::from_secs(10 * 60),
+    );
+}
+
+fn cleanup_stale_updater_temp_dirs_in(
+    temp_dir: &Path,
+    now: SystemTime,
+    min_age: Duration,
+) -> usize {
+    let Ok(entries) = fs::read_dir(temp_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !(lower.starts_with("sevo-") && lower.contains("-updater-")) {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < min_age {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// 消费并清理一次性跨重启标记文件
 pub fn take_startup_marker(data_dir: &Path, marker_name: &str) -> bool {
     let path = data_dir.join(marker_name);
@@ -979,8 +1210,11 @@ mod tests {
         prefs.pending_upgrade_version = "0.4.1".to_string();
         assert!(!reconcile_startup_upgrade_health(&mut prefs, "0.4.1"));
         assert!(!is_version_skipped(&prefs, "0.4.1"));
+    }
 
-        // 托盘闲置自动安装守卫条件
+    #[test]
+    fn test_should_auto_install_idle_matrix() {
+        // 1. 隐藏/最小化满 10 分钟 -> true
         assert!(should_auto_install_idle(
             "ready",
             true,
@@ -988,35 +1222,326 @@ mod tests {
             false,
             AUTO_INSTALL_IDLE_SECS,
             false,
-            false
-        ));
-        assert!(!should_auto_install_idle(
-            "ready",
-            true,
-            false,
-            true, // 窗口可见不打扰
             AUTO_INSTALL_IDLE_SECS,
             false,
             false
         ));
+        // 2. 隐藏/最小化不足 10 分钟且失焦不足 15 分钟 -> false
         assert!(!should_auto_install_idle(
             "ready",
             true,
             false,
             false,
-            AUTO_INSTALL_IDLE_SECS,
-            true, // 有后台任务不打断
+            AUTO_INSTALL_IDLE_SECS - 1,
+            false,
+            AUTO_INSTALL_UNFOCUSED_IDLE_SECS - 1,
+            false,
             false
         ));
+        // 3. 窗口可见但失焦满 15 分钟 -> true
+        assert!(should_auto_install_idle(
+            "ready",
+            true,
+            false,
+            true,
+            0,
+            false,
+            AUTO_INSTALL_UNFOCUSED_IDLE_SECS,
+            false,
+            false
+        ));
+        // 4. 窗口可见但失焦不足 15 分钟 -> false
         assert!(!should_auto_install_idle(
             "ready",
             true,
             false,
+            true,
+            0,
             false,
-            AUTO_INSTALL_IDLE_SECS,
+            AUTO_INSTALL_UNFOCUSED_IDLE_SECS - 1,
             false,
-            true // 已熔断版本不自动装
+            false
         ));
+        // 5. 窗口可见且有焦点 -> false（即使传入极大计时也不触发）
+        assert!(!should_auto_install_idle(
+            "ready",
+            true,
+            false,
+            true,
+            AUTO_INSTALL_IDLE_SECS * 10,
+            true,
+            AUTO_INSTALL_UNFOCUSED_IDLE_SECS * 10,
+            false,
+            false
+        ));
+        // 6. busy / skipped / !auto_install / is_dev_build / 非 ready 均阻断 -> false
+        // 分别验证隐藏满 10m 与失焦满 15m 两条通道都被基础护栏拦截
+        for (vis, hid_s, foc, unfoc_s) in [
+            (false, AUTO_INSTALL_IDLE_SECS, false, AUTO_INSTALL_IDLE_SECS),
+            (true, 0, false, AUTO_INSTALL_UNFOCUSED_IDLE_SECS),
+        ] {
+            assert!(!should_auto_install_idle(
+                "ready", true, false, vis, hid_s, foc, unfoc_s, true, false // busy
+            ));
+            assert!(!should_auto_install_idle(
+                "ready", true, false, vis, hid_s, foc, unfoc_s, false, true // skipped
+            ));
+            assert!(!should_auto_install_idle(
+                "ready", false, false, vis, hid_s, foc, unfoc_s, false, false // !auto_install
+            ));
+            assert!(!should_auto_install_idle(
+                "ready", true, true, vis, hid_s, foc, unfoc_s, false, false // is_dev_build
+            ));
+            assert!(!should_auto_install_idle(
+                "available", true, false, vis, hid_s, foc, unfoc_s, false, false // phase != ready
+            ));
+        }
+    }
+
+    #[test]
+    fn test_sync_window_activity_transitions() {
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-updater-activity-test-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let ctrl = UpdaterController {
+            data_dir: dir,
+            current_version: "0.8.6".to_string(),
+            is_dev_build: false,
+            inner: Mutex::new(UpdaterInner {
+                prefs: UpdaterPrefs::default(),
+                phase: "ready".to_string(),
+                version: "0.8.7".to_string(),
+                date: String::new(),
+                body: String::new(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                error_reason: String::new(),
+                error_message: String::new(),
+                error_detail: String::new(),
+                cached: None,
+                window_hidden_since: None,
+                window_unfocused_since: None,
+            }),
+            installing_guard: AtomicBool::new(false),
+            rechecking_while_ready: AtomicBool::new(false),
+            wake_notify: tokio::sync::Notify::new(),
+        };
+
+        let t0 = Instant::now();
+        // 1. 最小化/隐藏启动双计时器
+        {
+            let mut guard = ctrl.inner.lock().unwrap();
+            UpdaterController::apply_window_activity(&mut guard, false, false, t0);
+            assert_eq!(guard.window_hidden_since, Some(t0));
+            assert_eq!(guard.window_unfocused_since, Some(t0));
+            // 后续轮询仍保持隐藏与失焦，不重置起始时间
+            let t1 = t0 + Duration::from_secs(60);
+            UpdaterController::apply_window_activity(&mut guard, false, false, t1);
+            assert_eq!(guard.window_hidden_since, Some(t0));
+            assert_eq!(guard.window_unfocused_since, Some(t0));
+        }
+
+        // 2. 窗口恢复可见但仍未聚焦：清零隐藏计时，保留失焦计时
+        {
+            let mut guard = ctrl.inner.lock().unwrap();
+            let t2 = t0 + Duration::from_secs(120);
+            UpdaterController::apply_window_activity(&mut guard, true, false, t2);
+            assert_eq!(guard.window_hidden_since, None);
+            assert_eq!(guard.window_unfocused_since, Some(t0));
+        }
+
+        // 3. 聚焦清零两个计时器
+        ctrl.sync_window_activity(true, true);
+        {
+            let guard = ctrl.inner.lock().unwrap();
+            assert_eq!(guard.window_hidden_since, None);
+            assert_eq!(guard.window_unfocused_since, None);
+        }
+
+        // 4. 窗口可见但失焦：仅启动失焦计时，不启动隐藏计时
+        ctrl.sync_window_activity(true, false);
+        {
+            let guard = ctrl.inner.lock().unwrap();
+            assert_eq!(guard.window_hidden_since, None);
+            assert!(guard.window_unfocused_since.is_some());
+        }
+
+        // 5. 事件钩子 set_window_focused(true) 清零双计时；set_window_visible(false) 同时置位双计时
+        ctrl.set_window_focused(true);
+        {
+            let guard = ctrl.inner.lock().unwrap();
+            assert_eq!(guard.window_hidden_since, None);
+            assert_eq!(guard.window_unfocused_since, None);
+        }
+        ctrl.set_window_visible(false);
+        {
+            let guard = ctrl.inner.lock().unwrap();
+            assert!(guard.window_hidden_since.is_some());
+            assert!(guard.window_unfocused_since.is_some());
+        }
+        // 校验 should_auto_install_now 会在可见且聚焦时先校准清零并返回 false
+        assert!(!ctrl.should_auto_install_now(true, true, false));
+        {
+            let guard = ctrl.inner.lock().unwrap();
+            assert_eq!(guard.window_hidden_since, None);
+            assert_eq!(guard.window_unfocused_since, None);
+        }
+    }
+
+    #[test]
+    fn test_next_delay_ms_in_ready_phase() {
+        let dir = std::env::temp_dir().join(format!(
+            "sevo-updater-ready-delay-test-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let make_ctrl = |phase: &str,
+                         checked_at: Option<i64>,
+                         attempted_at: Option<i64>,
+                         failures: u32| UpdaterController {
+            data_dir: dir.clone(),
+            current_version: "0.8.6".to_string(),
+            is_dev_build: false,
+            inner: Mutex::new(UpdaterInner {
+                prefs: UpdaterPrefs {
+                    checked_at,
+                    attempted_at,
+                    failures,
+                    ..UpdaterPrefs::default()
+                },
+                phase: phase.to_string(),
+                version: "0.8.7".to_string(),
+                date: String::new(),
+                body: String::new(),
+                downloaded_bytes: 128,
+                total_bytes: Some(128),
+                error_reason: String::new(),
+                error_message: String::new(),
+                error_detail: String::new(),
+                cached: None,
+                window_hidden_since: None,
+                window_unfocused_since: None,
+            }),
+            installing_guard: AtomicBool::new(false),
+            rechecking_while_ready: AtomicBool::new(false),
+            wake_notify: tokio::sync::Notify::new(),
+        };
+
+        let now = now_ms();
+        // 1. ready 态刚检查过 15 分钟 -> 返回约 30 分钟（非硬编码 45m）
+        let delay_15m = make_ctrl("ready", Some(now - 15 * 60_000), None, 0).next_delay_ms();
+        assert!(
+            delay_15m >= 29 * 60_000 && delay_15m <= 30 * 60_000 + 5_000,
+            "expected ~30m remaining delay, got {delay_15m}ms"
+        );
+        assert!(delay_15m < CHECK_INTERVAL_MS);
+
+        // 2. ready 态超过 45 分钟 -> 返回 0（允许周期复查换新包）
+        let delay_50m = make_ctrl("ready", Some(now - 50 * 60_000), None, 0).next_delay_ms();
+        assert_eq!(delay_50m, 0);
+
+        // 3. ready 态复查失败 failures = 1 -> 返回 5 分钟退避（防每 60 秒刷请求）
+        let delay_backoff = make_ctrl("ready", Some(now - 50 * 60_000), Some(now), 1).next_delay_ms();
+        assert!(
+            delay_backoff >= 4 * 60_000 && delay_backoff <= 5 * 60_000,
+            "expected ~5m backoff delay, got {delay_backoff}ms"
+        );
+
+        // 4. record_ready_recheck_failure 保留 ready 态并写入退避状态
+        let ctrl_fail = make_ctrl("ready", Some(now - 50 * 60_000), None, 0);
+        assert_eq!(ctrl_fail.next_delay_ms(), 0);
+        ctrl_fail.record_ready_recheck_failure();
+        {
+            let guard = ctrl_fail.inner.lock().unwrap();
+            assert_eq!(guard.phase, "ready");
+            assert_eq!(guard.prefs.failures, 1);
+            assert!(guard.prefs.attempted_at.is_some());
+        }
+        let post_fail_delay = ctrl_fail.next_delay_ms();
+        assert!(
+            post_fail_delay >= 4 * 60_000 && post_fail_delay <= 5 * 60_000,
+            "expected ~5m backoff after record_ready_recheck_failure, got {post_fail_delay}ms"
+        );
+
+        // 5. checking / downloading / installing / unsupported 仍返回 CHECK_INTERVAL_MS
+        for blocked in ["checking", "downloading", "installing", "unsupported"] {
+            assert_eq!(
+                make_ctrl(blocked, Some(now - 50 * 60_000), None, 0).next_delay_ms(),
+                CHECK_INTERVAL_MS,
+                "phase {blocked} should defer for CHECK_INTERVAL_MS"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cleanup_stale_updater_temp_dirs_in() {
+        fn set_dir_mtime(path: &Path, time: SystemTime) {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(path)
+                    .unwrap();
+                file.set_modified(time).unwrap();
+            }
+            #[cfg(not(windows))]
+            {
+                let file = fs::File::open(path).unwrap();
+                file.set_modified(time).unwrap();
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "sevo-updater-temp-cleanup-test-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let now = SystemTime::now();
+        let stale_time = now - Duration::from_secs(15 * 60);
+        let fresh_time = now - Duration::from_secs(2 * 60);
+
+        // 1. 超过 10 分钟的历史残留目录 -> 应被删除
+        let stale_dir = root.join("Sevo-0.8.4-updater-uukySq");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("Sevo_0.8.4_x64-setup.exe"), b"installer").unwrap();
+        set_dir_mtime(&stale_dir, stale_time);
+
+        // 2. 小于 10 分钟的新建目录 -> 保留不删
+        let fresh_dir = root.join("Sevo-0.8.6-updater-fresh1");
+        fs::create_dir_all(&fresh_dir).unwrap();
+        fs::write(fresh_dir.join("Sevo_0.8.6_x64-setup.exe"), b"fresh").unwrap();
+        set_dir_mtime(&fresh_dir, fresh_time);
+
+        // 3. 不相关目录 -> 保留不删（即使时间也很久）
+        let unrelated_1 = root.join("sevo-curator-123");
+        let unrelated_2 = root.join("other-app-updater-abc");
+        fs::create_dir_all(&unrelated_1).unwrap();
+        fs::create_dir_all(&unrelated_2).unwrap();
+        set_dir_mtime(&unrelated_1, stale_time);
+        set_dir_mtime(&unrelated_2, stale_time);
+
+        // 4. 普通文件（即使名称匹配且时间很久）-> 保留不删
+        let regular_file = root.join("Sevo-0.8.4-updater-notadir.txt");
+        fs::write(&regular_file, b"plain-file").unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&regular_file).unwrap();
+        f.set_modified(stale_time).unwrap();
+        drop(f);
+
+        let removed = cleanup_stale_updater_temp_dirs_in(&root, now, Duration::from_secs(10 * 60));
+        assert_eq!(removed, 1);
+        assert!(!stale_dir.exists());
+        assert!(fresh_dir.exists());
+        assert!(unrelated_1.exists());
+        assert!(unrelated_2.exists());
+        assert!(regular_file.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1095,8 +1620,10 @@ mod tests {
                 error_detail: String::new(),
                 cached: None,
                 window_hidden_since: None,
+                window_unfocused_since: None,
             }),
             installing_guard: AtomicBool::new(false),
+            rechecking_while_ready: AtomicBool::new(false),
             wake_notify: tokio::sync::Notify::new(),
         };
 
