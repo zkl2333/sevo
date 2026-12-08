@@ -125,7 +125,11 @@ fn is_sevo_managed_dir(dir: &Path) -> Option<ManagedSkillMarker> {
     }
 }
 
-pub fn render_skill_markdown(skill_name: &str, input: &SkillProjectInput) -> String {
+pub fn render_skill_markdown(
+    skill_name: &str,
+    input: &SkillProjectInput,
+    include_local_file_fallback: bool,
+) -> String {
     let note_count = input.notes.len();
     let pinned_notes: Vec<&SkillNoteEntry> = input.notes.iter().filter(|n| n.pinned).collect();
     let pinned_count = pinned_notes.len();
@@ -172,10 +176,17 @@ pub fn render_skill_markdown(skill_name: &str, input: &SkillProjectInput) -> Str
                     single_line(digest_lines)
                 ));
             }
-            out.push_str(&format!(
-                "- **查看全文**：调用 MCP `sevo_read`（`note_id`: `{}`），或直接只读查看本地文件 `{}`\n\n",
-                note.note_id, note.file_path
-            ));
+            if include_local_file_fallback {
+                out.push_str(&format!(
+                    "- **查看全文**：调用 MCP `sevo_read`（`note_id`: `{}`），或直接只读查看本地文件 `{}`\n\n",
+                    note.note_id, note.file_path
+                ));
+            } else {
+                out.push_str(&format!(
+                    "- **查看全文**：调用 MCP `sevo_read`（`note_id`: `{}`）\n\n",
+                    note.note_id
+                ));
+            }
         }
     }
 
@@ -202,10 +213,17 @@ pub fn render_skill_markdown(skill_name: &str, input: &SkillProjectInput) -> Str
             badge,
             single_line(&note.trigger_hint)
         ));
-        out.push_str(&format!(
-            "  - 查看全文：调用 MCP `sevo_read`（`note_id`: `{}`），或直接只读查看本地文件 `{}`\n",
-            note.note_id, note.file_path
-        ));
+        if include_local_file_fallback {
+            out.push_str(&format!(
+                "  - 查看全文：调用 MCP `sevo_read`（`note_id`: `{}`），或直接只读查看本地文件 `{}`\n",
+                note.note_id, note.file_path
+            ));
+        } else {
+            out.push_str(&format!(
+                "  - 查看全文：调用 MCP `sevo_read`（`note_id`: `{}`）\n",
+                note.note_id
+            ));
+        }
     }
 
     out
@@ -217,6 +235,7 @@ pub fn sync_skills_to_dir(
     skills_dir: &Path,
     projects: &[SkillProjectInput],
     now: &str,
+    include_local_file_fallback: bool,
 ) -> Result<Vec<SyncedSkillSummary>, String> {
     let active_projects: Vec<&SkillProjectInput> =
         projects.iter().filter(|p| !p.notes.is_empty()).collect();
@@ -249,7 +268,7 @@ pub fn sync_skills_to_dir(
         fs::create_dir_all(&target_dir)
             .map_err(|e| format!("创建技能目录失败 ({}): {e}", target_dir.display()))?;
 
-        let markdown = render_skill_markdown(&dir_name, proj);
+        let markdown = render_skill_markdown(&dir_name, proj, include_local_file_fallback);
         let skill_file_path = target_dir.join("SKILL.md");
         fs::write(&skill_file_path, markdown)
             .map_err(|e| format!("写入 SKILL.md 失败 ({}): {e}", skill_file_path.display()))?;
@@ -363,4 +382,52 @@ pub fn default_user_skills_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
         .join(".agents")
         .join("skills")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_render_skill_markdown_converges_local_file_fallback_by_mcp_support() {
+        let input = SkillProjectInput {
+            project: "sevo".to_string(),
+            bound_repo_names: vec!["sevo".to_string()],
+            notes: vec![
+                SkillNoteEntry {
+                    note_id: "personal-sevo-pinned".to_string(),
+                    scope: "personal".to_string(),
+                    title: "置顶红线".to_string(),
+                    trigger_hint: "任何修改前".to_string(),
+                    digest: "保持测试全绿。".to_string(),
+                    file_path: "/Users/demo/.sevo/personal/sevo/pinned.md".to_string(),
+                    pinned: true,
+                    from_global: false,
+                },
+                SkillNoteEntry {
+                    note_id: "personal-sevo-normal".to_string(),
+                    scope: "personal".to_string(),
+                    title: "按需指南".to_string(),
+                    trigger_hint: "修改 Hook 前查阅".to_string(),
+                    digest: String::new(),
+                    file_path: "/Users/demo/.sevo/personal/sevo/normal.md".to_string(),
+                    pinned: false,
+                    from_global: false,
+                },
+            ],
+        };
+
+        // supports_mcp = true -> include_local_file_fallback = false
+        let mcp_md = render_skill_markdown("sevo-sevo", &input, false);
+        assert!(mcp_md.contains("调用 MCP `sevo_read`（`note_id`: `personal-sevo-pinned`）"));
+        assert!(mcp_md.contains("调用 MCP `sevo_read`（`note_id`: `personal-sevo-normal`）"));
+        assert!(!mcp_md.contains("或直接只读查看本地文件"));
+        assert!(!mcp_md.contains("/Users/demo/.sevo/personal/sevo/pinned.md"));
+        assert!(!mcp_md.contains("/Users/demo/.sevo/personal/sevo/normal.md"));
+
+        // supports_mcp = false -> include_local_file_fallback = true
+        let no_mcp_md = render_skill_markdown("sevo-sevo", &input, true);
+        assert!(no_mcp_md.contains("或直接只读查看本地文件 `/Users/demo/.sevo/personal/sevo/pinned.md`"));
+        assert!(no_mcp_md.contains("或直接只读查看本地文件 `/Users/demo/.sevo/personal/sevo/normal.md`"));
+    }
 }

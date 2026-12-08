@@ -144,6 +144,7 @@ pub fn is_known_ingest_source(source_id: &str) -> bool {
 }
 
 
+mod note_evidence;
 mod signal_extract;
 mod sessions_cli;
 mod sessions_ide;

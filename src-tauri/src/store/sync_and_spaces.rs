@@ -768,7 +768,7 @@ impl SevoStore {
         let skills_dir = self.resolve_skills_dir();
         let inputs = self.collect_skill_project_inputs()?;
         let now = now_str();
-        let items = sync_skills_to_dir(&skills_dir, &inputs, &now)?;
+        let items = sync_skills_to_dir(&skills_dir, &inputs, &now, false)?;
         self.set_setting("skill_last_synced_at", &now)?;
         let synced_count = items.len();
         Ok(SkillSyncState {

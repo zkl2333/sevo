@@ -251,6 +251,7 @@ mod tests;
 
 pub use paths_and_git::*;
 pub use fts_and_text::*;
+pub use clues_and_diagnostics::{ReconcileEvidenceStat, SessionNoteEvidenceInput};
 pub(crate) use fts_and_text::ERR_PATCH_TARGET_DRIFT;
 pub(crate) use proposals::{
     AUTO_ADMIT_EDIT_NOTE_MAX_CHARS, AUTO_ADMIT_NEW_NOTE_MAX_CHARS,
@@ -331,6 +332,7 @@ impl SevoStore {
                 set.insert(cache_key);
             }
         }
+        let _ = store.purge_ephemeral_probe_usage();
         Ok(store)
     }
 

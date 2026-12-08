@@ -16,6 +16,7 @@ pub enum HookAdapterKind {
     OpenCodePlugin,
     GeminiSettings,
     DshCordisPlugin,
+    ZCodeConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,14 +357,14 @@ const BUILTIN_AGENTS: &[BuiltinAgentDef] = &[
         skills_rel: ".zcode/skills",
         extra_scan_skills_rels: &[],
         canonical_skills_shared: false,
-        hook_adapter: HookAdapterKind::None,
-        hook_rel: None,
+        hook_adapter: HookAdapterKind::ZCodeConfig,
+        hook_rel: Some(".zcode/cli/config.json"),
         memory_rule_kind: MemoryRuleKind::MarkdownFenced,
         memory_rel: Some(".zcode/AGENTS.md"),
         supports_native_auto_memory_toggle: false,
         mcp_adapter: McpAdapterKind::ZCodeJson,
         mcp_rel: Some(".zcode/cli/config.json"),
-        notes: "支持 ~/.zcode/cli/config.json (mcp.servers) 同步、~/.zcode/AGENTS.md 全局规则与 ~/.zcode/skills",
+        notes: "支持 ~/.zcode/cli/config.json 的 MCP 与原生 Hook 同步、~/.zcode/AGENTS.md 全局规则与 ~/.zcode/skills",
     },
     BuiltinAgentDef {
         id: "dsh",

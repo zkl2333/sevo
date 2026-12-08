@@ -17,6 +17,23 @@ use super::*;
 use super::fts_and_text::{is_absolute_disk_path, is_path_like_anchor, normalize_anchor_path, normalize_fingerprint};
 use super::paths_and_git::{clue_project_needs_reclassify, is_current_os_username};
 
+const MCP_CLAIM_WINDOW_MS: i64 = 30 * 60 * 1000;
+
+#[derive(Debug, Default, Clone)]
+pub struct SessionNoteEvidenceInput {
+    pub exposed_via_mcp_ids: Vec<String>,
+    pub read_via_mcp_ids: Vec<String>,
+    pub read_file_paths: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReconcileEvidenceStat {
+    pub claimed_mcp_reads: u32,
+    pub backfilled_reads: u32,
+    pub claimed_mcp_exposures: u32,
+    pub backfilled_exposures: u32,
+}
+
 impl SevoStore {
     pub(super) fn parse_clue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clue> {
         let anchors_json: String = row.get(8)?;
@@ -1039,6 +1056,81 @@ impl SevoStore {
         Ok(out)
     }
 
+    /// 一次性幂等清理历史 `tspace-quota-*` 探针写入 `note_session_usage` 的脏记录，
+    /// 并准确回扣 `notes.exposed_count`（绝不改动 `hit_count`）。
+    pub fn purge_ephemeral_probe_usage(&self) -> Result<u32, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT rowid, note_id, event_kind
+                 FROM note_session_usage
+                 WHERE LOWER(REPLACE(cwd, '\\', '/')) LIKE '%tspace-quota-%'",
+            )
+            .map_err(|e| format!("查询历史探针曝光记录失败: {e}"))?;
+        let dirty_rows: Vec<(i64, String, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("读取历史探针曝光记录失败: {e}"))?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        if dirty_rows.is_empty() {
+            return Ok(0);
+        }
+
+        let mut expose_deltas: HashMap<String, i64> = HashMap::new();
+        for (_, note_id, event_kind) in &dirty_rows {
+            if event_kind == "expose" {
+                *expose_deltas.entry(note_id.clone()).or_insert(0) += 1;
+            }
+        }
+
+        self.conn
+            .execute_batch("SAVEPOINT purge_ephemeral_probe;")
+            .map_err(|e| format!("开启探针自净事务失败: {e}"))?;
+
+        let cleanup_res: Result<(), String> = (|| {
+            for (note_id, delta) in &expose_deltas {
+                self.conn
+                    .execute(
+                        "UPDATE notes SET exposed_count = MAX(0, exposed_count - ?2) WHERE id = ?1",
+                        params![note_id, *delta],
+                    )
+                    .map_err(|e| format!("回扣探针虚刷曝光失败: {e}"))?;
+            }
+            for (rowid, _, _) in &dirty_rows {
+                self.conn
+                    .execute(
+                        "DELETE FROM note_session_usage WHERE rowid = ?1",
+                        params![*rowid],
+                    )
+                    .map_err(|e| format!("删除探针脏使用记录失败: {e}"))?;
+            }
+            Ok(())
+        })();
+
+        match cleanup_res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT purge_ephemeral_probe;")
+                    .map_err(|e| format!("提交探针自净事务失败: {e}"))?;
+                Ok(dirty_rows.len() as u32)
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO SAVEPOINT purge_ephemeral_probe; RELEASE SAVEPOINT purge_ephemeral_probe;");
+                Err(err)
+            }
+        }
+    }
+
     fn trim_note_session_usage_if_needed(&self) -> Result<(), String> {
         let total: i64 = self
             .conn
@@ -1073,7 +1165,7 @@ impl SevoStore {
         note_ids: &[String],
     ) -> Result<u32, String> {
         let clean_sid = session_id.trim();
-        if clean_sid.is_empty() || note_ids.is_empty() {
+        if clean_sid.is_empty() || note_ids.is_empty() || is_ephemeral_or_internal_cwd(cwd) {
             return Ok(0);
         }
         let clean_cwd = normalize_dir_path(cwd);
@@ -1109,7 +1201,7 @@ impl SevoStore {
         note_ids: &[String],
     ) -> Result<u32, String> {
         let clean_sid = session_id.trim();
-        if clean_sid.is_empty() || note_ids.is_empty() {
+        if clean_sid.is_empty() || note_ids.is_empty() || is_ephemeral_or_internal_cwd(cwd) {
             return Ok(0);
         }
         let clean_cwd = normalize_dir_path(cwd);
@@ -1170,7 +1262,7 @@ impl SevoStore {
     ) -> Result<bool, String> {
         let clean_sid = session_id.trim();
         let clean_id = note_id.trim();
-        if clean_sid.is_empty() || clean_id.is_empty() {
+        if clean_sid.is_empty() || clean_id.is_empty() || is_ephemeral_or_internal_cwd(cwd) {
             return Ok(false);
         }
         let exists = self
@@ -1204,6 +1296,290 @@ impl SevoStore {
             return Ok(affected > 0);
         }
         Ok(false)
+    }
+
+    fn find_claimable_mcp_usage_rowid(
+        &self,
+        note_id: &str,
+        event_kind: &str,
+        target_cwd_norm: &str,
+        occurred_at_ms: Option<i64>,
+    ) -> Option<i64> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT rowid, cwd, created_at
+                 FROM note_session_usage
+                 WHERE session_id LIKE 'mcp-%'
+                   AND note_id = ?1
+                   AND event_kind = ?2
+                 ORDER BY rowid DESC",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![note_id, event_kind], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .ok()?;
+
+        let now_ms = Local::now().timestamp_millis();
+        let target_ms = occurred_at_ms.filter(|&m| m > 0).unwrap_or(now_ms);
+        let mut best: Option<(i64, i64)> = None; // (time_diff_ms, rowid)
+
+        for (rowid, row_cwd, created_at) in rows.flatten() {
+            let row_cwd_norm = normalize_path_for_compare(&row_cwd);
+            let cwd_matches = target_cwd_norm.is_empty()
+                || row_cwd_norm.is_empty()
+                || row_cwd_norm == target_cwd_norm;
+            if !cwd_matches {
+                continue;
+            }
+            let Some(dt) = parse_local_datetime(&created_at) else {
+                continue;
+            };
+            let row_ms = dt.timestamp_millis();
+            let diff = (row_ms - target_ms).abs();
+            if diff > MCP_CLAIM_WINDOW_MS {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some((best_diff, best_rowid)) => {
+                    diff < best_diff || (diff == best_diff && rowid > best_rowid)
+                }
+            };
+            if replace {
+                best = Some((diff, rowid));
+            }
+        }
+        best.map(|(_, rowid)| rowid)
+    }
+
+    fn resolve_note_id_from_file_path(
+        raw_path: &str,
+        data_dir_low: &str,
+        abs_map: &HashMap<String, String>,
+        rel_map: &HashMap<String, String>,
+    ) -> Option<String> {
+        let norm_low = normalize_dir_path(raw_path).to_ascii_lowercase();
+        if norm_low.is_empty() || !norm_low.ends_with(".md") {
+            return None;
+        }
+        if let Some(id) = abs_map.get(&norm_low) {
+            return Some(id.clone());
+        }
+        if !data_dir_low.is_empty() {
+            if let Some(rest) = norm_low.strip_prefix(&format!("{data_dir_low}/")) {
+                if let Some(id) = rel_map.get(rest) {
+                    return Some(id.clone());
+                }
+            }
+        }
+        if let Some(pos) = norm_low.rfind("/.sevo/") {
+            let rel = &norm_low[pos + "/.sevo/".len()..];
+            if let Some(id) = rel_map.get(rel) {
+                return Some(id.clone());
+            }
+        }
+        if let Some(rel) = norm_low
+            .strip_prefix("~/.sevo/")
+            .or_else(|| norm_low.strip_prefix(".sevo/"))
+        {
+            if let Some(id) = rel_map.get(rel) {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
+
+    /// 离线回补与实时 `mcp-*` 记录原地认领（核心不变量：绝不重复增加 `hit_count` / `exposed_count`）。
+    pub fn reconcile_session_note_evidence(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        evidence: &SessionNoteEvidenceInput,
+        occurred_at_ms: Option<i64>,
+    ) -> Result<ReconcileEvidenceStat, String> {
+        let clean_sid = session_id.trim();
+        if clean_sid.is_empty() || is_ephemeral_or_internal_cwd(cwd) {
+            return Ok(ReconcileEvidenceStat::default());
+        }
+        if evidence.exposed_via_mcp_ids.is_empty()
+            && evidence.read_via_mcp_ids.is_empty()
+            && evidence.read_file_paths.is_empty()
+        {
+            return Ok(ReconcileEvidenceStat::default());
+        }
+
+        let clean_cwd = normalize_dir_path(cwd);
+        let cwd_norm = normalize_path_for_compare(&clean_cwd);
+        let mut stat = ReconcileEvidenceStat::default();
+
+        // A. read_via_mcp_ids：来自日志里已成功的 sevo_read 调用
+        let mut seen_reads: HashSet<String> = HashSet::new();
+        for raw in &evidence.read_via_mcp_ids {
+            let note_id = raw.trim();
+            if note_id.is_empty() || !seen_reads.insert(note_id.to_string()) {
+                continue;
+            }
+            let exists = self
+                .conn
+                .query_row("SELECT 1 FROM notes WHERE id = ?1", params![note_id], |_| Ok(true))
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false);
+            if !exists {
+                continue;
+            }
+            let already_recorded = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM note_session_usage
+                     WHERE session_id = ?1 AND note_id = ?2 AND event_kind = 'read'",
+                    params![clean_sid, note_id],
+                    |_| Ok(true),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false);
+            if already_recorded {
+                continue;
+            }
+
+            if let Some(rowid) =
+                self.find_claimable_mcp_usage_rowid(note_id, "read", &cwd_norm, occurred_at_ms)
+            {
+                let updated = self
+                    .conn
+                    .execute(
+                        "UPDATE note_session_usage
+                         SET session_id = ?1,
+                             cwd = CASE WHEN TRIM(?2) != '' THEN ?2 ELSE cwd END
+                         WHERE rowid = ?3",
+                        params![clean_sid, clean_cwd, rowid],
+                    )
+                    .map_err(|e| format!("原地认领 MCP 点阅记录失败: {e}"))?;
+                if updated > 0 {
+                    stat.claimed_mcp_reads += 1;
+                }
+            } else if self.record_session_note_read(clean_sid, &clean_cwd, note_id)? {
+                stat.backfilled_reads += 1;
+            }
+        }
+
+        // B. read_file_paths：来自日志里直接 Read/read_file/view_file 读取本地 .md 笔记
+        if !evidence.read_file_paths.is_empty() {
+            let data_dir_low =
+                normalize_dir_path(&self.data_dir.to_string_lossy()).to_ascii_lowercase();
+            let mut abs_map: HashMap<String, String> = HashMap::new();
+            let mut rel_map: HashMap<String, String> = HashMap::new();
+            if let Ok(mut stmt) = self.conn.prepare("SELECT id, file_path FROM notes") {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    for (nid, fp) in rows.flatten() {
+                        let norm_fp = normalize_dir_path(&fp).to_ascii_lowercase();
+                        if norm_fp.is_empty() {
+                            continue;
+                        }
+                        if !data_dir_low.is_empty() {
+                            if let Some(rel) = norm_fp.strip_prefix(&format!("{data_dir_low}/")) {
+                                rel_map.entry(rel.to_string()).or_insert_with(|| nid.clone());
+                            }
+                        }
+                        if let Some(pos) = norm_fp.rfind("/.sevo/") {
+                            let rel = &norm_fp[pos + "/.sevo/".len()..];
+                            rel_map.entry(rel.to_string()).or_insert_with(|| nid.clone());
+                        }
+                        abs_map.insert(norm_fp, nid);
+                    }
+                }
+            }
+
+            let mut seen_path_ids: HashSet<String> = HashSet::new();
+            for raw_path in &evidence.read_file_paths {
+                if let Some(note_id) = Self::resolve_note_id_from_file_path(
+                    raw_path,
+                    &data_dir_low,
+                    &abs_map,
+                    &rel_map,
+                ) {
+                    if !seen_path_ids.insert(note_id.clone()) {
+                        continue;
+                    }
+                    if self.record_session_note_read(clean_sid, &clean_cwd, &note_id)? {
+                        stat.backfilled_reads += 1;
+                    }
+                }
+            }
+        }
+
+        // C. exposed_via_mcp_ids：来自日志里已成功的 sevo_bootstrap / sevo_recall 输出的非置顶笔记
+        let mut seen_exposes: HashSet<String> = HashSet::new();
+        for raw in &evidence.exposed_via_mcp_ids {
+            let note_id = raw.trim();
+            if note_id.is_empty() || !seen_exposes.insert(note_id.to_string()) {
+                continue;
+            }
+            let is_unpinned = self
+                .conn
+                .query_row(
+                    "SELECT pinned FROM notes WHERE id = ?1",
+                    params![note_id],
+                    |r| Ok(r.get::<_, i64>(0)? == 0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false);
+            if !is_unpinned {
+                continue;
+            }
+            let already_recorded = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM note_session_usage
+                     WHERE session_id = ?1 AND note_id = ?2 AND event_kind = 'expose'",
+                    params![clean_sid, note_id],
+                    |_| Ok(true),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false);
+            if already_recorded {
+                continue;
+            }
+
+            if let Some(rowid) =
+                self.find_claimable_mcp_usage_rowid(note_id, "expose", &cwd_norm, occurred_at_ms)
+            {
+                let updated = self
+                    .conn
+                    .execute(
+                        "UPDATE note_session_usage
+                         SET session_id = ?1,
+                             cwd = CASE WHEN TRIM(?2) != '' THEN ?2 ELSE cwd END
+                         WHERE rowid = ?3",
+                        params![clean_sid, clean_cwd, rowid],
+                    )
+                    .map_err(|e| format!("原地认领 MCP 曝光记录失败: {e}"))?;
+                if updated > 0 {
+                    stat.claimed_mcp_exposures += 1;
+                }
+            } else {
+                let added = self.record_session_note_exposures(
+                    clean_sid,
+                    &clean_cwd,
+                    &[note_id.to_string()],
+                )?;
+                stat.backfilled_exposures += added;
+            }
+        }
+
+        Ok(stat)
     }
 
     /// 查询某会话三级笔记接触状态（`pinned_ids` / `read_ids` / `exposed_unread_ids`）

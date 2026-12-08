@@ -1219,31 +1219,51 @@ pub fn sync_all_skills_multi_agent_with_home(
     };
 
     let mut active_proj_dirs = BTreeSet::new();
+    let mut target_dir_plans: BTreeMap<String, (PathBuf, String, bool)> = BTreeMap::new();
     for aid in &meta.project_index_target_agents {
         if let Some(spec) = spec_by_id.get(aid.as_str()) {
             let dkey = normalize_dir_key(&spec.skills_dir);
-            if active_proj_dirs.insert(dkey) {
-                match skill_sync::sync_skills_to_dir(&spec.skills_dir, &project_inputs, &now) {
-                    Ok(items) => {
-                        project_index_synced = project_index_synced.max(items.len());
-                        synced_dirs.insert(spec.skills_dir.to_string_lossy().to_string());
-                    }
-                    Err(err) => warnings.push(format!("{} 同步项目索引失败: {err}", spec.label)),
-                }
+            let want_local_fallback = !spec.supports_mcp();
+            target_dir_plans
+                .entry(dkey)
+                .and_modify(|(_, _, fallback)| {
+                    // 共享目录（如 ~/.agents/skills）只要有任一目标 Harness 支持 MCP，即收敛读盘旁路
+                    *fallback &= want_local_fallback;
+                })
+                .or_insert_with(|| (spec.skills_dir.clone(), spec.label.clone(), want_local_fallback));
+        }
+    }
+    for (dkey, (skills_dir, label, include_local_file_fallback)) in target_dir_plans {
+        active_proj_dirs.insert(dkey);
+        match skill_sync::sync_skills_to_dir(
+            &skills_dir,
+            &project_inputs,
+            &now,
+            include_local_file_fallback,
+        ) {
+            Ok(items) => {
+                project_index_synced = project_index_synced.max(items.len());
+                synced_dirs.insert(skills_dir.to_string_lossy().to_string());
             }
+            Err(err) => warnings.push(format!("{label} 同步项目索引失败: {err}")),
         }
     }
     // 对取消勾选项目索引的 Agent 目录，清理其中 Sevo 自动生成的 sevo-* 索引（不动第三方与 workflow）
     for spec in &specs {
         let dkey = normalize_dir_key(&spec.skills_dir);
         if !active_proj_dirs.contains(&dkey) && spec.skills_dir.is_dir() {
-            let _ = skill_sync::sync_skills_to_dir(&spec.skills_dir, &[], &now);
+            let _ = skill_sync::sync_skills_to_dir(&spec.skills_dir, &[], &now, false);
         }
     }
 
-    // 保持旧 store 默认状态同步刷新
+    // 保持旧 store 默认状态同步刷新（若默认目录已由上方按 Harness 精确写入则不重复覆写）
     if project_enabled {
-        let _ = store.sync_all_skills();
+        let default_dkey = normalize_dir_key(&store.resolve_skills_dir());
+        if active_proj_dirs.contains(&default_dkey) {
+            let _ = store.set_setting("skill_last_synced_at", &now);
+        } else {
+            let _ = store.sync_all_skills();
+        }
     }
 
     meta.last_synced_at = now;
@@ -2147,6 +2167,54 @@ mod tests {
         assert!(!dst.join(".claude-plugin").exists());
         assert!(!dst.join(".codex-plugin").exists());
         assert!(!dst.join(".agents").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_multi_agent_skill_sync_omits_local_fallback_for_mcp_agents() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-skill-mcp-fallback-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let data_dir = base.join("data");
+        fs::create_dir_all(home.join(".zcode")).unwrap();
+        fs::create_dir_all(home.join(".dsh").join("profiles")).unwrap();
+
+        let store = SevoStore::open_with_home(data_dir.clone(), home.clone()).unwrap();
+        store
+            .create_note("demo", "联调经验", "# 联调经验\n\n优先通过 MCP 读取。\n")
+            .unwrap();
+
+        let res = sync_all_skills_multi_agent_with_home(
+            &data_dir,
+            &home,
+            &store,
+            Some(vec!["zcode".to_string(), "dsh".to_string()]),
+        )
+        .expect("multi-agent sync");
+        assert!(res.project_index_synced >= 1);
+
+        let zcode_md = fs::read_to_string(
+            home.join(".zcode")
+                .join("skills")
+                .join("sevo-demo")
+                .join("SKILL.md"),
+        )
+        .expect("read zcode SKILL.md");
+        assert!(zcode_md.contains("sevo_read"));
+        assert!(!zcode_md.contains("或直接只读查看本地文件"));
+
+        let dsh_md = fs::read_to_string(
+            home.join(".dsh")
+                .join("skills")
+                .join("sevo-demo")
+                .join("SKILL.md"),
+        )
+        .expect("read dsh SKILL.md");
+        assert!(dsh_md.contains("或直接只读查看本地文件"));
 
         let _ = fs::remove_dir_all(&base);
     }

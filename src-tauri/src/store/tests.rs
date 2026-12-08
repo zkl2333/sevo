@@ -1728,7 +1728,9 @@
         assert!(skill_md.contains("## 二、按需查阅目录"));
         assert!(skill_md.contains("修改数据库连接池参数时查阅"));
         assert!(skill_md.contains(&n1.id));
-        assert!(skill_md.contains(&n1.file_path));
+        assert!(skill_md.contains("sevo_read"));
+        assert!(!skill_md.contains("或直接只读查看本地文件"));
+        assert!(!skill_md.contains(&n1.file_path));
 
         let marker_path = skill_md_path
             .parent()
@@ -6085,4 +6087,213 @@
         store.undo_proposal(&prop.id).expect("undo rebased proposal");
         let restored = store.read_note(&note.id).expect("read restored note");
         assert_eq!(restored.content, latest_content);
+    }
+
+    #[test]
+    fn test_purge_ephemeral_probe_usage_on_open_idempotent_and_preserves_hit_count() {
+        let tmp = TempDirGuard::new("purge-probe-usage");
+        let data_dir = tmp.path.join("sevo-data");
+
+        let (unpinned_id, pinned_id) = {
+            let store = SevoStore::open(data_dir.clone()).expect("open store");
+            let unpinned = store
+                .create_note("通用", "探针自净测试笔记", "# 探针自净测试笔记\n\n正文内容。\n")
+                .expect("create unpinned");
+            let pinned = store
+                .create_note("通用", "置顶测试笔记", "# 置顶测试笔记\n\n置顶正文。\n")
+                .expect("create pinned");
+            store
+                .toggle_note_pin(&pinned.id, true)
+                .expect("pin note");
+
+            // 1 real exposure + 2 real reads
+            assert_eq!(
+                store
+                    .record_session_note_exposures(
+                        "real-sess-1",
+                        "/ws/real-project",
+                        &[unpinned.id.clone()]
+                    )
+                    .unwrap(),
+                1
+            );
+            assert!(store
+                .record_session_note_read("real-sess-1", "/ws/real-project", &unpinned.id)
+                .unwrap());
+            assert!(store
+                .record_session_note_read("real-sess-2", "/ws/real-project", &unpinned.id)
+                .unwrap());
+            assert!(store
+                .record_session_note_read("real-sess-1", "/ws/real-project", &pinned.id)
+                .unwrap());
+
+            // Simulate historical dirty probe rows bypassing the new guard (before upgrade)
+            let now = now_str();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                     VALUES (?1, ?2, 'expose', ?3, ?4)",
+                    params![
+                        "probe-win-1",
+                        &unpinned.id,
+                        r"C:\Users\zkl23\AppData\Local\Temp\tspace-quota-rx2les2x",
+                        &now
+                    ],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                     VALUES (?1, ?2, 'expose', ?3, ?4)",
+                    params![
+                        "probe-mac-2",
+                        &unpinned.id,
+                        "/tmp/tspace-quota-xyz123",
+                        &now
+                    ],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                     VALUES (?1, ?2, 'pinned', ?3, ?4)",
+                    params![
+                        "probe-win-1",
+                        &pinned.id,
+                        r"C:\Users\zkl23\AppData\Local\Temp\tspace-quota-rx2les2x",
+                        &now
+                    ],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                     VALUES (?1, ?2, 'read', ?3, ?4)",
+                    params![
+                        "probe-win-read",
+                        &unpinned.id,
+                        "/tmp/tspace-quota-read",
+                        &now
+                    ],
+                )
+                .unwrap();
+            // Inflate exposed_count by 2 to match the 2 dirty expose rows (1 + 2 = 3)
+            store
+                .conn
+                .execute(
+                    "UPDATE notes SET exposed_count = exposed_count + 2 WHERE id = ?1",
+                    params![&unpinned.id],
+                )
+                .unwrap();
+            assert_eq!(store.read_note(&unpinned.id).unwrap().exposed_count, 3);
+            assert_eq!(store.read_note(&unpinned.id).unwrap().hit_count, 2);
+
+            (unpinned.id, pinned.id)
+        };
+
+        // Re-open store: purge_ephemeral_probe_usage must run automatically
+        let reopened = SevoStore::open(data_dir.clone()).expect("reopen store");
+        let u_after = reopened.read_note(&unpinned_id).unwrap();
+        let p_after = reopened.read_note(&pinned_id).unwrap();
+        assert_eq!(u_after.exposed_count, 1, "2 dirty probe exposures must be deducted");
+        assert_eq!(u_after.hit_count, 2, "hit_count must NEVER be altered by probe purge");
+        assert_eq!(p_after.hit_count, 1, "pinned hit_count must remain untouched");
+
+        let remaining_probe_rows: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM note_session_usage WHERE LOWER(REPLACE(cwd, '\\', '/')) LIKE '%tspace-quota-%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_probe_rows, 0);
+        let remaining_real_rows: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM note_session_usage WHERE session_id LIKE 'real-sess-%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_real_rows, 4);
+
+        // Second open is strictly idempotent (zero changes)
+        drop(reopened);
+        let reopened2 = SevoStore::open(data_dir).expect("reopen store 2nd time");
+        assert_eq!(reopened2.purge_ephemeral_probe_usage().unwrap(), 0);
+        assert_eq!(reopened2.read_note(&unpinned_id).unwrap().exposed_count, 1);
+        assert_eq!(reopened2.read_note(&unpinned_id).unwrap().hit_count, 2);
+    }
+
+    #[test]
+    fn test_reconcile_session_note_evidence_claim_and_backfill_exposures_and_reads() {
+        let tmp = TempDirGuard::new("reconcile-evidence");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let cwd = "/ws/sevo-reconcile";
+        let n_read = store
+            .create_note("sevo", "点阅认领测试", "# 点阅认领测试\n\n内容 A。\n")
+            .expect("create n_read");
+        let n_expose = store
+            .create_note("sevo", "曝光认领测试", "# 曝光认领测试\n\n内容 B。\n")
+            .expect("create n_expose");
+        let n_pinned = store
+            .create_note("sevo", "置顶不计曝光", "# 置顶不计曝光\n\n内容 C。\n")
+            .expect("create n_pinned");
+        store
+            .toggle_note_pin(&n_pinned.id, true)
+            .expect("pin");
+
+        // Real-time MCP records under synthetic mcp-* session
+        assert!(store
+            .record_session_note_read("mcp-999", cwd, &n_read.id)
+            .unwrap());
+        assert_eq!(
+            store
+                .record_session_note_exposures("mcp-999", cwd, &[n_expose.id.clone()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.read_note(&n_read.id).unwrap().hit_count, 1);
+        assert_eq!(store.read_note(&n_expose.id).unwrap().exposed_count, 1);
+
+        let now_ms = Local::now().timestamp_millis();
+        let stat = store
+            .reconcile_session_note_evidence(
+                "real-session-42",
+                cwd,
+                &SessionNoteEvidenceInput {
+                    exposed_via_mcp_ids: vec![n_expose.id.clone(), n_pinned.id.clone()],
+                    read_via_mcp_ids: vec![n_read.id.clone()],
+                    // Same note also read directly from disk in same session must NOT double-count
+                    read_file_paths: vec![n_read.file_path.clone()],
+                },
+                Some(now_ms),
+            )
+            .expect("reconcile");
+        assert_eq!(stat.claimed_mcp_reads, 1);
+        assert_eq!(stat.backfilled_reads, 0);
+        assert_eq!(stat.claimed_mcp_exposures, 1);
+        assert_eq!(stat.backfilled_exposures, 0);
+        assert_eq!(store.read_note(&n_read.id).unwrap().hit_count, 1);
+        assert_eq!(store.read_note(&n_expose.id).unwrap().exposed_count, 1);
+        assert_eq!(store.read_note(&n_pinned.id).unwrap().exposed_count, 0);
+
+        // Verify ownership moved from mcp-999 to real-session-42
+        let mcp_left: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM note_session_usage WHERE session_id = 'mcp-999'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mcp_left, 0);
+        let contacts = store.lookup_session_note_contacts(Some("real-session-42"), Some(cwd));
+        assert!(contacts.read_ids.contains(&n_read.id));
+        assert!(contacts.exposed_unread_ids.contains(&n_expose.id));
     }

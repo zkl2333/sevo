@@ -11,8 +11,9 @@ use crate::models::{
     ProjectMappingRecord, ScanSourceStat,
     SourceCursor,
 };
-use crate::store::SevoStore;
+use crate::store::{is_ephemeral_or_internal_cwd, SevoStore};
 use super::*;
+use super::note_evidence::SessionNoteEvidenceCollector;
 use super::signal_extract::{
     decode_file_uri, extract_signals_from_turns, extract_signals_from_turns_with_options,
     file_mtime_and_size, has_nonzero_exit_code, is_session_still_active, open_sqlite_readonly,
@@ -296,6 +297,7 @@ pub(super) fn scan_tspace(
 
         let mut new_processed = start_idx;
         let mut turns = Vec::new();
+        let mut evidence = SessionNoteEvidenceCollector::new(Some(store.data_dir()));
         if !is_internal && start_idx < items.len() {
             for (offset, item) in items[start_idx..].iter().enumerate() {
                 let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -344,6 +346,8 @@ pub(super) fn scan_tspace(
                                 detail: result_text.to_string(),
                             });
                         } else if status.eq_ignore_ascii_case("completed") {
+                            let input_val = item.get("arguments").or_else(|| item.get("input"));
+                            evidence.observe_tool_call(&tool, input_val, Some(result_text), true);
                             turns.push(TurnEvent::ToolOk);
                         }
                     }
@@ -393,6 +397,15 @@ pub(super) fn scan_tspace(
                     .and_then(|opt| opt.clone())
             })
             .or_else(|| bot_session_paths.get(&session_name).cloned());
+
+        if !is_internal && !evidence.is_empty() {
+            let _ = store.reconcile_session_note_evidence(
+                &canonical_thread_id,
+                project_path.as_deref().unwrap_or(""),
+                &evidence.into_input(),
+                Some(mtime_ms),
+            );
+        }
 
         if !turns.is_empty() {
             let allow_user_directives = !(is_delegated_worker || is_bot_work_session);
@@ -571,6 +584,7 @@ pub(super) fn scan_antigravity(
         let mut cur_offset = start_offset;
         let mut last_step = prev_cursor.as_ref().map(|c| c.last_seq).unwrap_or(-1);
         let mut turns = Vec::new();
+        let mut evidence = SessionNoteEvidenceCollector::new(Some(store.data_dir()));
         let mut line_buf = String::new();
         let mut parsed_lines = 0usize;
 
@@ -608,6 +622,7 @@ pub(super) fn scan_antigravity(
             let content = val.get("content").and_then(|v| v.as_str()).unwrap_or("");
             if start_offset == 0 && parsed_lines <= 6 && is_internal_run_text(content) {
                 is_internal = true;
+                evidence.clear();
             }
             if is_internal {
                 continue;
@@ -654,6 +669,18 @@ pub(super) fn scan_antigravity(
                             detail,
                         });
                     } else if status.eq_ignore_ascii_case("DONE") {
+                        if let Some(tool_name) = val
+                            .get("tool_name")
+                            .or_else(|| val.get("tool"))
+                            .or_else(|| val.get("name"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let input_val = val
+                                .get("input")
+                                .or_else(|| val.get("arguments"))
+                                .or_else(|| val.get("args"));
+                            evidence.observe_tool_call(tool_name, input_val, Some(content), true);
+                        }
                         turns.push(TurnEvent::ToolOk);
                     }
                 }
@@ -662,6 +689,14 @@ pub(super) fn scan_antigravity(
         }
 
         let project_path = workspace_map.get(&conv_id).cloned();
+        if !is_internal && !evidence.is_empty() {
+            let _ = store.reconcile_session_note_evidence(
+                &conv_id,
+                project_path.as_deref().unwrap_or(""),
+                &evidence.into_input(),
+                Some(mtime_ms),
+            );
+        }
         if !is_internal && !turns.is_empty() {
             let signals = extract_signals_from_turns(&turns);
             stat.added_clues += persist_signals(
@@ -961,6 +996,7 @@ pub(super) fn scan_cursor(
 
         let mut max_bubble_ts = prev_bubble_ts;
         let mut turns = Vec::new();
+        let mut evidence = SessionNoteEvidenceCollector::new(Some(store.data_dir()));
         for (ts, bid, bval) in raw_bubbles {
             if ts > max_bubble_ts {
                 max_bubble_ts = ts;
@@ -1031,6 +1067,11 @@ pub(super) fn scan_cursor(
                             detail,
                         });
                     } else if status.eq_ignore_ascii_case("completed") {
+                        let input_val = tool_data
+                            .get("params")
+                            .or_else(|| tool_data.get("rawArgs"))
+                            .or_else(|| tool_data.get("input"));
+                        evidence.observe_tool_call(&tool_name, input_val, Some(result_str), true);
                         turns.push(TurnEvent::ToolOk);
                     }
                 } else if let Some(text) = bval
@@ -1043,6 +1084,15 @@ pub(super) fn scan_cursor(
                     });
                 }
             }
+        }
+
+        if !is_internal && !evidence.is_empty() {
+            let _ = store.reconcile_session_note_evidence(
+                &composer_id,
+                project_path.as_deref().unwrap_or(""),
+                &evidence.into_input(),
+                Some(last_updated_at),
+            );
         }
 
         if !is_internal && !turns.is_empty() {
@@ -1327,6 +1377,7 @@ pub(super) fn scan_zcode(
 
         let mut max_seq = prev_seq;
         let mut turns = Vec::new();
+        let mut evidence = SessionNoteEvidenceCollector::new(Some(store.data_dir()));
         let mut real_user_seen = 0usize;
 
         for (msg_id, seq, _tc, mdata) in messages {
@@ -1379,6 +1430,7 @@ pub(super) fn scan_zcode(
                     if real_user_seen <= 3 && is_internal_run_text(&combined) {
                         is_internal = true;
                         turns.clear();
+                        evidence.clear();
                         continue;
                     }
                     turns.push(TurnEvent::User { text: combined });
@@ -1441,6 +1493,8 @@ pub(super) fn scan_zcode(
                                     detail,
                                 });
                             } else if status.eq_ignore_ascii_case("completed") {
+                                let input_val = state.and_then(|s| s.get("input"));
+                                evidence.observe_tool_call(&tool_name, input_val, Some(out_str), true);
                                 turns.push(TurnEvent::ToolOk);
                             }
                         }
@@ -1461,6 +1515,15 @@ pub(super) fn scan_zcode(
         } else {
             Some(raw_dir.as_str())
         };
+
+        if !is_internal && !is_ephemeral_or_internal_cwd(&raw_dir) && !evidence.is_empty() {
+            let _ = store.reconcile_session_note_evidence(
+                &session_id,
+                project_path_opt.unwrap_or(""),
+                &evidence.into_input(),
+                Some(time_updated),
+            );
+        }
 
         if !is_internal && !turns.is_empty() {
             let signals = extract_signals_from_turns(&turns);

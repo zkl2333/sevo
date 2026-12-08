@@ -131,6 +131,19 @@ pub fn normalize_path_for_compare(path: &str) -> String {
     }
 }
 
+/// 统一拦截内部维护目录、配额探针临时目录及 ZCode 临时工作区，避免向 Hook 队列与 note_session_usage 写入噪音记录。
+pub fn is_ephemeral_or_internal_cwd(cwd: &str) -> bool {
+    let norm = cwd.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/.sevo/temp")
+        || norm.contains("/sevo-curator-")
+        || norm.contains("delegation_artifacts")
+        || norm.contains("tspace-quota-")
+        || norm.contains("/.zcode/workspace/")
+        || norm.ends_with("/.zcode/workspace")
+        || norm.contains("/.zcode/tmp/")
+        || norm.ends_with("/.zcode/tmp")
+}
+
 /// Path-boundary-aware prefix check on already compare-normalized paths.
 /// `/foo/bar` matches `/foo/bar` and `/foo/bar/baz`, NEVER `/foo/bar2`.
 pub fn path_matches_prefix(candidate_cmp: &str, prefix_cmp: &str) -> bool {

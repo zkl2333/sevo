@@ -12,6 +12,7 @@ use crate::agent_catalog::{
     delete_custom_agent_record, resolve_agent, resolve_all_agents, save_custom_agent_record,
     CustomAgentInput, HookAdapterKind, McpAdapterKind, MemoryRuleKind, ResolvedAgentSpec,
 };
+pub use crate::store::is_ephemeral_or_internal_cwd;
 use crate::store::{
     normalize_dir_path, truncate_chars, SevoStore,
 };
@@ -368,10 +369,7 @@ fn collect_account_slot_targets(home: &Path, agent_id: &str) -> Vec<AccountSlotT
 // ============================================================================
 
 pub fn is_internal_curator_cwd(cwd: &str) -> bool {
-    let norm = cwd.replace('\\', "/").to_ascii_lowercase();
-    norm.contains("/.sevo/temp")
-        || norm.contains("/sevo-curator-")
-        || norm.contains("delegation_artifacts")
+    is_ephemeral_or_internal_cwd(cwd)
 }
 
 fn is_internal_run_env_with<F>(get_env: F) -> bool
@@ -404,7 +402,7 @@ where
     }
     let payload: Value = serde_json::from_str(stdin_raw.trim()).unwrap_or_else(|_| json!({}));
     let cwd = extract_hook_cwd(&payload);
-    if is_internal_curator_cwd(&cwd) {
+    if is_ephemeral_or_internal_cwd(&cwd) {
         return json!({});
     }
     let transcript_path = extract_hook_transcript(&payload);
@@ -701,7 +699,7 @@ fn format_session_start_output(agent: &str, context_md: &str) -> Value {
 }
 
 pub fn append_hook_event(data_dir: &Path, event: HookEventRecord) -> Result<(), String> {
-    if is_internal_curator_cwd(&event.cwd) {
+    if is_ephemeral_or_internal_cwd(&event.cwd) {
         return Ok(());
     }
     fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
@@ -794,6 +792,38 @@ fn entry_is_sevo_hook(entry: &Value) -> bool {
     false
 }
 
+fn zcode_hook_item_is_sevo(entry: &Value) -> bool {
+    if entry
+        .get("_sevo_managed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(cmd) = entry.get("command").and_then(|v| v.as_str()) {
+        if cmd.to_ascii_lowercase().contains(SEVO_HOOK_TAG) {
+            return true;
+        }
+    }
+    if let Some(arr) = entry.get("hooks").and_then(|v| v.as_array()) {
+        if arr.iter().any(zcode_hook_item_is_sevo) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_sevo_from_zcode_event_array(arr: &mut Vec<Value>) {
+    arr.retain_mut(|group| {
+        if let Some(inner_hooks) = group.get_mut("hooks").and_then(|v| v.as_array_mut()) {
+            inner_hooks.retain(|item| !zcode_hook_item_is_sevo(item));
+            !inner_hooks.is_empty()
+        } else {
+            !zcode_hook_item_is_sevo(group)
+        }
+    });
+}
+
 fn detect_hook_installed(spec: &ResolvedAgentSpec) -> bool {
     let Some(ref hook_path) = spec.hook_config else {
         return false;
@@ -810,6 +840,28 @@ fn detect_hook_installed(spec: &ResolvedAgentSpec) -> bool {
         HookAdapterKind::AntigravityNamed => {
             let root = read_json_object(hook_path);
             root.contains_key(ANTIGRAVITY_HOOK_KEY)
+        }
+        HookAdapterKind::ZCodeConfig => {
+            if !hook_path.is_file() {
+                return false;
+            }
+            let root = read_json_object(hook_path);
+            let Some(hooks) = root.get("hooks").and_then(|v| v.as_object()) else {
+                return false;
+            };
+            if hooks.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
+                return false;
+            }
+            let Some(events) = hooks.get("events").and_then(|v| v.as_object()) else {
+                return false;
+            };
+            ["SessionStart", "Stop"].iter().any(|ev_name| {
+                events
+                    .get(*ev_name)
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().any(zcode_hook_item_is_sevo))
+                    .unwrap_or(false)
+            })
         }
         HookAdapterKind::ClaudeSettings
         | HookAdapterKind::CodexHooks
@@ -1501,6 +1553,70 @@ export const SevoMemoryPlugin = async ({{ directory }}) => ({{\n\
         }
         HookAdapterKind::DshCordisPlugin => {
             toggle_dsh_cordis_plugin(home, hook_path, skills_dir, sevo_mcp_bin, enabled)?;
+        }
+        HookAdapterKind::ZCodeConfig => {
+            let mut root = read_json_object(hook_path);
+            let bin_str = sevo_mcp_bin.to_string_lossy().to_string();
+            let data_dir_str = data_dir.to_string_lossy().to_string();
+            let specs = [("SessionStart", "session-start"), ("Stop", "stop")];
+
+            if enabled {
+                let hooks_val = root
+                    .entry("hooks".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !hooks_val.is_object() {
+                    *hooks_val = Value::Object(Map::new());
+                }
+                let hooks_obj = hooks_val.as_object_mut().unwrap();
+                hooks_obj.insert("enabled".to_string(), json!(true));
+
+                let events_val = hooks_obj
+                    .entry("events".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !events_val.is_object() {
+                    *events_val = Value::Object(Map::new());
+                }
+                let events_obj = events_val.as_object_mut().unwrap();
+
+                for (ev_name, sub_ev) in specs {
+                    let arr_val = events_obj
+                        .entry(ev_name.to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if !arr_val.is_array() {
+                        *arr_val = Value::Array(Vec::new());
+                    }
+                    let arr = arr_val.as_array_mut().unwrap();
+                    strip_sevo_from_zcode_event_array(arr);
+                    arr.push(json!({
+                        "hooks": [
+                            {
+                                "type": "process",
+                                "command": bin_str,
+                                "args": ["--data-dir", data_dir_str, "hook", "zcode", sub_ev],
+                                "enabled": true,
+                                "timeoutMs": 5000
+                            }
+                        ]
+                    }));
+                }
+                write_json_object(hook_path, &root)?;
+            } else if let Some(hooks_obj) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+                if let Some(events_obj) = hooks_obj.get_mut("events").and_then(|v| v.as_object_mut())
+                {
+                    for (ev_name, _) in specs {
+                        if let Some(arr) =
+                            events_obj.get_mut(ev_name).and_then(|v| v.as_array_mut())
+                        {
+                            strip_sevo_from_zcode_event_array(arr);
+                        }
+                    }
+                    events_obj.retain(|k, v| {
+                        !(matches!(k.as_str(), "SessionStart" | "Stop")
+                            && v.as_array().map(|a| a.is_empty()).unwrap_or(false))
+                    });
+                }
+                write_json_object(hook_path, &root)?;
+            }
         }
     }
     Ok(())
@@ -3361,5 +3477,249 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn test_zcode_native_hook_install_idempotent_detect_uninstall_and_output_contract() {
+        let home = temp_dir("zcode-hook-home");
+        let data_dir = temp_dir("zcode-hook-data");
+        let repo_dir = temp_dir("zcode-hook-repo");
+        let cfg_path = home.join(".zcode").join("cli").join("config.json");
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "plugins": { "installed": ["demo-plugin"] },
+                "mcp": {
+                    "servers": {
+                        "codegraph": {
+                            "type": "stdio",
+                            "command": "codegraph",
+                            "args": ["serve", "--mcp"]
+                        }
+                    }
+                },
+                "hooks": {
+                    "enabled": false,
+                    "events": {
+                        "SessionStart": [
+                            {
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": "echo user-session-start",
+                                        "enabled": true
+                                    }
+                                ]
+                            }
+                        ],
+                        "PostToolUse": [
+                            {
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": "echo user-post-tool"
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let sevo_bin = Path::new("/opt/sevo/sevo-mcp");
+        let before = get_agent_hub_state_with_home(&data_dir, &home, sevo_bin, true);
+        let zcode_before = before
+            .agents
+            .iter()
+            .find(|a| a.id == "zcode")
+            .expect("zcode agent");
+        assert!(zcode_before.supports_hooks);
+        assert!(!zcode_before.hook_installed);
+        assert!(!zcode_before.notes.contains('（') && !zcode_before.notes.contains('）'));
+
+        // 1. Install hooks
+        let after_install =
+            toggle_agent_hooks_with_home(&data_dir, &home, sevo_bin, true, "zcode", true)
+                .expect("install zcode hooks");
+        let zcode_after = after_install
+            .agents
+            .iter()
+            .find(|a| a.id == "zcode")
+            .expect("zcode agent");
+        assert!(zcode_after.hook_installed);
+
+        // 2. Re-install must be idempotent
+        let _ = toggle_agent_hooks_with_home(&data_dir, &home, sevo_bin, true, "zcode", true)
+            .expect("idempotent reinstall");
+
+        let cfg_val: Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(cfg_val["plugins"]["installed"][0], "demo-plugin");
+        assert_eq!(cfg_val["mcp"]["servers"]["codegraph"]["command"], "codegraph");
+        assert_eq!(cfg_val["hooks"]["enabled"], json!(true));
+        let ss_arr = cfg_val["hooks"]["events"]["SessionStart"]
+            .as_array()
+            .expect("SessionStart array");
+        // 1 user rule group + 1 Sevo rule group (no duplicate on reinstall)
+        assert_eq!(ss_arr.len(), 2, "SessionStart={ss_arr:?}");
+        assert_eq!(ss_arr[0]["hooks"][0]["command"], "echo user-session-start");
+        let sevo_ss = &ss_arr[1]["hooks"][0];
+        assert_eq!(sevo_ss["type"], "process");
+        assert_eq!(sevo_ss["command"], "/opt/sevo/sevo-mcp");
+        assert_eq!(
+            sevo_ss["args"],
+            json!([
+                "--data-dir",
+                data_dir.to_string_lossy(),
+                "hook",
+                "zcode",
+                "session-start"
+            ])
+        );
+        assert_eq!(sevo_ss["enabled"], json!(true));
+        assert_eq!(sevo_ss["timeoutMs"], json!(5000));
+
+        let stop_arr = cfg_val["hooks"]["events"]["Stop"]
+            .as_array()
+            .expect("Stop array");
+        assert_eq!(stop_arr.len(), 1);
+        assert_eq!(stop_arr[0]["hooks"][0]["type"], "process");
+        assert_eq!(stop_arr[0]["hooks"][0]["args"][4], "stop");
+        // Never register mid-session injection hooks
+        assert!(cfg_val["hooks"]["events"].get("UserPromptSubmit").is_none());
+        assert!(cfg_val["hooks"]["events"].get("PreToolUse").is_none());
+        // Preserve unrelated user events
+        assert_eq!(
+            cfg_val["hooks"]["events"]["PostToolUse"][0]["hooks"][0]["command"],
+            "echo user-post-tool"
+        );
+
+        // 3. Uninstall removes ONLY Sevo items and preserves user hooks, mcp, plugins
+        let after_uninstall =
+            toggle_agent_hooks_with_home(&data_dir, &home, sevo_bin, true, "zcode", false)
+                .expect("uninstall zcode hooks");
+        let zcode_uninstalled = after_uninstall
+            .agents
+            .iter()
+            .find(|a| a.id == "zcode")
+            .expect("zcode agent");
+        assert!(!zcode_uninstalled.hook_installed);
+        let cfg_after: Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(cfg_after["plugins"]["installed"][0], "demo-plugin");
+        assert_eq!(cfg_after["mcp"]["servers"]["codegraph"]["command"], "codegraph");
+        assert_eq!(
+            cfg_after["hooks"]["events"]["SessionStart"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            cfg_after["hooks"]["events"]["SessionStart"][0]["hooks"][0]["command"],
+            "echo user-session-start"
+        );
+        assert!(cfg_after["hooks"]["events"].get("Stop").is_none());
+        assert_eq!(
+            cfg_after["hooks"]["events"]["PostToolUse"][0]["hooks"][0]["command"],
+            "echo user-post-tool"
+        );
+
+        // 4. Stdout contract strictly matches ZCode Zod whitelist
+        let store = SevoStore::open(data_dir.clone()).expect("open store");
+        store
+            .add_project_path("zcode-proj", &repo_dir.to_string_lossy())
+            .expect("bind repo");
+        let note = store
+            .create_note("zcode-proj", "ZCode 约定", "# ZCode 约定\n\n保持清晰接口。\n")
+            .expect("create note");
+        let _ = note;
+
+        let start_payload = json!({
+            "session_id": "zcode-sess-1",
+            "cwd": repo_dir.to_string_lossy(),
+            "hook_event_name": "SessionStart"
+        })
+        .to_string();
+        let start_out = run_hook_command(&data_dir, "zcode", "session-start", &start_payload);
+        let top_keys: Vec<&String> = start_out.as_object().unwrap().keys().collect();
+        assert_eq!(top_keys, vec!["hookSpecificOutput"]);
+        let inner = start_out["hookSpecificOutput"].as_object().unwrap();
+        assert_eq!(inner.len(), 2);
+        assert_eq!(inner["hookEventName"], "SessionStart");
+        assert!(inner["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("ZCode 约定"));
+
+        let stop_out = run_hook_command(&data_dir, "zcode", "stop", &start_payload);
+        assert_eq!(stop_out, json!({}));
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn test_ephemeral_probe_cwd_blocked_at_hook_and_store_layers() {
+        let data_dir = temp_dir("probe-guard-data");
+        let store = SevoStore::open(data_dir.clone()).expect("open store");
+        let note = store
+            .create_note("通用", "全局底线", "# 全局底线\n\n不要混入探针噪音。\n")
+            .expect("create note");
+
+        let probe_cwds = [
+            r"C:/Users/zkl23/AppData/Local/Temp/tspace-quota-rx2les2x",
+            r"C:\Users\zkl23\AppData\Local\Temp\tspace-quota-ABC999",
+            "/tmp/tspace-quota-abc",
+            r"C:\Users\demo\.zcode\workspace\sess-1",
+            "/Users/demo/.zcode/workspace",
+            "/Users/demo/.zcode/tmp/scratch",
+        ];
+
+        for cwd in probe_cwds {
+            assert!(is_ephemeral_or_internal_cwd(cwd), "expected ephemeral: {cwd}");
+            assert!(is_internal_curator_cwd(cwd), "delegate must match: {cwd}");
+
+            let payload = json!({
+                "session_id": "probe-sess",
+                "cwd": cwd
+            })
+            .to_string();
+            assert_eq!(
+                run_hook_command(&data_dir, "zcode", "session-start", &payload),
+                json!({})
+            );
+            assert_eq!(
+                run_hook_command(&data_dir, "zcode", "stop", &payload),
+                json!({})
+            );
+            assert_eq!(
+                store
+                    .record_session_note_pinned("probe-sess", cwd, &[note.id.clone()])
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                store
+                    .record_session_note_exposures("probe-sess", cwd, &[note.id.clone()])
+                    .unwrap(),
+                0
+            );
+            assert!(!store
+                .record_session_note_read("probe-sess", cwd, &note.id)
+                .unwrap());
+        }
+
+        let after = store.read_note(&note.id).unwrap();
+        assert_eq!(after.exposed_count, 0);
+        assert_eq!(after.hit_count, 0);
+        assert!(hook_events_fingerprint(&data_dir).is_none());
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

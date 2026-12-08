@@ -2966,14 +2966,14 @@ impl SevoStore {
                     };
                     if let Ok(rows) = mapped {
                         for (sid, row_cwd) in rows.flatten() {
+                            if is_ephemeral_or_internal_cwd(&row_cwd) {
+                                continue;
+                            }
                             let matched_dir = match bound_dirs {
                                 Some(dirs) if !dirs.is_empty() => {
                                     let cwd_norm = normalize_path_for_compare(&row_cwd);
                                     !cwd_norm.is_empty()
-                                        && dirs.iter().any(|bd| {
-                                            cwd_norm == *bd
-                                                || cwd_norm.starts_with(&format!("{bd}/"))
-                                        })
+                                        && dirs.iter().any(|bd| path_matches_prefix(&cwd_norm, bd))
                                 }
                                 _ => true,
                             };

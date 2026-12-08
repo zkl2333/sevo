@@ -466,12 +466,33 @@ fn handle_tool_call_with_session(
                 limit,
                 false,
             ) {
-                Ok(res) => Ok(tool_ok(json!({
-                    "query": res.query,
-                    "resolvedProject": res.resolved_project,
-                    "items": res.items,
-                    "hint": "以上为精简摘要；选中真正相关的条目后，请调用 sevo_read(note_id) 读取全文。",
-                }))),
+                Ok(res) => {
+                    let cwd_for_recall = project_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(current_process_cwd);
+                    let recalled_ids: Vec<String> = res
+                        .items
+                        .iter()
+                        .filter(|item| !item.pinned)
+                        .map(|item| item.id.clone())
+                        .collect();
+                    if !recalled_ids.is_empty() {
+                        let _ = store.record_session_note_exposures(
+                            session_id,
+                            &cwd_for_recall,
+                            &recalled_ids,
+                        );
+                    }
+                    Ok(tool_ok(json!({
+                        "query": res.query,
+                        "resolvedProject": res.resolved_project,
+                        "items": res.items,
+                        "hint": "以上为精简摘要；选中真正相关的条目后，请调用 sevo_read(note_id) 读取全文。",
+                    })))
+                }
                 Err(err) => Ok(tool_err(err)),
             }
         }
@@ -1899,5 +1920,63 @@ mod tests {
         assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "unsorted ranks: {ranks:?}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_sevo_recall_records_unpinned_exposures_without_incrementing_hit_count() {
+        let tmp = TempDirGuard::new("mcp-recall-expose");
+        let repo_dir = tmp.0.join("recall-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let store = open_test_store(&tmp.0.join("data"));
+        store
+            .add_project_path("recall-proj", &repo_dir.to_string_lossy())
+            .unwrap();
+
+        let pinned = store
+            .create_note(
+                "recall-proj",
+                "置顶部署规范",
+                "# 置顶部署规范\n\n检查 DEPLOY_TOKEN_ALPHA 环境变量。\n",
+            )
+            .unwrap();
+        store.toggle_note_pin(&pinned.id, true).unwrap();
+
+        let normal = store
+            .create_note(
+                "recall-proj",
+                "按需部署排障",
+                "# 按需部署排障\n\n检查 DEPLOY_TOKEN_ALPHA 与发布脚本权限。\n",
+            )
+            .unwrap();
+
+        // Call sevo_recall twice in the same MCP session (without prior sevo_bootstrap)
+        for req_id in [1, 2] {
+            let resp = process_request_with_session(
+                &store,
+                "mcp-recall-only-1",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sevo_recall",
+                        "arguments": {
+                            "query": "DEPLOY_TOKEN_ALPHA 部署",
+                            "project_path": repo_dir.to_string_lossy(),
+                            "limit": 5
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], false);
+        }
+
+        let pinned_after = store.read_note(&pinned.id).unwrap();
+        let normal_after = store.read_note(&normal.id).unwrap();
+        assert_eq!(pinned_after.exposed_count, 0, "pinned note must not increment exposed_count");
+        assert_eq!(pinned_after.hit_count, 0);
+        assert_eq!(normal_after.exposed_count, 1, "sevo_recall must record unpinned exposure once per session");
+        assert_eq!(normal_after.hit_count, 0, "sevo_recall must never increment hit_count");
     }
 }

@@ -2917,3 +2917,242 @@ pnpm test
             crate::store::format_ms_as_local_datetime(c_t3)
         );
     }
+
+    #[test]
+    fn test_zcode_offline_evidence_reconcile_claim_direct_read_and_observation_advance() {
+        let tmp = TestTempDir::new("zcode-evidence-e2e");
+        let data_dir = tmp.path.join("sevo-data");
+        let zcode_root = tmp.path.join(".zcode");
+        let db_path = zcode_root.join("cli").join("db").join("db.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        let repo_dir = tmp.path.join("sevo-demo-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let repo_cwd = repo_dir.to_string_lossy().to_string();
+
+        let store = SevoStore::open(data_dir).expect("open store");
+        store
+            .add_project_path("sevo-demo", &repo_cwd)
+            .expect("bind repo");
+        let note_claim = store
+            .create_note(
+                "sevo-demo",
+                "MCP 认领测试笔记",
+                "# MCP 认领测试笔记\n\n初始规则内容。\n",
+            )
+            .expect("create note_claim");
+        let note_direct = store
+            .create_note(
+                "sevo-demo",
+                "直接读盘回补与观察期笔记",
+                "# 直接读盘回补与观察期笔记\n\n旧版本内容。\n",
+            )
+            .expect("create note_direct");
+
+        // Prepare an auto-applied observing proposal on `note_direct` so we can verify observed_sessions advances
+        let prop = store
+            .submit_change(crate::models::SubmitChangeInput {
+                project: "sevo-demo".to_string(),
+                kind: "修正".to_string(),
+                title: "补充新规则并进入观察期".to_string(),
+                scene: "自动采纳进入观察期".to_string(),
+                note_id: Some(note_direct.id.clone()),
+                before_text: Some("旧版本内容。".to_string()),
+                after_text: "新版本内容。".to_string(),
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .expect("submit proposal")
+            .proposal;
+        let _ = store
+            .approve_proposal_internal(&prop.id, true)
+            .expect("auto approve proposal");
+        let prop_before = store.get_proposal(&prop.id).unwrap();
+        assert_eq!(prop_before.observation_status, "observing");
+        assert_eq!(prop_before.observed_sessions, 0);
+
+        // 1. Real-time MCP sevo_read records hit_count = 1 under synthetic `mcp-123`
+        assert!(store
+            .record_session_note_read("mcp-123", &repo_cwd, &note_claim.id)
+            .unwrap());
+        assert_eq!(store.read_note(&note_claim.id).unwrap().hit_count, 1);
+
+        // Build ZCode db.sqlite with two POSITIVE sessions (zero errors / zero user corrections):
+        // - sess_real: calls mcp__sevo__sevo_read(note_claim.id)
+        // - sess_direct_read: directly calls Read(file_path = note_direct.file_path)
+        let now_ms = chrono::Local::now().timestamp_millis();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                directory TEXT,
+                path TEXT,
+                owner_project_path TEXT,
+                time_created INTEGER,
+                time_updated INTEGER,
+                time_deleted INTEGER
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                sequence INTEGER,
+                time_created INTEGER,
+                data TEXT
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                message_id TEXT,
+                sequence INTEGER,
+                time_created INTEGER,
+                data TEXT
+            );",
+        )
+        .unwrap();
+
+        // Session 1: sess_real calling mcp__sevo__sevo_read
+        conn.execute(
+            "INSERT INTO session (id, parent_id, directory, path, owner_project_path, time_created, time_updated, time_deleted)
+             VALUES (?1, NULL, ?2, ?2, ?2, ?3, ?4, NULL)",
+            params!["sess_real", &repo_cwd, now_ms - 60_000, now_ms - 10_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message (id, session_id, sequence, time_created, data) VALUES (?1, ?2, 1, ?3, ?4)",
+            params!["m1", "sess_real", now_ms - 50_000, r#"{"role":"user"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part (id, message_id, sequence, time_created, data) VALUES (?1, ?2, 1, ?3, ?4)",
+            params!["p1", "m1", now_ms - 50_000, r#"{"type":"text","text":"帮我按规范改下代码"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message (id, session_id, sequence, time_created, data) VALUES (?1, ?2, 2, ?3, ?4)",
+            params!["m2", "sess_real", now_ms - 20_000, r#"{"role":"assistant"}"#],
+        )
+        .unwrap();
+        let mcp_read_part = json!({
+            "type": "tool",
+            "tool": "mcp__sevo__sevo_read",
+            "state": {
+                "status": "completed",
+                "input": { "note_id": note_claim.id },
+                "output": "{}"
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO part (id, message_id, sequence, time_created, data) VALUES (?1, ?2, 1, ?3, ?4)",
+            params!["p2", "m2", now_ms - 20_000, mcp_read_part],
+        )
+        .unwrap();
+
+        // Session 2: sess_direct_read directly using Read tool on note_direct.file_path (no clues!)
+        conn.execute(
+            "INSERT INTO session (id, parent_id, directory, path, owner_project_path, time_created, time_updated, time_deleted)
+             VALUES (?1, NULL, ?2, ?2, ?2, ?3, ?4, NULL)",
+            params!["sess_direct_read", &repo_cwd, now_ms - 40_000, now_ms - 5_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message (id, session_id, sequence, time_created, data) VALUES (?1, ?2, 1, ?3, ?4)",
+            params!["m3", "sess_direct_read", now_ms - 35_000, r#"{"role":"user"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part (id, message_id, sequence, time_created, data) VALUES (?1, ?2, 1, ?3, ?4)",
+            params!["p3", "m3", now_ms - 35_000, r#"{"type":"text","text":"读一下项目笔记"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message (id, session_id, sequence, time_created, data) VALUES (?1, ?2, 2, ?3, ?4)",
+            params!["m4", "sess_direct_read", now_ms - 10_000, r#"{"role":"assistant"}"#],
+        )
+        .unwrap();
+        let direct_read_part = json!({
+            "type": "tool",
+            "tool": "Read",
+            "state": {
+                "status": "completed",
+                "input": { "file_path": note_direct.file_path },
+                "output": "# 直接读盘回补与观察期笔记\n\n新版本内容。\n"
+            }
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO part (id, message_id, sequence, time_created, data) VALUES (?1, ?2, 1, ?3, ?4)",
+            params!["p4", "m4", now_ms - 10_000, direct_read_part],
+        )
+        .unwrap();
+        drop(conn);
+
+        let roots = CollectorRoots {
+            zcode_root: Some(zcode_root.clone()),
+            ..Default::default()
+        };
+
+        // Run scan_zcode round 1
+        let res1 = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["zcode".to_string()]),
+            now_ms,
+        )
+        .expect("zcode scan 1");
+        let zstat1 = res1.sources.iter().find(|s| s.source == "zcode").unwrap();
+        assert_eq!(zstat1.added_clues, 0, "positive sessions produce 0 clues");
+
+        // Verify Test 1: hit_count for note_claim MUST still be 1, and mcp-123 claimed into sess_real
+        assert_eq!(
+            store.read_note(&note_claim.id).unwrap().hit_count,
+            1,
+            "claiming mcp-123 must NEVER double-increment hit_count"
+        );
+        let sess_real_contacts =
+            store.lookup_session_note_contacts(Some("sess_real"), Some(&repo_cwd));
+        assert!(sess_real_contacts.read_ids.contains(&note_claim.id));
+        let mcp_contacts = store.lookup_session_note_contacts(Some("mcp-123"), None);
+        assert!(
+            !mcp_contacts.read_ids.contains(&note_claim.id),
+            "mcp-123 row must have been claimed in-place into sess_real"
+        );
+
+        // Verify Test 3: direct Read of local .md note backfilled hit_count = 1 under sess_direct_read
+        assert_eq!(store.read_note(&note_direct.id).unwrap().hit_count, 1);
+        let direct_contacts =
+            store.lookup_session_note_contacts(Some("sess_direct_read"), Some(&repo_cwd));
+        assert!(direct_contacts.read_ids.contains(&note_direct.id));
+
+        // Verify Test 2: re-scanning (even with updated mtime) is strictly idempotent
+        let conn2 = Connection::open(&db_path).unwrap();
+        conn2
+            .execute(
+                "UPDATE session SET time_updated = ?1 WHERE id = 'sess_real'",
+                params![now_ms + 5_000],
+            )
+            .unwrap();
+        drop(conn2);
+        let _ = scan_sessions_with_roots(
+            &store,
+            &roots,
+            Some(&["zcode".to_string()]),
+            now_ms + 10_000,
+        )
+        .expect("zcode scan 2");
+        assert_eq!(store.read_note(&note_claim.id).unwrap().hit_count, 1);
+        assert_eq!(store.read_note(&note_direct.id).unwrap().hit_count, 1);
+
+        // Verify Test 4: observing proposal advances observed_sessions from 0 to 1
+        let (obs_summary, candidates) = store
+            .refresh_proposal_observations()
+            .expect("refresh observations");
+        assert!(candidates.is_empty());
+        assert_eq!(obs_summary.active_observing_count, 1);
+        let prop_after = store.get_proposal(&prop.id).unwrap();
+        assert_eq!(prop_after.observation_status, "observing");
+        assert_eq!(
+            prop_after.observed_sessions, 1,
+            "ZCode direct-read session must advance observed_sessions"
+        );
+    }

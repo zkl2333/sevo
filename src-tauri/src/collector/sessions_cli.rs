@@ -12,6 +12,7 @@ use crate::models::{
 };
 use crate::store::SevoStore;
 use super::*;
+use super::note_evidence::SessionNoteEvidenceCollector;
 use super::signal_extract::{
     extract_signals_from_turns, file_mtime_and_size, has_nonzero_exit_code, persist_signals,
     prepare_file_session_candidate, TurnEvent,
@@ -185,6 +186,8 @@ pub(super) fn scan_codex(
         let mut cur_offset = start_offset;
         let mut last_ordinal = prev_cursor.as_ref().map(|c| c.last_seq).unwrap_or(-1);
         let mut turns = Vec::new();
+        let mut evidence = SessionNoteEvidenceCollector::new(Some(store.data_dir()));
+        let mut pending_tools: HashMap<String, (String, Option<Value>)> = HashMap::new();
         let mut line_buf = String::new();
         let mut user_msgs_seen = 0usize;
 
@@ -269,6 +272,8 @@ pub(super) fn scan_codex(
                                 if user_msgs_seen <= 3 && is_internal_run_text(&text) {
                                     is_internal = true;
                                     turns.clear();
+                                    evidence.clear();
+                                    pending_tools.clear();
                                     continue;
                                 }
                                 if !text.trim().is_empty() {
@@ -281,14 +286,44 @@ pub(super) fn scan_codex(
                                 }
                             }
                         }
+                        "function_call" | "custom_tool_call" => {
+                            if let (Some(call_id), Some(name)) = (
+                                payload.get("call_id").and_then(|v| v.as_str()),
+                                payload.get("name").and_then(|v| v.as_str()),
+                            ) {
+                                let input_val = payload
+                                    .get("arguments")
+                                    .or_else(|| payload.get("input"))
+                                    .cloned();
+                                pending_tools
+                                    .insert(call_id.to_string(), (name.to_string(), input_val));
+                            }
+                        }
                         "function_call_output" | "custom_tool_call_output" => {
                             let output = extract_codex_tool_output(payload);
                             if has_nonzero_exit_code(&output) {
+                                if let Some(call_id) =
+                                    payload.get("call_id").and_then(|v| v.as_str())
+                                {
+                                    pending_tools.remove(call_id);
+                                }
                                 turns.push(TurnEvent::ToolError {
                                     tool: "codex_cmd".to_string(),
                                     detail: output,
                                 });
                             } else {
+                                if let Some(call_id) =
+                                    payload.get("call_id").and_then(|v| v.as_str())
+                                {
+                                    if let Some((name, input_val)) = pending_tools.remove(call_id) {
+                                        evidence.observe_tool_call(
+                                            &name,
+                                            input_val.as_ref(),
+                                            Some(&output),
+                                            true,
+                                        );
+                                    }
+                                }
                                 turns.push(TurnEvent::ToolOk);
                             }
                         }
@@ -328,6 +363,17 @@ pub(super) fn scan_codex(
                     }
                 }
                 _ => {}
+            }
+        }
+
+        if !is_internal && !evidence.is_empty() {
+            if let Some(sid) = cached_session_id.as_deref() {
+                let _ = store.reconcile_session_note_evidence(
+                    sid,
+                    cached_cwd.as_deref().unwrap_or(""),
+                    &evidence.into_input(),
+                    Some(mtime_ms),
+                );
             }
         }
 
@@ -389,10 +435,20 @@ fn collect_claude_session_files(dir: &Path, out: &mut Vec<(i64, i64, PathBuf)>) 
     }
 }
 
-fn extract_claude_message_content(msg: &Value) -> (String, Vec<String>, bool) {
+struct ClaudeMessageExtract {
+    text: String,
+    tool_errors: Vec<String>,
+    saw_tool_ok: bool,
+    tool_uses: Vec<(String, String, Value)>,
+    ok_tool_results: Vec<(String, String)>,
+}
+
+fn extract_claude_message_content(msg: &Value) -> ClaudeMessageExtract {
     let mut texts = Vec::new();
     let mut tool_errors = Vec::new();
     let mut saw_tool_ok = false;
+    let mut tool_uses = Vec::new();
+    let mut ok_tool_results = Vec::new();
 
     if let Some(content) = msg.get("content") {
         if let Some(s) = content.as_str() {
@@ -408,6 +464,15 @@ fn extract_claude_message_content(msg: &Value) -> (String, Vec<String>, bool) {
                             if !t.trim().is_empty() {
                                 texts.push(t.trim().to_string());
                             }
+                        }
+                    }
+                    "tool_use" => {
+                        if let (Some(id), Some(name)) = (
+                            part.get("id").and_then(|v| v.as_str()),
+                            part.get("name").and_then(|v| v.as_str()),
+                        ) {
+                            let input = part.get("input").cloned().unwrap_or(Value::Null);
+                            tool_uses.push((id.to_string(), name.to_string(), input));
                         }
                     }
                     "tool_result" => {
@@ -432,6 +497,9 @@ fn extract_claude_message_content(msg: &Value) -> (String, Vec<String>, bool) {
                             tool_errors.push(raw);
                         } else {
                             saw_tool_ok = true;
+                            if let Some(tid) = part.get("tool_use_id").and_then(|v| v.as_str()) {
+                                ok_tool_results.push((tid.to_string(), raw));
+                            }
                         }
                     }
                     _ => {}
@@ -440,7 +508,13 @@ fn extract_claude_message_content(msg: &Value) -> (String, Vec<String>, bool) {
         }
     }
 
-    (texts.join("\n"), tool_errors, saw_tool_ok)
+    ClaudeMessageExtract {
+        text: texts.join("\n"),
+        tool_errors,
+        saw_tool_ok,
+        tool_uses,
+        ok_tool_results,
+    }
 }
 
 pub(super) fn scan_claude(
@@ -538,6 +612,8 @@ pub(super) fn scan_claude(
         let mut reader = BufReader::new(file);
         let mut cur_offset = start_offset;
         let mut turns = Vec::new();
+        let mut evidence = SessionNoteEvidenceCollector::new(Some(store.data_dir()));
+        let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
         let mut line_buf = String::new();
         let mut user_msgs_seen = 0usize;
 
@@ -582,31 +658,59 @@ pub(super) fn scan_claude(
                 continue;
             };
             if rec_type == "user" {
-                let (text, tool_errors, saw_tool_ok) = extract_claude_message_content(msg);
-                for err_detail in tool_errors {
+                let extracted = extract_claude_message_content(msg);
+                for err_detail in extracted.tool_errors {
                     turns.push(TurnEvent::ToolError {
                         tool: "claude_tool".to_string(),
                         detail: err_detail,
                     });
                 }
-                if saw_tool_ok {
+                for (tid, raw_out) in extracted.ok_tool_results {
+                    if let Some((name, input_val)) = pending_tools.remove(&tid) {
+                        evidence.observe_tool_call(&name, Some(&input_val), Some(&raw_out), true);
+                    }
+                }
+                if extracted.saw_tool_ok {
                     turns.push(TurnEvent::ToolOk);
                 }
-                if !text.trim().is_empty() {
+                if !extracted.text.trim().is_empty() {
                     user_msgs_seen += 1;
-                    if user_msgs_seen <= 3 && is_internal_run_text(&text) {
+                    if user_msgs_seen <= 3 && is_internal_run_text(&extracted.text) {
                         is_internal = true;
                         turns.clear();
+                        evidence.clear();
+                        pending_tools.clear();
                         continue;
                     }
-                    turns.push(TurnEvent::User { text });
+                    turns.push(TurnEvent::User {
+                        text: extracted.text,
+                    });
                 }
             } else if rec_type == "assistant" {
-                let (text, _, _) = extract_claude_message_content(msg);
-                if !text.trim().is_empty() {
-                    turns.push(TurnEvent::Assistant { text });
+                let extracted = extract_claude_message_content(msg);
+                for (id, name, input_val) in extracted.tool_uses {
+                    pending_tools.insert(id, (name, input_val));
+                }
+                if !extracted.text.trim().is_empty() {
+                    turns.push(TurnEvent::Assistant {
+                        text: extracted.text,
+                    });
                 }
             }
+        }
+
+        if !is_internal && !evidence.is_empty() {
+            let fallback_sid = session_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let sid = cached_session_id.as_deref().unwrap_or(fallback_sid);
+            let _ = store.reconcile_session_note_evidence(
+                sid,
+                cached_cwd.as_deref().unwrap_or(""),
+                &evidence.into_input(),
+                Some(mtime_ms),
+            );
         }
 
         if !is_internal && !turns.is_empty() {
@@ -858,7 +962,8 @@ pub(super) fn scan_dsh(
         }
 
         let mut turns = Vec::new();
-        let mut tool_names: HashMap<String, String> = HashMap::new();
+        let mut evidence = SessionNoteEvidenceCollector::new(Some(store.data_dir()));
+        let mut tool_calls: HashMap<String, (String, Option<Value>)> = HashMap::new();
         let mut parsed_lines = 0usize;
         let mut real_user_seen = 0usize;
 
@@ -898,7 +1003,11 @@ pub(super) fn scan_dsh(
                         data.get("callId").and_then(|v| v.as_str()),
                         data.get("name").and_then(|v| v.as_str()),
                     ) {
-                        tool_names.insert(cid.to_string(), name.to_string());
+                        let input_val = data
+                            .get("arguments")
+                            .or_else(|| data.get("input"))
+                            .cloned();
+                        tool_calls.insert(cid.to_string(), (name.to_string(), input_val));
                     }
                 }
                 continue;
@@ -931,6 +1040,7 @@ pub(super) fn scan_dsh(
                     if real_user_seen <= 3 && is_internal_run_text(&text) {
                         is_internal = true;
                         turns.clear();
+                        evidence.clear();
                         continue;
                     }
                     turns.push(TurnEvent::User { text });
@@ -949,9 +1059,9 @@ pub(super) fn scan_dsh(
                         .or_else(|| data.get("callId"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let tool_name = tool_names
+                    let tool_name = tool_calls
                         .get(call_id)
-                        .cloned()
+                        .map(|(n, _)| n.clone())
                         .unwrap_or_else(|| "dsh_tool".to_string());
                     let text = extract_dsh_text_blocks(msg.get("content"));
                     let is_err_flag = msg
@@ -982,10 +1092,23 @@ pub(super) fn scan_dsh(
                             detail,
                         });
                     } else {
+                        let input_val = tool_calls.get(call_id).and_then(|(_, inp)| inp.as_ref());
+                        evidence.observe_tool_call(&tool_name, input_val, Some(&text), true);
                         turns.push(TurnEvent::ToolOk);
                     }
                 }
                 _ => {}
+            }
+        }
+
+        if !is_internal && !evidence.is_empty() {
+            if let Some(sid) = cached_session_id.as_deref() {
+                let _ = store.reconcile_session_note_evidence(
+                    sid,
+                    cached_cwd.as_deref().unwrap_or(""),
+                    &evidence.into_input(),
+                    Some(mtime_ms),
+                );
             }
         }
 
