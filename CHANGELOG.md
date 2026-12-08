@@ -2,6 +2,14 @@
 
 本文件记录 **Sevo** 各正式版本的面向用户更新日志。发版流水线会自动提取当前版本章节，同步写入 GitHub Release 与应用内更新提示（`latest.json`）。
 
+## [0.8.6] - 2026-12-08
+
+#### ZCode 原生 Hook 适配、探针噪音自净与全通道阅读反馈防重闭环
+- **新增 ZCode 原生 Hook 适配**：支持在 `~/.zcode/cli/config.json` 自动开启 `hooks.enabled` 并以无 Shell 的 `process` 方式注册 `SessionStart` 与 `Stop` 钩子，完整保留既有 MCP、插件与用户自定义 Hook；Windows 与 macOS 均无需经由系统 Shell 转义，开场即可自动注入置顶重点与按需目录。
+- **拦截临时探针噪音并自动清理历史脏曝光**：Hook 与数据库写入入口统一拦截配额探针目录 `tspace-quota-*` 与临时工作区，防止虚刷曝光污染沉睡判断与观察期；升级启动时自动一次性清理库中历史 `tspace-quota-*` 探针行并准确回扣虚增的曝光次数。
+- **收敛已接入 MCP 的 Skill 读盘旁路**：为支持 MCP 的 Harness 同步项目笔记索引 Skill 时，统一引导通过 `sevo_read` 读取全文，不再附带直接读取本地文件的旁路提示，避免模型绕过统计导致点阅漏记；无 MCP 的 Harness 仍保留本地只读兜底。
+- **全扫描器离线回补阅读证据与实时认领防重**：为 `sevo_recall` 补齐非置顶笔记目录曝光，并在 ZCode、Claude Code、Codex、Antigravity、Cursor、TSpace、DSH 会话扫描器中顺手提取确定性的 `sevo_read` / `sevo_bootstrap` / `sevo_recall` 调用及直接读取 `.sevo/*.md` 记录；已通过 MCP 实时记账的会话原地认领为真实会话 ID 绝不重复加数，未记账的旁路读取与无踩坑正向会话自动回补落库，同步打通自动生效提案的观察期推进。
+
 ## [0.8.5] - 2026-12-08
 
 #### 根治提案基线漂移报错、采纳自动语义融合与过期线索安全回炉
