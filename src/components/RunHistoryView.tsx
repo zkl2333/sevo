@@ -7,13 +7,16 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Cpu,
   Filter,
+  HeartPulse,
   History,
   Layers,
   Loader2,
   Radar,
+  ShieldCheck,
   Sparkles,
   Square,
   Zap,
@@ -22,6 +25,8 @@ import type {
   AutomationRunLog,
   AutomationRuntimeState,
   AutomationSettings,
+  RunPipelineStep,
+  RunStepItem,
 } from '../types'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -139,6 +144,88 @@ function runVolume(log: AutomationRunLog): number {
   )
 }
 
+function formatStepDuration(durationMs?: number): string {
+  if (!durationMs || durationMs <= 0) return ''
+  if (durationMs < 1000) return `${durationMs}ms`
+  if (durationMs < 60_000) return `${(durationMs / 1000).toFixed(1)}s`
+  const totalSecs = Math.round(durationMs / 1000)
+  const mins = Math.floor(totalSecs / 60)
+  const rem = totalSecs % 60
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`
+}
+
+function renderStageIcon(stage: string) {
+  switch (stage) {
+    case 'scan':
+      return <Radar className="size-3.5" strokeWidth={1.9} />
+    case 'triage':
+      return <Zap className="size-3.5" strokeWidth={1.9} />
+    case 'audit':
+      return <ShieldCheck className="size-3.5" strokeWidth={1.9} />
+    case 'curate':
+      return <Sparkles className="size-3.5" strokeWidth={1.9} />
+    case 'gate':
+      return <CheckCircle2 className="size-3.5" strokeWidth={1.9} />
+    case 'self_heal':
+      return <HeartPulse className="size-3.5" strokeWidth={1.9} />
+    default:
+      return <Layers className="size-3.5" strokeWidth={1.9} />
+  }
+}
+
+function stepStatusMeta(status: string): {
+  label: string
+  badgeTone: 'emerald' | 'amber' | 'red' | 'zinc'
+  nodeClass: string
+} {
+  switch (status) {
+    case 'ok':
+      return {
+        label: '完成',
+        badgeTone: 'emerald',
+        nodeClass:
+          'border-emerald-500/40 bg-emerald-500/12 text-emerald-600 dark:border-emerald-400/35 dark:bg-emerald-500/15 dark:text-emerald-400',
+      }
+    case 'warn':
+      return {
+        label: '需关注',
+        badgeTone: 'amber',
+        nodeClass:
+          'border-amber-500/45 bg-amber-500/15 text-amber-700 dark:border-amber-400/40 dark:bg-amber-400/15 dark:text-amber-300',
+      }
+    case 'error':
+      return {
+        label: '异常',
+        badgeTone: 'red',
+        nodeClass:
+          'border-red-500/45 bg-red-500/12 text-red-600 dark:border-red-400/40 dark:bg-red-500/15 dark:text-red-400',
+      }
+    default:
+      return {
+        label: '跳过',
+        badgeTone: 'zinc',
+        nodeClass: 'border-border bg-muted text-muted-foreground',
+      }
+  }
+}
+
+function stepItemToneClass(tone?: string): string {
+  switch (tone) {
+    case 'good':
+      return 'bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
+    case 'warn':
+      return 'bg-amber-500/16 text-amber-800 dark:bg-amber-400/15 dark:text-amber-300'
+    case 'bad':
+      return 'bg-red-500/12 text-red-700 dark:bg-red-500/15 dark:text-red-400'
+    case 'info':
+      return 'bg-sky-500/12 text-sky-700 dark:bg-sky-500/15 dark:text-sky-400'
+    default:
+      return 'bg-secondary text-muted-foreground'
+  }
+}
+
+const DEFAULT_VISIBLE_STEP_ITEMS = 4
+
 export function RunHistoryView({
   runtime,
   settings,
@@ -159,6 +246,7 @@ export function RunHistoryView({
   const [filter, setFilter] = useState<RunFilter>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [showRawError, setShowRawError] = useState(false)
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({})
 
   useEffect(() => {
     if (initialSelectedRunId) {
@@ -190,6 +278,7 @@ export function RunHistoryView({
 
   useEffect(() => {
     setShowRawError(false)
+    setExpandedSteps({})
   }, [selectedRun?.id])
 
   const stats = useMemo(() => {
@@ -631,9 +720,9 @@ export function RunHistoryView({
           <div className="lg:col-span-7">
             {selectedRun && (
               <div className="rounded-xl border border-border bg-card p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-5">
-                {/* 详情头部 Hero */}
+                {/* 详情头部 */}
                 <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/70 pb-4">
-                  <div className="min-w-0 space-y-1.5">
+                  <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       {selectedRun.ok ? (
                         <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
@@ -669,156 +758,351 @@ export function RunHistoryView({
                   </div>
                 </div>
 
-                {/* 四阶段产出明细 */}
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-foreground">本轮漏斗产出</span>
-                    {selectedRun.triagedKept + selectedRun.triagedDismissed > 0 && (
-                      <span className="tabular-nums text-muted-foreground">
-                        本轮降噪率{' '}
-                        {Math.round(
-                          (selectedRun.triagedDismissed /
-                            (selectedRun.triagedKept + selectedRun.triagedDismissed)) *
-                            100
-                        )}
-                        %
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                    <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
-                      <div className="text-[11px] text-muted-foreground">被动采集</div>
-                      <div className="mt-1 text-lg font-semibold tabular-nums text-foreground">
-                        {selectedRun.scannedAdded > 0 ? `+${selectedRun.scannedAdded}` : '0'}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-muted-foreground">新增原始线索</div>
-                    </div>
-
-                    <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
-                      <div className="text-[11px] text-muted-foreground">初筛留存</div>
-                      <div className="mt-1 text-lg font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-                        {selectedRun.triagedKept}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-muted-foreground">高价值待提炼</div>
-                    </div>
-
-                    <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
-                      <div className="text-[11px] text-muted-foreground">噪音归档</div>
-                      <div className="mt-1 text-lg font-semibold tabular-nums text-foreground">
-                        {selectedRun.triagedDismissed}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-muted-foreground">自动过滤打扰</div>
-                    </div>
-
-                    <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
-                      <div className="text-[11px] text-muted-foreground">
-                        {(selectedRun.autoAppliedCount ?? 0) > 0 ? '自主生效' : '产出提案'}
-                      </div>
-                      <div
-                        className={clsx(
-                          'mt-1 text-lg font-semibold tabular-nums',
-                          (selectedRun.autoAppliedCount ?? 0) > 0
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : selectedRun.proposalsCreated > 0
-                              ? 'text-amber-600 dark:text-amber-400'
-                              : 'text-foreground'
-                        )}
-                      >
-                        {(selectedRun.autoAppliedCount ?? 0) > 0
-                          ? `+${selectedRun.autoAppliedCount}`
-                          : selectedRun.proposalsCreated > 0
-                            ? `+${selectedRun.proposalsCreated}`
-                            : '0'}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-muted-foreground">
-                        {(selectedRun.autoAppliedCount ?? 0) > 0
-                          ? (selectedRun.gateHeldCount ?? 0) > 0
-                            ? `安全挂起 ${selectedRun.gateHeldCount} 条`
-                            : '已自动落盘并留存快照'
-                          : '等待审阅入库'}
-                      </div>
-                    </div>
-                  </div>
-
-                  {selectedRun.triagedKept + selectedRun.triagedDismissed > 0 && (
-                    <div className="space-y-1.5 pt-1">
-                      <div className="flex h-2 w-full overflow-hidden rounded-full bg-muted">
-                        <div
-                          className="h-full bg-emerald-500 transition-all"
-                          style={{
-                            width: `${
-                              (selectedRun.triagedKept /
-                                (selectedRun.triagedKept + selectedRun.triagedDismissed)) *
-                              100
-                            }%`,
-                          }}
-                        />
-                        <div
-                          className="h-full bg-zinc-400/50 dark:bg-zinc-600"
-                          style={{
-                            width: `${
-                              (selectedRun.triagedDismissed /
-                                (selectedRun.triagedKept + selectedRun.triagedDismissed)) *
-                              100
-                            }%`,
-                          }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                        <span className="inline-flex items-center gap-1.5">
-                          <span className="size-2 rounded-full bg-emerald-500" />
-                          保留高价值 {selectedRun.triagedKept} 条
+                {/* 紧凑指标摘要条与模型概览 */}
+                {(() => {
+                  const triagedTotal = selectedRun.triagedKept + selectedRun.triagedDismissed
+                  const denoisePct =
+                    triagedTotal > 0
+                      ? Math.round((selectedRun.triagedDismissed / triagedTotal) * 100)
+                      : null
+                  const appliedCount = selectedRun.autoAppliedCount ?? 0
+                  const heldCount = selectedRun.gateHeldCount ?? 0
+                  return (
+                    <div className="rounded-lg border border-border/80 bg-muted/30 px-3.5 py-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs tabular-nums">
+                        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                          <span>新采</span>
+                          <strong
+                            className={clsx(
+                              'font-semibold',
+                              selectedRun.scannedAdded > 0
+                                ? 'text-sky-600 dark:text-sky-400'
+                                : 'text-foreground'
+                            )}
+                          >
+                            {selectedRun.scannedAdded > 0 ? `+${selectedRun.scannedAdded}` : '0'}
+                          </strong>
                         </span>
-                        <span className="inline-flex items-center gap-1.5">
-                          <span className="size-2 rounded-full bg-zinc-400/60" />
-                          归档噪音 {selectedRun.triagedDismissed} 条
+                        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                          <span>留存</span>
+                          <strong
+                            className={clsx(
+                              'font-semibold',
+                              selectedRun.triagedKept > 0
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-foreground'
+                            )}
+                          >
+                            {selectedRun.triagedKept}
+                          </strong>
                         </span>
+                        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                          <span>归档</span>
+                          <strong className="font-semibold text-foreground">
+                            {selectedRun.triagedDismissed}
+                          </strong>
+                        </span>
+                        {appliedCount > 0 ? (
+                          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                            <span>生效</span>
+                            <strong className="font-semibold text-emerald-600 dark:text-emerald-400">
+                              +{appliedCount}
+                            </strong>
+                            {heldCount > 0 && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 dark:text-amber-300">
+                                挂起 {heldCount}
+                              </span>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                            <span>提案</span>
+                            <strong
+                              className={clsx(
+                                'font-semibold',
+                                selectedRun.proposalsCreated > 0
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-foreground'
+                              )}
+                            >
+                              {selectedRun.proposalsCreated > 0
+                                ? `+${selectedRun.proposalsCreated}`
+                                : '0'}
+                            </strong>
+                          </span>
+                        )}
+                        {denoisePct !== null && (
+                          <span className="ml-auto text-[11px] font-medium text-emerald-700/85 dark:text-emerald-400/85">
+                            降噪率 {denoisePct}%
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11.5px]">
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                          <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
+                            <Zap className="size-3 shrink-0 text-emerald-500" strokeWidth={1.9} />
+                            <span className="shrink-0">快模型</span>
+                            <span
+                              title={selectedRun.fastEngineUsed || '本轮未调用'}
+                              className="max-w-[14rem] truncate font-mono text-[11px] font-medium text-foreground"
+                            >
+                              {selectedRun.fastEngineUsed || '未调用'}
+                            </span>
+                          </span>
+                          <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
+                            <Sparkles className="size-3 shrink-0 text-amber-500" strokeWidth={1.9} />
+                            <span className="shrink-0">主力</span>
+                            <span
+                              title={selectedRun.qualityEngineUsed || '本轮未调用'}
+                              className="max-w-[14rem] truncate font-mono text-[11px] font-medium text-foreground"
+                            >
+                              {selectedRun.qualityEngineUsed || '未调用'}
+                            </span>
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={onOpenModels}
+                          className="inline-flex shrink-0 cursor-pointer items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+                        >
+                          <Cpu className="size-3" strokeWidth={1.75} />
+                          <span>调整模型配置</span>
+                        </button>
                       </div>
                     </div>
-                  )}
-                </div>
+                  )
+                })()}
 
-                {/* 本轮执行模型信息 */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-foreground">调用模型</span>
-                    <button
-                      type="button"
-                      onClick={onOpenModels}
-                      className="inline-flex cursor-pointer items-center gap-1 text-[11.5px] text-muted-foreground transition-colors hover:text-foreground"
-                    >
-                      <Cpu className="size-3" strokeWidth={1.75} />
-                      <span>调整模型配置</span>
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div className="flex items-center justify-between gap-3 rounded-lg border border-border/75 bg-muted/25 px-3 py-2 text-xs">
-                      <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
-                        <Zap className="size-3.5 text-emerald-500" strokeWidth={1.9} />
-                        <span>快模型</span>
-                      </span>
-                      <span
-                        title={selectedRun.fastEngineUsed || '本轮未调用'}
-                        className="min-w-0 truncate font-mono text-[11.5px] font-medium text-foreground"
-                      >
-                        {selectedRun.fastEngineUsed || '未调用'}
-                      </span>
+                {/* 纵向执行流水线 */}
+                {(() => {
+                  const steps: RunPipelineStep[] = selectedRun.steps ?? []
+                  return (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-foreground">执行流水线</span>
+                        <span className="tabular-nums text-muted-foreground">
+                          {steps.length > 0 ? `${steps.length} 个阶段` : '汇总模式'}
+                        </span>
+                      </div>
+
+                      {steps.length > 0 ? (
+                        <ol className="space-y-2.5">
+                          {steps.map((step, idx) => {
+                            const meta = stepStatusMeta(step.status)
+                            const durationLabel = formatStepDuration(step.durationMs)
+                            const hints = step.contextHints ?? []
+                            const items: RunStepItem[] = step.items ?? []
+                            const stepKey = `${selectedRun.id}:${idx}`
+                            const isExpanded = Boolean(expandedSteps[stepKey])
+                            const visibleItems =
+                              isExpanded || items.length <= DEFAULT_VISIBLE_STEP_ITEMS
+                                ? items
+                                : items.slice(0, DEFAULT_VISIBLE_STEP_ITEMS)
+                            const hiddenCount = Math.max(
+                              0,
+                              items.length - DEFAULT_VISIBLE_STEP_ITEMS
+                            )
+                            const isLast = idx === steps.length - 1
+
+                            return (
+                              <li key={`${step.stage}-${idx}`} className="relative flex gap-3">
+                                <div className="relative flex w-6 shrink-0 flex-col items-center">
+                                  <span
+                                    className={clsx(
+                                      'z-10 mt-0.5 flex size-6 items-center justify-center rounded-full border',
+                                      meta.nodeClass
+                                    )}
+                                  >
+                                    {renderStageIcon(step.stage)}
+                                  </span>
+                                  {!isLast && (
+                                    <span
+                                      aria-hidden="true"
+                                      className="mt-1 w-px flex-1 bg-border/80"
+                                    />
+                                  )}
+                                </div>
+
+                                <div className="min-w-0 flex-1 rounded-lg border border-border/75 bg-background/60 dark:bg-muted/20 px-3.5 py-2.5 space-y-2">
+                                  {/* 阶段首行：标题 + 状态 + 耗时 + 模型与回退 */}
+                                  <div className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1">
+                                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                      <span className="text-[13px] font-medium text-foreground">
+                                        {step.title}
+                                      </span>
+                                      <Badge tone={meta.badgeTone}>{meta.label}</Badge>
+                                      {durationLabel && (
+                                        <span className="text-[11px] tabular-nums text-muted-foreground">
+                                          {durationLabel}
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    {step.engineUsed && (
+                                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                        {step.switchedFrom && (
+                                          <span
+                                            title={`原主用 ${step.switchedFrom} 受限，已切换至 ${step.engineUsed}`}
+                                            className="inline-flex max-w-[16rem] items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-[2px] text-[10.5px] font-medium text-amber-800 dark:bg-amber-400/15 dark:text-amber-300"
+                                          >
+                                            <span className="shrink-0">主用切换</span>
+                                            <span className="truncate font-mono opacity-85">
+                                              {step.switchedFrom}
+                                            </span>
+                                            <ArrowRight
+                                              className="size-2.5 shrink-0"
+                                              strokeWidth={2}
+                                            />
+                                          </span>
+                                        )}
+                                        <span
+                                          title={step.engineUsed}
+                                          className="max-w-[13rem] truncate rounded-md bg-muted/80 px-1.5 py-[2px] font-mono text-[10.5px] text-foreground"
+                                        >
+                                          {step.engineUsed}
+                                        </span>
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  {/* 阶段摘要 */}
+                                  {step.summary && (
+                                    <p
+                                      className={clsx(
+                                        'text-xs leading-5',
+                                        step.status === 'error'
+                                          ? 'text-red-600 dark:text-red-400'
+                                          : 'text-muted-foreground'
+                                      )}
+                                    >
+                                      {step.status === 'error'
+                                        ? cleanRunErrorText(step.summary).clean
+                                        : step.summary}
+                                    </p>
+                                  )}
+
+                                  {/* 上下文标签 */}
+                                  {hints.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="text-[10.5px] font-medium text-muted-foreground/80">
+                                        上下文
+                                      </span>
+                                      {hints.map((hint, hIdx) => (
+                                        <span
+                                          key={hIdx}
+                                          className="inline-flex max-w-full items-center rounded-md bg-muted/75 px-2 py-0.5 text-[11px] leading-4 text-muted-foreground break-words"
+                                        >
+                                          {hint}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {/* 动作明细 */}
+                                  {items.length > 0 && (
+                                    <div className="rounded-md border border-border/55 bg-muted/25 px-2.5 py-2 space-y-1.5">
+                                      <ul className="divide-y divide-border/50">
+                                        {visibleItems.map((item, iIdx) => (
+                                          <li
+                                            key={iIdx}
+                                            className="py-1.5 first:pt-0 last:pb-0 space-y-0.5"
+                                          >
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              <span
+                                                className={clsx(
+                                                  'inline-flex shrink-0 items-center rounded px-1.5 py-[2px] text-[10.5px] leading-none font-medium',
+                                                  stepItemToneClass(item.tone)
+                                                )}
+                                              >
+                                                {item.action}
+                                              </span>
+                                              <span className="min-w-0 flex-1 text-xs font-medium text-foreground break-words">
+                                                {item.title}
+                                              </span>
+                                              {item.project && (
+                                                <span className="shrink-0 rounded bg-secondary/80 px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">
+                                                  {item.project}
+                                                </span>
+                                              )}
+                                            </div>
+                                            {item.detail && (
+                                              <p
+                                                title={item.detail}
+                                                className="line-clamp-2 text-[11.5px] leading-4 text-muted-foreground"
+                                              >
+                                                {item.detail}
+                                              </p>
+                                            )}
+                                          </li>
+                                        ))}
+                                      </ul>
+
+                                      {hiddenCount > 0 && (
+                                        <div className="border-t border-border/50 pt-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setExpandedSteps((prev) => ({
+                                                ...prev,
+                                                [stepKey]: !prev[stepKey],
+                                              }))
+                                            }
+                                            className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+                                          >
+                                            {isExpanded ? (
+                                              <>
+                                                <ChevronUp className="size-3" strokeWidth={2} />
+                                                <span>收起明细</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <ChevronDown className="size-3" strokeWidth={2} />
+                                                <span>展开其余 {hiddenCount} 项</span>
+                                              </>
+                                            )}
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              </li>
+                            )
+                          })}
+                        </ol>
+                      ) : (
+                        <div className="rounded-lg border border-dashed border-border/80 bg-muted/20 px-4 py-3.5 space-y-2">
+                          <p className="text-xs leading-5 text-muted-foreground">
+                            早期记录仅包含汇总计数，新运行的任务将展示完整流水线明细。
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                            {selectedRun.scannedAdded > 0 && (
+                              <Badge tone="sky">旁路采集 +{selectedRun.scannedAdded}</Badge>
+                            )}
+                            {selectedRun.triagedKept + selectedRun.triagedDismissed > 0 && (
+                              <Badge tone="emerald">
+                                快模型初筛 · 留 {selectedRun.triagedKept} / 归{' '}
+                                {selectedRun.triagedDismissed}
+                              </Badge>
+                            )}
+                            {selectedRun.proposalsCreated > 0 && (
+                              <Badge tone="amber">提炼提案 +{selectedRun.proposalsCreated}</Badge>
+                            )}
+                            {(selectedRun.autoAppliedCount ?? 0) > 0 && (
+                              <Badge tone="emerald">
+                                自主生效 +{selectedRun.autoAppliedCount}
+                              </Badge>
+                            )}
+                            {(selectedRun.gateHeldCount ?? 0) > 0 && (
+                              <Badge tone="amber">安全挂起 {selectedRun.gateHeldCount}</Badge>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    <div className="flex items-center justify-between gap-3 rounded-lg border border-border/75 bg-muted/25 px-3 py-2 text-xs">
-                      <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
-                        <Sparkles className="size-3.5 text-amber-500" strokeWidth={1.9} />
-                        <span>主力模型</span>
-                      </span>
-                      <span
-                        title={selectedRun.qualityEngineUsed || '本轮未调用'}
-                        className="min-w-0 truncate font-mono text-[11.5px] font-medium text-foreground"
-                      >
-                        {selectedRun.qualityEngineUsed || '未调用'}
-                      </span>
-                    </div>
-                  </div>
-                </div>
+                  )
+                })()}
 
                 {/* 异常诊断或成功快捷入口 */}
                 {!selectedRun.ok && selectedCleanError && (

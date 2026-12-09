@@ -2584,6 +2584,7 @@
             fast_engine_used: String::new(),
             quality_engine_used: String::new(),
             error: "快模型初筛失败：连接超时".to_string(),
+            steps: Vec::new(),
         };
         store.append_automation_run_log(mk_err_log("r1", "auto", "2026-12-04 20:00:05")).unwrap();
         store.append_automation_run_log(mk_err_log("r2", "auto", "2026-12-04 20:15:05")).unwrap();
@@ -6296,4 +6297,203 @@
         let contacts = store.lookup_session_note_contacts(Some("real-session-42"), Some(cwd));
         assert!(contacts.read_ids.contains(&n_read.id));
         assert!(contacts.exposed_unread_ids.contains(&n_expose.id));
+    }
+
+    #[test]
+    fn test_automation_run_log_steps_persistence_and_compaction() {
+        let tmp = TempDirGuard::new("run-log-steps-compact");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let long_cjk_title = "中文标题测试🚀".repeat(20); // > 80 chars, multi-byte UTF-8
+        let long_cjk_detail = "排障根因详细说明🔥".repeat(30); // > 160 chars
+        let long_cjk_project = "超长项目名称边界🧪".repeat(10); // > 40 chars
+        let long_hint = "参考既有笔记与上下文摘要💡".repeat(15); // > 100 chars
+
+        let many_items: Vec<RunStepItem> = (0..25)
+            .map(|idx| RunStepItem {
+                action: "保留".to_string(),
+                tone: "good".to_string(),
+                title: format!("{idx}-{long_cjk_title}"),
+                detail: long_cjk_detail.clone(),
+                project: long_cjk_project.clone(),
+            })
+            .collect();
+        let many_hints: Vec<String> = (0..9)
+            .map(|idx| format!("hint-{idx}-{long_hint}"))
+            .collect();
+
+        let rich_step = RunPipelineStep {
+            stage: "curate".to_string(),
+            title: "主力模型提炼与合并".to_string(),
+            status: "ok".to_string(),
+            duration_ms: 2345,
+            engine_used: "claude (sonnet-4)".to_string(),
+            switched_from: "codex (gpt-5)".to_string(),
+            summary: "提炼 8 条线索 · 产出 3 项变更".to_string(),
+            context_hints: many_hints,
+            items: many_items,
+        };
+
+        let make_log = |id: &str, step: RunPipelineStep| AutomationRunLog {
+            id: id.to_string(),
+            started_at: "2026-12-09 10:00:00".to_string(),
+            finished_at: "2026-12-09 10:00:05".to_string(),
+            trigger: "auto".to_string(),
+            ok: true,
+            summary: "自主生效 2 项".to_string(),
+            scanned_added: 3,
+            triaged_kept: 2,
+            triaged_dismissed: 1,
+            proposals_created: 2,
+            auto_applied_count: 2,
+            gate_held_count: 0,
+            fast_engine_used: "codex (mini)".to_string(),
+            quality_engine_used: "claude (sonnet-4)".to_string(),
+            error: String::new(),
+            steps: vec![step],
+        };
+
+        // 1. Persist roundtrip + UTF-8 safe truncation + >20 items fold into 21st summary item
+        store
+            .append_automation_run_log(make_log("run-rich", rich_step.clone()))
+            .expect("append rich log");
+        let loaded = store.list_automation_run_logs().expect("list logs");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].steps.len(), 1);
+        let step = &loaded[0].steps[0];
+        assert_eq!(step.stage, "curate");
+        assert_eq!(step.duration_ms, 2345);
+        assert_eq!(step.switched_from, "codex (gpt-5)");
+        assert_eq!(step.context_hints.len(), 6);
+        for h in &step.context_hints {
+            assert!(h.chars().count() <= 100);
+            assert!(h.ends_with('…'));
+        }
+        assert_eq!(step.items.len(), 21);
+        for item in &step.items[..20] {
+            assert!(item.title.chars().count() <= 80);
+            assert!(item.detail.chars().count() <= 160);
+            assert!(item.project.chars().count() <= 40);
+            assert!(item.title.ends_with('…'));
+        }
+        assert_eq!(step.items[20].action, "汇总");
+        assert_eq!(step.items[20].tone, "neutral");
+        assert_eq!(step.items[20].title, "另有 5 项已折叠");
+
+        // 2. Old logs beyond top 30 have steps cleared; list capped at 100
+        let mut logs: Vec<AutomationRunLog> = (0..105)
+            .map(|i| make_log(&format!("run-{i:03}"), rich_step.clone()))
+            .collect();
+        compact_automation_run_logs(&mut logs);
+        assert_eq!(logs.len(), 100);
+        for (idx, log) in logs.iter().enumerate() {
+            if idx < 30 {
+                assert_eq!(log.steps.len(), 1, "top 30 log {idx} should retain steps");
+            } else {
+                assert!(log.steps.is_empty(), "log {idx} beyond 30 must clear steps");
+            }
+        }
+    }
+
+    #[test]
+    fn test_process_autonomous_proposals_detailed_reports_applied_held_and_requeued() {
+        let tmp = TempDirGuard::new("autonomous-gate-detailed");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        // 1. Valid new note proposal -> auto applied ("生效")
+        store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "正常自动生效笔记".to_string(),
+                scene: "短小精炼的新笔记".to_string(),
+                after_text: "# 正常自动生效笔记\n\n- 明确边界与验证命令。\n".to_string(),
+                trigger_hint: Some("修改构建脚本前查阅".to_string()),
+                ..Default::default()
+            })
+            .expect("submit valid proposal");
+
+        // 2. Oversized new note proposal (> AUTO_ADMIT_NEW_NOTE_MAX_CHARS = 750) -> held by gate ("挂起")
+        let huge_body = format!("# 超长门禁挂起笔记\n\n{}", "详细规则说明内容。".repeat(100));
+        store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "超长门禁挂起笔记".to_string(),
+                scene: "超出精炼字数上限".to_string(),
+                after_text: huge_body,
+                trigger_hint: Some("发布前核对".to_string()),
+                force_draft: Some(true),
+                ..Default::default()
+            })
+            .expect("submit oversized proposal");
+
+        // 3. Drifted clue-linked edit proposal -> requeued ("重排")
+        let target_note = store
+            .create_note("sevo", "漂移重排目标笔记", "# 漂移重排目标笔记\n\n当前正文内容。\n")
+            .expect("create target note");
+        let linked_clue = store
+            .insert_collected_clue(
+                "claude",
+                Some("sess-gate-requeue"),
+                None,
+                "sevo",
+                "用户纠正",
+                "漂移重排测试线索",
+                "线索摘要",
+                &[],
+                "当前正文内容",
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "漂移重排提案".to_string(),
+                scene: "目标原文已变动".to_string(),
+                note_id: Some(target_note.id.clone()),
+                before_text: Some("不存在的旧片段".to_string()),
+                after_text: "替换后的新片段".to_string(),
+                force_draft: Some(true),
+                source_clue_ids: Some(vec![linked_clue.id.clone()]),
+                ..Default::default()
+            })
+            .expect("submit drifted proposal");
+
+        let report = store
+            .process_autonomous_proposals_detailed()
+            .expect("process autonomous detailed");
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.held, 1);
+        assert_eq!(report.requeued, 1);
+        assert_eq!(report.items.len(), 3);
+
+        let applied_item = report
+            .items
+            .iter()
+            .find(|i| i.title == "正常自动生效笔记")
+            .expect("applied item");
+        assert_eq!(applied_item.action, "生效");
+        assert_eq!(applied_item.tone, "good");
+        assert_eq!(applied_item.project, "sevo");
+
+        let held_item = report
+            .items
+            .iter()
+            .find(|i| i.title == "超长门禁挂起笔记")
+            .expect("held item");
+        assert_eq!(held_item.action, "挂起");
+        assert_eq!(held_item.tone, "warn");
+        assert!(!held_item.detail.is_empty());
+
+        let requeued_item = report
+            .items
+            .iter()
+            .find(|i| i.title == "漂移重排提案")
+            .expect("requeued item");
+        assert_eq!(requeued_item.action, "重排");
+        assert_eq!(requeued_item.tone, "info");
+        assert!(requeued_item.detail.contains("待提炼队列"));
     }

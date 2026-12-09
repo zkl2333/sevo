@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 
 use crate::collector::{is_task_delegation_or_spec_prompt, INTERNAL_RUN_MARKER};
 use crate::models::{
-    Clue, CurateProgressEvent, CurateResult, DismissalFeedbackItem, Proposal, SplitNotePayload,
-    SubmitChangeInput, TriageProgressEvent, TriageResult,
+    Clue, CurateProgressEvent, CurateResult, DismissalFeedbackItem, Proposal, RunStepItem,
+    SplitNotePayload, SubmitChangeInput, TriageProgressEvent, TriageResult,
 };
 use crate::skill_hub;
 use crate::store::{
@@ -1620,8 +1620,57 @@ pub fn curate_clues_with_cli(
     let mut created_proposal_ids: Vec<String> = Vec::new();
     let mut dismissed_count = 0usize;
     let mut warnings: Vec<String> = Vec::new();
+    let mut step_items: Vec<RunStepItem> = Vec::new();
     if let Some(ref from) = switched_from {
         warnings.push(format!("主用 {from} 受限，已自动切换至 {engine_used}"));
+    }
+
+    let mut context_hints: Vec<String> = Vec::new();
+    context_hints.push(format!("带入 {} 条待提炼线索", batch.len()));
+    let mut batch_projects: Vec<String> = Vec::new();
+    for clue in &batch {
+        let p = clue.project.trim();
+        if !p.is_empty() && !batch_projects.iter().any(|x| x == p) {
+            batch_projects.push(p.to_string());
+        }
+    }
+    if !batch_projects.is_empty() {
+        let proj_text = if batch_projects.len() <= 3 {
+            batch_projects.join("、")
+        } else {
+            format!(
+                "{} 等 {} 个项目",
+                batch_projects[..3].join("、"),
+                batch_projects.len()
+            )
+        };
+        context_hints.push(format!("涉及项目：{proj_text}"));
+    }
+    if !existing_notes.is_empty() {
+        let titles: Vec<&str> = existing_notes
+            .iter()
+            .take(3)
+            .map(|(_, _, title, _, _)| title.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !titles.is_empty() {
+            let note_text = if existing_notes.len() <= 3 {
+                titles.join("、")
+            } else {
+                format!("{} 等 {} 篇", titles.join("、"), existing_notes.len())
+            };
+            context_hints.push(format!("参考既有笔记：{note_text}"));
+        }
+    }
+    if !other_note_catalog.is_empty() {
+        context_hints.push(format!("附带 {} 篇目录防重", other_note_catalog.len()));
+    }
+    if !managed_skills_digest.trim().is_empty() {
+        let skill_count = managed_skills_digest.lines().count();
+        context_hints.push(format!("对照 {skill_count} 个托管 Skills"));
+    }
+    if !repo_docs_digest.trim().is_empty() {
+        context_hints.push("对照绑定仓库文档防重".to_string());
     }
 
     for action in parsed.actions {
@@ -1638,9 +1687,28 @@ pub fn curate_clues_with_cli(
         let decision_norm = action.decision.trim().to_ascii_lowercase();
         match decision_norm.as_str() {
             "dismiss" | "keep" => {
+                let dismiss_reason = if action.reason.trim().is_empty() {
+                    "主力模型判定无需成稿".to_string()
+                } else {
+                    action.reason.trim().to_string()
+                };
                 for cid in valid_cids {
                     if store.dismiss_clue(&cid).is_ok() {
                         dismissed_count += 1;
+                        if let Some(clue) = batch_map.get(cid.as_str()) {
+                            let clue_title = if clue.title.trim().is_empty() {
+                                clue.summary.trim().to_string()
+                            } else {
+                                clue.title.trim().to_string()
+                            };
+                            step_items.push(RunStepItem {
+                                action: "归档".to_string(),
+                                tone: "neutral".to_string(),
+                                title: clue_title,
+                                detail: dismiss_reason.clone(),
+                                project: clue.project.clone(),
+                            });
+                        }
                         processed_ids.insert(cid);
                     }
                 }
@@ -1701,6 +1769,22 @@ pub fn curate_clues_with_cli(
                     (!action.summary_points.is_empty()).then_some(action.summary_points.as_slice()),
                 ) {
                     Ok(prop) => {
+                        let detail = if !prop.summary_points.is_empty() {
+                            prop.summary_points.join("；")
+                        } else {
+                            scene.clone()
+                        };
+                        step_items.push(RunStepItem {
+                            action: if skill_kind == "新增" {
+                                "新建 Skill".to_string()
+                            } else {
+                                "升级 Skill".to_string()
+                            },
+                            tone: "info".to_string(),
+                            title: prop.title.clone(),
+                            detail,
+                            project: prop.project.clone(),
+                        });
                         created_proposal_ids.push(prop.id);
                         for cid in valid_cids {
                             processed_ids.insert(cid);
@@ -1819,6 +1903,7 @@ pub fn curate_clues_with_cli(
                     after_text = norm_after;
                 }
 
+                let chars_before_compress = after_text.chars().count();
                 warnings.extend(auto_compress_note_drafts(
                     &store,
                     engine.as_deref(),
@@ -1831,6 +1916,22 @@ pub fn curate_clues_with_cli(
                     &mut split_note_opt,
                     cancel.as_ref(),
                 ));
+                let was_compressed =
+                    chars_before_compress > after_text.chars().count().saturating_add(40);
+
+                let (step_action, step_tone) = if kind == "清理" {
+                    ("清理笔记", "warn")
+                } else if kind == "新增" {
+                    ("新建笔记", "good")
+                } else if decision_norm == "split_scope" {
+                    ("拆分笔记", "info")
+                } else if decision_norm == "re_route" {
+                    ("迁移项目", "info")
+                } else if was_compressed {
+                    ("精简压缩", "good")
+                } else {
+                    ("合并更新", "good")
+                };
 
                 let make_input = |force_draft: bool| SubmitChangeInput {
                     project: project.clone(),
@@ -1875,6 +1976,18 @@ pub fn curate_clues_with_cli(
                         for w in &res.self_check.warnings {
                             warnings.push(format!("提案《{title}》：{w}"));
                         }
+                        let detail = if !res.proposal.summary_points.is_empty() {
+                            res.proposal.summary_points.join("；")
+                        } else {
+                            scene.clone()
+                        };
+                        step_items.push(RunStepItem {
+                            action: step_action.to_string(),
+                            tone: step_tone.to_string(),
+                            title: res.proposal.title.clone(),
+                            detail,
+                            project: res.proposal.project.clone(),
+                        });
                         created_proposal_ids.push(res.proposal.id);
                         for cid in valid_cids {
                             processed_ids.insert(cid);
@@ -1887,6 +2000,18 @@ pub fn curate_clues_with_cli(
                                 warnings.push(format!(
                                     "提案《{title}》以草稿入库，需人工复核自检项：{first_err}"
                                 ));
+                                let detail = if !res.proposal.summary_points.is_empty() {
+                                    res.proposal.summary_points.join("；")
+                                } else {
+                                    scene.clone()
+                                };
+                                step_items.push(RunStepItem {
+                                    action: step_action.to_string(),
+                                    tone: step_tone.to_string(),
+                                    title: res.proposal.title.clone(),
+                                    detail,
+                                    project: res.proposal.project.clone(),
+                                });
                                 created_proposal_ids.push(res.proposal.id);
                                 for cid in valid_cids {
                                     processed_ids.insert(cid);
@@ -1913,6 +2038,8 @@ pub fn curate_clues_with_cli(
         switched_from,
         created_proposal_ids,
         warnings,
+        context_hints,
+        step_items,
     })
 }
 
@@ -2122,6 +2249,7 @@ pub fn triage_pending_clues_with_progress(
         .filter(|s| !s.is_empty() && *s != "全部");
 
     let mut pre_dismissed_count = 0usize;
+    let mut pre_step_items: Vec<RunStepItem> = Vec::new();
     let batch: Vec<Clue> = match clue_ids {
         Some(ref ids) if !ids.is_empty() => {
             let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
@@ -2159,6 +2287,18 @@ pub fn triage_pending_clues_with_progress(
                         .unwrap_or(false)
                     {
                         pre_dismissed_count += 1;
+                        let title = if c.title.trim().is_empty() {
+                            c.summary.trim().to_string()
+                        } else {
+                            c.title.trim().to_string()
+                        };
+                        pre_step_items.push(RunStepItem {
+                            action: "归档".to_string(),
+                            tone: "neutral".to_string(),
+                            title,
+                            detail: "派生子会话派单或规格说明".to_string(),
+                            project: c.project.clone(),
+                        });
                     }
                     continue;
                 }
@@ -2191,6 +2331,11 @@ pub fn triage_pending_clues_with_progress(
                 engine_used: "rule-filter".to_string(),
                 switched_from: None,
                 warnings: Vec::new(),
+                context_hints: vec![
+                    format!("输入 {pre_dismissed_count} 条待初筛线索"),
+                    "前置规则过滤直接归档".to_string(),
+                ],
+                step_items: pre_step_items,
             });
         }
         return Err("当前没有未初筛的待处理线索".to_string());
@@ -2384,13 +2529,46 @@ pub fn triage_pending_clues_with_progress(
         }
     };
 
-    let valid_ids: HashSet<&str> = batch.iter().map(|c| c.id.as_str()).collect();
+    let batch_map: HashMap<&str, &Clue> = batch.iter().map(|c| (c.id.as_str(), c)).collect();
+    let valid_ids: HashSet<&str> = batch_map.keys().copied().collect();
     let mut handled: HashSet<String> = HashSet::new();
     let mut kept_count = 0usize;
     let mut dismissed_count = 0usize;
     let mut warnings = Vec::new();
+    let mut step_items = pre_step_items;
     if let Some(ref from) = switched_from {
         warnings.push(format!("主用 {from} 受限，已自动切换至 {engine_used}"));
+    }
+
+    let mut context_hints: Vec<String> = Vec::new();
+    context_hints.push(format!(
+        "输入 {} 条待初筛线索",
+        batch.len() + pre_dismissed_count
+    ));
+    let mut batch_clue_projects: Vec<String> = Vec::new();
+    for c in &batch {
+        let p = c.project.trim();
+        if !p.is_empty() && !batch_clue_projects.iter().any(|x| x == p) {
+            batch_clue_projects.push(p.to_string());
+        }
+    }
+    if !batch_clue_projects.is_empty() {
+        let proj_text = if batch_clue_projects.len() <= 3 {
+            batch_clue_projects.join("、")
+        } else {
+            format!(
+                "{} 等 {} 个项目",
+                batch_clue_projects[..3].join("、"),
+                batch_clue_projects.len()
+            )
+        };
+        context_hints.push(format!("覆盖项目：{proj_text}"));
+    }
+    if !existing_index.is_empty() {
+        context_hints.push(format!("对照 {} 篇既有笔记索引", existing_index.len()));
+    }
+    if !skills_index.is_empty() {
+        context_hints.push(format!("对照 {} 个托管 Skills", skills_index.len()));
     }
 
     for dec in parsed.decisions {
@@ -2435,6 +2613,17 @@ pub fn triage_pending_clues_with_progress(
         } else {
             rel_note_id
         };
+        let clue_opt = batch_map.get(cid).copied();
+        let clue_title = clue_opt
+            .map(|c| {
+                if c.title.trim().is_empty() {
+                    c.summary.trim().to_string()
+                } else {
+                    c.title.trim().to_string()
+                }
+            })
+            .unwrap_or_else(|| cid.to_string());
+        let clue_project = clue_opt.map(|c| c.project.clone()).unwrap_or_default();
         match verdict.as_str() {
             "keep" => {
                 let prio = if dec.priority == 0 { 3 } else { dec.priority.clamp(1, 5) };
@@ -2447,6 +2636,13 @@ pub fn triage_pending_clues_with_progress(
                     &rel_skill_slug,
                 )? {
                     kept_count += 1;
+                    step_items.push(RunStepItem {
+                        action: "保留".to_string(),
+                        tone: "good".to_string(),
+                        title: clue_title,
+                        detail: reason.clone(),
+                        project: clue_project,
+                    });
                 }
             }
             "dismiss" => {
@@ -2459,6 +2655,13 @@ pub fn triage_pending_clues_with_progress(
                     &rel_skill_slug,
                 )? {
                     dismissed_count += 1;
+                    step_items.push(RunStepItem {
+                        action: "归档".to_string(),
+                        tone: "neutral".to_string(),
+                        title: clue_title,
+                        detail: reason.clone(),
+                        project: clue_project,
+                    });
                 }
             }
             other => {
@@ -2509,6 +2712,8 @@ pub fn triage_pending_clues_with_progress(
         engine_used,
         switched_from,
         warnings,
+        context_hints,
+        step_items,
     })
 }
 

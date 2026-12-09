@@ -29,13 +29,14 @@ use crate::models::{
     CuratorEngineTestResult, CuratorModelOption, DiscoveredRepo, DropClueInput, EngineCooldownInfo,
     ImportFileInput, IngestState, NoteDetail, NoteRevision, NoteSummary, Overview, P2pState,
     PairingTicketInfo, ProjectOrganizePlan, ProjectRuleGroup, Proposal, PublishResult,
-    RsiHealthReport, SanitizeCluesResult, ScanSessionsResult, SelfCheckResult, SelfHealResult,
-    SkillSyncState, SyncPeerResult, TeamInboxItem, TeamState, TriageResult,
+    RsiHealthReport, RunPipelineStep, RunStepItem, SanitizeCluesResult, ScanSessionsResult,
+    SelfCheckResult, SelfHealResult, SkillSyncState, SyncPeerResult, TeamInboxItem, TeamState,
+    TriageResult,
 };
 use crate::p2p::P2pManager;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use crate::store::normalize_dir_path;
-use crate::store::{resolve_data_dir, SevoStore};
+use crate::store::{humanize_clue_source, resolve_data_dir, SevoStore};
 
 pub(crate) fn compute_automation_backoff_secs(consecutive_failures: u32) -> u64 {
     match consecutive_failures {
@@ -1203,6 +1204,7 @@ async fn triage_clues(
 ) -> Result<TriageResult, String> {
     let data_dir = state.data_dir.clone();
     let started_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let triage_t0 = std::time::Instant::now();
     let run_key = run_id
         .as_deref()
         .map(str::trim)
@@ -1253,6 +1255,7 @@ async fn triage_clues(
         .finish_manual_task(&app, &state.store, claimed);
 
     let final_res = res?;
+    let triage_duration_ms = triage_t0.elapsed().as_millis() as u64;
     let finished_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let cancelled = cancel_flag.load(Ordering::SeqCst);
     let log_entry = match &final_res {
@@ -1264,12 +1267,12 @@ async fn triage_clues(
             ok: true,
             summary: if r.switched_from.is_some() {
                 format!(
-                    "手动初筛 {} 条（留 {} / 归 {}） · 主用受限已切备用",
+                    "手动初筛 {} 条 · 留 {} / 归 {} · 主用受限已切备用",
                     r.scanned_count, r.kept_count, r.dismissed_count
                 )
             } else {
                 format!(
-                    "手动初筛 {} 条（留 {} / 归 {}）",
+                    "手动初筛 {} 条 · 留 {} / 归 {}",
                     r.scanned_count, r.kept_count, r.dismissed_count
                 )
             },
@@ -1282,6 +1285,20 @@ async fn triage_clues(
             fast_engine_used: r.engine_used.clone(),
             quality_engine_used: String::new(),
             error: String::new(),
+            steps: vec![RunPipelineStep {
+                stage: "triage".to_string(),
+                title: "快模型初筛".to_string(),
+                status: "ok".to_string(),
+                duration_ms: triage_duration_ms,
+                engine_used: r.engine_used.clone(),
+                switched_from: r.switched_from.clone().unwrap_or_default(),
+                summary: format!(
+                    "处理 {} 条线索 · 保留 {} 条 · 归档 {} 条",
+                    r.scanned_count, r.kept_count, r.dismissed_count
+                ),
+                context_hints: r.context_hints.clone(),
+                items: r.step_items.clone(),
+            }],
         }),
         Err(err) if !cancelled && !curator::is_busy_conflict_error(err) => Some(AutomationRunLog {
             id: format!("run-{}", chrono::Local::now().timestamp_millis()),
@@ -1299,6 +1316,17 @@ async fn triage_clues(
             fast_engine_used: String::new(),
             quality_engine_used: String::new(),
             error: err.clone(),
+            steps: vec![RunPipelineStep {
+                stage: "triage".to_string(),
+                title: "快模型初筛".to_string(),
+                status: "error".to_string(),
+                duration_ms: triage_duration_ms,
+                engine_used: String::new(),
+                switched_from: String::new(),
+                summary: err.clone(),
+                context_hints: Vec::new(),
+                items: Vec::new(),
+            }],
         }),
         _ => None,
     };
@@ -1330,6 +1358,7 @@ async fn curate_clues(
 ) -> Result<CurateResult, String> {
     let data_dir = state.data_dir.clone();
     let started_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let curate_t0 = std::time::Instant::now();
     let run_id = run_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1379,6 +1408,7 @@ async fn curate_clues(
         .finish_manual_task(&app, &state.store, claimed);
 
     let result = result?;
+    let curate_duration_ms = curate_t0.elapsed().as_millis() as u64;
     let finished_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let cancelled = cancel_flag.load(Ordering::SeqCst);
     let log_entry = match &result {
@@ -1415,6 +1445,27 @@ async fn curate_clues(
             fast_engine_used: String::new(),
             quality_engine_used: r.engine_used.clone(),
             error: String::new(),
+            steps: vec![RunPipelineStep {
+                stage: "curate".to_string(),
+                title: "主力模型提炼与合并".to_string(),
+                status: "ok".to_string(),
+                duration_ms: curate_duration_ms,
+                engine_used: r.engine_used.clone(),
+                switched_from: r.switched_from.clone().unwrap_or_default(),
+                summary: if r.created_proposal_count > 0 {
+                    format!(
+                        "处理 {} 条线索 · 生成 {} 条提案 · 归档 {} 条",
+                        r.processed_count, r.created_proposal_count, r.dismissed_count
+                    )
+                } else {
+                    format!(
+                        "处理 {} 条线索 · 归档 {} 条无需成稿",
+                        r.processed_count, r.dismissed_count
+                    )
+                },
+                context_hints: r.context_hints.clone(),
+                items: r.step_items.clone(),
+            }],
         }),
         Err(err) if !cancelled && !curator::is_busy_conflict_error(err) => Some(AutomationRunLog {
             id: format!("run-{}", chrono::Local::now().timestamp_millis()),
@@ -1432,6 +1483,17 @@ async fn curate_clues(
             fast_engine_used: String::new(),
             quality_engine_used: String::new(),
             error: err.clone(),
+            steps: vec![RunPipelineStep {
+                stage: "curate".to_string(),
+                title: "主力模型提炼与合并".to_string(),
+                status: "error".to_string(),
+                duration_ms: curate_duration_ms,
+                engine_used: String::new(),
+                switched_from: String::new(),
+                summary: err.clone(),
+                context_hints: Vec::new(),
+                items: Vec::new(),
+            }],
         }),
         _ => None,
     };
@@ -2184,15 +2246,35 @@ pub fn run() {
                             let mut run_error = String::new();
                             let mut busy_yielded = false;
 
-                            let run_autonomous_gate = |store_ref: &Arc<Mutex<SevoStore>>,
-                                                       app_ref: &tauri::AppHandle,
-                                                       applied_acc: &mut usize,
-                                                       held_acc: &mut usize| {
+                            let mut triage_step: Option<RunPipelineStep> = None;
+                            let mut audit_step: Option<RunPipelineStep> = None;
+                            let mut curate_step: Option<RunPipelineStep> = None;
+                            let mut self_heal_step: Option<RunPipelineStep> = None;
+
+                            let mut gate_duration_ms = 0u64;
+                            let mut gate_requeued_count = 0usize;
+                            let mut gate_items: Vec<RunStepItem> = Vec::new();
+
+                            let push_unique_hint = |hints: &mut Vec<String>, hint: String| {
+                                let trimmed = hint.trim();
+                                if !trimmed.is_empty() && !hints.iter().any(|h| h == trimmed) {
+                                    hints.push(trimmed.to_string());
+                                }
+                            };
+
+                            let mut run_autonomous_gate = |store_ref: &Arc<Mutex<SevoStore>>,
+                                                           app_ref: &tauri::AppHandle,
+                                                           applied_acc: &mut usize,
+                                                           held_acc: &mut usize| {
+                                let t0 = std::time::Instant::now();
                                 if let Ok(guard) = store_ref.lock() {
-                                    if let Ok((applied, held)) = guard.process_autonomous_proposals() {
-                                        *applied_acc += applied;
-                                        *held_acc += held;
-                                        if applied > 0 || held > 0 {
+                                    if let Ok(report) = guard.process_autonomous_proposals_detailed() {
+                                        gate_duration_ms += t0.elapsed().as_millis() as u64;
+                                        *applied_acc += report.applied;
+                                        *held_acc += report.held;
+                                        gate_requeued_count += report.requeued;
+                                        gate_items.extend(report.items);
+                                        if report.applied > 0 || report.held > 0 || report.requeued > 0 {
                                             let _ = app_ref.emit("sevo:refresh", "auto");
                                         }
                                     }
@@ -2200,13 +2282,14 @@ pub fn run() {
                             };
 
                             // 阶段 1：扫描本机线索（scan_event 刚扫过则跳过重复扫描）
-                            if trigger != "scan_event" {
+                            let scan_step: Option<RunPipelineStep> = if trigger != "scan_event" {
                                 automation_bg.update_and_emit(&auto_app, &store_auto, |rt| {
                                     rt.running = true;
                                     rt.phase = "scanning".to_string();
                                     rt.detail = "正在扫描本机会话线索…".to_string();
                                     rt.last_error.clear();
                                 });
+                                let scan_t0 = std::time::Instant::now();
                                 let scan_dir = data_dir_auto.clone();
                                 match tauri::async_runtime::spawn_blocking(move || {
                                     collector::scan_sessions_with_options(
@@ -2218,13 +2301,81 @@ pub fn run() {
                                 .await
                                 {
                                     Ok(Ok(scan)) => {
+                                        let elapsed_ms = scan_t0.elapsed().as_millis() as u64;
                                         scanned_added = scan.total_added;
+                                        let total_sources = scan.sources.len();
+                                        let total_files: usize =
+                                            scan.sources.iter().map(|s| s.scanned_files).sum();
+                                        let items: Vec<RunStepItem> = scan
+                                            .sources
+                                            .iter()
+                                            .filter(|s| s.added_clues > 0)
+                                            .map(|s| RunStepItem {
+                                                action: "新采".to_string(),
+                                                tone: "info".to_string(),
+                                                title: humanize_clue_source(&s.source),
+                                                detail: format!(
+                                                    "新增 {} 条线索 · 扫描 {} 个文件",
+                                                    s.added_clues, s.scanned_files
+                                                ),
+                                                project: String::new(),
+                                            })
+                                            .collect();
+                                        let summary = if scanned_added > 0 {
+                                            format!(
+                                                "新采 {scanned_added} 条原始线索，来自 {} 个来源",
+                                                items.len()
+                                            )
+                                        } else {
+                                            "扫描完成，暂无新增线索".to_string()
+                                        };
                                         if scanned_added > 0 {
                                             let _ = auto_app.emit("sevo:refresh", "auto");
                                         }
+                                        Some(RunPipelineStep {
+                                            stage: "scan".to_string(),
+                                            title: "旁路采集".to_string(),
+                                            status: "ok".to_string(),
+                                            duration_ms: elapsed_ms,
+                                            engine_used: String::new(),
+                                            switched_from: String::new(),
+                                            summary,
+                                            context_hints: vec![format!(
+                                                "扫描 {total_sources} 个来源 · {total_files} 个会话文件"
+                                            )],
+                                            items,
+                                        })
                                     }
-                                    Ok(Err(e)) => run_error = format!("采集失败：{e}"),
-                                    Err(e) => run_error = format!("采集任务异常：{e}"),
+                                    Ok(Err(e)) => {
+                                        let elapsed_ms = scan_t0.elapsed().as_millis() as u64;
+                                        run_error = format!("采集失败：{e}");
+                                        Some(RunPipelineStep {
+                                            stage: "scan".to_string(),
+                                            title: "旁路采集".to_string(),
+                                            status: "error".to_string(),
+                                            duration_ms: elapsed_ms,
+                                            engine_used: String::new(),
+                                            switched_from: String::new(),
+                                            summary: run_error.clone(),
+                                            context_hints: Vec::new(),
+                                            items: Vec::new(),
+                                        })
+                                    }
+                                    Err(e) => {
+                                        let elapsed_ms = scan_t0.elapsed().as_millis() as u64;
+                                        run_error = format!("采集任务异常：{e}");
+                                        Some(RunPipelineStep {
+                                            stage: "scan".to_string(),
+                                            title: "旁路采集".to_string(),
+                                            status: "error".to_string(),
+                                            duration_ms: elapsed_ms,
+                                            engine_used: String::new(),
+                                            switched_from: String::new(),
+                                            summary: run_error.clone(),
+                                            context_hints: Vec::new(),
+                                            items: Vec::new(),
+                                        })
+                                    }
                                 }
                             } else {
                                 automation_bg.update_and_emit(&auto_app, &store_auto, |rt| {
@@ -2233,7 +2384,18 @@ pub fn run() {
                                     rt.detail = "检测到新线索，正在唤醒快模型初筛…".to_string();
                                     rt.last_error.clear();
                                 });
-                            }
+                                Some(RunPipelineStep {
+                                    stage: "scan".to_string(),
+                                    title: "旁路采集".to_string(),
+                                    status: "skipped".to_string(),
+                                    duration_ms: 0,
+                                    engine_used: String::new(),
+                                    switched_from: String::new(),
+                                    summary: "由新线索事件直接唤醒，跳过重复扫描".to_string(),
+                                    context_hints: Vec::new(),
+                                    items: Vec::new(),
+                                })
+                            };
 
                             // 阶段 2：快模型分批清仓初筛（full_pipeline / autonomous / 手动立即整理）
                             let should_triage = run_error.is_empty()
@@ -2243,6 +2405,13 @@ pub fn run() {
                                     || trigger == "manual");
                             if should_triage {
                                 let max_batches = settings.max_triage_batches_per_run.clamp(1, 20);
+                                let mut triage_duration_ms = 0u64;
+                                let mut triage_batches = 0usize;
+                                let mut triage_hints: Vec<String> = Vec::new();
+                                let mut triage_items: Vec<RunStepItem> = Vec::new();
+                                let mut triage_switched_from = String::new();
+                                let mut triage_error = String::new();
+
                                 for batch_idx in 1..=max_batches {
                                     if cancel_flag.load(Ordering::SeqCst) {
                                         pause_note = "已手动停止本轮流水线".to_string();
@@ -2268,6 +2437,7 @@ pub fn run() {
                                             "快模型初筛第 {batch_idx}/{max_batches} 批 · 剩余 {remaining_untriaged} 条"
                                         );
                                     });
+                                    let batch_t0 = std::time::Instant::now();
                                     let triage_dir = data_dir_auto.clone();
                                     let flag_for_batch = cancel_flag.clone();
                                     match tauri::async_runtime::spawn_blocking(move || {
@@ -2282,37 +2452,78 @@ pub fn run() {
                                     .await
                                     {
                                         Ok(Ok(res)) => {
+                                            triage_duration_ms += batch_t0.elapsed().as_millis() as u64;
+                                            triage_batches += 1;
                                             triaged_kept += res.kept_count;
                                             triaged_dismissed += res.dismissed_count;
                                             if !res.engine_used.is_empty() {
                                                 fast_engine_used = res.engine_used;
                                             }
-                                            if res.switched_from.is_some() {
+                                            if let Some(from) = res.switched_from {
                                                 fallback_switched = true;
+                                                if triage_switched_from.is_empty() {
+                                                    triage_switched_from = from;
+                                                }
                                             }
+                                            for h in res.context_hints {
+                                                push_unique_hint(&mut triage_hints, h);
+                                            }
+                                            triage_items.extend(res.step_items);
                                             let _ = auto_app.emit("sevo:refresh", "auto");
                                             if res.kept_count == 0 && res.dismissed_count == 0 {
                                                 break;
                                             }
                                         }
                                         Ok(Err(e)) => {
+                                            triage_duration_ms += batch_t0.elapsed().as_millis() as u64;
                                             if cancel_flag.load(Ordering::SeqCst) {
                                                 pause_note = "已手动停止本轮流水线".to_string();
                                             } else if curator::is_busy_conflict_error(&e) {
                                                 busy_yielded = true;
                                             } else {
                                                 run_error = format!("快模型初筛失败：{e}");
+                                                triage_error = run_error.clone();
                                             }
                                             break;
                                         }
                                         Err(e) => {
+                                            triage_duration_ms += batch_t0.elapsed().as_millis() as u64;
                                             run_error = format!("快模型初筛任务异常：{e}");
+                                            triage_error = run_error.clone();
                                             break;
                                         }
                                     }
                                     if batch_idx < max_batches && !cancel_flag.load(Ordering::SeqCst) {
                                         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                                     }
+                                }
+
+                                if triage_batches > 0 || !triage_error.is_empty() {
+                                    if triage_batches > 1 {
+                                        triage_hints.insert(0, format!("分 {triage_batches} 批处理"));
+                                    }
+                                    let total_triaged = triaged_kept + triaged_dismissed;
+                                    triage_step = Some(RunPipelineStep {
+                                        stage: "triage".to_string(),
+                                        title: "快模型初筛".to_string(),
+                                        status: if !triage_error.is_empty() {
+                                            "error".to_string()
+                                        } else {
+                                            "ok".to_string()
+                                        },
+                                        duration_ms: triage_duration_ms,
+                                        engine_used: fast_engine_used.clone(),
+                                        switched_from: triage_switched_from,
+                                        summary: if !triage_error.is_empty() {
+                                            triage_error
+                                        } else {
+                                            format!(
+                                                "处理 {total_triaged} 条线索 · 保留 {triaged_kept} 条 · 归档 {triaged_dismissed} 条"
+                                            )
+                                        },
+                                        context_hints: triage_hints,
+                                        items: triage_items,
+                                    });
                                 }
                             }
 
@@ -2342,6 +2553,7 @@ pub fn run() {
                                     rt.phase = "curating".to_string();
                                     rt.detail = "正在复核近期自动变更实战效果…".to_string();
                                 });
+                                let audit_t0 = std::time::Instant::now();
                                 let audit_dir = data_dir_auto.clone();
                                 let flag_for_audit = cancel_flag.clone();
                                 if let Ok(Ok(audit_res)) =
@@ -2354,7 +2566,11 @@ pub fn run() {
                                     })
                                     .await
                                 {
+                                    let audit_duration_ms = audit_t0.elapsed().as_millis() as u64;
                                     auto_rolled_back_count += audit_res.rolled_back_count;
+                                    let audit_engine = audit_res.engine_used.clone();
+                                    let audit_switched =
+                                        audit_res.switched_from.clone().unwrap_or_default();
                                     if !audit_res.engine_used.is_empty()
                                         && quality_engine_used.is_empty()
                                     {
@@ -2362,6 +2578,52 @@ pub fn run() {
                                     }
                                     if audit_res.switched_from.is_some() {
                                         fallback_switched = true;
+                                    }
+                                    let audit_total = audit_res.verified_count
+                                        + audit_res.rolled_back_count
+                                        + audit_res.refined_count
+                                        + audit_res.ignored_count;
+                                    if audit_total > 0 || !audit_res.step_items.is_empty() {
+                                        let mut audit_parts = Vec::new();
+                                        if audit_res.verified_count > 0 {
+                                            audit_parts.push(format!(
+                                                "验证通过 {} 项",
+                                                audit_res.verified_count
+                                            ));
+                                        }
+                                        if audit_res.rolled_back_count > 0 {
+                                            audit_parts.push(format!(
+                                                "自动回退 {} 项",
+                                                audit_res.rolled_back_count
+                                            ));
+                                        }
+                                        if audit_res.refined_count > 0 {
+                                            audit_parts.push(format!(
+                                                "待修订 {} 项",
+                                                audit_res.refined_count
+                                            ));
+                                        }
+                                        if audit_res.ignored_count > 0 {
+                                            audit_parts.push(format!(
+                                                "判定无关 {} 项",
+                                                audit_res.ignored_count
+                                            ));
+                                        }
+                                        audit_step = Some(RunPipelineStep {
+                                            stage: "audit".to_string(),
+                                            title: "近期变更复核".to_string(),
+                                            status: if audit_res.rolled_back_count > 0 {
+                                                "warn".to_string()
+                                            } else {
+                                                "ok".to_string()
+                                            },
+                                            duration_ms: audit_duration_ms,
+                                            engine_used: audit_engine,
+                                            switched_from: audit_switched,
+                                            summary: audit_parts.join(" · "),
+                                            context_hints: audit_res.context_hints,
+                                            items: audit_res.step_items,
+                                        });
                                     }
                                     if audit_res.rolled_back_count > 0
                                         || audit_res.verified_count > 0
@@ -2381,12 +2643,25 @@ pub fn run() {
                             if should_curate {
                                 let max_curate_batches =
                                     settings.max_curate_batches_per_run.clamp(1, 10);
+                                let mut curate_duration_ms = 0u64;
+                                let mut curate_batches = 0usize;
+                                let mut curate_processed = 0usize;
+                                let mut curate_created = 0usize;
+                                let mut curate_dismissed = 0usize;
+                                let mut curate_hints: Vec<String> = Vec::new();
+                                let mut curate_items: Vec<RunStepItem> = Vec::new();
+                                let mut curate_engine_used = String::new();
+                                let mut curate_switched_from = String::new();
+                                let mut curate_error = String::new();
+                                let mut curate_skip_status = String::new();
+                                let mut curate_skip_summary = String::new();
+
                                 for batch_idx in 1..=max_curate_batches {
                                     if cancel_flag.load(Ordering::SeqCst) {
                                         pause_note = "已手动停止本轮流水线".to_string();
                                         break;
                                     }
-                                    let batch_check: Option<(usize, usize, bool, Vec<String>)> =
+                                    let batch_check: Option<(usize, usize, usize, bool, Vec<String>)> =
                                         store_auto.lock().ok().and_then(|g| {
                                             let pending_props = g
                                                 .list_proposals()
@@ -2401,22 +2676,30 @@ pub fn run() {
                                                 .map(|n| (n.id, n.updated_at))
                                                 .collect();
                                             let now_local = chrono::Local::now();
+                                            let mut cooldown_skipped = 0usize;
                                             let kept_clues: Vec<models::Clue> = g
                                                 .list_clues(Some("pending"))
                                                 .ok()?
                                                 .into_iter()
                                                 .filter(|c| {
-                                                    c.triage_status == "keep"
-                                                        && !curator::clue_is_routed_to_managed_skill(
+                                                    if c.triage_status != "keep"
+                                                        || curator::clue_is_routed_to_managed_skill(
                                                             &data_dir_auto,
                                                             c,
                                                         )
-                                                        && !curator::clue_is_in_note_micro_edit_cooldown(
-                                                            c,
-                                                            &note_updated_at_map,
-                                                            now_local,
-                                                            curator::AUTO_NOTE_COOLDOWN_SECS,
-                                                        )
+                                                    {
+                                                        return false;
+                                                    }
+                                                    if curator::clue_is_in_note_micro_edit_cooldown(
+                                                        c,
+                                                        &note_updated_at_map,
+                                                        now_local,
+                                                        curator::AUTO_NOTE_COOLDOWN_SECS,
+                                                    ) {
+                                                        cooldown_skipped += 1;
+                                                        return false;
+                                                    }
+                                                    true
                                                 })
                                                 .collect();
                                             let kept_total = kept_clues.len();
@@ -2434,12 +2717,18 @@ pub fn run() {
                                             Some((
                                                 pending_props,
                                                 kept_total,
+                                                cooldown_skipped,
                                                 should_flush,
                                                 prioritized_ids,
                                             ))
                                         });
-                                    let Some((pending_props, kept_total, should_flush, ids_for_batch)) =
-                                        batch_check
+                                    let Some((
+                                        pending_props,
+                                        kept_total,
+                                        cooldown_skipped,
+                                        should_flush,
+                                        ids_for_batch,
+                                    )) = batch_check
                                     else {
                                         break;
                                     };
@@ -2448,12 +2737,22 @@ pub fn run() {
                                             "待确认提案已达 {pending_props}/{} 上限，已暂停自动提炼",
                                             settings.max_pending_proposals
                                         );
+                                        if curate_batches == 0 {
+                                            curate_skip_status = "warn".to_string();
+                                            curate_skip_summary = pause_note.clone();
+                                        }
                                         break;
                                     }
                                     if kept_total == 0
                                         || !should_flush
                                         || ids_for_batch.is_empty()
                                     {
+                                        if curate_batches == 0 && kept_total == 0 && cooldown_skipped > 0 {
+                                            curate_skip_status = "skipped".to_string();
+                                            curate_skip_summary = format!(
+                                                "{cooldown_skipped} 条留存线索均处于冷却期，暂缓提炼"
+                                            );
+                                        }
                                         break;
                                     }
                                     automation_bg.update_and_emit(&auto_app, &store_auto, |rt| {
@@ -2463,6 +2762,7 @@ pub fn run() {
                                             "高质量提炼第 {batch_idx}/{max_curate_batches} 批 · 待提炼 {kept_total} 条"
                                         );
                                     });
+                                    let batch_t0 = std::time::Instant::now();
                                     let curate_dir = data_dir_auto.clone();
                                     let flag_for_batch = cancel_flag.clone();
                                     match tauri::async_runtime::spawn_blocking(move || {
@@ -2478,13 +2778,26 @@ pub fn run() {
                                     .await
                                     {
                                         Ok(Ok(res)) => {
+                                            curate_duration_ms += batch_t0.elapsed().as_millis() as u64;
+                                            curate_batches += 1;
+                                            curate_processed += res.processed_count;
+                                            curate_created += res.created_proposal_count;
+                                            curate_dismissed += res.dismissed_count;
                                             proposals_created += res.created_proposal_count;
                                             if !res.engine_used.is_empty() {
-                                                quality_engine_used = res.engine_used;
+                                                quality_engine_used = res.engine_used.clone();
+                                                curate_engine_used = res.engine_used;
                                             }
-                                            if res.switched_from.is_some() {
+                                            if let Some(from) = res.switched_from {
                                                 fallback_switched = true;
+                                                if curate_switched_from.is_empty() {
+                                                    curate_switched_from = from;
+                                                }
                                             }
+                                            for h in res.context_hints {
+                                                push_unique_hint(&mut curate_hints, h);
+                                            }
+                                            curate_items.extend(res.step_items);
                                             if settings.mode == "autonomous" {
                                                 run_autonomous_gate(
                                                     &store_auto,
@@ -2499,17 +2812,21 @@ pub fn run() {
                                             }
                                         }
                                         Ok(Err(e)) => {
+                                            curate_duration_ms += batch_t0.elapsed().as_millis() as u64;
                                             if cancel_flag.load(Ordering::SeqCst) {
                                                 pause_note = "已手动停止本轮流水线".to_string();
                                             } else if curator::is_busy_conflict_error(&e) {
                                                 busy_yielded = true;
                                             } else {
                                                 run_error = format!("高质量提炼失败：{e}");
+                                                curate_error = run_error.clone();
                                             }
                                             break;
                                         }
                                         Err(e) => {
+                                            curate_duration_ms += batch_t0.elapsed().as_millis() as u64;
                                             run_error = format!("高质量提炼任务异常：{e}");
+                                            curate_error = run_error.clone();
                                             break;
                                         }
                                     }
@@ -2518,6 +2835,52 @@ pub fn run() {
                                     {
                                         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                                     }
+                                }
+
+                                if curate_batches > 0
+                                    || !curate_error.is_empty()
+                                    || !curate_skip_summary.is_empty()
+                                {
+                                    if curate_batches > 1 {
+                                        curate_hints.insert(0, format!("分 {curate_batches} 批处理"));
+                                    }
+                                    let (status, summary) = if !curate_error.is_empty() {
+                                        ("error".to_string(), curate_error)
+                                    } else if curate_batches == 0 && !curate_skip_summary.is_empty() {
+                                        (curate_skip_status, curate_skip_summary)
+                                    } else if curate_created > 0 && curate_dismissed > 0 {
+                                        (
+                                            "ok".to_string(),
+                                            format!(
+                                                "提炼 {curate_processed} 条线索 · 产出 {curate_created} 项变更 · 归档 {curate_dismissed} 条"
+                                            ),
+                                        )
+                                    } else if curate_created > 0 {
+                                        (
+                                            "ok".to_string(),
+                                            format!(
+                                                "提炼 {curate_processed} 条线索 · 产出 {curate_created} 项变更"
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            "ok".to_string(),
+                                            format!(
+                                                "审阅 {curate_processed} 条线索 · 归档 {curate_dismissed} 条无需成稿"
+                                            ),
+                                        )
+                                    };
+                                    curate_step = Some(RunPipelineStep {
+                                        stage: "curate".to_string(),
+                                        title: "主力模型提炼与合并".to_string(),
+                                        status,
+                                        duration_ms: curate_duration_ms,
+                                        engine_used: curate_engine_used,
+                                        switched_from: curate_switched_from,
+                                        summary,
+                                        context_hints: curate_hints,
+                                        items: curate_items,
+                                    });
                                 }
                             }
 
@@ -2550,6 +2913,7 @@ pub fn run() {
                                         rt.phase = "curating".to_string();
                                         rt.detail = heal_detail.to_string();
                                     });
+                                    let heal_t0 = std::time::Instant::now();
                                     let heal_dir = data_dir_auto.clone();
                                     let flag_for_heal = cancel_flag.clone();
                                     if let Ok(Ok(heal_res)) =
@@ -2563,9 +2927,13 @@ pub fn run() {
                                         })
                                         .await
                                     {
+                                        let heal_duration_ms = heal_t0.elapsed().as_millis() as u64;
                                         proposals_created += heal_res.proposals_created;
                                         auto_healed_silent += heal_res.silent_resolved_count;
                                         auto_rolled_back_count += heal_res.auto_rolled_back_count;
+                                        let heal_engine = heal_res.engine_used.clone();
+                                        let heal_switched =
+                                            heal_res.switched_from.clone().unwrap_or_default();
                                         if !heal_res.engine_used.is_empty()
                                             && quality_engine_used.is_empty()
                                         {
@@ -2573,6 +2941,52 @@ pub fn run() {
                                         }
                                         if heal_res.switched_from.is_some() {
                                             fallback_switched = true;
+                                        }
+                                        let heal_total = heal_res.proposals_created
+                                            + heal_res.silent_resolved_count
+                                            + heal_res.auto_rolled_back_count
+                                            + heal_res.verified_count;
+                                        if heal_total > 0 || !heal_res.step_items.is_empty() {
+                                            let mut heal_parts = Vec::new();
+                                            if heal_res.proposals_created > 0 {
+                                                heal_parts.push(format!(
+                                                    "产出修订 {} 项",
+                                                    heal_res.proposals_created
+                                                ));
+                                            }
+                                            if heal_res.silent_resolved_count > 0 {
+                                                heal_parts.push(format!(
+                                                    "静默消警 {} 项",
+                                                    heal_res.silent_resolved_count
+                                                ));
+                                            }
+                                            if heal_res.auto_rolled_back_count > 0 {
+                                                heal_parts.push(format!(
+                                                    "自动回退 {} 项",
+                                                    heal_res.auto_rolled_back_count
+                                                ));
+                                            }
+                                            if heal_res.verified_count > 0 {
+                                                heal_parts.push(format!(
+                                                    "验证通过 {} 项",
+                                                    heal_res.verified_count
+                                                ));
+                                            }
+                                            self_heal_step = Some(RunPipelineStep {
+                                                stage: "self_heal".to_string(),
+                                                title: "知识库健康核查".to_string(),
+                                                status: if heal_res.auto_rolled_back_count > 0 {
+                                                    "warn".to_string()
+                                                } else {
+                                                    "ok".to_string()
+                                                },
+                                                duration_ms: heal_duration_ms,
+                                                engine_used: heal_engine,
+                                                switched_from: heal_switched,
+                                                summary: heal_parts.join(" · "),
+                                                context_hints: heal_res.context_hints,
+                                                items: heal_res.step_items,
+                                            });
                                         }
                                         if settings.mode == "autonomous" {
                                             run_autonomous_gate(
@@ -2593,6 +3007,59 @@ pub fn run() {
                                 }
                             }
 
+                            let gate_step = if auto_applied_count + gate_held_count + gate_requeued_count > 0 {
+                                let mut gate_parts = Vec::new();
+                                if auto_applied_count > 0 {
+                                    gate_parts.push(format!("自动生效 {auto_applied_count} 项"));
+                                }
+                                if gate_held_count > 0 {
+                                    gate_parts.push(format!("安全挂起 {gate_held_count} 项"));
+                                }
+                                if gate_requeued_count > 0 {
+                                    gate_parts.push(format!("漂移重排 {gate_requeued_count} 项"));
+                                }
+                                Some(RunPipelineStep {
+                                    stage: "gate".to_string(),
+                                    title: "门禁校验与生效".to_string(),
+                                    status: if gate_held_count > 0 {
+                                        "warn".to_string()
+                                    } else {
+                                        "ok".to_string()
+                                    },
+                                    duration_ms: gate_duration_ms,
+                                    engine_used: String::new(),
+                                    switched_from: String::new(),
+                                    summary: gate_parts.join(" · "),
+                                    context_hints: vec![format!(
+                                        "本轮共评估 {} 条待审提案",
+                                        auto_applied_count + gate_held_count + gate_requeued_count
+                                    )],
+                                    items: gate_items,
+                                })
+                            } else {
+                                None
+                            };
+
+                            let mut pipeline_steps: Vec<RunPipelineStep> = Vec::new();
+                            if let Some(s) = scan_step {
+                                pipeline_steps.push(s);
+                            }
+                            if let Some(s) = triage_step {
+                                pipeline_steps.push(s);
+                            }
+                            if let Some(s) = audit_step {
+                                pipeline_steps.push(s);
+                            }
+                            if let Some(s) = curate_step {
+                                pipeline_steps.push(s);
+                            }
+                            if let Some(s) = gate_step {
+                                pipeline_steps.push(s);
+                            }
+                            if let Some(s) = self_heal_step {
+                                pipeline_steps.push(s);
+                            }
+
                             let finished_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                             let ok = run_error.is_empty();
                             let mut parts = Vec::new();
@@ -2601,7 +3068,7 @@ pub fn run() {
                             }
                             if triaged_kept + triaged_dismissed > 0 {
                                 parts.push(format!(
-                                    "初筛 {} 条（留 {triaged_kept} / 归 {triaged_dismissed}）",
+                                    "初筛 {} 条 · 留 {triaged_kept} / 归 {triaged_dismissed}",
                                     triaged_kept + triaged_dismissed
                                 ));
                             }
@@ -2665,6 +3132,7 @@ pub fn run() {
                                     fast_engine_used,
                                     quality_engine_used,
                                     error: run_error.clone(),
+                                    steps: pipeline_steps,
                                 };
                                 if let Ok(guard) = store_auto.lock() {
                                     if let Ok(logs) = guard.append_automation_run_log(log_entry) {

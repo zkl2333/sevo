@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
     AutomationRunLog, AutomationSettings, CuratorEngineConfigInput, CuratorModelOption,
-    ModelSlotTarget, Overview,
+    ModelSlotTarget, Overview, RunPipelineStep, RunStepItem,
 };
 #[cfg(test)]
 use crate::seed::{seed_notes, seed_proposals};
@@ -253,6 +253,7 @@ pub use paths_and_git::*;
 pub use fts_and_text::*;
 pub use clues_and_diagnostics::{ReconcileEvidenceStat, SessionNoteEvidenceInput};
 pub(crate) use fts_and_text::ERR_PATCH_TARGET_DRIFT;
+pub use proposals::AutonomousGateReport;
 pub(crate) use proposals::{
     AUTO_ADMIT_EDIT_NOTE_MAX_CHARS, AUTO_ADMIT_NEW_NOTE_MAX_CHARS,
     AUTO_ADMIT_PINNED_NOTE_MAX_CHARS, SELF_HEAL_BLOAT_THRESHOLD_CHARS,
@@ -1534,6 +1535,10 @@ impl SevoStore {
                     latest.finished_at = entry.finished_at;
                     latest.error = merged_err.clone();
                     latest.summary = merged_err;
+                    if !entry.steps.is_empty() {
+                        latest.steps = entry.steps;
+                    }
+                    compact_automation_run_logs(&mut logs);
                     let raw = serde_json::to_string(&logs)
                         .map_err(|e| format!("序列化自动化运行日志失败: {e}"))?;
                     self.set_setting("automation_run_logs_json", &raw)?;
@@ -1542,7 +1547,7 @@ impl SevoStore {
             }
         }
         logs.insert(0, entry);
-        logs.truncate(100);
+        compact_automation_run_logs(&mut logs);
         let raw = serde_json::to_string(&logs)
             .map_err(|e| format!("序列化自动化运行日志失败: {e}"))?;
         self.set_setting("automation_run_logs_json", &raw)?;
@@ -1704,5 +1709,88 @@ impl SevoStore {
         let encoded =
             serde_json::to_string(&cache).map_err(|e| format!("序列化引擎模型缓存失败: {e}"))?;
         self.set_setting("curator_engine_models_cache_json", &encoded)
+    }
+}
+
+const RUN_LOG_MAX_ENTRIES: usize = 100;
+const RUN_LOG_STEPS_RETAIN_COUNT: usize = 30;
+const RUN_STEP_MAX_CONTEXT_HINTS: usize = 6;
+const RUN_STEP_CONTEXT_HINT_MAX_CHARS: usize = 100;
+const RUN_STEP_MAX_ITEMS: usize = 20;
+const RUN_STEP_ITEM_TITLE_MAX_CHARS: usize = 80;
+const RUN_STEP_ITEM_DETAIL_MAX_CHARS: usize = 160;
+const RUN_STEP_ITEM_PROJECT_MAX_CHARS: usize = 40;
+
+fn clamp_utf8_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if max_chars == 0 || trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        return head;
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars - 1).collect();
+    format!("{prefix}…")
+}
+
+pub fn compact_run_pipeline_step(mut step: RunPipelineStep) -> RunPipelineStep {
+    step.stage = clamp_utf8_chars(&step.stage, 32);
+    step.title = clamp_utf8_chars(&step.title, 40);
+    step.status = clamp_utf8_chars(&step.status, 16);
+    step.engine_used = clamp_utf8_chars(&step.engine_used, 100);
+    step.switched_from = clamp_utf8_chars(&step.switched_from, 100);
+    step.summary = clamp_utf8_chars(&step.summary, 240);
+
+    step.context_hints = step
+        .context_hints
+        .into_iter()
+        .map(|h| clamp_utf8_chars(&h, RUN_STEP_CONTEXT_HINT_MAX_CHARS))
+        .filter(|h| !h.is_empty())
+        .take(RUN_STEP_MAX_CONTEXT_HINTS)
+        .collect();
+
+    let total_items = step.items.len();
+    let mut compacted: Vec<RunStepItem> = step
+        .items
+        .into_iter()
+        .take(RUN_STEP_MAX_ITEMS)
+        .map(|mut item| {
+            item.action = clamp_utf8_chars(&item.action, 24);
+            item.tone = clamp_utf8_chars(&item.tone, 16);
+            item.title = clamp_utf8_chars(&item.title, RUN_STEP_ITEM_TITLE_MAX_CHARS);
+            item.detail = clamp_utf8_chars(&item.detail, RUN_STEP_ITEM_DETAIL_MAX_CHARS);
+            item.project = clamp_utf8_chars(&item.project, RUN_STEP_ITEM_PROJECT_MAX_CHARS);
+            item
+        })
+        .collect();
+
+    if total_items > RUN_STEP_MAX_ITEMS {
+        let extra = total_items - RUN_STEP_MAX_ITEMS;
+        compacted.push(RunStepItem {
+            action: "汇总".to_string(),
+            tone: "neutral".to_string(),
+            title: format!("另有 {extra} 项已折叠"),
+            detail: String::new(),
+            project: String::new(),
+        });
+    }
+    step.items = compacted;
+    step
+}
+
+pub fn compact_automation_run_logs(logs: &mut Vec<AutomationRunLog>) {
+    logs.truncate(RUN_LOG_MAX_ENTRIES);
+    for (idx, log) in logs.iter_mut().enumerate() {
+        if idx < RUN_LOG_STEPS_RETAIN_COUNT {
+            let steps = std::mem::take(&mut log.steps);
+            log.steps = steps.into_iter().map(compact_run_pipeline_step).collect();
+        } else {
+            log.steps.clear();
+        }
     }
 }

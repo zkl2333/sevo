@@ -102,6 +102,8 @@ pub struct ObservationRefreshSummary {
     pub verified_count: usize,
     pub superseded_count: usize,
     pub active_observing_count: usize,
+    #[serde(default)]
+    pub verified_items: Vec<RunStepItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -567,6 +569,10 @@ pub struct TriageResult {
     #[serde(default)]
     pub switched_from: Option<String>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub context_hints: Vec<String>,
+    #[serde(default)]
+    pub step_items: Vec<RunStepItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -580,6 +586,10 @@ pub struct CurateResult {
     pub switched_from: Option<String>,
     pub created_proposal_ids: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub context_hints: Vec<String>,
+    #[serde(default)]
+    pub step_items: Vec<RunStepItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -987,6 +997,49 @@ impl Default for AutomationSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStepItem {
+    /// 动作标签，如 "新采" | "保留" | "归档" | "新建笔记" | "合并更新" | "精简压缩" | "升级 Skill" | "生效" | "挂起" | "重排" | "通过" | "自动回退" | "待修订" | "跳过"
+    pub action: String,
+    /// 视觉语义："neutral" | "good" | "warn" | "bad" | "info"
+    #[serde(default)]
+    pub tone: String,
+    /// 主标题（线索/笔记/Skill/来源名，写入前按字符安全截断 <= 80 字符）
+    pub title: String,
+    /// 简短补充说明（归档原因、合并目标、拦截原因、扫描统计等，写入前按字符安全截断 <= 160 字符）
+    #[serde(default)]
+    pub detail: String,
+    /// 所属项目名（可选，<= 40 字符）
+    #[serde(default)]
+    pub project: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunPipelineStep {
+    /// 阶段标识："scan" | "triage" | "audit" | "curate" | "gate" | "self_heal"
+    pub stage: String,
+    /// 中文阶段名："旁路采集" | "快模型初筛" | "近期变更复核" | "主力模型提炼与合并" | "门禁校验与生效" | "知识库健康核查"
+    pub title: String,
+    /// "ok" | "warn" | "error" | "skipped"
+    pub status: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub engine_used: String,
+    #[serde(default)]
+    pub switched_from: String,
+    #[serde(default)]
+    pub summary: String,
+    /// 精简上下文摘要标签（<= 6 条，每条 <= 100 字符）
+    #[serde(default)]
+    pub context_hints: Vec<String>,
+    /// 本阶段结构化动作明细（单阶段最多保留 20 条，超出时在第 21 条追加汇总项）
+    #[serde(default)]
+    pub items: Vec<RunStepItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationRunLog {
@@ -1008,6 +1061,8 @@ pub struct AutomationRunLog {
     pub fast_engine_used: String,
     pub quality_engine_used: String,
     pub error: String,
+    #[serde(default)]
+    pub steps: Vec<RunPipelineStep>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

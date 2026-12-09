@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::collector::INTERNAL_RUN_MARKER;
 use crate::models::{
-    SelfHealResult, SplitNotePayload, SubmitChangeInput,
+    RunStepItem, SelfHealResult, SplitNotePayload, SubmitChangeInput,
 };
 use crate::rsi;
 use crate::skill_hub;
@@ -2126,6 +2126,8 @@ pub struct AutoSelfHealPassResult {
     pub verified_count: usize,
     pub engine_used: String,
     pub switched_from: Option<String>,
+    pub context_hints: Vec<String>,
+    pub step_items: Vec<RunStepItem>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2136,6 +2138,8 @@ pub struct ObservationAuditPassResult {
     pub ignored_count: usize,
     pub engine_used: String,
     pub switched_from: Option<String>,
+    pub context_hints: Vec<String>,
+    pub step_items: Vec<RunStepItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2292,10 +2296,20 @@ fn run_observation_audit_pass_with_store(
     let mut out = ObservationAuditPassResult::default();
     let (refresh_summary, candidates) = store.refresh_proposal_observations()?;
     out.verified_count = refresh_summary.verified_count;
+    out.step_items.extend(refresh_summary.verified_items);
+    if refresh_summary.active_observing_count > 0 || refresh_summary.verified_count > 0 {
+        out.context_hints.push(format!(
+            "观察中 {} 项 · 达标通过 {} 项",
+            refresh_summary.active_observing_count, refresh_summary.verified_count
+        ));
+    }
 
     if candidates.is_empty() || max_audits == 0 || cancel_requested(&cancel) {
         return Ok(out);
     }
+
+    out.context_hints
+        .push(format!("复核 {} 条改后负反馈候选", candidates.len()));
 
     if resolve_slot_chain(store, SlotRole::Quality, None).is_ok() {
         let _guard = SingleFlightGuard::acquire_labeled("复核近期自动变更")?;
@@ -2375,6 +2389,7 @@ fn run_observation_audit_pass_with_store(
             audited += 1;
 
             let verdict = parsed.verdict.trim().to_ascii_lowercase();
+            let reason_clean = parsed.reason.trim().to_string();
             match verdict.as_str() {
                 "rollback" => {
                     let disposition = if parsed
@@ -2386,10 +2401,10 @@ fn run_observation_audit_pass_with_store(
                     } else {
                         "re_curate"
                     };
-                    let reason = if parsed.reason.trim().is_empty() {
+                    let reason = if reason_clean.is_empty() {
                         "自动变更引发改后负反馈，已自动回退"
                     } else {
-                        parsed.reason.trim()
+                        reason_clean.as_str()
                     };
                     if store
                         .auto_rollback_proposal(
@@ -2401,23 +2416,53 @@ fn run_observation_audit_pass_with_store(
                     {
                         rolled_back_proposals.insert(cand.proposal.id.clone());
                         out.rolled_back_count += 1;
+                        out.step_items.push(RunStepItem {
+                            action: "自动回退".to_string(),
+                            tone: "warn".to_string(),
+                            title: cand.proposal.title.clone(),
+                            detail: reason.to_string(),
+                            project: cand.proposal.project.clone(),
+                        });
                     }
                 }
                 "refine" => {
                     let pair_key = format!("obs_refine:{}:{}", cand.proposal.id, cand.suspect_clue.id);
                     let _ = store.record_dismissed_rsi_pair(&pair_key);
                     out.refined_count += 1;
+                    out.step_items.push(RunStepItem {
+                        action: "待修订".to_string(),
+                        tone: "info".to_string(),
+                        title: cand.proposal.title.clone(),
+                        detail: if reason_clean.is_empty() {
+                            "变更方向正确，后续将在基础上继续补充边界".to_string()
+                        } else {
+                            reason_clean
+                        },
+                        project: cand.proposal.project.clone(),
+                    });
                 }
                 _ => {
                     let pair_key = format!("obs_ignore:{}:{}", cand.proposal.id, cand.suspect_clue.id);
                     let _ = store.record_dismissed_rsi_pair(&pair_key);
                     out.ignored_count += 1;
+                    out.step_items.push(RunStepItem {
+                        action: "无关".to_string(),
+                        tone: "neutral".to_string(),
+                        title: cand.proposal.title.clone(),
+                        detail: if reason_clean.is_empty() {
+                            "复核判定与近期变更无因果关系".to_string()
+                        } else {
+                            reason_clean
+                        },
+                        project: cand.proposal.project.clone(),
+                    });
                 }
             }
         }
     } else {
         // 无可用高质量模型时的确定性熔断兜底（仅限显式目标复发条件 A + post_hit_recurrence 在 >=2 个不同会话中命中）
-        let mut by_proposal: HashMap<String, (HashSet<String>, Option<String>)> = HashMap::new();
+        let mut by_proposal: HashMap<String, (HashSet<String>, Option<String>, String, String)> =
+            HashMap::new();
         for cand in &candidates {
             if cand.contact_tier != "post_hit_recurrence" || cand.proposal.target_type != "note" {
                 continue;
@@ -2441,26 +2486,41 @@ fn run_observation_audit_pass_with_store(
                 .to_string();
             let entry = by_proposal
                 .entry(cand.proposal.id.clone())
-                .or_insert_with(|| (HashSet::new(), None));
+                .or_insert_with(|| {
+                    (
+                        HashSet::new(),
+                        None,
+                        cand.proposal.title.clone(),
+                        cand.proposal.project.clone(),
+                    )
+                });
             entry.0.insert(session_key);
             entry.1 = Some(cand.suspect_clue.id.clone());
         }
 
-        for (proposal_id, (sessions, latest_clue_id)) in by_proposal {
+        for (proposal_id, (sessions, latest_clue_id, prop_title, prop_project)) in by_proposal {
             if out.rolled_back_count >= max_audits || cancel_requested(&cancel) {
                 break;
             }
             if sessions.len() >= 2 {
                 if let Some(ref cid) = latest_clue_id {
+                    let reason = "生效后连续多场会话触发同类踩坑，已自动回退";
                     if store
                         .auto_rollback_proposal(
                             &proposal_id,
-                            "生效后连续多场会话触发同类踩坑，已自动回退",
+                            reason,
                             Some((cid.as_str(), "re_curate")),
                         )
                         .is_ok()
                     {
                         out.rolled_back_count += 1;
+                        out.step_items.push(RunStepItem {
+                            action: "自动回退".to_string(),
+                            tone: "warn".to_string(),
+                            title: prop_title,
+                            detail: reason.to_string(),
+                            project: prop_project,
+                        });
                     }
                 }
             }
@@ -2472,6 +2532,7 @@ fn run_observation_audit_pass_with_store(
     } else if out.refined_count > 0 || out.ignored_count > 0 {
         if let Ok((after_refresh, _)) = store.refresh_proposal_observations() {
             out.verified_count += after_refresh.verified_count;
+            out.step_items.extend(after_refresh.verified_items);
         }
     }
 
@@ -2521,6 +2582,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
     let mut obs_verified = 0usize;
     let mut obs_engine_used = String::new();
     let mut obs_switched_from = None;
+    let mut obs_step_items: Vec<RunStepItem> = Vec::new();
     if let Ok(audit_res) =
         run_observation_audit_pass_with_store(&data_dir, &store, max_items.max(4), cancel.clone())
     {
@@ -2528,6 +2590,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
         obs_verified = audit_res.verified_count;
         obs_engine_used = audit_res.engine_used;
         obs_switched_from = audit_res.switched_from;
+        obs_step_items = audit_res.step_items;
     }
 
     let has_quality_engine = resolve_quality_engine(&store, None).is_ok();
@@ -2537,6 +2600,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
             verified_count: obs_verified,
             engine_used: obs_engine_used,
             switched_from: obs_switched_from,
+            step_items: obs_step_items,
             ..Default::default()
         });
     }
@@ -2551,6 +2615,7 @@ pub fn run_autonomous_rsi_self_heal_pass(
             verified_count: obs_verified,
             engine_used: obs_engine_used,
             switched_from: obs_switched_from,
+            step_items: obs_step_items,
             ..Default::default()
         });
     }
@@ -2844,11 +2909,34 @@ pub fn run_autonomous_rsi_self_heal_pass(
         }
     }
 
+    let mut self_heal_hints: Vec<String> = Vec::new();
+    let mut diag_parts: Vec<String> = Vec::new();
+    if !report.recurring_pitfalls.is_empty() {
+        diag_parts.push(format!("{} 项复发", report.recurring_pitfalls.len()));
+    }
+    if !report.stale_anchors.is_empty() {
+        diag_parts.push(format!("{} 项失效锚点", report.stale_anchors.len()));
+    }
+    if !report.dormant_notes.is_empty() {
+        diag_parts.push(format!("{} 项沉睡笔记", report.dormant_notes.len()));
+    }
+    if !report.skill_issues.is_empty() {
+        diag_parts.push(format!("{} 项 Skill 问题", report.skill_issues.len()));
+    }
+    if !diag_parts.is_empty() {
+        self_heal_hints.push(format!("健康诊断：{}", diag_parts.join(" · ")));
+    }
+    if !candidates.is_empty() {
+        self_heal_hints.push(format!("命中 {} 项可自愈候选", candidates.len()));
+    }
+
     let mut out = AutoSelfHealPassResult {
         auto_rolled_back_count: obs_rolled_back,
         verified_count: obs_verified,
         engine_used: obs_engine_used,
         switched_from: obs_switched_from,
+        context_hints: self_heal_hints,
+        step_items: obs_step_items,
         ..Default::default()
     };
     let mut processed = 0usize;
@@ -2866,39 +2954,39 @@ pub fn run_autonomous_rsi_self_heal_pass(
             break;
         }
 
-        let (fp, res) = match cand {
+        let (fp, cand_kind, res) = match cand {
             AutoHealCandidate::Note {
                 fp,
                 kind,
                 note_id,
                 clue_id,
-            } => (
-                fp,
-                self_heal_rsi_note(
+            } => {
+                let res = self_heal_rsi_note(
                     data_dir.clone(),
                     &kind,
                     &note_id,
                     clue_id.as_deref(),
                     None,
-                ),
-            ),
+                );
+                (fp, kind, res)
+            }
             AutoHealCandidate::Skill {
                 fp,
                 slug,
                 issue_kind,
                 clue_id,
                 overlap_slug,
-            } => (
-                fp,
-                self_heal_rsi_skill(
+            } => {
+                let res = self_heal_rsi_skill(
                     data_dir.clone(),
                     &slug,
                     &issue_kind,
                     clue_id.as_deref(),
                     overlap_slug.as_deref(),
                     None,
-                ),
-            ),
+                );
+                (fp, format!("skill:{issue_kind}"), res)
+            }
         };
 
         match res {
@@ -2912,8 +3000,41 @@ pub fn run_autonomous_rsi_self_heal_pass(
                 }
                 if heal_res.action == "still_valid" {
                     out.silent_resolved_count += 1;
+                    out.step_items.push(RunStepItem {
+                        action: "静默消警".to_string(),
+                        tone: "good".to_string(),
+                        title: heal_res.title,
+                        detail: if heal_res.summary.trim().is_empty() {
+                            "经核查内容依然有效，已静默消除告警".to_string()
+                        } else {
+                            heal_res.summary
+                        },
+                        project: heal_res.project,
+                    });
                 } else if !heal_res.proposal_id.is_empty() {
                     out.proposals_created += 1;
+                    let (act, tone) = if cand_kind == "bloat_compact" {
+                        ("精简压缩", "good")
+                    } else if cand_kind == "duplicate_merge" {
+                        ("合并更新", "good")
+                    } else if cand_kind.starts_with("skill:") || heal_res.action == "promote_skill" {
+                        ("升级 Skill", "info")
+                    } else if heal_res.action == "delete_proposed" {
+                        ("清理笔记", "warn")
+                    } else if heal_res.action == "re_routed" {
+                        ("迁移项目", "info")
+                    } else if heal_res.action == "split_scope" {
+                        ("拆分笔记", "info")
+                    } else {
+                        ("合并更新", "good")
+                    };
+                    out.step_items.push(RunStepItem {
+                        action: act.to_string(),
+                        tone: tone.to_string(),
+                        title: heal_res.title,
+                        detail: heal_res.summary,
+                        project: heal_res.project,
+                    });
                 }
                 processed += 1;
             }
@@ -2982,6 +3103,13 @@ pub fn run_autonomous_rsi_self_heal_pass(
                 store.record_auto_heal_fingerprint(&fp);
                 out.proposals_created += 1;
                 dormant_created += 1;
+                out.step_items.push(RunStepItem {
+                    action: "清理笔记".to_string(),
+                    tone: "warn".to_string(),
+                    title: item.title.clone(),
+                    detail: scene,
+                    project: note.project.clone(),
+                });
             }
         }
     }

@@ -304,6 +304,26 @@ export interface CuratorEngineTestResult {
   message: string
 }
 
+export interface RunStepItem {
+  action: string
+  tone?: 'neutral' | 'good' | 'warn' | 'bad' | 'info' | string
+  title: string
+  detail?: string
+  project?: string
+}
+
+export interface RunPipelineStep {
+  stage: 'scan' | 'triage' | 'audit' | 'curate' | 'gate' | 'self_heal' | string
+  title: string
+  status: 'ok' | 'warn' | 'error' | 'skipped' | string
+  durationMs?: number
+  engineUsed?: string
+  switchedFrom?: string
+  summary?: string
+  contextHints?: string[]
+  items?: RunStepItem[]
+}
+
 export interface TriageResult {
   scannedCount: number
   keptCount: number
@@ -311,6 +331,8 @@ export interface TriageResult {
   engineUsed: string
   switchedFrom?: string | null
   warnings: string[]
+  contextHints?: string[]
+  stepItems?: RunStepItem[]
 }
 
 export interface CurateResult {
@@ -321,6 +343,8 @@ export interface CurateResult {
   switchedFrom?: string | null
   createdProposalIds: string[]
   warnings: string[]
+  contextHints?: string[]
+  stepItems?: RunStepItem[]
 }
 
 export type CuratePhase = 'connecting' | 'streaming' | 'parsing' | 'cancelling' | string
@@ -394,6 +418,7 @@ export interface AutomationRunLog {
   fastEngineUsed: string
   qualityEngineUsed: string
   error: string
+  steps?: RunPipelineStep[]
 }
 
 export interface AutomationRuntimeState {

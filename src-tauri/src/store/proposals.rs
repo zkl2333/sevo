@@ -10,12 +10,20 @@ use rusqlite::{params, OptionalExtension};
 use crate::models::{
     ApproveResult, Clue, NoteDetail, ObservationRefreshSummary, ObservationRegressionCandidate,
     PrepareChangeNote, PrepareChangeResult, Proposal, ProposalPreApplyMeta, ProposalSourceClue,
-    RejectedProposalHint, ResubmitRejectedResult, SelfCheckItem, SelfCheckResult,
+    RejectedProposalHint, ResubmitRejectedResult, RunStepItem, SelfCheckItem, SelfCheckResult,
     SplitNotePayload, SubmitChangeInput, SubmitChangeResult, OBSERVATION_TARGET_SESSIONS,
 };
 use crate::rsi;
 use super::*;
 use super::fts_and_text::{apply_text_patch, can_apply_text_patch, clean_inline_trigger_text, clean_summary_points, compute_proposal_origin_label, derive_fallback_summary_points, extract_leading_markdown_h1, slugify};
+
+#[derive(Debug, Clone, Default)]
+pub struct AutonomousGateReport {
+    pub applied: usize,
+    pub held: usize,
+    pub requeued: usize,
+    pub items: Vec<RunStepItem>,
+}
 
 pub(crate) const AUTO_ADMIT_NEW_NOTE_MAX_CHARS: usize = 750;
 pub(crate) const AUTO_ADMIT_EDIT_NOTE_MAX_CHARS: usize = 850;
@@ -1960,15 +1968,14 @@ impl SevoStore {
         Ok(())
     }
 
-    pub fn process_autonomous_proposals(&self) -> Result<(usize, usize), String> {
+    pub fn process_autonomous_proposals_detailed(&self) -> Result<AutonomousGateReport, String> {
         let candidates: Vec<Proposal> = self
             .list_proposals()?
             .into_iter()
             .filter(|p| p.status == "pending" && p.gate_hold_reason.trim().is_empty())
             .collect();
 
-        let mut auto_applied_count = 0usize;
-        let mut gate_held_count = 0usize;
+        let mut report = AutonomousGateReport::default();
 
         for proposal in candidates {
             let current_status: Option<(String, String)> = self
@@ -1990,7 +1997,23 @@ impl SevoStore {
             match self.evaluate_autonomous_admission(&proposal) {
                 Ok(()) => {
                     self.approve_proposal_internal(&proposal.id, true)?;
-                    auto_applied_count += 1;
+                    report.applied += 1;
+                    let detail = if proposal.target_type == "skill" {
+                        "工作流 Skill 已自动落盘并同步".to_string()
+                    } else if proposal.kind == "清理" {
+                        "已自动清理过时笔记并留存回退快照".to_string()
+                    } else if proposal.kind == "新增" {
+                        "新笔记已自动落盘并留存回退快照".to_string()
+                    } else {
+                        "修订内容已自动落盘并留存回退快照".to_string()
+                    };
+                    report.items.push(RunStepItem {
+                        action: "生效".to_string(),
+                        tone: "good".to_string(),
+                        title: proposal.title.clone(),
+                        detail,
+                        project: proposal.project.clone(),
+                    });
                 }
                 Err(reason) => {
                     if reason == "目标笔记原文已变动，补丁未能自动对齐"
@@ -2006,6 +2029,14 @@ impl SevoStore {
                             .unwrap_or(0);
                         if linked_clues > 0 {
                             self.requeue_proposal_clues_and_delete(&proposal.id)?;
+                            report.requeued += 1;
+                            report.items.push(RunStepItem {
+                                action: "重排".to_string(),
+                                tone: "info".to_string(),
+                                title: proposal.title.clone(),
+                                detail: "目标笔记已变动，线索已放回待提炼队列".to_string(),
+                                project: proposal.project.clone(),
+                            });
                             continue;
                         }
                     }
@@ -2015,12 +2046,24 @@ impl SevoStore {
                             params![reason, proposal.id],
                         )
                         .map_err(|e| format!("写入安全闸门拦截原因失败: {e}"))?;
-                    gate_held_count += 1;
+                    report.held += 1;
+                    report.items.push(RunStepItem {
+                        action: "挂起".to_string(),
+                        tone: "warn".to_string(),
+                        title: proposal.title.clone(),
+                        detail: reason,
+                        project: proposal.project.clone(),
+                    });
                 }
             }
         }
 
-        Ok((auto_applied_count, gate_held_count))
+        Ok(report)
+    }
+
+    pub fn process_autonomous_proposals(&self) -> Result<(usize, usize), String> {
+        let report = self.process_autonomous_proposals_detailed()?;
+        Ok((report.applied, report.held))
     }
 
     pub fn undo_proposal(&self, proposal_id: &str) -> Result<Proposal, String> {
@@ -3102,6 +3145,13 @@ impl SevoStore {
                     params![prop.id],
                 );
                 summary.verified_count += 1;
+                summary.verified_items.push(RunStepItem {
+                    action: "通过".to_string(),
+                    tone: "good".to_string(),
+                    title: prop.title.clone(),
+                    detail: format!("已平稳通过 {observed_sessions} 场会话观察，未出现同类负反馈"),
+                    project: prop.project.clone(),
+                });
             } else {
                 summary.active_observing_count += 1;
             }
