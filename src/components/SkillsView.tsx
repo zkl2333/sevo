@@ -1412,9 +1412,19 @@ export function SkillsView({
                                     </span>
                                   ))}
                                   {hiddenHarnessCount > 0 && (
-                                    <span className="rounded bg-muted/80 px-1.5 py-0.5 font-medium tabular-nums text-muted-foreground">
+                                    <button
+                                      type="button"
+                                      aria-expanded={isExpanded}
+                                      title={
+                                        isExpanded
+                                          ? '收起全部副本路径'
+                                          : `展开查看其余 ${hiddenHarnessCount} 个 Harness 路径`
+                                      }
+                                      onClick={() => toggleUnmanagedExpanded(grp.slug)}
+                                      className="cursor-pointer rounded bg-muted/80 px-1.5 py-0.5 font-medium tabular-nums text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                                    >
                                       +{hiddenHarnessCount}
-                                    </span>
+                                    </button>
                                   )}
                                   {primaryGroup && (
                                     <span className="tabular-nums text-muted-foreground">
