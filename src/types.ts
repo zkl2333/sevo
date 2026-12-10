@@ -801,6 +801,8 @@ export interface ExternalSkillOrigin {
   sourceLabel: string
   repoUrl: string
   sourceDetail: string
+  canUpdate?: boolean
+  updateMethod?: string
 }
 
 export interface SkillTargetSyncStatus {
@@ -904,6 +906,20 @@ export interface UpdateSkillDistributionInput {
   readOnly?: boolean
   externalSourcePath?: string
   repoUrl?: string
+}
+
+export interface UpdateExternalSkillInput {
+  slug: string
+  sourceDirPath?: string
+}
+
+export interface ExternalSkillUpdateResult {
+  slug: string
+  updated: boolean
+  updateMethod: string
+  syncedTargets: number
+  message: string
+  state: SkillHubState
 }
 
 export interface SkillSyncMultiResult {

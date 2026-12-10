@@ -125,7 +125,7 @@ export function SkillsView({
 
   // 一键收编 / 外部跨端分发弹窗状态
   const [adoptGroup, setAdoptGroup] = useState<DiscoveredSkillGroup | null>(null)
-  const [adoptMode, setAdoptMode] = useState<'readonly' | 'adopt'>('adopt')
+  const [adoptMode, setAdoptMode] = useState<'readonly' | 'adopt'>('readonly')
   const [adoptSourcePath, setAdoptSourcePath] = useState('')
   const [adoptRepoUrl, setAdoptRepoUrl] = useState('')
   const [adoptTargets, setAdoptTargets] = useState<string[]>([])
@@ -355,7 +355,7 @@ export function SkillsView({
     })
     const bestLoc: DiscoveredSkillLocation | undefined = sorted[0]
     setAdoptGroup(group)
-    setAdoptMode(group.origin?.isExternal ? 'readonly' : 'adopt')
+    setAdoptMode('readonly')
     setAdoptSourcePath(bestLoc?.dirPath ?? '')
     setAdoptRepoUrl(group.origin?.repoUrl ?? '')
     setAdoptPreviewHash(null)
@@ -455,6 +455,30 @@ export function SkillsView({
       await api.openExternalUrl(url)
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const handleUpdateExternalSkill = async (slug: string, sourceDirPath?: string) => {
+    setBusyKey(`update:${slug}`)
+    try {
+      const res = await api.updateExternalWorkflowSkill({
+        slug,
+        sourceDirPath,
+      })
+      setHub(res.state)
+      if (previewSkill?.slug === slug) {
+        try {
+          const detail = await api.readWorkflowSkill(slug)
+          setPreviewSkill(detail)
+        } catch {
+          // 忽略预览刷新异常，保留更新结果反馈
+        }
+      }
+      onNotify(res.message, 'success')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setBusyKey(null)
     }
   }
 
@@ -842,9 +866,11 @@ export function SkillsView({
                   <ul className="divide-y divide-border/60">
                     {workflowSkills.map((skill) => {
                       const isPreviewLoading = busyKey === `preview:${skill.slug}`
+                      const isUpdating = busyKey === `update:${skill.slug}`
                       const isExternal = skill.readOnly || Boolean(skill.origin?.isExternal)
-                      const externalLabel = skill.origin?.sourceLabel || '外部安装'
+                      const externalLabel = skill.origin?.sourceLabel || '外部维护'
                       const repoUrl = skill.origin?.repoUrl || ''
+                      const canUpdate = Boolean(skill.origin?.canUpdate) && !skill.sourceMissing
                       return (
                         <li
                           key={skill.slug}
@@ -913,6 +939,21 @@ export function SkillsView({
                             </Button>
                             {isExternal ? (
                               <>
+                                {canUpdate && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    disabled={isUpdating}
+                                    onClick={() => void handleUpdateExternalSkill(skill.slug)}
+                                    title="拉取外部最新版本并同步至已勾选的 Harness"
+                                  >
+                                    <RefreshCw
+                                      className={clsx('size-3.5', isUpdating && 'animate-spin')}
+                                      strokeWidth={1.75}
+                                    />
+                                    <span>{isUpdating ? '更新中…' : '更新'}</span>
+                                  </Button>
+                                )}
                                 <Button
                                   variant="ghost"
                                   size="sm"
@@ -994,6 +1035,10 @@ export function SkillsView({
                       const isExternal = Boolean(grp.origin?.isExternal)
                       const externalLabel = grp.origin?.sourceLabel || '外部安装'
                       const repoUrl = grp.origin?.repoUrl || ''
+                      const updatableLoc =
+                        grp.locations.find((l) => l.origin?.canUpdate) ?? grp.locations[0]
+                      const canUpdate = Boolean(grp.origin?.canUpdate) && Boolean(updatableLoc)
+                      const isUpdating = busyKey === `update:${grp.slug}`
                       return (
                         <li
                           key={grp.slug}
@@ -1053,17 +1098,34 @@ export function SkillsView({
                             </div>
                           </div>
 
-                          <div className="shrink-0">
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {canUpdate && updatableLoc && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={isUpdating}
+                                onClick={() =>
+                                  void handleUpdateExternalSkill(grp.slug, updatableLoc.dirPath)
+                                }
+                                title="拉取外部最新版本"
+                              >
+                                <RefreshCw
+                                  className={clsx('size-3.5', isUpdating && 'animate-spin')}
+                                  strokeWidth={1.75}
+                                />
+                                <span>{isUpdating ? '更新中…' : '更新'}</span>
+                              </Button>
+                            )}
                             <Button variant="outline" size="sm" onClick={() => openAdoptModal(grp)}>
                               {isExternal ? (
                                 <>
                                   <Share2 className="size-3.5" strokeWidth={1.8} />
-                                  <span>跨端分发</span>
+                                  <span>只读分发</span>
                                 </>
                               ) : (
                                 <>
                                   <ShieldCheck className="size-3.5" strokeWidth={1.8} />
-                                  <span>一键收编托管</span>
+                                  <span>接入分发</span>
                                 </>
                               )}
                             </Button>
@@ -1214,22 +1276,42 @@ export function SkillsView({
       >
         {previewSkill && (() => {
           const isExternal = previewSkill.readOnly || Boolean(previewSkill.origin?.isExternal)
-          const externalLabel = previewSkill.origin?.sourceLabel || '外部安装'
+          const externalLabel = previewSkill.origin?.sourceLabel || '外部维护'
           const repoUrl = previewSkill.origin?.repoUrl || ''
           const sourceDirPath = previewSkill.externalSourcePath || previewSkill.canonicalPath
+          const canUpdate =
+            isExternal && Boolean(previewSkill.origin?.canUpdate) && !previewSkill.sourceMissing
+          const isUpdating = busyKey === `update:${previewSkill.slug}`
           return (
             <>
-              <DialogTitle className="flex flex-wrap items-center gap-2">
-                <span>{previewSkill.name || previewSkill.slug}</span>
-                {previewSkill.name && previewSkill.name !== previewSkill.slug && (
-                  <code className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground">
-                    {previewSkill.slug}
-                  </code>
+              <div className="flex shrink-0 flex-wrap items-start justify-between gap-2">
+                <DialogTitle className="flex flex-wrap items-center gap-2">
+                  <span>{previewSkill.name || previewSkill.slug}</span>
+                  {previewSkill.name && previewSkill.name !== previewSkill.slug && (
+                    <code className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground">
+                      {previewSkill.slug}
+                    </code>
+                  )}
+                  {isExternal && <Badge tone="sky">{externalLabel}</Badge>}
+                  {isExternal && repoUrl && renderRepoLink(repoUrl)}
+                  {previewSkill.sourceMissing && <Badge tone="amber">外部源目录缺失</Badge>}
+                </DialogTitle>
+
+                {canUpdate && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={isUpdating}
+                    onClick={() => void handleUpdateExternalSkill(previewSkill.slug)}
+                  >
+                    <RefreshCw
+                      className={clsx('size-3.5', isUpdating && 'animate-spin')}
+                      strokeWidth={1.8}
+                    />
+                    <span>{isUpdating ? '更新中…' : '更新'}</span>
+                  </Button>
                 )}
-                {isExternal && <Badge tone="sky">{externalLabel}</Badge>}
-                {isExternal && repoUrl && renderRepoLink(repoUrl)}
-                {previewSkill.sourceMissing && <Badge tone="amber">外部源目录缺失</Badge>}
-              </DialogTitle>
+              </div>
 
               <DialogBody className="space-y-3">
                 <div className="space-y-2 rounded-xl border border-border bg-muted/35 p-3.5">
@@ -1335,52 +1417,62 @@ export function SkillsView({
 
         <DialogBody className="space-y-4">
           {/* 维护模式切换 */}
-          <div className="space-y-2">
-            <div className="inline-flex items-center rounded-lg bg-muted p-0.5">
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
                 type="button"
                 onClick={() => setAdoptMode('readonly')}
                 className={clsx(
-                  'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors',
+                  'flex cursor-pointer flex-col gap-1 rounded-xl border p-3 text-left transition-colors',
                   adoptMode === 'readonly'
-                    ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                    : 'text-muted-foreground hover:text-foreground'
+                    ? 'border-sky-500/60 bg-sky-500/[0.06] text-foreground'
+                    : 'border-border/75 bg-card text-muted-foreground hover:border-border hover:text-foreground'
                 )}
               >
-                <Lock className="size-3" strokeWidth={1.8} />
-                <span>外部只读分发</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Lock className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" strokeWidth={1.8} />
+                  <span className="text-xs font-semibold text-foreground">外部维护与只读分发</span>
+                  <Badge tone="sky">默认推荐</Badge>
+                </div>
+                <p className="text-[11.5px] leading-4.5 text-muted-foreground">
+                  保留原目录为唯一真源，Sevo 与 AI 不修改正文，仅向其他勾选 Harness 单向同步。
+                </p>
               </button>
+
               <button
                 type="button"
                 onClick={() => setAdoptMode('adopt')}
                 className={clsx(
-                  'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors',
+                  'flex cursor-pointer flex-col gap-1 rounded-xl border p-3 text-left transition-colors',
                   adoptMode === 'adopt'
-                    ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                    : 'text-muted-foreground hover:text-foreground'
+                    ? 'border-emerald-500/60 bg-emerald-500/[0.06] text-foreground'
+                    : 'border-border/75 bg-card text-muted-foreground hover:border-border hover:text-foreground'
                 )}
               >
-                <ShieldCheck className="size-3" strokeWidth={1.8} />
-                <span>收编为自有工作流</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <ShieldCheck
+                    className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                    strokeWidth={1.8}
+                  />
+                  <span className="text-xs font-semibold text-foreground">交给 Sevo 托管演进</span>
+                </div>
+                <p className="text-[11.5px] leading-4.5 text-muted-foreground">
+                  纳入 ~/.sevo/skills，允许手动编辑及 AI 在后续整理中演进完善。
+                </p>
               </button>
             </div>
 
             {adoptMode === 'readonly' && (
-              <div className="space-y-2.5 rounded-xl border border-sky-500/30 bg-sky-500/[0.05] p-3">
-                <p className="text-[11.5px] leading-5 text-muted-foreground">
-                  外部安装维护的 Skill 仅做只读单向分发，Sevo 不会改写其正文；使用中若遇到本机环境问题，建议沉淀为 Sevo 笔记。
-                </p>
-                <div className="space-y-1">
-                  <label className="text-[11.5px] font-medium text-foreground">
-                    官方仓库链接
-                  </label>
-                  <Input
-                    value={adoptRepoUrl}
-                    onChange={(e) => setAdoptRepoUrl(e.target.value)}
-                    placeholder="可选，例如 https://github.com/owner/repo"
-                    className="h-8 font-mono text-xs"
-                  />
-                </div>
+              <div className="space-y-1.5 rounded-xl border border-border/70 bg-muted/25 p-3">
+                <label className="text-[11.5px] font-medium text-foreground">
+                  官方仓库链接
+                </label>
+                <Input
+                  value={adoptRepoUrl}
+                  onChange={(e) => setAdoptRepoUrl(e.target.value)}
+                  placeholder="可选，例如 https://github.com/owner/repo"
+                  className="h-8 font-mono text-xs"
+                />
               </div>
             )}
           </div>
@@ -1607,7 +1699,7 @@ export function SkillsView({
         {distSkill && (() => {
           const sourceDirPath =
             distSkill.externalSourcePath || distSkill.adoptedFrom[0] || distSkill.canonicalPath
-          const externalLabel = distSkill.origin?.sourceLabel || '外部安装'
+          const externalLabel = distSkill.origin?.sourceLabel || '外部维护'
           const validPreviewUrl =
             distRepoUrl.trim().startsWith('http://') || distRepoUrl.trim().startsWith('https://')
           return (

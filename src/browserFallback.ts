@@ -46,6 +46,7 @@ import type {
   TeamState,
   TriageResult,
   TrustedPeerView,
+  UpdateExternalSkillInput,
   UpdateSkillDistributionInput,
   UpdateStateSnapshot,
   WorkflowSkillDetail,
@@ -53,6 +54,7 @@ import type {
   SaveWorkflowSkillInput,
   AdoptSkillInput,
   ExternalSkillOrigin,
+  ExternalSkillUpdateResult,
 } from './types'
 
 let mockDismissedRsiPairs = new Set<string>()
@@ -250,7 +252,11 @@ const EMPTY_EXTERNAL_ORIGIN: ExternalSkillOrigin = {
   sourceLabel: '',
   repoUrl: '',
   sourceDetail: '',
+  canUpdate: false,
+  updateMethod: '',
 }
+
+const mockUpdatedExternalSlugs = new Set<string>()
 
 const mockSkillContents: Record<string, string> = {
   'release-desktop-app': `---
@@ -283,20 +289,20 @@ description: "Browser automation CLI for AI agents to navigate pages, inspect DO
 - \`agent-browser screenshot page.png\`
 
 ## 更新说明
-- 请通过外部安装器升级原目录内容，下次多端同步会自动推送至其他 Harness。
+- 支持在 Sevo 中手动一键更新原目录并自动重推跨端副本。
 `,
-  'douyin-open-cli': `---
-name: douyin-open-cli
-description: "抖音开放平台命令行工具使用说明，由 CLI 自身更新并维护"
+  'git-deploy-skill': `---
+name: git-deploy-skill
+description: "独立 Git 仓库维护的多环境发布检查清单，支持快进拉取更新"
 ---
 
-# douyin-open-cli
+# git-deploy-skill
 
-由外部 CLI 工具自动写入并维护的 Skill 目录，包含 \`.douyin-open-cli-managed\` 自管标记。
+由独立 Git 仓库维护的外部工作流 Skill，Sevo 仅只读读取该仓库并单向分发至其他勾选的 Harness。
 
-## 维护边界
-- Sevo 绝不修改该目录正文，也不会向源目录写入托管标记。
-- 使用过程中的本机环境踩坑建议沉淀至 Sevo 笔记。
+## 检查步骤
+1. 核对目标环境构建产物与签名校验结果。
+2. 确认回滚脚本与健康检查地址均可用。
 `,
 }
 
@@ -398,19 +404,21 @@ let mockSkillHubState: SkillHubState = {
         sourceLabel: '外部安装',
         repoUrl: 'https://github.com/vercel-labs/agent-browser',
         sourceDetail: 'vercel-labs/agent-browser',
+        canUpdate: true,
+        updateMethod: 'skills_cli',
       },
     },
     {
-      slug: 'douyin-open-cli',
-      name: 'douyin-open-cli',
-      description: '抖音开放平台命令行工具使用说明，由 CLI 自身更新并维护',
-      canonicalPath: '~/.claude/skills/douyin-open-cli',
-      contentHash: 'cli554433221100f',
+      slug: 'git-deploy-skill',
+      name: 'git-deploy-skill',
+      description: '独立 Git 仓库维护的多环境发布检查清单，支持快进拉取更新',
+      canonicalPath: '~/.claude/skills/git-deploy-skill',
+      contentHash: 'git554433221100f',
       lineCount: 48,
-      extraFilesCount: 0,
+      extraFilesCount: 1,
       enabled: true,
       targetAgents: ['claude', 'antigravity'],
-      adoptedFrom: ['~/.claude/skills/douyin-open-cli'],
+      adoptedFrom: ['~/.claude/skills/git-deploy-skill'],
       updatedAt: '2026-12-09 18:20:00',
       hasDrift: false,
       targetStatuses: [
@@ -428,14 +436,16 @@ let mockSkillHubState: SkillHubState = {
         },
       ],
       readOnly: true,
-      externalSourcePath: '~/.claude/skills/douyin-open-cli',
+      externalSourcePath: '~/.claude/skills/git-deploy-skill',
       sourceMissing: false,
       origin: {
         isExternal: true,
-        sourceKind: 'external_marker',
-        sourceLabel: 'CLI 自管',
-        repoUrl: '',
-        sourceDetail: '.douyin-open-cli-managed',
+        sourceKind: 'git_repo',
+        sourceLabel: 'Git 仓库',
+        repoUrl: 'https://github.com/acme/git-deploy-skill',
+        sourceDetail: 'acme/git-deploy-skill',
+        canUpdate: true,
+        updateMethod: 'git_ff',
       },
     },
   ],
@@ -452,6 +462,8 @@ let mockSkillHubState: SkillHubState = {
         sourceLabel: '外部安装',
         repoUrl: 'https://github.com/vercel-labs/agent-skills',
         sourceDetail: 'vercel-labs/agent-skills',
+        canUpdate: true,
+        updateMethod: 'skills_cli',
       },
       locations: [
         {
@@ -471,6 +483,8 @@ let mockSkillHubState: SkillHubState = {
             sourceLabel: '外部安装',
             repoUrl: 'https://github.com/vercel-labs/agent-skills',
             sourceDetail: 'vercel-labs/agent-skills',
+            canUpdate: true,
+            updateMethod: 'skills_cli',
           },
         },
       ],
@@ -3383,10 +3397,14 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       const origin: ExternalSkillOrigin = isReadOnly
         ? {
             isExternal: true,
-            sourceKind: prevGrp?.origin?.sourceKind || 'manual',
-            sourceLabel: prevGrp?.origin?.sourceLabel || '外部安装',
+            sourceKind: prevGrp?.origin?.isExternal ? prevGrp.origin.sourceKind : 'manual',
+            sourceLabel: prevGrp?.origin?.isExternal
+              ? prevGrp.origin.sourceLabel || '外部安装'
+              : '外部维护',
             repoUrl: cleanRepoUrl || prevGrp?.origin?.repoUrl || '',
             sourceDetail: prevGrp?.origin?.sourceDetail || '',
+            canUpdate: Boolean(prevGrp?.origin?.canUpdate),
+            updateMethod: prevGrp?.origin?.updateMethod || '',
           }
         : { ...EMPTY_EXTERNAL_ORIGIN }
       const srcAgentIds = new Set(prevGrp?.locations.flatMap((l) => l.agentIds) ?? [])
@@ -3479,7 +3497,11 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           target.canonicalPath = target.externalSourcePath
           target.origin.isExternal = true
           if (!target.origin.sourceKind) target.origin.sourceKind = 'manual'
-          if (!target.origin.sourceLabel) target.origin.sourceLabel = '外部安装'
+          if (!target.origin.sourceLabel) target.origin.sourceLabel = '外部维护'
+          if (target.origin.sourceKind === 'manual') {
+            target.origin.canUpdate = false
+            target.origin.updateMethod = ''
+          }
         } else {
           target.externalSourcePath = ''
           target.canonicalPath = `~/.sevo/skills/${target.slug}`
@@ -3504,6 +3526,81 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         }
       })
       return structuredClone(mockSkillHubState)
+    }
+    case 'update_external_workflow_skill': {
+      const input = args.input as UpdateExternalSkillInput
+      const slug = String(input.slug ?? '').trim()
+      const nowLabel = new Date().toLocaleString('zh-CN', { hour12: false })
+      const managed = mockSkillHubState.workflowSkills.find((w) => w.slug === slug)
+      if (managed) {
+        if (!managed.readOnly) {
+          throw new Error('该 Skill 由 Sevo 托管维护，不属于外部安装来源')
+        }
+        if (managed.sourceMissing) {
+          throw new Error('外部源目录不存在，无法更新')
+        }
+        if (!managed.origin?.canUpdate || !managed.origin?.updateMethod) {
+          throw new Error('当前外部来源不支持一键更新，请前往官方仓库或原工具手动更新')
+        }
+        const firstUpdate = !mockUpdatedExternalSlugs.has(slug)
+        if (firstUpdate) {
+          mockUpdatedExternalSlugs.add(slug)
+          managed.updatedAt = nowLabel
+          managed.contentHash = `upd${Date.now().toString(16).slice(-12)}`
+          if (mockSkillContents[slug] && !mockSkillContents[slug].includes('最近更新验证')) {
+            mockSkillContents[slug] = `${mockSkillContents[slug].trimEnd()}\n\n## 最近更新验证\n- 已于 ${nowLabel} 拉取最新版本并同步至所有已勾选 Harness。\n`
+            managed.lineCount = mockSkillContents[slug].split('\n').length
+          }
+        }
+        const syncedTargets = managed.targetStatuses.filter((t) => t.status !== 'source').length
+        managed.hasDrift = false
+        managed.targetStatuses = managed.targetStatuses.map((t) =>
+          t.status === 'source' ? t : { ...t, status: 'synced' }
+        )
+        const message = firstUpdate
+          ? syncedTargets > 0
+            ? `已更新「${slug}」并同步至 ${syncedTargets} 个 Harness`
+            : `已更新「${slug}」至最新版本`
+          : syncedTargets > 0
+            ? `「${slug}」已是最新版本，已校准 ${syncedTargets} 个 Harness 副本`
+            : `「${slug}」已是最新版本`
+        return {
+          slug,
+          updated: firstUpdate,
+          updateMethod: managed.origin.updateMethod,
+          syncedTargets,
+          message,
+          state: structuredClone(mockSkillHubState),
+        } satisfies ExternalSkillUpdateResult
+      }
+
+      const unmanaged = mockSkillHubState.unmanagedSkills.find((g) => g.slug === slug)
+      if (!unmanaged) {
+        throw new Error('未找到对应的外部 Skill，请刷新后重试')
+      }
+      const matchedLoc = input.sourceDirPath
+        ? unmanaged.locations.find((l) => l.dirPath === input.sourceDirPath)
+        : unmanaged.locations[0]
+      if (!matchedLoc) {
+        throw new Error('指定的外部 Skill 目录不在本机已发现列表中，已拒绝更新')
+      }
+      if (!matchedLoc.origin?.canUpdate || !matchedLoc.origin?.updateMethod) {
+        throw new Error('当前外部来源不支持一键更新，请前往官方仓库或原工具手动更新')
+      }
+      const firstUpdate = !mockUpdatedExternalSlugs.has(slug)
+      if (firstUpdate) {
+        mockUpdatedExternalSlugs.add(slug)
+        matchedLoc.updatedAt = nowLabel.slice(0, 16)
+      }
+      const message = firstUpdate ? `已更新「${slug}」至最新版本` : `「${slug}」已是最新版本`
+      return {
+        slug,
+        updated: firstUpdate,
+        updateMethod: matchedLoc.origin.updateMethod,
+        syncedTargets: 0,
+        message,
+        state: structuredClone(mockSkillHubState),
+      } satisfies ExternalSkillUpdateResult
     }
     case 'release_workflow_skill': {
       const slug = String(args.slug ?? '')
