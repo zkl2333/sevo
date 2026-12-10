@@ -2750,14 +2750,20 @@ fn sync_single_external_readonly_mirrors(
         if !written_dir_keys.insert(dkey) {
             continue;
         }
-        if target_dir.exists() && read_sevo_marker(&target_dir).is_none() {
-            if target_dir.join("SKILL.md").is_file() {
-                let (thash, _) = fnv1a_64_dir(&target_dir);
-                if thash == hash {
-                    continue;
+        if target_dir.exists() {
+            match read_sevo_marker(&target_dir) {
+                None => continue,
+                Some(existing_marker)
+                    if existing_marker.kind == EXTERNAL_MIRROR_KIND
+                        && target_dir.join("SKILL.md").is_file() =>
+                {
+                    let (thash, _) = fnv1a_64_dir(&target_dir);
+                    if thash == hash {
+                        continue;
+                    }
                 }
+                Some(_) => {}
             }
-            continue;
         }
         if copy_skill_dir_contents(src_dir, &target_dir).is_err() {
             continue;
@@ -5240,7 +5246,8 @@ mod tests {
         )
         .unwrap();
         assert!(!res2.updated, "second pull with no new commits must return updated=false");
-        assert!(res2.message.contains("已是最新版本"));
+        assert_eq!(res2.synced_targets, 0, "second pull with already aligned mirrors must skip redundant rewrites");
+        assert_eq!(res2.message, "「git-e2e-skill」已是最新版本");
 
         let _ = fs::remove_dir_all(&base);
     }

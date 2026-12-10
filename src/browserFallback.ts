@@ -3552,7 +3552,9 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
             managed.lineCount = mockSkillContents[slug].split('\n').length
           }
         }
-        const syncedTargets = managed.targetStatuses.filter((t) => t.status !== 'source').length
+        const syncedTargets = firstUpdate
+          ? managed.targetStatuses.filter((t) => t.status !== 'source').length
+          : managed.targetStatuses.filter((t) => t.status !== 'source' && t.status !== 'synced').length
         managed.hasDrift = false
         managed.targetStatuses = managed.targetStatuses.map((t) =>
           t.status === 'source' ? t : { ...t, status: 'synced' }
