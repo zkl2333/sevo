@@ -5,6 +5,14 @@ import type {
   AutomationRunLog,
   AutomationRuntimeState,
   AutomationSettings,
+  BatchAdoptUnmanagedSkillsInput,
+  BatchAdoptUnmanagedSkillsResult,
+  BatchDeleteSkillsResult,
+  BatchDeleteUnmanagedSkillsInput,
+  BatchDeleteWorkflowSkillsInput,
+  BatchSkillFailure,
+  BatchUpdateExternalSkillsInput,
+  BatchUpdateExternalSkillsResult,
   BootstrapPack,
   Clue,
   CurateResult,
@@ -257,6 +265,9 @@ const EMPTY_EXTERNAL_ORIGIN: ExternalSkillOrigin = {
   sourceDetail: '',
   canUpdate: false,
   updateMethod: '',
+  collectionKey: '',
+  collectionLabel: '',
+  collectionKind: '',
 }
 
 const mockUpdatedExternalSlugs = new Set<string>()
@@ -306,6 +317,37 @@ description: "独立 Git 仓库维护的多环境发布检查清单，支持快�
 ## 检查步骤
 1. 核对目标环境构建产物与签名校验结果。
 2. 确认回滚脚本与健康检查地址均可用。
+`,
+  'vercel-composition-patterns': `---
+name: vercel-composition-patterns
+description: "Composable React component patterns and slot architecture guidelines"
+---
+
+# vercel-composition-patterns
+
+由外部代码仓维护的 React 组合模式参考技能，通过 Sevo 单向分发至多端 Harness。
+
+## 核心原则
+1. 优先使用显式组合替代过度布尔属性。
+2. 保持受控与非受控状态边界清晰。
+`,
+  'vercel-nextjs-app-router': `---
+name: vercel-nextjs-app-router
+description: "Next.js App Router server components, caching, and streaming best practices"
+---
+
+# vercel-nextjs-app-router
+
+由外部代码仓维护的 App Router 服务端组件与流式渲染实践指南。
+`,
+  'vercel-web-design-guidelines': `---
+name: vercel-web-design-guidelines
+description: "Web UI layout, typography, accessibility, and motion quality checklist"
+---
+
+# vercel-web-design-guidelines
+
+由外部代码仓维护的 Web 界面排版、无障碍与视觉一致性审查清单。
 `,
 }
 
@@ -456,6 +498,162 @@ let mockSkillHubState: SkillHubState = {
         sourceDetail: 'vercel-labs/agent-browser',
         canUpdate: true,
         updateMethod: 'skills_cli',
+        collectionKey: 'repo:github.com/vercel-labs/agent-browser',
+        collectionLabel: 'vercel-labs/agent-browser',
+        collectionKind: 'repo',
+      },
+    },
+    {
+      slug: 'vercel-composition-patterns',
+      name: 'vercel-composition-patterns',
+      description: 'Composable React component patterns and slot architecture guidelines',
+      canonicalPath: '~/.agents/skills/vercel-composition-patterns',
+      contentHash: 'vcp112233445566a',
+      lineCount: 74,
+      extraFilesCount: 2,
+      enabled: true,
+      targetAgents: ['codex', 'claude', 'antigravity'],
+      adoptedFrom: ['~/.agents/skills/vercel-composition-patterns'],
+      updatedAt: '2026-12-10 10:05:00',
+      hasDrift: false,
+      targetStatuses: [
+        {
+          agentId: 'codex',
+          agentLabel: 'Codex CLI',
+          skillsDir: '~/.agents/skills',
+          status: 'source',
+        },
+        {
+          agentId: 'claude',
+          agentLabel: 'Claude Code',
+          skillsDir: '~/.claude/skills',
+          status: 'synced',
+        },
+        {
+          agentId: 'antigravity',
+          agentLabel: 'Antigravity',
+          skillsDir: '~/.gemini/config/skills',
+          status: 'synced',
+        },
+      ],
+      readOnly: true,
+      externalSourcePath: '~/.agents/skills/vercel-composition-patterns',
+      sourceMissing: false,
+      origin: {
+        isExternal: true,
+        sourceKind: 'skills_lock',
+        sourceLabel: '外部安装',
+        repoUrl: 'https://github.com/vercel-labs/agent-skills',
+        sourceDetail: 'vercel-labs/agent-skills',
+        canUpdate: true,
+        updateMethod: 'skills_cli',
+        collectionKey: 'repo:github.com/vercel-labs/agent-skills',
+        collectionLabel: 'vercel-labs/agent-skills',
+        collectionKind: 'repo',
+      },
+    },
+    {
+      slug: 'vercel-nextjs-app-router',
+      name: 'vercel-nextjs-app-router',
+      description: 'Next.js App Router server components, caching, and streaming best practices',
+      canonicalPath: '~/.agents/skills/vercel-nextjs-app-router',
+      contentHash: 'vnx223344556677b',
+      lineCount: 88,
+      extraFilesCount: 1,
+      enabled: true,
+      targetAgents: ['codex', 'claude', 'antigravity', 'cursor'],
+      adoptedFrom: ['~/.agents/skills/vercel-nextjs-app-router'],
+      updatedAt: '2026-12-10 09:50:00',
+      hasDrift: true,
+      targetStatuses: [
+        {
+          agentId: 'codex',
+          agentLabel: 'Codex CLI',
+          skillsDir: '~/.agents/skills',
+          status: 'source',
+        },
+        {
+          agentId: 'claude',
+          agentLabel: 'Claude Code',
+          skillsDir: '~/.claude/skills',
+          status: 'synced',
+        },
+        {
+          agentId: 'antigravity',
+          agentLabel: 'Antigravity',
+          skillsDir: '~/.gemini/config/skills',
+          status: 'synced',
+        },
+        {
+          agentId: 'cursor',
+          agentLabel: 'Cursor',
+          skillsDir: '~/.cursor/skills',
+          status: 'drifted',
+        },
+      ],
+      readOnly: true,
+      externalSourcePath: '~/.agents/skills/vercel-nextjs-app-router',
+      sourceMissing: false,
+      origin: {
+        isExternal: true,
+        sourceKind: 'skills_lock',
+        sourceLabel: '外部安装',
+        repoUrl: 'https://github.com/vercel-labs/agent-skills',
+        sourceDetail: 'vercel-labs/agent-skills',
+        canUpdate: true,
+        updateMethod: 'skills_cli',
+        collectionKey: 'repo:github.com/vercel-labs/agent-skills',
+        collectionLabel: 'vercel-labs/agent-skills',
+        collectionKind: 'repo',
+      },
+    },
+    {
+      slug: 'vercel-web-design-guidelines',
+      name: 'vercel-web-design-guidelines',
+      description: 'Web UI layout, typography, accessibility, and motion quality checklist',
+      canonicalPath: '~/.agents/skills/vercel-web-design-guidelines',
+      contentHash: 'vwd334455667788c',
+      lineCount: 56,
+      extraFilesCount: 0,
+      enabled: true,
+      targetAgents: ['codex', 'claude', 'antigravity'],
+      adoptedFrom: ['~/.agents/skills/vercel-web-design-guidelines'],
+      updatedAt: '2026-12-10 09:30:00',
+      hasDrift: false,
+      targetStatuses: [
+        {
+          agentId: 'codex',
+          agentLabel: 'Codex CLI',
+          skillsDir: '~/.agents/skills',
+          status: 'source',
+        },
+        {
+          agentId: 'claude',
+          agentLabel: 'Claude Code',
+          skillsDir: '~/.claude/skills',
+          status: 'synced',
+        },
+        {
+          agentId: 'antigravity',
+          agentLabel: 'Antigravity',
+          skillsDir: '~/.gemini/config/skills',
+          status: 'synced',
+        },
+      ],
+      readOnly: true,
+      externalSourcePath: '~/.agents/skills/vercel-web-design-guidelines',
+      sourceMissing: false,
+      origin: {
+        isExternal: true,
+        sourceKind: 'skills_lock',
+        sourceLabel: '外部安装',
+        repoUrl: 'https://github.com/vercel-labs/agent-skills',
+        sourceDetail: 'vercel-labs/agent-skills',
+        canUpdate: true,
+        updateMethod: 'skills_cli',
+        collectionKey: 'repo:github.com/vercel-labs/agent-skills',
+        collectionLabel: 'vercel-labs/agent-skills',
+        collectionKind: 'repo',
       },
     },
     {
@@ -496,10 +694,297 @@ let mockSkillHubState: SkillHubState = {
         sourceDetail: 'acme/git-deploy-skill',
         canUpdate: true,
         updateMethod: 'git_ff',
+        collectionKey: 'repo:github.com/acme/git-deploy-skill',
+        collectionLabel: 'acme/git-deploy-skill',
+        collectionKind: 'repo',
       },
     },
   ],
   unmanagedSkills: [
+    {
+      slug: 'lark-doc',
+      name: 'lark-doc',
+      description: '读取、检索与编辑云文档及知识库目录，支持 Markdown 双向转换与权限核对。',
+      hasDuplicate: true,
+      hasDrift: true,
+      origin: {
+        isExternal: true,
+        sourceKind: 'skills_lock',
+        sourceLabel: '外部安装',
+        repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+        sourceDetail: 'open.feishu.cn',
+        canUpdate: true,
+        updateMethod: 'skills_cli',
+        collectionKey: 'well-known:open.feishu.cn',
+        collectionLabel: 'open.feishu.cn',
+        collectionKind: 'well_known',
+      },
+      locations: [
+        {
+          agentIds: ['codex'],
+          agentLabels: ['Codex CLI'],
+          dirPath: '~/.agents/skills/lark-doc',
+          skillFilePath: '~/.agents/skills/lark-doc/SKILL.md',
+          contentHash: 'larkdoc_v2_a1b2c3',
+          lineCount: 112,
+          extraFilesCount: 3,
+          description: '读取、检索与编辑云文档及知识库目录，支持 Markdown 双向转换与权限核对。',
+          updatedAt: '2026-12-10 11:05',
+          preview: '---\nname: lark-doc\ndescription: Cloud document and wiki operations\n---\n\n# lark-doc\n1. Search wiki nodes\n2. Read and patch blocks',
+          isSymlink: false,
+          origin: {
+            isExternal: true,
+            sourceKind: 'skills_lock',
+            sourceLabel: '外部安装',
+            repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+            sourceDetail: 'open.feishu.cn',
+            canUpdate: true,
+            updateMethod: 'skills_cli',
+            collectionKey: 'well-known:open.feishu.cn',
+            collectionLabel: 'open.feishu.cn',
+            collectionKind: 'well_known',
+          },
+        },
+        {
+          agentIds: ['claude'],
+          agentLabels: ['Claude Code'],
+          dirPath: '~/.claude/skills/lark-doc',
+          skillFilePath: '~/.claude/skills/lark-doc/SKILL.md',
+          contentHash: 'larkdoc_v2_a1b2c3',
+          lineCount: 112,
+          extraFilesCount: 3,
+          description: '读取、检索与编辑云文档及知识库目录，支持 Markdown 双向转换与权限核对。',
+          updatedAt: '2026-12-10 11:05',
+          preview: '---\nname: lark-doc\ndescription: Cloud document and wiki operations\n---\n\n# lark-doc\n1. Search wiki nodes\n2. Read and patch blocks',
+          isSymlink: true,
+          origin: {
+            isExternal: true,
+            sourceKind: 'skills_lock',
+            sourceLabel: '外部安装',
+            repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+            sourceDetail: 'open.feishu.cn',
+            canUpdate: true,
+            updateMethod: 'skills_cli',
+            collectionKey: 'well-known:open.feishu.cn',
+            collectionLabel: 'open.feishu.cn',
+            collectionKind: 'well_known',
+          },
+        },
+        {
+          agentIds: ['cursor'],
+          agentLabels: ['Cursor'],
+          dirPath: '~/.cursor/skills/lark-doc',
+          skillFilePath: '~/.cursor/skills/lark-doc/SKILL.md',
+          contentHash: 'larkdoc_v1_old987',
+          lineCount: 96,
+          extraFilesCount: 2,
+          description: '读取、检索与编辑云文档及知识库目录，支持 Markdown 双向转换与权限核对。',
+          updatedAt: '2026-12-08 18:40',
+          preview: '---\nname: lark-doc\ndescription: Cloud document operations v1\n---\n\n# lark-doc\n1. Read legacy doc blocks',
+          isSymlink: false,
+          origin: {
+            isExternal: true,
+            sourceKind: 'skills_lock',
+            sourceLabel: '外部安装',
+            repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+            sourceDetail: 'open.feishu.cn',
+            canUpdate: true,
+            updateMethod: 'skills_cli',
+            collectionKey: 'well-known:open.feishu.cn',
+            collectionLabel: 'open.feishu.cn',
+            collectionKind: 'well_known',
+          },
+        },
+      ],
+    },
+    {
+      slug: 'lark-im',
+      name: 'lark-im',
+      description: '查询群组会话、检索消息记录与发送结构化通知卡片。',
+      hasDuplicate: true,
+      hasDrift: false,
+      origin: {
+        isExternal: true,
+        sourceKind: 'skills_lock',
+        sourceLabel: '外部安装',
+        repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+        sourceDetail: 'open.feishu.cn',
+        canUpdate: true,
+        updateMethod: 'skills_cli',
+        collectionKey: 'well-known:open.feishu.cn',
+        collectionLabel: 'open.feishu.cn',
+        collectionKind: 'well_known',
+      },
+      locations: [
+        {
+          agentIds: ['codex'],
+          agentLabels: ['Codex CLI'],
+          dirPath: '~/.agents/skills/lark-im',
+          skillFilePath: '~/.agents/skills/lark-im/SKILL.md',
+          contentHash: 'larkim_v1_112233',
+          lineCount: 84,
+          extraFilesCount: 2,
+          description: '查询群组会话、检索消息记录与发送结构化通知卡片。',
+          updatedAt: '2026-12-10 11:00',
+          preview: '---\nname: lark-im\ndescription: Group chat and message lookup\n---\n\n# lark-im',
+          isSymlink: false,
+          origin: {
+            isExternal: true,
+            sourceKind: 'skills_lock',
+            sourceLabel: '外部安装',
+            repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+            sourceDetail: 'open.feishu.cn',
+            canUpdate: true,
+            updateMethod: 'skills_cli',
+            collectionKey: 'well-known:open.feishu.cn',
+            collectionLabel: 'open.feishu.cn',
+            collectionKind: 'well_known',
+          },
+        },
+        {
+          agentIds: ['claude'],
+          agentLabels: ['Claude Code'],
+          dirPath: '~/.claude/skills/lark-im',
+          skillFilePath: '~/.claude/skills/lark-im/SKILL.md',
+          contentHash: 'larkim_v1_112233',
+          lineCount: 84,
+          extraFilesCount: 2,
+          description: '查询群组会话、检索消息记录与发送结构化通知卡片。',
+          updatedAt: '2026-12-10 11:00',
+          preview: '---\nname: lark-im\ndescription: Group chat and message lookup\n---\n\n# lark-im',
+          isSymlink: true,
+          origin: {
+            isExternal: true,
+            sourceKind: 'skills_lock',
+            sourceLabel: '外部安装',
+            repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+            sourceDetail: 'open.feishu.cn',
+            canUpdate: true,
+            updateMethod: 'skills_cli',
+            collectionKey: 'well-known:open.feishu.cn',
+            collectionLabel: 'open.feishu.cn',
+            collectionKind: 'well_known',
+          },
+        },
+      ],
+    },
+    {
+      slug: 'lark-calendar',
+      name: 'lark-calendar',
+      description: '查看日程空闲时段、创建会议日程与同步参会人状态。',
+      hasDuplicate: true,
+      hasDrift: false,
+      origin: {
+        isExternal: true,
+        sourceKind: 'skills_lock',
+        sourceLabel: '外部安装',
+        repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+        sourceDetail: 'open.feishu.cn',
+        canUpdate: true,
+        updateMethod: 'skills_cli',
+        collectionKey: 'well-known:open.feishu.cn',
+        collectionLabel: 'open.feishu.cn',
+        collectionKind: 'well_known',
+      },
+      locations: [
+        {
+          agentIds: ['codex'],
+          agentLabels: ['Codex CLI'],
+          dirPath: '~/.agents/skills/lark-calendar',
+          skillFilePath: '~/.agents/skills/lark-calendar/SKILL.md',
+          contentHash: 'larkcal_v1_445566',
+          lineCount: 68,
+          extraFilesCount: 1,
+          description: '查看日程空闲时段、创建会议日程与同步参会人状态。',
+          updatedAt: '2026-12-10 10:55',
+          preview: '---\nname: lark-calendar\ndescription: Calendar schedule lookup\n---\n\n# lark-calendar',
+          isSymlink: false,
+          origin: {
+            isExternal: true,
+            sourceKind: 'skills_lock',
+            sourceLabel: '外部安装',
+            repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+            sourceDetail: 'open.feishu.cn',
+            canUpdate: true,
+            updateMethod: 'skills_cli',
+            collectionKey: 'well-known:open.feishu.cn',
+            collectionLabel: 'open.feishu.cn',
+            collectionKind: 'well_known',
+          },
+        },
+        {
+          agentIds: ['antigravity'],
+          agentLabels: ['Antigravity'],
+          dirPath: '~/.gemini/config/skills/lark-calendar',
+          skillFilePath: '~/.gemini/config/skills/lark-calendar/SKILL.md',
+          contentHash: 'larkcal_v1_445566',
+          lineCount: 68,
+          extraFilesCount: 1,
+          description: '查看日程空闲时段、创建会议日程与同步参会人状态。',
+          updatedAt: '2026-12-10 10:55',
+          preview: '---\nname: lark-calendar\ndescription: Calendar schedule lookup\n---\n\n# lark-calendar',
+          isSymlink: true,
+          origin: {
+            isExternal: true,
+            sourceKind: 'skills_lock',
+            sourceLabel: '外部安装',
+            repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+            sourceDetail: 'open.feishu.cn',
+            canUpdate: true,
+            updateMethod: 'skills_cli',
+            collectionKey: 'well-known:open.feishu.cn',
+            collectionLabel: 'open.feishu.cn',
+            collectionKind: 'well_known',
+          },
+        },
+      ],
+    },
+    {
+      slug: 'lark-base',
+      name: 'lark-base',
+      description: '查询多维表格数据表结构、筛选记录与批量更新字段。',
+      hasDuplicate: false,
+      hasDrift: false,
+      origin: {
+        isExternal: true,
+        sourceKind: 'skills_lock',
+        sourceLabel: '外部安装',
+        repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+        sourceDetail: 'open.feishu.cn',
+        canUpdate: true,
+        updateMethod: 'skills_cli',
+        collectionKey: 'well-known:open.feishu.cn',
+        collectionLabel: 'open.feishu.cn',
+        collectionKind: 'well_known',
+      },
+      locations: [
+        {
+          agentIds: ['codex'],
+          agentLabels: ['Codex CLI'],
+          dirPath: '~/.agents/skills/lark-base',
+          skillFilePath: '~/.agents/skills/lark-base/SKILL.md',
+          contentHash: 'larkbase_v1_778899',
+          lineCount: 78,
+          extraFilesCount: 2,
+          description: '查询多维表格数据表结构、筛选记录与批量更新字段。',
+          updatedAt: '2026-12-10 10:50',
+          preview: '---\nname: lark-base\ndescription: Bitable records query and update\n---\n\n# lark-base',
+          isSymlink: false,
+          origin: {
+            isExternal: true,
+            sourceKind: 'skills_lock',
+            sourceLabel: '外部安装',
+            repoUrl: 'https://open.feishu.cn/.well-known/skills/index.json',
+            sourceDetail: 'open.feishu.cn',
+            canUpdate: true,
+            updateMethod: 'skills_cli',
+            collectionKey: 'well-known:open.feishu.cn',
+            collectionLabel: 'open.feishu.cn',
+            collectionKind: 'well_known',
+          },
+        },
+      ],
+    },
     {
       slug: 'frontend-design',
       name: 'frontend-design',
@@ -515,6 +1000,9 @@ let mockSkillHubState: SkillHubState = {
         sourceDetail: 'anthropics/skills',
         canUpdate: true,
         updateMethod: 'skills_cli',
+        collectionKey: 'repo:github.com/anthropics/skills',
+        collectionLabel: 'anthropics/skills',
+        collectionKind: 'repo',
       },
       locations: [
         ...(
@@ -651,6 +1139,9 @@ let mockSkillHubState: SkillHubState = {
         sourceDetail: 'vercel-labs/agent-skills',
         canUpdate: true,
         updateMethod: 'skills_cli',
+        collectionKey: 'repo:github.com/vercel-labs/agent-skills',
+        collectionLabel: 'vercel-labs/agent-skills',
+        collectionKind: 'repo',
       },
       locations: [
         {
@@ -3592,8 +4083,16 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
             sourceDetail: prevGrp?.origin?.sourceDetail || '',
             canUpdate: Boolean(prevGrp?.origin?.canUpdate),
             updateMethod: prevGrp?.origin?.updateMethod || '',
+            collectionKey: prevGrp?.origin?.collectionKey || '',
+            collectionLabel: prevGrp?.origin?.collectionLabel || '',
+            collectionKind: prevGrp?.origin?.collectionKind || '',
           }
-        : { ...EMPTY_EXTERNAL_ORIGIN }
+        : {
+            ...EMPTY_EXTERNAL_ORIGIN,
+            collectionKey: prevGrp?.origin?.collectionKind === 'cli_bin' ? prevGrp.origin.collectionKey || '' : '',
+            collectionLabel: prevGrp?.origin?.collectionKind === 'cli_bin' ? prevGrp.origin.collectionLabel || '' : '',
+            collectionKind: prevGrp?.origin?.collectionKind === 'cli_bin' ? prevGrp.origin.collectionKind || '' : '',
+          }
       const srcAgentIds = new Set(prevGrp?.locations.flatMap((l) => l.agentIds) ?? [])
       const targetAgents = Array.from(new Set([...input.targetAgents, ...srcAgentIds]))
       const labelById = new Map(mockSkillHubState.agentTargets.map((a) => [a.id, a]))
@@ -3943,6 +4442,362 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         message,
         state: structuredClone(mockSkillHubState),
       } satisfies SkillDeleteResult
+    }
+    case 'batch_adopt_unmanaged_skills': {
+      const input = (args.input ?? {}) as BatchAdoptUnmanagedSkillsInput
+      const items = Array.isArray(input.items) ? input.items : []
+      if (items.length === 0) {
+        throw new Error('请至少选择一个要接入的 Skill')
+      }
+      const isReadOnly = (input.managementMode || 'external_readonly') !== 'sevo_managed'
+      const labelById = new Map(mockSkillHubState.agentTargets.map((a) => [a.id, a]))
+      const nowLabel = new Date().toLocaleString('zh-CN', { hour12: false })
+      const failures: BatchSkillFailure[] = []
+      let succeededCount = 0
+      let syncedTargets = 0
+
+      for (const item of items) {
+        const slug = String(item.slug ?? '').trim()
+        const prevGrp = mockSkillHubState.unmanagedSkills.find((g) => g.slug === slug)
+        if (!slug || !item.sourceDirPath) {
+          failures.push({ slug: slug || 'unknown', reason: '源技能目录无效或缺少 SKILL.md' })
+          continue
+        }
+        mockSkillHubState.unmanagedSkills = mockSkillHubState.unmanagedSkills.filter(
+          (g) => g.slug !== slug
+        )
+        const cleanRepoUrl = (item.repoUrl ?? '').trim()
+        const origin: ExternalSkillOrigin = isReadOnly
+          ? {
+              isExternal: true,
+              sourceKind: prevGrp?.origin?.isExternal ? prevGrp.origin.sourceKind : 'manual',
+              sourceLabel: prevGrp?.origin?.isExternal
+                ? prevGrp.origin.sourceLabel || '外部安装'
+                : '外部维护',
+              repoUrl: cleanRepoUrl || prevGrp?.origin?.repoUrl || '',
+              sourceDetail: prevGrp?.origin?.sourceDetail || '',
+              canUpdate: Boolean(prevGrp?.origin?.canUpdate),
+              updateMethod: prevGrp?.origin?.updateMethod || '',
+              collectionKey: prevGrp?.origin?.collectionKey || '',
+              collectionLabel: prevGrp?.origin?.collectionLabel || '',
+              collectionKind: prevGrp?.origin?.collectionKind || '',
+            }
+          : { ...EMPTY_EXTERNAL_ORIGIN }
+        const srcAgentIds = new Set(prevGrp?.locations.flatMap((l) => l.agentIds) ?? [])
+        const targetAgents = Array.from(new Set([...(input.targetAgents ?? []), ...srcAgentIds]))
+        mockSkillHubState.workflowSkills = mockSkillHubState.workflowSkills.filter(
+          (w) => w.slug !== slug
+        )
+        const targetStatuses = targetAgents.map((aid) => ({
+          agentId: aid,
+          agentLabel: labelById.get(aid)?.label ?? aid,
+          skillsDir: labelById.get(aid)?.skillsDir ?? '~/.agents/skills',
+          status: isReadOnly && srcAgentIds.has(aid) ? 'source' : 'synced',
+        }))
+        syncedTargets += targetStatuses.filter((t) => t.status !== 'source').length
+        mockSkillHubState.workflowSkills.push({
+          slug,
+          name: prevGrp?.name || slug,
+          description: prevGrp?.description || '已加入 Sevo Skills 中心',
+          canonicalPath: isReadOnly ? item.sourceDirPath : `~/.sevo/skills/${slug}`,
+          contentHash: `batch${Date.now().toString(16).slice(-10)}`,
+          lineCount: prevGrp?.locations[0]?.lineCount ?? 48,
+          extraFilesCount: prevGrp?.locations[0]?.extraFilesCount ?? 0,
+          enabled: true,
+          targetAgents,
+          adoptedFrom: [item.sourceDirPath],
+          updatedAt: nowLabel,
+          hasDrift: false,
+          targetStatuses,
+          readOnly: isReadOnly,
+          externalSourcePath: isReadOnly ? item.sourceDirPath : '',
+          sourceMissing: false,
+          origin,
+        })
+        succeededCount += 1
+      }
+
+      for (const agent of mockSkillHubState.agentTargets) {
+        agent.managedWorkflowCount = mockSkillHubState.workflowSkills.filter((w) =>
+          w.targetAgents.includes(agent.id)
+        ).length
+        agent.unmanagedCount = mockSkillHubState.unmanagedSkills.filter((g) =>
+          g.locations.some((l) => l.agentIds.includes(agent.id))
+        ).length
+      }
+
+      const modeText = isReadOnly ? '开启外部只读分发' : '收编为自有工作流'
+      const message =
+        failures.length === 0
+          ? `已为 ${succeededCount} 个 Skill ${modeText}，同步 ${syncedTargets} 处 Harness 副本`
+          : `已为 ${succeededCount} 个 Skill ${modeText}，另有 ${failures.length} 个失败`
+
+      return {
+        total: items.length,
+        succeededCount,
+        failedCount: failures.length,
+        syncedTargets,
+        failures,
+        message,
+        state: structuredClone(mockSkillHubState),
+      } satisfies BatchAdoptUnmanagedSkillsResult
+    }
+    case 'batch_update_external_skills': {
+      const input = (args.input ?? {}) as BatchUpdateExternalSkillsInput
+      const items = Array.isArray(input.items) ? input.items : []
+      if (items.length === 0) {
+        throw new Error('请至少选择一个要更新的外部 Skill')
+      }
+      const nowLabel = new Date().toLocaleString('zh-CN', { hour12: false })
+      let updatedCount = 0
+      let upToDateCount = 0
+      let syncedTargets = 0
+      const failures: BatchSkillFailure[] = []
+
+      for (const item of items) {
+        const slug = String(item.slug ?? '').trim()
+        const managed = mockSkillHubState.workflowSkills.find((w) => w.slug === slug)
+        if (managed) {
+          if (!managed.readOnly || !managed.origin?.canUpdate || managed.sourceMissing) {
+            failures.push({ slug, reason: '当前外部来源不支持一键更新' })
+            continue
+          }
+          const firstUpdate = !mockUpdatedExternalSlugs.has(slug)
+          if (firstUpdate) {
+            mockUpdatedExternalSlugs.add(slug)
+            managed.updatedAt = nowLabel
+            managed.contentHash = `bupd${Date.now().toString(16).slice(-10)}`
+            updatedCount += 1
+          } else {
+            upToDateCount += 1
+          }
+          const syncedHere = firstUpdate
+            ? managed.targetStatuses.filter((t) => t.status !== 'source').length
+            : managed.targetStatuses.filter((t) => t.status !== 'source' && t.status !== 'synced').length
+          syncedTargets += syncedHere
+          managed.hasDrift = false
+          managed.targetStatuses = managed.targetStatuses.map((t) =>
+            t.status === 'source' ? t : { ...t, status: 'synced' }
+          )
+          continue
+        }
+
+        const unmanaged = mockSkillHubState.unmanagedSkills.find((g) => g.slug === slug)
+        if (!unmanaged || !unmanaged.origin?.canUpdate) {
+          failures.push({ slug, reason: '未找到可更新的外部 Skill' })
+          continue
+        }
+        const firstUpdate = !mockUpdatedExternalSlugs.has(slug)
+        if (firstUpdate) {
+          mockUpdatedExternalSlugs.add(slug)
+          for (const loc of unmanaged.locations) {
+            loc.updatedAt = nowLabel.slice(0, 16)
+          }
+          updatedCount += 1
+        } else {
+          upToDateCount += 1
+        }
+      }
+
+      const message =
+        failures.length === 0
+          ? updatedCount > 0
+            ? `已更新 ${updatedCount} 个 Skill，${upToDateCount} 个已是最新${syncedTargets > 0 ? `，同步 ${syncedTargets} 处 Harness 副本` : ''}`
+            : `全部 ${upToDateCount} 个 Skill 均已是最新版本`
+          : `已更新 ${updatedCount} 个，${upToDateCount} 个已是最新，${failures.length} 个失败`
+
+      return {
+        total: items.length,
+        updatedCount,
+        upToDateCount,
+        failedCount: failures.length,
+        syncedTargets,
+        failures,
+        message,
+        state: structuredClone(mockSkillHubState),
+      } satisfies BatchUpdateExternalSkillsResult
+    }
+    case 'batch_delete_workflow_skills': {
+      const input = (args.input ?? {}) as BatchDeleteWorkflowSkillsInput
+      const slugs = Array.isArray(input.slugs)
+        ? Array.from(new Set(input.slugs.map((s) => String(s).trim()).filter(Boolean)))
+        : []
+      if (slugs.length === 0) {
+        throw new Error('请至少选择一个要删除的托管 Skill')
+      }
+      const deleteMirrors = input.deleteMirrors !== false
+      const deleteExternalSource = Boolean(input.deleteExternalSource)
+      const deletedPaths: string[] = []
+      const failures: BatchSkillFailure[] = []
+      let deletedSkills = 0
+      let skippedCount = 0
+
+      for (const slug of slugs) {
+        const target = mockSkillHubState.workflowSkills.find((w) => w.slug === slug)
+        if (!target) {
+          skippedCount += 1
+          continue
+        }
+        if (target.readOnly && deleteExternalSource) {
+          if (target.origin?.sourceKind === 'plugin_manifest') {
+            failures.push({ slug, reason: '插件内置 Skill 不支持直接删除，请在对应插件中卸载' })
+            continue
+          }
+          if (target.sourceMissing) {
+            failures.push({ slug, reason: '外部源目录不存在，无法直接删除源目录' })
+            continue
+          }
+        }
+        if (!target.readOnly) {
+          if (deleteMirrors) {
+            for (const ts of target.targetStatuses) {
+              const p = `${ts.skillsDir}/${slug}`
+              if (!deletedPaths.includes(p)) deletedPaths.push(p)
+            }
+          }
+          deletedPaths.push(target.canonicalPath || `~/.sevo/skills/${slug}`)
+        } else {
+          if (deleteMirrors) {
+            for (const ts of target.targetStatuses) {
+              if (ts.status === 'source') continue
+              const p = `${ts.skillsDir}/${slug}`
+              if (!deletedPaths.includes(p)) deletedPaths.push(p)
+            }
+          }
+          if (deleteExternalSource) {
+            const extPath = target.externalSourcePath || target.canonicalPath
+            if (extPath && !deletedPaths.includes(extPath)) deletedPaths.push(extPath)
+          }
+        }
+        mockSkillHubState.workflowSkills = mockSkillHubState.workflowSkills.filter(
+          (w) => w.slug !== slug
+        )
+        delete mockSkillContents[slug]
+        deletedSkills += 1
+      }
+
+      for (const agent of mockSkillHubState.agentTargets) {
+        agent.managedWorkflowCount = mockSkillHubState.workflowSkills.filter((w) =>
+          w.targetAgents.includes(agent.id)
+        ).length
+      }
+
+      const tsStamp = new Date()
+        .toISOString()
+        .replace(/[-:]/g, '')
+        .replace('T', '-')
+        .slice(0, 15)
+      const backupDir =
+        deletedPaths.length > 0 ? `~/.sevo/trash/skills/${tsStamp}-batch-workflow` : ''
+      const message =
+        deletedPaths.length > 0
+          ? `已清理 ${deletedSkills} 个 Skill 共 ${deletedPaths.length} 处，删前备份已保存至 ${backupDir}`
+          : `已移除 ${deletedSkills} 个 Skill 托管记录，本地文件均已保留`
+
+      return {
+        totalSkills: slugs.length,
+        deletedSkills,
+        deletedPaths,
+        removedSymlinks: 0,
+        skippedCount,
+        failedCount: failures.length,
+        backupDir,
+        failures,
+        message,
+        state: structuredClone(mockSkillHubState),
+      } satisfies BatchDeleteSkillsResult
+    }
+    case 'batch_delete_unmanaged_skills': {
+      const input = (args.input ?? {}) as BatchDeleteUnmanagedSkillsInput
+      const items = Array.isArray(input.items) ? input.items : []
+      if (items.length === 0) {
+        throw new Error('请至少选择一个要删除的未托管 Skill')
+      }
+      const deletedPaths: string[] = []
+      const failures: BatchSkillFailure[] = []
+      let deletedSkills = 0
+      let removedSymlinks = 0
+      let skippedCount = 0
+
+      for (const item of items) {
+        const slug = String(item.slug ?? '').trim()
+        const rawPaths = Array.isArray(item.dirPaths)
+          ? item.dirPaths.map((p) => String(p).trim()).filter(Boolean)
+          : []
+        if (rawPaths.length === 0) {
+          skippedCount += 1
+          continue
+        }
+        const grp = mockSkillHubState.unmanagedSkills.find((g) => g.slug === slug)
+        if (!grp) {
+          skippedCount += 1
+          continue
+        }
+        const selectedSet = new Set(rawPaths)
+        const matchedLocs = grp.locations.filter((l) => selectedSet.has(l.dirPath))
+        const allowedLocs = matchedLocs.filter((l) => {
+          if (l.origin?.sourceKind === 'plugin_manifest') {
+            failures.push({ slug, reason: '插件内置 Skill 不支持直接删除，请在对应插件中卸载' })
+            return false
+          }
+          return true
+        })
+        if (allowedLocs.length === 0) continue
+
+        const ordered = [...allowedLocs].sort(
+          (a, b) => Number(Boolean(b.isSymlink)) - Number(Boolean(a.isSymlink))
+        )
+        const removedSet = new Set<string>()
+        for (const loc of ordered) {
+          removedSet.add(loc.dirPath)
+          deletedPaths.push(loc.dirPath)
+          if (loc.isSymlink) removedSymlinks += 1
+        }
+        grp.locations = grp.locations.filter((l) => !removedSet.has(l.dirPath))
+        if (grp.locations.length === 0) {
+          mockSkillHubState.unmanagedSkills = mockSkillHubState.unmanagedSkills.filter(
+            (g) => g.slug !== slug
+          )
+        } else {
+          grp.hasDuplicate = grp.locations.length > 1
+          grp.hasDrift = new Set(grp.locations.map((l) => l.contentHash)).size > 1
+        }
+        deletedSkills += 1
+      }
+
+      for (const agent of mockSkillHubState.agentTargets) {
+        agent.unmanagedCount = mockSkillHubState.unmanagedSkills.filter((g) =>
+          g.locations.some((l) => l.agentIds.includes(agent.id))
+        ).length
+      }
+
+      const archivedDirs = deletedPaths.length - removedSymlinks
+      const tsStamp = new Date()
+        .toISOString()
+        .replace(/[-:]/g, '')
+        .replace('T', '-')
+        .slice(0, 15)
+      const backupDir =
+        deletedPaths.length > 0 ? `~/.sevo/trash/skills/${tsStamp}-batch-unmanaged` : ''
+      const message =
+        archivedDirs > 0 && removedSymlinks > 0
+          ? `已清理 ${deletedSkills} 个 Skill 共 ${deletedPaths.length} 处，其中 ${removedSymlinks} 处软链仅移除链接，真实目录已备份至 ${backupDir}`
+          : archivedDirs > 0
+            ? `已清理 ${deletedSkills} 个 Skill 共 ${deletedPaths.length} 处，删前备份已保存至 ${backupDir}`
+            : `已移除 ${deletedSkills} 个 Skill 共 ${removedSymlinks} 处软链，原指向目录未受影响`
+
+      return {
+        totalSkills: items.length,
+        deletedSkills,
+        deletedPaths,
+        removedSymlinks,
+        skippedCount,
+        failedCount: failures.length,
+        backupDir,
+        failures,
+        message,
+        state: structuredClone(mockSkillHubState),
+      } satisfies BatchDeleteSkillsResult
     }
     case 'sync_all_skills_multi_agent': {
       if (Array.isArray(args.projectIndexTargetAgents)) {

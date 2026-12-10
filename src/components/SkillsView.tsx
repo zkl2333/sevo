@@ -5,15 +5,20 @@ import {
   Archive,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   ExternalLink,
   Eye,
   FileCode2,
   FolderOpen,
+  GitBranch,
+  Globe,
   Layers,
+  LayoutList,
   Link2,
   Loader2,
   Lock,
+  Package,
   Pencil,
   Pin,
   Plus,
@@ -23,6 +28,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Terminal,
   Trash2,
   Unlink,
   X,
@@ -30,11 +36,15 @@ import {
 import { api } from '../api'
 import type {
   AgentSkillTargetInfo,
+  BatchAdoptSkillItem,
+  DeleteUnmanagedSkillLocationsInput,
   DiscoveredSkillGroup,
   DiscoveredSkillLocation,
+  ExternalSkillOrigin,
   ManagedWorkflowSkill,
   SkillHubState,
   SkillTargetSyncStatus,
+  UpdateExternalSkillInput,
   WorkflowSkillDetail,
 } from '../types'
 import { MarkdownViewer } from './MarkdownViewer'
@@ -56,6 +66,115 @@ import { HelpTip } from './ui/tooltip'
 export type SkillsSubTab = 'workflow' | 'unmanaged' | 'indexes'
 
 type UnmanagedFilterMode = 'all' | 'external' | 'drift'
+type CollectionViewMode = 'grouped' | 'flat'
+
+interface SkillCollectionGroup<T> {
+  kind: 'collection'
+  collectionKey: string
+  collectionLabel: string
+  collectionKind: string
+  repoUrl: string
+  items: T[]
+  totalCount: number
+}
+
+interface SkillSingleEntry<T> {
+  kind: 'single'
+  item: T
+}
+
+type GroupedSkillEntry<T> = SkillCollectionGroup<T> | SkillSingleEntry<T>
+
+function getCollectionKindBadge(kind: string): { label: string; tone: 'sky' | 'indigo' | 'violet' | 'zinc' } {
+  switch (kind) {
+    case 'well_known':
+      return { label: '站点发现', tone: 'sky' }
+    case 'repo':
+      return { label: '代码仓库', tone: 'indigo' }
+    case 'plugin':
+      return { label: '插件包', tone: 'violet' }
+    case 'cli_bin':
+      return { label: '关联工具', tone: 'zinc' }
+    default:
+      return { label: '来源集合', tone: 'zinc' }
+  }
+}
+
+function groupItemsByCollection<T extends { origin?: ExternalSkillOrigin }>(
+  filteredItems: T[],
+  allItems: T[],
+  options: { hasSearchQuery: boolean; viewMode: CollectionViewMode }
+): { entries: GroupedSkillEntry<T>[]; hasCollections: boolean } {
+  const fullCounts = new Map<string, number>()
+  for (const item of allItems) {
+    const key = item.origin?.collectionKey?.trim() || ''
+    if (!key) continue
+    fullCounts.set(key, (fullCounts.get(key) ?? 0) + 1)
+  }
+  const hasCollections = Array.from(fullCounts.values()).some((count) => count >= 2)
+
+  if (options.viewMode === 'flat') {
+    return {
+      entries: filteredItems.map((item) => ({ kind: 'single', item })),
+      hasCollections,
+    }
+  }
+
+  const filteredBuckets = new Map<string, T[]>()
+  for (const item of filteredItems) {
+    const key = item.origin?.collectionKey?.trim() || ''
+    if (!key) continue
+    const bucket = filteredBuckets.get(key)
+    if (bucket) bucket.push(item)
+    else filteredBuckets.set(key, [item])
+  }
+
+  const emittedKeys = new Set<string>()
+  const entries: GroupedSkillEntry<T>[] = []
+
+  for (const item of filteredItems) {
+    const key = item.origin?.collectionKey?.trim() || ''
+    if (!key) {
+      entries.push({ kind: 'single', item })
+      continue
+    }
+    const bucket = filteredBuckets.get(key) ?? []
+    const fullTotal = fullCounts.get(key) ?? bucket.length
+    const shouldGroup = options.hasSearchQuery ? fullTotal >= 2 : bucket.length >= 2
+
+    if (!shouldGroup) {
+      entries.push({ kind: 'single', item })
+      continue
+    }
+    if (emittedKeys.has(key)) continue
+    emittedKeys.add(key)
+
+    const primaryOrigin = bucket.find((x) => x.origin?.collectionLabel)?.origin ?? item.origin
+    const repoUrl = bucket.find((x) => x.origin?.repoUrl)?.origin?.repoUrl ?? ''
+    entries.push({
+      kind: 'collection',
+      collectionKey: key,
+      collectionLabel: primaryOrigin?.collectionLabel || key,
+      collectionKind: primaryOrigin?.collectionKind || '',
+      repoUrl,
+      items: bucket,
+      totalCount: fullTotal,
+    })
+  }
+
+  return { entries, hasCollections }
+}
+
+function selectLatestLocation(locations: DiscoveredSkillLocation[]): DiscoveredSkillLocation | undefined {
+  if (locations.length === 0) return undefined
+  const sorted = [...locations].sort((a, b) => {
+    const ta = a.updatedAt || ''
+    const tb = b.updatedAt || ''
+    if (ta !== tb) return tb.localeCompare(ta)
+    return b.lineCount - a.lineCount
+  })
+  return sorted[0]
+}
 
 interface LocationVersionGroup {
   hash: string
@@ -182,12 +301,21 @@ export function SkillsView({
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [showAllTargets, setShowAllTargets] = useState(false)
   const [targetQuery, setTargetQuery] = useState('')
+  const [workflowQuery, setWorkflowQuery] = useState('')
+  const [workflowViewMode, setWorkflowViewMode] = useState<CollectionViewMode>('grouped')
   const [unmanagedQuery, setUnmanagedQuery] = useState('')
   const [unmanagedFilter, setUnmanagedFilter] = useState<UnmanagedFilterMode>('all')
+  const [unmanagedViewMode, setUnmanagedViewMode] = useState<CollectionViewMode>('grouped')
   const [expandedUnmanagedSlugs, setExpandedUnmanagedSlugs] = useState<Set<string>>(
     () => new Set()
   )
   const [expandedManagedSlugs, setExpandedManagedSlugs] = useState<Set<string>>(() => new Set())
+  const [expandedManagedCollections, setExpandedManagedCollections] = useState<Set<string>>(
+    () => new Set()
+  )
+  const [expandedUnmanagedCollections, setExpandedUnmanagedCollections] = useState<Set<string>>(
+    () => new Set()
+  )
 
   // 只读预览弹窗状态
   const [previewSkill, setPreviewSkill] = useState<WorkflowSkillDetail | null>(null)
@@ -241,6 +369,35 @@ export function SkillsView({
   )
   const [deleteUnmanagedPaths, setDeleteUnmanagedPaths] = useState<Set<string>>(() => new Set())
   const [deletingUnmanaged, setDeletingUnmanaged] = useState(false)
+
+  // 整组接入弹窗状态
+  const [batchAdoptCollection, setBatchAdoptCollection] =
+    useState<SkillCollectionGroup<DiscoveredSkillGroup> | null>(null)
+  const [batchAdoptMode, setBatchAdoptMode] = useState<'external_readonly' | 'sevo_managed'>(
+    'external_readonly'
+  )
+  const [batchAdoptSlugs, setBatchAdoptSlugs] = useState<Set<string>>(() => new Set())
+  const [batchAdoptTargets, setBatchAdoptTargets] = useState<string[]>([])
+  const [batchAdoptShowAllTargets, setBatchAdoptShowAllTargets] = useState(false)
+  const [batchAdopting, setBatchAdopting] = useState(false)
+
+  // 托管集合整组删除确认弹窗状态
+  const [batchDeleteManagedCollection, setBatchDeleteManagedCollection] =
+    useState<SkillCollectionGroup<ManagedWorkflowSkill> | null>(null)
+  const [batchDeleteManagedSlugs, setBatchDeleteManagedSlugs] = useState<Set<string>>(
+    () => new Set()
+  )
+  const [batchDeleteManagedMirrors, setBatchDeleteManagedMirrors] = useState(true)
+  const [batchDeleteManagedExternalSource, setBatchDeleteManagedExternalSource] = useState(false)
+  const [batchDeletingManaged, setBatchDeletingManaged] = useState(false)
+
+  // 未托管集合整组删除确认弹窗状态
+  const [batchDeleteUnmanagedCollection, setBatchDeleteUnmanagedCollection] =
+    useState<SkillCollectionGroup<DiscoveredSkillGroup> | null>(null)
+  const [batchDeleteUnmanagedKeys, setBatchDeleteUnmanagedKeys] = useState<Set<string>>(
+    () => new Set()
+  )
+  const [batchDeletingUnmanaged, setBatchDeletingUnmanaged] = useState(false)
 
   const refreshHub = useCallback(async () => {
     try {
@@ -674,6 +831,189 @@ export function SkillsView({
     }
   }
 
+  const openBatchAdoptModal = (collection: SkillCollectionGroup<DiscoveredSkillGroup>) => {
+    const allExternal = collection.items.some((g) => Boolean(g.origin?.isExternal))
+    const defaultIds = Array.from(
+      new Set([
+        ...collection.items.flatMap((g) => g.locations.flatMap((l) => l.agentIds)),
+        ...installedTargets.filter((a) => a.installed).map((a) => a.id),
+      ])
+    )
+    setBatchAdoptCollection(collection)
+    setBatchAdoptMode(allExternal ? 'external_readonly' : 'sevo_managed')
+    setBatchAdoptSlugs(new Set(collection.items.map((g) => g.slug)))
+    setBatchAdoptTargets(defaultIds)
+    setBatchAdoptShowAllTargets(false)
+  }
+
+  const handleConfirmBatchAdopt = async () => {
+    if (!batchAdoptCollection || batchAdoptSlugs.size === 0) return
+    const items: BatchAdoptSkillItem[] = []
+    for (const grp of batchAdoptCollection.items) {
+      if (!batchAdoptSlugs.has(grp.slug)) continue
+      const bestLoc = selectLatestLocation(grp.locations)
+      if (!bestLoc) continue
+      items.push({
+        slug: grp.slug,
+        sourceDirPath: bestLoc.dirPath,
+        repoUrl: batchAdoptMode === 'external_readonly' ? grp.origin?.repoUrl || '' : '',
+      })
+    }
+    if (items.length === 0) return
+    setBatchAdopting(true)
+    try {
+      const res = await api.batchAdoptUnmanagedSkills({
+        items,
+        targetAgents: batchAdoptTargets,
+        managementMode: batchAdoptMode,
+      })
+      setHub(res.state)
+      setBatchAdoptCollection(null)
+      onNotify(res.message, res.failedCount > 0 ? 'info' : 'success')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setBatchAdopting(false)
+    }
+  }
+
+  const handleBatchUpdateManagedCollection = async (
+    collection: SkillCollectionGroup<ManagedWorkflowSkill>
+  ) => {
+    const items: UpdateExternalSkillInput[] = collection.items
+      .filter((s) => Boolean(s.origin?.canUpdate) && !s.sourceMissing)
+      .map((s) => ({ slug: s.slug }))
+    if (items.length === 0) return
+    setBusyKey(`batch-update:${collection.collectionKey}`)
+    try {
+      const res = await api.batchUpdateExternalSkills({ items })
+      setHub(res.state)
+      onNotify(res.message, res.failedCount > 0 ? 'info' : 'success')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const handleBatchUpdateUnmanagedCollection = async (
+    collection: SkillCollectionGroup<DiscoveredSkillGroup>
+  ) => {
+    const items: UpdateExternalSkillInput[] = []
+    for (const grp of collection.items) {
+      if (!grp.origin?.canUpdate) continue
+      const loc = grp.locations.find((l) => l.origin?.canUpdate) ?? grp.locations[0]
+      if (!loc) continue
+      items.push({ slug: grp.slug, sourceDirPath: loc.dirPath })
+    }
+    if (items.length === 0) return
+    setBusyKey(`batch-update:${collection.collectionKey}`)
+    try {
+      const res = await api.batchUpdateExternalSkills({ items })
+      setHub(res.state)
+      onNotify(res.message, res.failedCount > 0 ? 'info' : 'success')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const openBatchDeleteManagedModal = (
+    collection: SkillCollectionGroup<ManagedWorkflowSkill>
+  ) => {
+    setBatchDeleteManagedCollection(collection)
+    setBatchDeleteManagedSlugs(new Set(collection.items.map((s) => s.slug)))
+    setBatchDeleteManagedMirrors(true)
+    setBatchDeleteManagedExternalSource(false)
+  }
+
+  const handleConfirmBatchDeleteManaged = async () => {
+    if (!batchDeleteManagedCollection || batchDeleteManagedSlugs.size === 0) return
+    const selectedItems = batchDeleteManagedCollection.items.filter((s) =>
+      batchDeleteManagedSlugs.has(s.slug)
+    )
+    const hasDeletableExternal = selectedItems.some(
+      (s) =>
+        (s.readOnly || Boolean(s.origin?.isExternal)) &&
+        s.origin?.sourceKind !== 'plugin_manifest' &&
+        !s.sourceMissing
+    )
+    setBatchDeletingManaged(true)
+    try {
+      const res = await api.batchDeleteWorkflowSkills({
+        slugs: selectedItems.map((s) => s.slug),
+        deleteMirrors: batchDeleteManagedMirrors,
+        deleteExternalSource: hasDeletableExternal ? batchDeleteManagedExternalSource : false,
+      })
+      setHub(res.state)
+      if (previewSkill && batchDeleteManagedSlugs.has(previewSkill.slug)) {
+        setPreviewSkill(null)
+      }
+      setBatchDeleteManagedCollection(null)
+      onNotify(res.message, res.failedCount > 0 ? 'info' : 'success')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setBatchDeletingManaged(false)
+    }
+  }
+
+  const makeBatchUnmanagedLocKey = (slug: string, dirPath: string) => `${slug}::${dirPath}`
+
+  const openBatchDeleteUnmanagedModal = (
+    collection: SkillCollectionGroup<DiscoveredSkillGroup>
+  ) => {
+    const selectableKeys = new Set<string>()
+    for (const grp of collection.items) {
+      for (const loc of grp.locations) {
+        if (loc.origin?.sourceKind !== 'plugin_manifest') {
+          selectableKeys.add(makeBatchUnmanagedLocKey(grp.slug, loc.dirPath))
+        }
+      }
+    }
+    setBatchDeleteUnmanagedCollection(collection)
+    setBatchDeleteUnmanagedKeys(selectableKeys)
+  }
+
+  const toggleBatchDeleteUnmanagedKey = (key: string) => {
+    setBatchDeleteUnmanagedKeys((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  const handleConfirmBatchDeleteUnmanaged = async () => {
+    if (!batchDeleteUnmanagedCollection || batchDeleteUnmanagedKeys.size === 0) return
+    const items: DeleteUnmanagedSkillLocationsInput[] = []
+    for (const grp of batchDeleteUnmanagedCollection.items) {
+      const dirPaths = grp.locations
+        .filter(
+          (loc) =>
+            loc.origin?.sourceKind !== 'plugin_manifest' &&
+            batchDeleteUnmanagedKeys.has(makeBatchUnmanagedLocKey(grp.slug, loc.dirPath))
+        )
+        .map((loc) => loc.dirPath)
+      if (dirPaths.length > 0) {
+        items.push({ slug: grp.slug, dirPaths })
+      }
+    }
+    if (items.length === 0) return
+    setBatchDeletingUnmanaged(true)
+    try {
+      const res = await api.batchDeleteUnmanagedSkills({ items })
+      setHub(res.state)
+      setBatchDeleteUnmanagedCollection(null)
+      onNotify(res.message, res.failedCount > 0 ? 'info' : 'success')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setBatchDeletingUnmanaged(false)
+    }
+  }
+
   const handleSynthesizeSkill = async () => {
     if (synthBlocked) return
     if (onSynthesizeSkill) {
@@ -801,6 +1141,28 @@ export function SkillsView({
     () => unmanagedSkills.filter((u) => u.hasDrift).length,
     [unmanagedSkills]
   )
+  const filteredWorkflowSkills = useMemo(() => {
+    const q = workflowQuery.trim().toLowerCase()
+    if (!q) return workflowSkills
+    return workflowSkills.filter((skill) => {
+      if (skill.slug.toLowerCase().includes(q)) return true
+      if (skill.name.toLowerCase().includes(q)) return true
+      if (skill.description.toLowerCase().includes(q)) return true
+      if (skill.origin?.sourceLabel?.toLowerCase().includes(q)) return true
+      if (skill.origin?.collectionLabel?.toLowerCase().includes(q)) return true
+      return skill.targetStatuses.some((ts) => ts.agentLabel.toLowerCase().includes(q))
+    })
+  }, [workflowSkills, workflowQuery])
+
+  const workflowGrouped = useMemo(
+    () =>
+      groupItemsByCollection(filteredWorkflowSkills, workflowSkills, {
+        hasSearchQuery: workflowQuery.trim().length > 0,
+        viewMode: workflowViewMode,
+      }),
+    [filteredWorkflowSkills, workflowSkills, workflowQuery, workflowViewMode]
+  )
+
   const filteredUnmanagedSkills = useMemo(() => {
     const q = unmanagedQuery.trim().toLowerCase()
     return unmanagedSkills.filter((grp) => {
@@ -811,6 +1173,7 @@ export function SkillsView({
       if (grp.name.toLowerCase().includes(q)) return true
       if (grp.description.toLowerCase().includes(q)) return true
       if (grp.origin?.sourceLabel?.toLowerCase().includes(q)) return true
+      if (grp.origin?.collectionLabel?.toLowerCase().includes(q)) return true
       return grp.locations.some(
         (loc) =>
           loc.dirPath.toLowerCase().includes(q) ||
@@ -818,6 +1181,107 @@ export function SkillsView({
       )
     })
   }, [unmanagedSkills, unmanagedQuery, unmanagedFilter])
+
+  const unmanagedGrouped = useMemo(
+    () =>
+      groupItemsByCollection(filteredUnmanagedSkills, unmanagedSkills, {
+        hasSearchQuery: unmanagedQuery.trim().length > 0,
+        viewMode: unmanagedViewMode,
+      }),
+    [filteredUnmanagedSkills, unmanagedSkills, unmanagedQuery, unmanagedViewMode]
+  )
+
+  const toggleManagedCollectionExpanded = (collectionKey: string) => {
+    setExpandedManagedCollections((prev) => {
+      const next = new Set(prev)
+      if (next.has(collectionKey)) next.delete(collectionKey)
+      else next.add(collectionKey)
+      return next
+    })
+  }
+
+  const toggleUnmanagedCollectionExpanded = (collectionKey: string) => {
+    setExpandedUnmanagedCollections((prev) => {
+      const next = new Set(prev)
+      if (next.has(collectionKey)) next.delete(collectionKey)
+      else next.add(collectionKey)
+      return next
+    })
+  }
+
+  const renderCollectionIcon = (kind: string) => {
+    switch (kind) {
+      case 'well_known':
+        return <Globe className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" strokeWidth={1.8} />
+      case 'repo':
+        return (
+          <GitBranch
+            className="size-3.5 shrink-0 text-indigo-600 dark:text-indigo-400"
+            strokeWidth={1.8}
+          />
+        )
+      case 'plugin':
+        return (
+          <Package
+            className="size-3.5 shrink-0 text-violet-600 dark:text-violet-400"
+            strokeWidth={1.8}
+          />
+        )
+      case 'cli_bin':
+        return (
+          <Terminal
+            className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+            strokeWidth={1.8}
+          />
+        )
+      default:
+        return <Layers className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.8} />
+    }
+  }
+
+  const renderCollectionViewSwitcher = (
+    section: 'workflow' | 'unmanaged',
+    mode: CollectionViewMode,
+    onChange: (next: CollectionViewMode) => void
+  ) => (
+    <div
+      role="group"
+      aria-label="列表展示方式"
+      data-collection-view-toggle={section}
+      className="inline-flex items-center rounded-lg bg-muted p-0.5"
+    >
+      <button
+        type="button"
+        aria-pressed={mode === 'grouped'}
+        data-view-mode="grouped"
+        onClick={() => onChange('grouped')}
+        className={clsx(
+          'inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+          mode === 'grouped'
+            ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+            : 'text-muted-foreground hover:text-foreground'
+        )}
+      >
+        <Layers className="size-3 shrink-0" strokeWidth={1.75} />
+        <span>按来源</span>
+      </button>
+      <button
+        type="button"
+        aria-pressed={mode === 'flat'}
+        data-view-mode="flat"
+        onClick={() => onChange('flat')}
+        className={clsx(
+          'inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+          mode === 'flat'
+            ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+            : 'text-muted-foreground hover:text-foreground'
+        )}
+      >
+        <LayoutList className="size-3 shrink-0" strokeWidth={1.75} />
+        <span>平铺</span>
+      </button>
+    </div>
+  )
 
   const toggleUnmanagedExpanded = (slug: string) => {
     setExpandedUnmanagedSlugs((prev) => {
@@ -891,6 +1355,477 @@ export function SkillsView({
     ],
     [projects]
   )
+
+  const renderManagedSkillRow = (skill: ManagedWorkflowSkill, isChild = false) => {
+    const isPreviewLoading = busyKey === `preview:${skill.slug}`
+    const isUpdating = busyKey === `update:${skill.slug}`
+    const isExternal = skill.readOnly || Boolean(skill.origin?.isExternal)
+    const externalLabel = skill.origin?.sourceLabel || '外部维护'
+    const repoUrl = skill.origin?.repoUrl || ''
+    const canUpdate = Boolean(skill.origin?.canUpdate) && !skill.sourceMissing
+    const isManagedExpanded = expandedManagedSlugs.has(skill.slug)
+    const shouldCollapseTargets = skill.targetStatuses.length > 6
+    const priorityStatuses = skill.targetStatuses.filter((ts) => ts.status !== 'synced')
+    const syncedStatuses = skill.targetStatuses.filter((ts) => ts.status === 'synced')
+    const syncedLimit = Math.max(0, 5 - priorityStatuses.length)
+    const visibleStatuses =
+      shouldCollapseTargets && !isManagedExpanded
+        ? [...priorityStatuses, ...syncedStatuses.slice(0, syncedLimit)]
+        : skill.targetStatuses
+    const hiddenSyncedCount =
+      shouldCollapseTargets && !isManagedExpanded
+        ? Math.max(0, syncedStatuses.length - syncedLimit)
+        : 0
+    const canCollapseManaged =
+      shouldCollapseTargets && isManagedExpanded && syncedStatuses.length > syncedLimit
+
+    return (
+      <li
+        key={skill.slug}
+        data-managed-skill={skill.slug}
+        className={clsx(
+          'flex flex-wrap items-start justify-between gap-3 transition-colors',
+          isChild ? 'py-2.5 pr-4 pl-9 hover:bg-muted/25' : 'px-4 py-3.5 hover:bg-muted/20'
+        )}
+      >
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <FileCode2
+              className={clsx(
+                'size-3.5 shrink-0',
+                isExternal
+                  ? 'text-sky-600 dark:text-sky-400'
+                  : 'text-emerald-600 dark:text-emerald-400'
+              )}
+              strokeWidth={1.8}
+            />
+            <button
+              type="button"
+              disabled={isPreviewLoading}
+              onClick={() => void openSkillPreviewBySlug(skill.slug)}
+              className="cursor-pointer font-mono text-[13px] font-semibold text-foreground transition-colors hover:text-emerald-700 hover:underline dark:hover:text-emerald-400"
+            >
+              {skill.slug}
+            </button>
+            {skill.name && skill.name !== skill.slug && (
+              <span className="text-xs text-muted-foreground">{skill.name}</span>
+            )}
+            {!isChild && isExternal && <Badge tone="sky">{externalLabel}</Badge>}
+            {!isChild && isExternal && repoUrl && renderRepoLink(repoUrl)}
+            {skill.sourceMissing && <Badge tone="amber">外部源目录缺失</Badge>}
+            {skill.extraFilesCount > 0 && (
+              <Badge tone="zinc">含 {skill.extraFilesCount} 个附属文件</Badge>
+            )}
+            {skill.hasDrift && <Badge tone="amber">镜像待同步</Badge>}
+          </div>
+
+          {skill.description && (
+            <p
+              title={skill.description}
+              className={clsx(
+                'text-[12px] leading-5 text-muted-foreground',
+                isChild ? 'line-clamp-1' : 'line-clamp-2'
+              )}
+            >
+              {skill.description}
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {visibleStatuses.map((ts) => renderTargetStatusChip(ts))}
+            {hiddenSyncedCount > 0 && (
+              <button
+                type="button"
+                aria-expanded={false}
+                data-managed-targets-toggle={skill.slug}
+                title={`展开其余 ${hiddenSyncedCount} 个已同步目标`}
+                onClick={() => toggleManagedExpanded(skill.slug)}
+                className="inline-flex cursor-pointer items-center gap-0.5 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-muted hover:text-foreground"
+              >
+                <span>+{hiddenSyncedCount} 已同步</span>
+                <ChevronDown className="size-2.5 shrink-0" />
+              </button>
+            )}
+            {canCollapseManaged && (
+              <button
+                type="button"
+                aria-expanded={true}
+                data-managed-targets-toggle={skill.slug}
+                title="收起多余已同步目标"
+                onClick={() => toggleManagedExpanded(skill.slug)}
+                className="inline-flex cursor-pointer items-center gap-0.5 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-muted hover:text-foreground"
+              >
+                <span>收起</span>
+                <ChevronUp className="size-2.5 shrink-0" />
+              </button>
+            )}
+            <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
+              {skill.sourceMissing
+                ? `更新于 ${skill.updatedAt || '刚刚'}`
+                : `${skill.lineCount} 行 · 更新于 ${skill.updatedAt || '刚刚'}`}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={isPreviewLoading}
+            onClick={() => void openSkillPreviewBySlug(skill.slug)}
+          >
+            {isPreviewLoading ? (
+              <Loader2 className="size-3.5 animate-spin" strokeWidth={1.8} />
+            ) : (
+              <Eye className="size-3.5" strokeWidth={1.75} />
+            )}
+            <span>查看</span>
+          </Button>
+          {isExternal ? (
+            <>
+              {canUpdate && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={isUpdating}
+                  onClick={() => void handleUpdateExternalSkill(skill.slug)}
+                  title="拉取外部最新版本并同步至已勾选的 Harness"
+                >
+                  <RefreshCw
+                    className={clsx('size-3.5', isUpdating && 'animate-spin')}
+                    strokeWidth={1.75}
+                  />
+                  <span>{isUpdating ? '更新中…' : '更新'}</span>
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => openDistributionModal(skill)}
+              >
+                <SlidersHorizontal className="size-3.5" strokeWidth={1.75} />
+                <span>分发设置</span>
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busyKey === `release:${skill.slug}`}
+                onClick={() => void handleReleaseSkill(skill)}
+                title="停止单向分发并移除镜像标记，外部源目录与各 Harness 文件均保留"
+              >
+                <Unlink className="size-3.5" strokeWidth={1.75} />
+                <span>停止分发</span>
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busyKey === `read:${skill.slug}`}
+                onClick={() => void openExistingSkillEditor(skill)}
+              >
+                <Pencil className="size-3.5" strokeWidth={1.75} />
+                <span>编辑</span>
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busyKey === `release:${skill.slug}`}
+                onClick={() => void handleReleaseSkill(skill)}
+                title="仅移除托管标记，各 Harness 目录内文件完好保留"
+              >
+                <Unlink className="size-3.5" strokeWidth={1.75} />
+                <span>解除托管</span>
+              </Button>
+            </>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={`删除 ${skill.slug}`}
+            title="删除 Skill"
+            data-delete-managed-skill={skill.slug}
+            className="px-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+            onClick={() => openDeleteManagedModal(skill)}
+          >
+            <Trash2 className="size-3.5" strokeWidth={1.75} />
+          </Button>
+        </div>
+      </li>
+    )
+  }
+
+  const renderUnmanagedSkillRow = (grp: DiscoveredSkillGroup, isChild = false) => {
+    const isExternal = Boolean(grp.origin?.isExternal)
+    const externalLabel = grp.origin?.sourceLabel || '外部安装'
+    const repoUrl = grp.origin?.repoUrl || ''
+    const updatableLoc = grp.locations.find((l) => l.origin?.canUpdate) ?? grp.locations[0]
+    const canUpdate = Boolean(grp.origin?.canUpdate) && Boolean(updatableLoc)
+    const isUpdating = busyKey === `update:${grp.slug}`
+    const versionGroups = groupLocationsByContent(grp.locations, 'majority')
+    const primaryGroup = versionGroups[0]
+    const driftGroups = versionGroups.slice(1)
+    const isExpanded = expandedUnmanagedSlugs.has(grp.slug)
+
+    const driftAgentLabels: string[] = []
+    const driftAgentSet = new Set<string>()
+    for (const dg of driftGroups) {
+      for (const lbl of dg.agentLabels) {
+        if (!driftAgentSet.has(lbl)) {
+          driftAgentSet.add(lbl)
+          driftAgentLabels.push(lbl)
+        }
+      }
+    }
+    const primaryAgentLabels: string[] = []
+    if (primaryGroup) {
+      for (const lbl of primaryGroup.agentLabels) {
+        if (!driftAgentSet.has(lbl) && !primaryAgentLabels.includes(lbl)) {
+          primaryAgentLabels.push(lbl)
+        }
+      }
+    }
+    const summaryChips = [
+      ...driftAgentLabels.map((label) => ({ label, isDrift: true })),
+      ...primaryAgentLabels.map((label) => ({ label, isDrift: false })),
+    ]
+    const visibleSummaryChips = summaryChips.slice(0, 5)
+    const hiddenHarnessCount = Math.max(0, summaryChips.length - visibleSummaryChips.length)
+
+    return (
+      <li
+        key={grp.slug}
+        data-unmanaged-skill={grp.slug}
+        className={clsx(
+          'transition-colors',
+          isChild ? 'py-2.5 pr-4 pl-9 hover:bg-muted/25' : 'px-4 py-3.5 hover:bg-muted/15'
+        )}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Archive
+                className={clsx(
+                  'size-3.5 shrink-0',
+                  isExternal ? 'text-sky-600 dark:text-sky-400' : 'text-muted-foreground'
+                )}
+                strokeWidth={1.75}
+              />
+              <span className="font-mono text-[13px] font-semibold text-foreground">
+                {grp.slug}
+              </span>
+              {!isChild && isExternal && <Badge tone="sky">{externalLabel}</Badge>}
+              {!isChild && isExternal && repoUrl && renderRepoLink(repoUrl)}
+              {grp.hasDrift && <Badge tone="amber">内容漂移</Badge>}
+            </div>
+
+            {grp.description && (
+              <p
+                title={grp.description}
+                className={clsx(
+                  'text-[12px] leading-5 text-muted-foreground',
+                  isChild ? 'line-clamp-1' : 'line-clamp-2'
+                )}
+              >
+                {grp.description}
+              </p>
+            )}
+
+            {grp.locations.length === 1 ? (
+              (() => {
+                const loc = grp.locations[0]
+                return (
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
+                      {loc.agentLabels.join(' / ')}
+                    </span>
+                    {loc.isSymlink && (
+                      <span
+                        title="符号链接，删除时仅移除链接本身"
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-muted-foreground"
+                      >
+                        <Link2 className="size-2.5 shrink-0" strokeWidth={1.8} />
+                        <span>软链</span>
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      title={`打开目录：${loc.dirPath}`}
+                      onClick={() => void handleRevealDir(loc.dirPath)}
+                      className="min-w-0 max-w-full cursor-pointer truncate font-mono text-[10.5px] text-muted-foreground transition-colors hover:text-foreground hover:underline"
+                    >
+                      {loc.dirPath}
+                    </button>
+                    <span className="shrink-0 tabular-nums">
+                      {loc.lineCount} 行
+                      {loc.extraFilesCount > 0 ? ` · ${loc.extraFilesCount} 个附属文件` : ''}
+                    </span>
+                  </div>
+                )
+              })()
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {visibleSummaryChips.map((chip) => (
+                  <span
+                    key={chip.label}
+                    className={clsx(
+                      'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium',
+                      chip.isDrift
+                        ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                        : 'bg-muted text-foreground'
+                    )}
+                  >
+                    {chip.isDrift && <AlertTriangle className="size-2.5 shrink-0" />}
+                    <span>{chip.isDrift ? `差异 · ${chip.label}` : chip.label}</span>
+                  </span>
+                ))}
+                {hiddenHarnessCount > 0 && (
+                  <button
+                    type="button"
+                    aria-expanded={isExpanded}
+                    title={
+                      isExpanded
+                        ? '收起全部副本路径'
+                        : `展开查看其余 ${hiddenHarnessCount} 个 Harness 路径`
+                    }
+                    onClick={() => toggleUnmanagedExpanded(grp.slug)}
+                    className="cursor-pointer rounded bg-muted/80 px-1.5 py-0.5 font-medium tabular-nums text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    +{hiddenHarnessCount}
+                  </button>
+                )}
+                {primaryGroup && (
+                  <span className="tabular-nums text-muted-foreground">
+                    共 {grp.locations.length} 处 · {primaryGroup.lineCount} 行
+                    {primaryGroup.extraFilesCount > 0
+                      ? ` · ${primaryGroup.extraFilesCount} 个附属文件`
+                      : ''}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  aria-expanded={isExpanded}
+                  data-unmanaged-paths-toggle={grp.slug}
+                  onClick={() => toggleUnmanagedExpanded(grp.slug)}
+                  className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  <span>{isExpanded ? '收起路径' : '查看路径'}</span>
+                  {isExpanded ? (
+                    <ChevronUp className="size-3 shrink-0" />
+                  ) : (
+                    <ChevronDown className="size-3 shrink-0" />
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {canUpdate && updatableLoc && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={isUpdating}
+                onClick={() => void handleUpdateExternalSkill(grp.slug, updatableLoc.dirPath)}
+                title="拉取外部最新版本"
+              >
+                <RefreshCw
+                  className={clsx('size-3.5', isUpdating && 'animate-spin')}
+                  strokeWidth={1.75}
+                />
+                <span>{isUpdating ? '更新中…' : '更新'}</span>
+              </Button>
+            )}
+            <Button variant="outline" size="sm" onClick={() => openAdoptModal(grp)}>
+              {isExternal ? (
+                <>
+                  <Share2 className="size-3.5" strokeWidth={1.8} />
+                  <span>只读分发</span>
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="size-3.5" strokeWidth={1.8} />
+                  <span>接入分发</span>
+                </>
+              )}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={`删除 ${grp.slug}`}
+              title="删除本地副本"
+              data-delete-unmanaged-skill={grp.slug}
+              className="px-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+              onClick={() => openDeleteUnmanagedModal(grp)}
+            >
+              <Trash2 className="size-3.5" strokeWidth={1.75} />
+            </Button>
+          </div>
+        </div>
+
+        {isExpanded && grp.locations.length >= 2 && (
+          <div
+            data-unmanaged-paths-panel={grp.slug}
+            className="mt-2.5 space-y-2 rounded-lg border border-border/60 bg-muted/20 p-2.5"
+          >
+            {versionGroups.length === 1 && primaryGroup ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                  <span className="font-medium tabular-nums text-foreground">
+                    共 {primaryGroup.locations.length} 处一致副本 · {primaryGroup.lineCount} 行
+                    {primaryGroup.extraFilesCount > 0
+                      ? ` · ${primaryGroup.extraFilesCount} 个附属文件`
+                      : ''}
+                  </span>
+                  {primaryGroup.updatedAt && (
+                    <span className="tabular-nums">更新于 {primaryGroup.updatedAt}</span>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {primaryGroup.locations.map((loc) => renderLocationGridItem(loc, false))}
+                </div>
+              </>
+            ) : (
+              versionGroups.map((ver, idx) => {
+                const isDriftVer = idx > 0
+                return (
+                  <div
+                    key={ver.hash}
+                    className={clsx(
+                      'space-y-1.5 rounded-md border p-2',
+                      isDriftVer
+                        ? 'border-amber-500/35 bg-amber-500/[0.05]'
+                        : 'border-border/60 bg-card/40'
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge tone={isDriftVer ? 'amber' : 'zinc'}>
+                          {isDriftVer ? `差异版本 ${idx}` : '主版本'}
+                        </Badge>
+                        <span className="tabular-nums text-muted-foreground">
+                          {ver.locations.length} 处副本 · {ver.lineCount} 行
+                          {ver.extraFilesCount > 0 ? ` · ${ver.extraFilesCount} 个附属文件` : ''}
+                          {ver.updatedAt ? ` · ${ver.updatedAt}` : ''}
+                        </span>
+                      </div>
+                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                        #{ver.hash.slice(0, 6)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      {ver.locations.map((loc) => renderLocationGridItem(loc, isDriftVer))}
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
+        )}
+      </li>
+    )
+  }
 
   return (
     <div className="space-y-5">
@@ -1055,208 +1990,215 @@ export function SkillsView({
                 )}
               </div>
 
+              {workflowSkills.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative w-full sm:w-72">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      value={workflowQuery}
+                      onChange={(e) => setWorkflowQuery(e.target.value)}
+                      placeholder="搜索 Skill 名称、来源或 Harness…"
+                      aria-label="搜索托管 Skill"
+                      className={clsx('h-8 pl-8 text-xs', workflowQuery && 'pr-7')}
+                    />
+                    {workflowQuery && (
+                      <button
+                        type="button"
+                        aria-label="清空搜索"
+                        onClick={() => setWorkflowQuery('')}
+                        className="absolute top-1/2 right-2 inline-flex size-4 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        <X className="size-3" strokeWidth={1.8} />
+                      </button>
+                    )}
+                  </div>
+
+                  {workflowGrouped.hasCollections &&
+                    renderCollectionViewSwitcher('workflow', workflowViewMode, setWorkflowViewMode)}
+                </div>
+              )}
+
               <div className="overflow-hidden rounded-xl border border-border/70 bg-card shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
                 {workflowSkills.length === 0 ? (
                   <div className="px-4 py-10 text-center text-xs text-muted-foreground">
                     暂无已托管的工作流 Skill，可从「未托管发现」一键收编，或点击右上角「新建 Skill」。
                   </div>
+                ) : workflowGrouped.entries.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-2.5 px-4 py-10 text-center text-xs text-muted-foreground">
+                    <span>未找到匹配的托管 Skill</span>
+                    <Button variant="outline" size="xs" onClick={() => setWorkflowQuery('')}>
+                      重置搜索
+                    </Button>
+                  </div>
                 ) : (
                   <ul className="divide-y divide-border/60">
-                    {workflowSkills.map((skill) => {
-                      const isPreviewLoading = busyKey === `preview:${skill.slug}`
-                      const isUpdating = busyKey === `update:${skill.slug}`
-                      const isExternal = skill.readOnly || Boolean(skill.origin?.isExternal)
-                      const externalLabel = skill.origin?.sourceLabel || '外部维护'
-                      const repoUrl = skill.origin?.repoUrl || ''
-                      const canUpdate = Boolean(skill.origin?.canUpdate) && !skill.sourceMissing
-                      const isManagedExpanded = expandedManagedSlugs.has(skill.slug)
-                      const shouldCollapseTargets = skill.targetStatuses.length > 6
-                      const priorityStatuses = skill.targetStatuses.filter(
-                        (ts) => ts.status !== 'synced'
+                    {workflowGrouped.entries.map((entry) => {
+                      if (entry.kind === 'single') {
+                        return renderManagedSkillRow(entry.item, false)
+                      }
+                      const col = entry
+                      const hasQuery = workflowQuery.trim().length > 0
+                      const isExpanded = hasQuery || expandedManagedCollections.has(col.collectionKey)
+                      const kindMeta = getCollectionKindBadge(col.collectionKind)
+                      const updatableCount = col.items.filter(
+                        (s) => Boolean(s.origin?.canUpdate) && !s.sourceMissing
+                      ).length
+                      const isBatchUpdating = busyKey === `batch-update:${col.collectionKey}`
+                      const syncedSkillCount = col.items.filter(
+                        (s) => !s.hasDrift && !s.sourceMissing
+                      ).length
+                      const needSyncSkillCount = col.items.length - syncedSkillCount
+
+                      const harnessLabels: string[] = []
+                      for (const s of col.items) {
+                        for (const ts of s.targetStatuses) {
+                          if (!harnessLabels.includes(ts.agentLabel)) {
+                            harnessLabels.push(ts.agentLabel)
+                          }
+                        }
+                      }
+                      const visibleHarnesses = harnessLabels.slice(0, 5)
+                      const hiddenHarnessCount = Math.max(
+                        0,
+                        harnessLabels.length - visibleHarnesses.length
                       )
-                      const syncedStatuses = skill.targetStatuses.filter(
-                        (ts) => ts.status === 'synced'
-                      )
-                      const syncedLimit = Math.max(0, 5 - priorityStatuses.length)
-                      const visibleStatuses =
-                        shouldCollapseTargets && !isManagedExpanded
-                          ? [...priorityStatuses, ...syncedStatuses.slice(0, syncedLimit)]
-                          : skill.targetStatuses
-                      const hiddenSyncedCount =
-                        shouldCollapseTargets && !isManagedExpanded
-                          ? Math.max(0, syncedStatuses.length - syncedLimit)
-                          : 0
-                      const canCollapseManaged =
-                        shouldCollapseTargets &&
-                        isManagedExpanded &&
-                        syncedStatuses.length > syncedLimit
+                      const previewSlugs = col.items.slice(0, 4).map((s) => s.slug)
+                      const moreSlugsCount = Math.max(0, col.items.length - previewSlugs.length)
+
                       return (
                         <li
-                          key={skill.slug}
-                          data-managed-skill={skill.slug}
-                          className="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-muted/20"
+                          key={col.collectionKey}
+                          data-managed-collection={col.collectionKey}
+                          className="transition-colors"
                         >
-                          <div className="min-w-0 flex-1 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <FileCode2
-                                className={clsx(
-                                  'size-3.5 shrink-0',
-                                  isExternal
-                                    ? 'text-sky-600 dark:text-sky-400'
-                                    : 'text-emerald-600 dark:text-emerald-400'
-                                )}
-                                strokeWidth={1.8}
-                              />
-                              <button
-                                type="button"
-                                disabled={isPreviewLoading}
-                                onClick={() => void openSkillPreviewBySlug(skill.slug)}
-                                className="cursor-pointer font-mono text-[13px] font-semibold text-foreground transition-colors hover:text-emerald-700 hover:underline dark:hover:text-emerald-400"
-                              >
-                                {skill.slug}
-                              </button>
-                              {skill.name && skill.name !== skill.slug && (
-                                <span className="text-xs text-muted-foreground">{skill.name}</span>
-                              )}
-                              {isExternal && <Badge tone="sky">{externalLabel}</Badge>}
-                              {isExternal && repoUrl && renderRepoLink(repoUrl)}
-                              {skill.sourceMissing && <Badge tone="amber">外部源目录缺失</Badge>}
-                              {skill.extraFilesCount > 0 && (
-                                <Badge tone="zinc">含 {skill.extraFilesCount} 个附属文件</Badge>
-                              )}
-                              {skill.hasDrift && <Badge tone="amber">镜像待同步</Badge>}
-                            </div>
-
-                            {skill.description && (
-                              <p
-                                title={skill.description}
-                                className="line-clamp-2 text-[12px] leading-5 text-muted-foreground"
-                              >
-                                {skill.description}
-                              </p>
-                            )}
-
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {visibleStatuses.map((ts) => renderTargetStatusChip(ts))}
-                              {hiddenSyncedCount > 0 && (
+                          <div className="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-muted/20">
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <button
                                   type="button"
-                                  aria-expanded={false}
-                                  data-managed-targets-toggle={skill.slug}
-                                  title={`展开其余 ${hiddenSyncedCount} 个已同步目标`}
-                                  onClick={() => toggleManagedExpanded(skill.slug)}
-                                  className="inline-flex cursor-pointer items-center gap-0.5 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-muted hover:text-foreground"
+                                  aria-expanded={isExpanded}
+                                  data-collection-toggle={col.collectionKey}
+                                  onClick={() => toggleManagedCollectionExpanded(col.collectionKey)}
+                                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md py-0.5 pr-1 text-left transition-colors hover:text-foreground"
                                 >
-                                  <span>+{hiddenSyncedCount} 已同步</span>
-                                  <ChevronDown className="size-2.5 shrink-0" />
-                                </button>
-                              )}
-                              {canCollapseManaged && (
-                                <button
-                                  type="button"
-                                  aria-expanded={true}
-                                  data-managed-targets-toggle={skill.slug}
-                                  title="收起多余已同步目标"
-                                  onClick={() => toggleManagedExpanded(skill.slug)}
-                                  className="inline-flex cursor-pointer items-center gap-0.5 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-muted hover:text-foreground"
-                                >
-                                  <span>收起</span>
-                                  <ChevronUp className="size-2.5 shrink-0" />
-                                </button>
-                              )}
-                              <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
-                                {skill.sourceMissing
-                                  ? `更新于 ${skill.updatedAt || '刚刚'}`
-                                  : `${skill.lineCount} 行 · 更新于 ${skill.updatedAt || '刚刚'}`}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-1">
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              disabled={isPreviewLoading}
-                              onClick={() => void openSkillPreviewBySlug(skill.slug)}
-                            >
-                              {isPreviewLoading ? (
-                                <Loader2 className="size-3.5 animate-spin" strokeWidth={1.8} />
-                              ) : (
-                                <Eye className="size-3.5" strokeWidth={1.75} />
-                              )}
-                              <span>查看</span>
-                            </Button>
-                            {isExternal ? (
-                              <>
-                                {canUpdate && (
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    disabled={isUpdating}
-                                    onClick={() => void handleUpdateExternalSkill(skill.slug)}
-                                    title="拉取外部最新版本并同步至已勾选的 Harness"
-                                  >
-                                    <RefreshCw
-                                      className={clsx('size-3.5', isUpdating && 'animate-spin')}
-                                      strokeWidth={1.75}
+                                  {isExpanded ? (
+                                    <ChevronDown
+                                      className="size-3.5 shrink-0 text-muted-foreground"
+                                      strokeWidth={1.8}
                                     />
-                                    <span>{isUpdating ? '更新中…' : '更新'}</span>
-                                  </Button>
+                                  ) : (
+                                    <ChevronRight
+                                      className="size-3.5 shrink-0 text-muted-foreground"
+                                      strokeWidth={1.8}
+                                    />
+                                  )}
+                                  {renderCollectionIcon(col.collectionKind)}
+                                  <span className="font-mono text-[13px] font-semibold text-foreground">
+                                    {col.collectionLabel}
+                                  </span>
+                                </button>
+                                <Badge tone="zinc" className="tabular-nums">
+                                  {col.totalCount} 个 Skill
+                                </Badge>
+                                <Badge tone={kindMeta.tone}>{kindMeta.label}</Badge>
+                                {col.repoUrl && (
+                                  <button
+                                    type="button"
+                                    title={col.repoUrl}
+                                    aria-label={`打开外部链接 ${col.collectionLabel}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      void handleOpenRepoUrl(col.repoUrl)
+                                    }}
+                                    className="inline-flex size-5 cursor-pointer items-center justify-center rounded-md border border-border/70 bg-muted/40 text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-muted hover:text-foreground"
+                                  >
+                                    <ExternalLink className="size-3" strokeWidth={1.75} />
+                                  </button>
                                 )}
+                                {hasQuery && (
+                                  <Badge tone="emerald" className="tabular-nums">
+                                    命中 {col.items.length} / {col.totalCount}
+                                  </Badge>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5 pl-5 text-[11px]">
+                                {visibleHarnesses.map((lbl) => (
+                                  <span
+                                    key={lbl}
+                                    className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground"
+                                  >
+                                    {lbl}
+                                  </span>
+                                ))}
+                                {hiddenHarnessCount > 0 && (
+                                  <span className="rounded bg-muted/80 px-1.5 py-0.5 font-medium tabular-nums text-muted-foreground">
+                                    +{hiddenHarnessCount}
+                                  </span>
+                                )}
+                                {syncedSkillCount > 0 && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-emerald-500/10 px-1.5 py-0.5 font-medium tabular-nums text-emerald-700 dark:text-emerald-400">
+                                    <CheckCircle2 className="size-2.5 shrink-0" />
+                                    <span>已同步 {syncedSkillCount}</span>
+                                  </span>
+                                )}
+                                {needSyncSkillCount > 0 && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 font-medium tabular-nums text-amber-800 dark:text-amber-300">
+                                    <AlertTriangle className="size-2.5 shrink-0" />
+                                    <span>需同步 {needSyncSkillCount}</span>
+                                  </span>
+                                )}
+                                <span className="truncate font-mono text-[10.5px] text-muted-foreground">
+                                  {previewSlugs.join(' · ')}
+                                  {moreSlugsCount > 0 ? ` +${moreSlugsCount}` : ''}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              {updatableCount > 0 && (
                                 <Button
                                   variant="ghost"
                                   size="sm"
-                                  onClick={() => openDistributionModal(skill)}
+                                  disabled={isBatchUpdating}
+                                  data-batch-update-collection={col.collectionKey}
+                                  onClick={() => void handleBatchUpdateManagedCollection(col)}
+                                  title={`更新组内 ${updatableCount} 个可更新的外部 Skill`}
                                 >
-                                  <SlidersHorizontal className="size-3.5" strokeWidth={1.75} />
-                                  <span>分发设置</span>
+                                  <RefreshCw
+                                    className={clsx(
+                                      'size-3.5',
+                                      isBatchUpdating && 'animate-spin'
+                                    )}
+                                    strokeWidth={1.75}
+                                  />
+                                  <span>{isBatchUpdating ? '更新中…' : '整组更新'}</span>
                                 </Button>
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  disabled={busyKey === `release:${skill.slug}`}
-                                  onClick={() => void handleReleaseSkill(skill)}
-                                  title="停止单向分发并移除镜像标记，外部源目录与各 Harness 文件均保留"
-                                >
-                                  <Unlink className="size-3.5" strokeWidth={1.75} />
-                                  <span>停止分发</span>
-                                </Button>
-                              </>
-                            ) : (
-                              <>
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  disabled={busyKey === `read:${skill.slug}`}
-                                  onClick={() => void openExistingSkillEditor(skill)}
-                                >
-                                  <Pencil className="size-3.5" strokeWidth={1.75} />
-                                  <span>编辑</span>
-                                </Button>
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  disabled={busyKey === `release:${skill.slug}`}
-                                  onClick={() => void handleReleaseSkill(skill)}
-                                  title="仅移除托管标记，各 Harness 目录内文件完好保留"
-                                >
-                                  <Unlink className="size-3.5" strokeWidth={1.75} />
-                                  <span>解除托管</span>
-                                </Button>
-                              </>
-                            )}
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              aria-label={`删除 ${skill.slug}`}
-                              title="删除 Skill"
-                              data-delete-managed-skill={skill.slug}
-                              className="px-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                              onClick={() => openDeleteManagedModal(skill)}
-                            >
-                              <Trash2 className="size-3.5" strokeWidth={1.75} />
-                            </Button>
+                              )}
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                aria-label={`整组删除 ${col.collectionLabel}`}
+                                title="整组删除"
+                                data-batch-delete-managed-collection={col.collectionKey}
+                                className="px-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                onClick={() => openBatchDeleteManagedModal(col)}
+                              >
+                                <Trash2 className="size-3.5" strokeWidth={1.75} />
+                              </Button>
+                            </div>
                           </div>
+
+                          {isExpanded && (
+                            <div
+                              data-managed-collection-body={col.collectionKey}
+                              className="border-t border-border/60 bg-muted/[0.18]"
+                            >
+                              <ul className="divide-y divide-border/50">
+                                {col.items.map((skill) => renderManagedSkillRow(skill, true))}
+                              </ul>
+                            </div>
+                          )}
                         </li>
                       )
                     })}
@@ -1291,7 +2233,7 @@ export function SkillsView({
                     <Input
                       value={unmanagedQuery}
                       onChange={(e) => setUnmanagedQuery(e.target.value)}
-                      placeholder="搜索 Skill 名称、描述或 Harness…"
+                      placeholder="搜索 Skill 名称、来源、描述或 Harness…"
                       aria-label="搜索未托管 Skill"
                       className={clsx('h-8 pl-8 text-xs', unmanagedQuery && 'pr-7')}
                     />
@@ -1307,70 +2249,79 @@ export function SkillsView({
                     )}
                   </div>
 
-                  <div
-                    role="group"
-                    aria-label="未托管状态筛选"
-                    className="inline-flex items-center rounded-lg bg-muted p-0.5"
-                  >
-                    <button
-                      type="button"
-                      aria-pressed={unmanagedFilter === 'all'}
-                      onClick={() => setUnmanagedFilter('all')}
-                      className={clsx(
-                        'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
-                        unmanagedFilter === 'all'
-                          ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                          : 'text-muted-foreground hover:text-foreground'
-                      )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div
+                      role="group"
+                      aria-label="未托管状态筛选"
+                      className="inline-flex items-center rounded-lg bg-muted p-0.5"
                     >
-                      <span>全部</span>
-                      <span className="rounded bg-secondary px-1 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
-                        {unmanagedSkills.length}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-pressed={unmanagedFilter === 'external'}
-                      onClick={() => setUnmanagedFilter('external')}
-                      className={clsx(
-                        'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
-                        unmanagedFilter === 'external'
-                          ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                          : 'text-muted-foreground hover:text-foreground'
-                      )}
-                    >
-                      <span>外部安装</span>
-                      <span className="rounded bg-secondary px-1 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
-                        {externalUnmanagedCount}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      aria-pressed={unmanagedFilter === 'drift'}
-                      onClick={() => setUnmanagedFilter('drift')}
-                      className={clsx(
-                        'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
-                        unmanagedFilter === 'drift'
-                          ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                          : driftCount > 0
-                            ? 'text-muted-foreground hover:text-foreground'
-                            : 'text-muted-foreground/60 hover:text-muted-foreground'
-                      )}
-                    >
-                      <span>内容漂移</span>
-                      <span
+                      <button
+                        type="button"
+                        aria-pressed={unmanagedFilter === 'all'}
+                        onClick={() => setUnmanagedFilter('all')}
                         className={clsx(
-                          'rounded px-1 py-0.5 text-[10.5px] leading-none tabular-nums',
-                          driftCount > 0
-                            ? 'bg-amber-500/20 font-medium text-amber-800 dark:text-amber-300'
-                            : 'bg-secondary text-muted-foreground'
+                          'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+                          unmanagedFilter === 'all'
+                            ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                            : 'text-muted-foreground hover:text-foreground'
                         )}
                       >
-                        {driftCount}
-                      </span>
-                    </button>
+                        <span>全部</span>
+                        <span className="rounded bg-secondary px-1 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
+                          {unmanagedSkills.length}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-pressed={unmanagedFilter === 'external'}
+                        onClick={() => setUnmanagedFilter('external')}
+                        className={clsx(
+                          'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+                          unmanagedFilter === 'external'
+                            ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                            : 'text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        <span>外部安装</span>
+                        <span className="rounded bg-secondary px-1 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
+                          {externalUnmanagedCount}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-pressed={unmanagedFilter === 'drift'}
+                        onClick={() => setUnmanagedFilter('drift')}
+                        className={clsx(
+                          'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+                          unmanagedFilter === 'drift'
+                            ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                            : driftCount > 0
+                              ? 'text-muted-foreground hover:text-foreground'
+                              : 'text-muted-foreground/60 hover:text-muted-foreground'
+                        )}
+                      >
+                        <span>内容漂移</span>
+                        <span
+                          className={clsx(
+                            'rounded px-1 py-0.5 text-[10.5px] leading-none tabular-nums',
+                            driftCount > 0
+                              ? 'bg-amber-500/20 font-medium text-amber-800 dark:text-amber-300'
+                              : 'bg-secondary text-muted-foreground'
+                          )}
+                        >
+                          {driftCount}
+                        </span>
+                      </button>
+                    </div>
+
+                    {unmanagedGrouped.hasCollections &&
+                      renderCollectionViewSwitcher(
+                        'unmanaged',
+                        unmanagedViewMode,
+                        setUnmanagedViewMode
+                      )}
                   </div>
                 </div>
               )}
@@ -1380,7 +2331,7 @@ export function SkillsView({
                   <div className="px-4 py-10 text-center text-xs text-muted-foreground">
                     本机暂未发现散落的未托管 Skill。
                   </div>
-                ) : filteredUnmanagedSkills.length === 0 ? (
+                ) : unmanagedGrouped.entries.length === 0 ? (
                   <div className="flex flex-col items-center justify-center gap-2.5 px-4 py-10 text-center text-xs text-muted-foreground">
                     <span>未找到匹配的未托管 Skill</span>
                     <Button
@@ -1396,292 +2347,175 @@ export function SkillsView({
                   </div>
                 ) : (
                   <ul className="divide-y divide-border/60">
-                    {filteredUnmanagedSkills.map((grp) => {
-                      const isExternal = Boolean(grp.origin?.isExternal)
-                      const externalLabel = grp.origin?.sourceLabel || '外部安装'
-                      const repoUrl = grp.origin?.repoUrl || ''
-                      const updatableLoc =
-                        grp.locations.find((l) => l.origin?.canUpdate) ?? grp.locations[0]
-                      const canUpdate = Boolean(grp.origin?.canUpdate) && Boolean(updatableLoc)
-                      const isUpdating = busyKey === `update:${grp.slug}`
-                      const versionGroups = groupLocationsByContent(grp.locations, 'majority')
-                      const primaryGroup = versionGroups[0]
-                      const driftGroups = versionGroups.slice(1)
-                      const isExpanded = expandedUnmanagedSlugs.has(grp.slug)
+                    {unmanagedGrouped.entries.map((entry) => {
+                      if (entry.kind === 'single') {
+                        return renderUnmanagedSkillRow(entry.item, false)
+                      }
+                      const col = entry
+                      const hasQuery = unmanagedQuery.trim().length > 0
+                      const isExpanded =
+                        hasQuery || expandedUnmanagedCollections.has(col.collectionKey)
+                      const kindMeta = getCollectionKindBadge(col.collectionKind)
+                      const updatableCount = col.items.filter((g) =>
+                        Boolean(g.origin?.canUpdate)
+                      ).length
+                      const isBatchUpdating = busyKey === `batch-update:${col.collectionKey}`
+                      const groupDriftCount = col.items.filter((g) => g.hasDrift).length
 
-                      const driftAgentLabels: string[] = []
-                      const driftAgentSet = new Set<string>()
-                      for (const dg of driftGroups) {
-                        for (const lbl of dg.agentLabels) {
-                          if (!driftAgentSet.has(lbl)) {
-                            driftAgentSet.add(lbl)
-                            driftAgentLabels.push(lbl)
+                      const harnessLabels: string[] = []
+                      for (const g of col.items) {
+                        for (const loc of g.locations) {
+                          for (const lbl of loc.agentLabels) {
+                            if (!harnessLabels.includes(lbl)) {
+                              harnessLabels.push(lbl)
+                            }
                           }
                         }
                       }
-                      const primaryAgentLabels: string[] = []
-                      if (primaryGroup) {
-                        for (const lbl of primaryGroup.agentLabels) {
-                          if (!driftAgentSet.has(lbl) && !primaryAgentLabels.includes(lbl)) {
-                            primaryAgentLabels.push(lbl)
-                          }
-                        }
-                      }
-                      const summaryChips = [
-                        ...driftAgentLabels.map((label) => ({ label, isDrift: true })),
-                        ...primaryAgentLabels.map((label) => ({ label, isDrift: false })),
-                      ]
-                      const visibleSummaryChips = summaryChips.slice(0, 5)
+                      const visibleHarnesses = harnessLabels.slice(0, 5)
                       const hiddenHarnessCount = Math.max(
                         0,
-                        summaryChips.length - visibleSummaryChips.length
+                        harnessLabels.length - visibleHarnesses.length
                       )
+                      const previewSlugs = col.items.slice(0, 4).map((g) => g.slug)
+                      const moreSlugsCount = Math.max(0, col.items.length - previewSlugs.length)
 
                       return (
                         <li
-                          key={grp.slug}
-                          data-unmanaged-skill={grp.slug}
-                          className="px-4 py-3.5 transition-colors hover:bg-muted/15"
+                          key={col.collectionKey}
+                          data-unmanaged-collection={col.collectionKey}
+                          className="transition-colors"
                         >
-                          <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-muted/15">
                             <div className="min-w-0 flex-1 space-y-1.5">
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <Archive
-                                  className={clsx(
-                                    'size-3.5 shrink-0',
-                                    isExternal
-                                      ? 'text-sky-600 dark:text-sky-400'
-                                      : 'text-muted-foreground'
-                                  )}
-                                  strokeWidth={1.75}
-                                />
-                                <span className="font-mono text-[13px] font-semibold text-foreground">
-                                  {grp.slug}
-                                </span>
-                                {isExternal && <Badge tone="sky">{externalLabel}</Badge>}
-                                {isExternal && repoUrl && renderRepoLink(repoUrl)}
-                                {grp.hasDrift && <Badge tone="amber">内容漂移</Badge>}
-                              </div>
-
-                              {grp.description && (
-                                <p
-                                  title={grp.description}
-                                  className="line-clamp-2 text-[12px] leading-5 text-muted-foreground"
+                                <button
+                                  type="button"
+                                  aria-expanded={isExpanded}
+                                  data-collection-toggle={col.collectionKey}
+                                  onClick={() =>
+                                    toggleUnmanagedCollectionExpanded(col.collectionKey)
+                                  }
+                                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md py-0.5 pr-1 text-left transition-colors hover:text-foreground"
                                 >
-                                  {grp.description}
-                                </p>
-                              )}
-
-                              {grp.locations.length === 1 ? (
-                                (() => {
-                                  const loc = grp.locations[0]
-                                  return (
-                                    <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
-                                        {loc.agentLabels.join(' / ')}
-                                      </span>
-                                      {loc.isSymlink && (
-                                        <span
-                                          title="符号链接，删除时仅移除链接本身"
-                                          className="inline-flex shrink-0 items-center gap-0.5 rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-muted-foreground"
-                                        >
-                                          <Link2 className="size-2.5 shrink-0" strokeWidth={1.8} />
-                                          <span>软链</span>
-                                        </span>
-                                      )}
-                                      <button
-                                        type="button"
-                                        title={`打开目录：${loc.dirPath}`}
-                                        onClick={() => void handleRevealDir(loc.dirPath)}
-                                        className="min-w-0 max-w-full cursor-pointer truncate font-mono text-[10.5px] text-muted-foreground transition-colors hover:text-foreground hover:underline"
-                                      >
-                                        {loc.dirPath}
-                                      </button>
-                                      <span className="shrink-0 tabular-nums">
-                                        {loc.lineCount} 行
-                                        {loc.extraFilesCount > 0
-                                          ? ` · ${loc.extraFilesCount} 个附属文件`
-                                          : ''}
-                                      </span>
-                                    </div>
-                                  )
-                                })()
-                              ) : (
-                                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                                  {visibleSummaryChips.map((chip) => (
-                                    <span
-                                      key={chip.label}
-                                      className={clsx(
-                                        'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium',
-                                        chip.isDrift
-                                          ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                                          : 'bg-muted text-foreground'
-                                      )}
-                                    >
-                                      {chip.isDrift && (
-                                        <AlertTriangle className="size-2.5 shrink-0" />
-                                      )}
-                                      <span>
-                                        {chip.isDrift ? `差异 · ${chip.label}` : chip.label}
-                                      </span>
-                                    </span>
-                                  ))}
-                                  {hiddenHarnessCount > 0 && (
-                                    <button
-                                      type="button"
-                                      aria-expanded={isExpanded}
-                                      title={
-                                        isExpanded
-                                          ? '收起全部副本路径'
-                                          : `展开查看其余 ${hiddenHarnessCount} 个 Harness 路径`
-                                      }
-                                      onClick={() => toggleUnmanagedExpanded(grp.slug)}
-                                      className="cursor-pointer rounded bg-muted/80 px-1.5 py-0.5 font-medium tabular-nums text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                                    >
-                                      +{hiddenHarnessCount}
-                                    </button>
+                                  {isExpanded ? (
+                                    <ChevronDown
+                                      className="size-3.5 shrink-0 text-muted-foreground"
+                                      strokeWidth={1.8}
+                                    />
+                                  ) : (
+                                    <ChevronRight
+                                      className="size-3.5 shrink-0 text-muted-foreground"
+                                      strokeWidth={1.8}
+                                    />
                                   )}
-                                  {primaryGroup && (
-                                    <span className="tabular-nums text-muted-foreground">
-                                      共 {grp.locations.length} 处 · {primaryGroup.lineCount} 行
-                                      {primaryGroup.extraFilesCount > 0
-                                        ? ` · ${primaryGroup.extraFilesCount} 个附属文件`
-                                        : ''}
-                                    </span>
-                                  )}
+                                  {renderCollectionIcon(col.collectionKind)}
+                                  <span className="font-mono text-[13px] font-semibold text-foreground">
+                                    {col.collectionLabel}
+                                  </span>
+                                </button>
+                                <Badge tone="zinc" className="tabular-nums">
+                                  {col.totalCount} 个 Skill
+                                </Badge>
+                                <Badge tone={kindMeta.tone}>{kindMeta.label}</Badge>
+                                {col.repoUrl && (
                                   <button
                                     type="button"
-                                    aria-expanded={isExpanded}
-                                    data-unmanaged-paths-toggle={grp.slug}
-                                    onClick={() => toggleUnmanagedExpanded(grp.slug)}
-                                    className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                                    title={col.repoUrl}
+                                    aria-label={`打开外部链接 ${col.collectionLabel}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      void handleOpenRepoUrl(col.repoUrl)
+                                    }}
+                                    className="inline-flex size-5 cursor-pointer items-center justify-center rounded-md border border-border/70 bg-muted/40 text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-muted hover:text-foreground"
                                   >
-                                    <span>{isExpanded ? '收起路径' : '查看路径'}</span>
-                                    {isExpanded ? (
-                                      <ChevronUp className="size-3 shrink-0" />
-                                    ) : (
-                                      <ChevronDown className="size-3 shrink-0" />
-                                    )}
+                                    <ExternalLink className="size-3" strokeWidth={1.75} />
                                   </button>
-                                </div>
-                              )}
+                                )}
+                                {hasQuery && (
+                                  <Badge tone="emerald" className="tabular-nums">
+                                    命中 {col.items.length} / {col.totalCount}
+                                  </Badge>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5 pl-5 text-[11px]">
+                                {visibleHarnesses.map((lbl) => (
+                                  <span
+                                    key={lbl}
+                                    className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground"
+                                  >
+                                    {lbl}
+                                  </span>
+                                ))}
+                                {hiddenHarnessCount > 0 && (
+                                  <span className="rounded bg-muted/80 px-1.5 py-0.5 font-medium tabular-nums text-muted-foreground">
+                                    +{hiddenHarnessCount}
+                                  </span>
+                                )}
+                                {groupDriftCount > 0 && (
+                                  <Badge tone="amber" className="tabular-nums">
+                                    {groupDriftCount} 项内容漂移
+                                  </Badge>
+                                )}
+                                <span className="truncate font-mono text-[10.5px] text-muted-foreground">
+                                  {previewSlugs.join(' · ')}
+                                  {moreSlugsCount > 0 ? ` +${moreSlugsCount}` : ''}
+                                </span>
+                              </div>
                             </div>
 
                             <div className="flex shrink-0 items-center gap-1.5">
-                              {canUpdate && updatableLoc && (
+                              {updatableCount > 0 && (
                                 <Button
                                   variant="ghost"
                                   size="sm"
-                                  disabled={isUpdating}
-                                  onClick={() =>
-                                    void handleUpdateExternalSkill(grp.slug, updatableLoc.dirPath)
-                                  }
-                                  title="拉取外部最新版本"
+                                  disabled={isBatchUpdating}
+                                  data-batch-update-collection={col.collectionKey}
+                                  onClick={() => void handleBatchUpdateUnmanagedCollection(col)}
+                                  title={`更新组内 ${updatableCount} 个可更新的外部 Skill`}
                                 >
                                   <RefreshCw
-                                    className={clsx('size-3.5', isUpdating && 'animate-spin')}
+                                    className={clsx(
+                                      'size-3.5',
+                                      isBatchUpdating && 'animate-spin'
+                                    )}
                                     strokeWidth={1.75}
                                   />
-                                  <span>{isUpdating ? '更新中…' : '更新'}</span>
+                                  <span>{isBatchUpdating ? '更新中…' : '整组更新'}</span>
                                 </Button>
                               )}
                               <Button
                                 variant="outline"
                                 size="sm"
-                                onClick={() => openAdoptModal(grp)}
+                                data-batch-adopt-collection={col.collectionKey}
+                                onClick={() => openBatchAdoptModal(col)}
                               >
-                                {isExternal ? (
-                                  <>
-                                    <Share2 className="size-3.5" strokeWidth={1.8} />
-                                    <span>只读分发</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <ShieldCheck className="size-3.5" strokeWidth={1.8} />
-                                    <span>接入分发</span>
-                                  </>
-                                )}
+                                <Share2 className="size-3.5" strokeWidth={1.8} />
+                                <span>整组接入</span>
                               </Button>
                               <Button
                                 variant="ghost"
                                 size="sm"
-                                aria-label={`删除 ${grp.slug}`}
-                                title="删除本地副本"
-                                data-delete-unmanaged-skill={grp.slug}
+                                aria-label={`整组删除 ${col.collectionLabel}`}
+                                title="整组删除"
+                                data-batch-delete-unmanaged-collection={col.collectionKey}
                                 className="px-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                                onClick={() => openDeleteUnmanagedModal(grp)}
+                                onClick={() => openBatchDeleteUnmanagedModal(col)}
                               >
                                 <Trash2 className="size-3.5" strokeWidth={1.75} />
                               </Button>
                             </div>
                           </div>
 
-                          {isExpanded && grp.locations.length >= 2 && (
+                          {isExpanded && (
                             <div
-                              data-unmanaged-paths-panel={grp.slug}
-                              className="mt-2.5 space-y-2 rounded-lg border border-border/60 bg-muted/20 p-2.5"
+                              data-unmanaged-collection-body={col.collectionKey}
+                              className="border-t border-border/60 bg-muted/[0.18]"
                             >
-                              {versionGroups.length === 1 && primaryGroup ? (
-                                <>
-                                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                                    <span className="font-medium tabular-nums text-foreground">
-                                      共 {primaryGroup.locations.length} 处一致副本 ·{' '}
-                                      {primaryGroup.lineCount} 行
-                                      {primaryGroup.extraFilesCount > 0
-                                        ? ` · ${primaryGroup.extraFilesCount} 个附属文件`
-                                        : ''}
-                                    </span>
-                                    {primaryGroup.updatedAt && (
-                                      <span className="tabular-nums">
-                                        更新于 {primaryGroup.updatedAt}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                                    {primaryGroup.locations.map((loc) =>
-                                      renderLocationGridItem(loc, false)
-                                    )}
-                                  </div>
-                                </>
-                              ) : (
-                                versionGroups.map((ver, idx) => {
-                                  const isDriftVer = idx > 0
-                                  return (
-                                    <div
-                                      key={ver.hash}
-                                      className={clsx(
-                                        'space-y-1.5 rounded-md border p-2',
-                                        isDriftVer
-                                          ? 'border-amber-500/35 bg-amber-500/[0.05]'
-                                          : 'border-border/60 bg-card/40'
-                                      )}
-                                    >
-                                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                                        <div className="flex flex-wrap items-center gap-1.5">
-                                          <Badge tone={isDriftVer ? 'amber' : 'zinc'}>
-                                            {isDriftVer ? `差异版本 ${idx}` : '主版本'}
-                                          </Badge>
-                                          <span className="tabular-nums text-muted-foreground">
-                                            {ver.locations.length} 处副本 · {ver.lineCount} 行
-                                            {ver.extraFilesCount > 0
-                                              ? ` · ${ver.extraFilesCount} 个附属文件`
-                                              : ''}
-                                            {ver.updatedAt ? ` · ${ver.updatedAt}` : ''}
-                                          </span>
-                                        </div>
-                                        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                                          #{ver.hash.slice(0, 6)}
-                                        </span>
-                                      </div>
-                                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                                        {ver.locations.map((loc) =>
-                                          renderLocationGridItem(loc, isDriftVer)
-                                        )}
-                                      </div>
-                                    </div>
-                                  )
-                                })
-                              )}
+                              <ul className="divide-y divide-border/50">
+                                {col.items.map((grp) => renderUnmanagedSkillRow(grp, true))}
+                              </ul>
                             </div>
                           )}
                         </li>
@@ -2930,6 +3764,633 @@ export function SkillsView({
                   onClick={() => void handleConfirmDeleteUnmanaged()}
                 >
                   {deletingUnmanaged && <Loader2 className="size-3.5 animate-spin" />}
+                  <span>确认删除 {selectedCount} 处</span>
+                </Button>
+              </DialogActions>
+            </>
+          )
+        })()}
+      </Dialog>
+
+      {/* 整组接入弹窗 */}
+      <Dialog
+        open={Boolean(batchAdoptCollection)}
+        onClose={() => {
+          if (!batchAdopting) setBatchAdoptCollection(null)
+        }}
+        size="lg"
+      >
+        {batchAdoptCollection && (() => {
+          const kindMeta = getCollectionKindBadge(batchAdoptCollection.collectionKind)
+          const selectedCount = batchAdoptCollection.items.filter((g) =>
+            batchAdoptSlugs.has(g.slug)
+          ).length
+          return (
+            <>
+              <DialogTitle
+                data-batch-adopt-dialog={batchAdoptCollection.collectionKey}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <span>整组接入 · {batchAdoptCollection.collectionLabel}</span>
+                <Badge tone="zinc" className="tabular-nums">
+                  {batchAdoptCollection.items.length} 个 Skill
+                </Badge>
+                <Badge tone={kindMeta.tone}>{kindMeta.label}</Badge>
+              </DialogTitle>
+              <DialogDescription>
+                {batchAdoptMode === 'external_readonly'
+                  ? '以外部原目录为只读真源单向分发到所选 Harness，绝不改写原目录正文或写入托管标记。'
+                  : '将所选 Skill 实体复制到 ~/.sevo/skills/ 统一托管，原位置保留文件并同步到所选 Harness。'}
+              </DialogDescription>
+
+              <DialogBody className="space-y-4">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => setBatchAdoptMode('external_readonly')}
+                    className={clsx(
+                      'flex cursor-pointer flex-col gap-1 rounded-xl border p-3 text-left transition-colors',
+                      batchAdoptMode === 'external_readonly'
+                        ? 'border-sky-500/60 bg-sky-500/[0.06] text-foreground'
+                        : 'border-border/75 bg-card text-muted-foreground hover:border-border hover:text-foreground'
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Lock
+                        className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400"
+                        strokeWidth={1.8}
+                      />
+                      <span className="text-xs font-semibold text-foreground">
+                        外部维护与只读分发
+                      </span>
+                      <Badge tone="sky">推荐</Badge>
+                    </div>
+                    <p className="text-[11.5px] leading-4.5 text-muted-foreground">
+                      保留各原目录为只读真源，仅向勾选的 Harness 单向同步副本。
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setBatchAdoptMode('sevo_managed')}
+                    className={clsx(
+                      'flex cursor-pointer flex-col gap-1 rounded-xl border p-3 text-left transition-colors',
+                      batchAdoptMode === 'sevo_managed'
+                        ? 'border-emerald-500/60 bg-emerald-500/[0.06] text-foreground'
+                        : 'border-border/75 bg-card text-muted-foreground hover:border-border hover:text-foreground'
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <ShieldCheck
+                        className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                        strokeWidth={1.8}
+                      />
+                      <span className="text-xs font-semibold text-foreground">
+                        交给 Sevo 托管演进
+                      </span>
+                    </div>
+                    <p className="text-[11.5px] leading-4.5 text-muted-foreground">
+                      纳入 ~/.sevo/skills 统一编辑，后续可随经验持续更新完善。
+                    </p>
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <label className="font-medium text-foreground">单向分发目标 Harness</label>
+                    <span className="tabular-nums text-muted-foreground">
+                      已选 {batchAdoptTargets.length} 个
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(batchAdoptShowAllTargets ? agentTargets : installedTargets).map((t) =>
+                      renderTargetChip(t, batchAdoptTargets.includes(t.id), () =>
+                        setBatchAdoptTargets((prev) =>
+                          prev.includes(t.id) ? prev.filter((x) => x !== t.id) : [...prev, t.id]
+                        )
+                      )
+                    )}
+                  </div>
+                  {agentTargets.length > installedTargets.length && (
+                    <button
+                      type="button"
+                      onClick={() => setBatchAdoptShowAllTargets((v) => !v)}
+                      className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      {batchAdoptShowAllTargets ? (
+                        <ChevronUp className="size-3" />
+                      ) : (
+                        <ChevronDown className="size-3" />
+                      )}
+                      <span>
+                        {batchAdoptShowAllTargets
+                          ? '仅显示本机已安装的 Harness'
+                          : `展开其余 ${agentTargets.length - installedTargets.length} 个未安装 Harness`}
+                      </span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/65 bg-muted/25 px-3 py-2 text-xs">
+                    <span className="font-medium tabular-nums text-foreground">
+                      已选 {selectedCount} / {batchAdoptCollection.items.length} 个 Skill
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={batchAdopting}
+                        onClick={() =>
+                          setBatchAdoptSlugs(new Set(batchAdoptCollection.items.map((g) => g.slug)))
+                        }
+                      >
+                        全选
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={batchAdopting || selectedCount === 0}
+                        onClick={() => setBatchAdoptSlugs(new Set())}
+                      >
+                        清空
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="max-h-[34vh] divide-y divide-border/60 overflow-y-auto rounded-xl border border-border/70 bg-card">
+                    {batchAdoptCollection.items.map((grp) => {
+                      const checked = batchAdoptSlugs.has(grp.slug)
+                      const latestLoc = selectLatestLocation(grp.locations)
+                      return (
+                        <label
+                          key={grp.slug}
+                          className="flex cursor-pointer items-start gap-2.5 px-3 py-2.5 text-xs transition-colors hover:bg-muted/25"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={batchAdopting}
+                            onChange={() =>
+                              setBatchAdoptSlugs((prev) => {
+                                const next = new Set(prev)
+                                if (next.has(grp.slug)) next.delete(grp.slug)
+                                else next.add(grp.slug)
+                                return next
+                              })
+                            }
+                            className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded accent-emerald-600"
+                          />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono font-semibold text-foreground">
+                                {grp.slug}
+                              </span>
+                              {grp.hasDrift && (
+                                <Badge tone="amber">内容漂移 · 自动选用最新副本</Badge>
+                              )}
+                              <span className="tabular-nums text-[11px] text-muted-foreground">
+                                {grp.locations.length} 处副本
+                              </span>
+                            </div>
+                            {latestLoc && (
+                              <code
+                                title={latestLoc.dirPath}
+                                className="block truncate font-mono text-[10.5px] text-muted-foreground"
+                              >
+                                {latestLoc.dirPath}
+                              </code>
+                            )}
+                          </div>
+                        </label>
+                      )
+                    })}
+                  </div>
+                </div>
+              </DialogBody>
+
+              <DialogActions>
+                <Button
+                  variant="ghost"
+                  disabled={batchAdopting}
+                  onClick={() => setBatchAdoptCollection(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  variant="default"
+                  data-confirm-batch-adopt={batchAdoptCollection.collectionKey}
+                  disabled={batchAdopting || selectedCount === 0}
+                  onClick={() => void handleConfirmBatchAdopt()}
+                >
+                  {batchAdopting && <Loader2 className="size-3.5 animate-spin" />}
+                  <span>
+                    {batchAdoptMode === 'external_readonly'
+                      ? `确认分发 ${selectedCount} 个`
+                      : `确认收编 ${selectedCount} 个`}
+                  </span>
+                </Button>
+              </DialogActions>
+            </>
+          )
+        })()}
+      </Dialog>
+
+      {/* 托管集合整组安全删除确认弹窗 */}
+      <Dialog
+        open={Boolean(batchDeleteManagedCollection)}
+        onClose={() => {
+          if (!batchDeletingManaged) setBatchDeleteManagedCollection(null)
+        }}
+        size="lg"
+      >
+        {batchDeleteManagedCollection && (() => {
+          const selectedItems = batchDeleteManagedCollection.items.filter((s) =>
+            batchDeleteManagedSlugs.has(s.slug)
+          )
+          const selectedExternalItems = selectedItems.filter(
+            (s) => s.readOnly || Boolean(s.origin?.isExternal)
+          )
+          const hasExternal = selectedExternalItems.length > 0
+          const hasPlugin = selectedExternalItems.some(
+            (s) => s.origin?.sourceKind === 'plugin_manifest'
+          )
+          const deletableExternalCount = selectedExternalItems.filter(
+            (s) => s.origin?.sourceKind !== 'plugin_manifest' && !s.sourceMissing
+          ).length
+          const externalSourceDisabled = deletableExternalCount === 0
+          return (
+            <>
+              <DialogTitle
+                data-batch-delete-managed-dialog={batchDeleteManagedCollection.collectionKey}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <span>整组删除 · {batchDeleteManagedCollection.collectionLabel}</span>
+                <Badge tone="zinc" className="tabular-nums">
+                  {batchDeleteManagedCollection.items.length} 个 Skill
+                </Badge>
+              </DialogTitle>
+              <DialogDescription>
+                勾选要从 Sevo 移除的 Skill，同批删除的真实目录将合并备份到同一归档目录中。
+              </DialogDescription>
+
+              <DialogBody className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/65 bg-muted/25 px-3 py-2 text-xs">
+                  <span className="font-medium tabular-nums text-foreground">
+                    已选 {selectedItems.length} / {batchDeleteManagedCollection.items.length} 个 Skill
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={batchDeletingManaged}
+                      onClick={() =>
+                        setBatchDeleteManagedSlugs(
+                          new Set(batchDeleteManagedCollection.items.map((s) => s.slug))
+                        )
+                      }
+                    >
+                      全选
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={batchDeletingManaged || selectedItems.length === 0}
+                      onClick={() => setBatchDeleteManagedSlugs(new Set())}
+                    >
+                      清空
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="max-h-[30vh] divide-y divide-border/60 overflow-y-auto rounded-xl border border-border/70 bg-card">
+                  {batchDeleteManagedCollection.items.map((skill) => {
+                    const checked = batchDeleteManagedSlugs.has(skill.slug)
+                    const isExternal = skill.readOnly || Boolean(skill.origin?.isExternal)
+                    const isPlugin = skill.origin?.sourceKind === 'plugin_manifest'
+                    const mirrorCount = skill.targetStatuses.filter(
+                      (ts) => ts.status !== 'source'
+                    ).length
+                    return (
+                      <label
+                        key={skill.slug}
+                        className="flex cursor-pointer items-center justify-between gap-2.5 px-3 py-2 text-xs transition-colors hover:bg-muted/25"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={batchDeletingManaged}
+                            onChange={() =>
+                              setBatchDeleteManagedSlugs((prev) => {
+                                const next = new Set(prev)
+                                if (next.has(skill.slug)) next.delete(skill.slug)
+                                else next.add(skill.slug)
+                                return next
+                              })
+                            }
+                            className="size-3.5 shrink-0 cursor-pointer rounded accent-destructive"
+                          />
+                          <span className="truncate font-mono font-semibold text-foreground">
+                            {skill.slug}
+                          </span>
+                          {isPlugin ? (
+                            <Badge tone="violet">插件内置</Badge>
+                          ) : isExternal ? (
+                            <Badge tone="sky">{skill.origin?.sourceLabel || '外部维护'}</Badge>
+                          ) : (
+                            <Badge tone="emerald">自有工作流</Badge>
+                          )}
+                        </div>
+                        <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">
+                          {mirrorCount} 处副本
+                        </span>
+                      </label>
+                    )
+                  })}
+                </div>
+
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border/75 bg-card p-3 text-xs transition-colors hover:border-foreground/20">
+                  <input
+                    type="checkbox"
+                    checked={batchDeleteManagedMirrors}
+                    disabled={batchDeletingManaged}
+                    onChange={(e) => setBatchDeleteManagedMirrors(e.target.checked)}
+                    className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded accent-destructive"
+                  />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="font-medium text-foreground">同时删除各 Harness 副本目录</div>
+                    <p className="text-[11px] leading-4.5 text-muted-foreground">
+                      取消勾选时仅移除托管标记，各 Harness 中的副本文件保持原样。
+                    </p>
+                  </div>
+                </label>
+
+                {hasExternal && (
+                  <label
+                    className={clsx(
+                      'flex items-start gap-2.5 rounded-xl border p-3 text-xs transition-colors',
+                      externalSourceDisabled
+                        ? 'cursor-not-allowed border-border/60 bg-muted/20 opacity-80'
+                        : batchDeleteManagedExternalSource
+                          ? 'cursor-pointer border-destructive/45 bg-destructive/[0.05]'
+                          : 'cursor-pointer border-border/75 bg-card hover:border-foreground/20'
+                    )}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={!externalSourceDisabled && batchDeleteManagedExternalSource}
+                      disabled={batchDeletingManaged || externalSourceDisabled}
+                      onChange={(e) => setBatchDeleteManagedExternalSource(e.target.checked)}
+                      className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded accent-destructive disabled:cursor-not-allowed"
+                    />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-foreground">同时删除外部源目录</span>
+                        <Badge tone="zinc">默认保护</Badge>
+                      </div>
+                      {externalSourceDisabled && hasPlugin ? (
+                        <p className="text-[11px] leading-4.5 text-amber-700 dark:text-amber-300">
+                          插件内置 Skill 不支持直接删除源文件，请在对应插件中卸载。
+                        </p>
+                      ) : externalSourceDisabled ? (
+                        <p className="text-[11px] leading-4.5 text-muted-foreground">
+                          外部源目录当前不存在，无需清理。
+                        </p>
+                      ) : (
+                        <p className="text-[11px] leading-4.5 text-muted-foreground">
+                          默认不勾选以保护外部源目录；仅允许删除位于已知 Harness Skills 目录内的源目录
+                          {hasPlugin ? '，插件内置项将自动拦截保护' : ''}。
+                        </p>
+                      )}
+                    </div>
+                  </label>
+                )}
+
+                <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-3 py-2.5 text-[11.5px] leading-4.5 text-amber-900 dark:text-amber-200">
+                  <ShieldCheck
+                    className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+                    strokeWidth={1.8}
+                  />
+                  <span>
+                    真实目录删除前会自动备份至 ~/.sevo/trash/skills/；软链仅移除链接本身。
+                  </span>
+                </div>
+              </DialogBody>
+
+              <DialogActions>
+                <Button
+                  variant="ghost"
+                  disabled={batchDeletingManaged}
+                  onClick={() => setBatchDeleteManagedCollection(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  variant="destructive"
+                  data-confirm-batch-delete-managed={batchDeleteManagedCollection.collectionKey}
+                  disabled={batchDeletingManaged || selectedItems.length === 0}
+                  onClick={() => void handleConfirmBatchDeleteManaged()}
+                >
+                  {batchDeletingManaged && <Loader2 className="size-3.5 animate-spin" />}
+                  <span>确认删除 {selectedItems.length} 个</span>
+                </Button>
+              </DialogActions>
+            </>
+          )
+        })()}
+      </Dialog>
+
+      {/* 未托管集合整组安全删除确认弹窗 */}
+      <Dialog
+        open={Boolean(batchDeleteUnmanagedCollection)}
+        onClose={() => {
+          if (!batchDeletingUnmanaged) setBatchDeleteUnmanagedCollection(null)
+        }}
+        size="lg"
+      >
+        {batchDeleteUnmanagedCollection && (() => {
+          const allLocEntries = batchDeleteUnmanagedCollection.items.flatMap((grp) => {
+            const groups = groupLocationsByContent(grp.locations, 'majority')
+            const driftPaths = new Set(groups.slice(1).flatMap((v) => v.locations.map((l) => l.dirPath)))
+            return grp.locations.map((loc) => ({
+              slug: grp.slug,
+              loc,
+              key: makeBatchUnmanagedLocKey(grp.slug, loc.dirPath),
+              isPlugin: loc.origin?.sourceKind === 'plugin_manifest',
+              isDrift: grp.hasDrift && driftPaths.has(loc.dirPath),
+            }))
+          })
+          const selectableKeys = allLocEntries.filter((e) => !e.isPlugin).map((e) => e.key)
+          const driftSelectableKeys = allLocEntries
+            .filter((e) => !e.isPlugin && e.isDrift)
+            .map((e) => e.key)
+          const selectedCount = allLocEntries.filter(
+            (e) => !e.isPlugin && batchDeleteUnmanagedKeys.has(e.key)
+          ).length
+          return (
+            <>
+              <DialogTitle
+                data-batch-delete-unmanaged-dialog={batchDeleteUnmanagedCollection.collectionKey}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <span>整组删除 · {batchDeleteUnmanagedCollection.collectionLabel}</span>
+                <Badge tone="zinc" className="tabular-nums">
+                  {batchDeleteUnmanagedCollection.items.length} 个 Skill
+                </Badge>
+              </DialogTitle>
+              <DialogDescription>
+                勾选需要清理的本地副本目录，整批将共享同一个备份目录；软链优先仅移除链接本身。
+              </DialogDescription>
+
+              <DialogBody className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/65 bg-muted/25 px-3 py-2 text-xs">
+                  <span className="font-medium tabular-nums text-foreground">
+                    已选 {selectedCount} / {allLocEntries.length} 处副本
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {driftSelectableKeys.length > 0 && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        data-batch-select-drift-only
+                        disabled={batchDeletingUnmanaged}
+                        onClick={() => setBatchDeleteUnmanagedKeys(new Set(driftSelectableKeys))}
+                      >
+                        <AlertTriangle className="size-3 text-amber-500" strokeWidth={1.8} />
+                        <span>仅选差异副本</span>
+                      </Button>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={batchDeletingUnmanaged || selectableKeys.length === 0}
+                      onClick={() => setBatchDeleteUnmanagedKeys(new Set(selectableKeys))}
+                    >
+                      全选
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={batchDeletingUnmanaged || selectedCount === 0}
+                      onClick={() => setBatchDeleteUnmanagedKeys(new Set())}
+                    >
+                      清空
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="max-h-[42vh] divide-y divide-border/60 overflow-y-auto rounded-xl border border-border/70 bg-card">
+                  {batchDeleteUnmanagedCollection.items.map((grp) => {
+                    const verGroups = groupLocationsByContent(grp.locations, 'majority')
+                    const driftSet = new Set(
+                      verGroups.slice(1).flatMap((v) => v.locations.map((l) => l.dirPath))
+                    )
+                    return (
+                      <div key={grp.slug} className="space-y-1.5 px-3 py-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-semibold text-foreground">
+                              {grp.slug}
+                            </span>
+                            {grp.hasDrift && <Badge tone="amber">内容漂移</Badge>}
+                          </div>
+                          <span className="tabular-nums text-[11px] text-muted-foreground">
+                            {grp.locations.length} 处副本
+                          </span>
+                        </div>
+
+                        <div className="space-y-1">
+                          {grp.locations.map((loc) => {
+                            const key = makeBatchUnmanagedLocKey(grp.slug, loc.dirPath)
+                            const isPlugin = loc.origin?.sourceKind === 'plugin_manifest'
+                            const isDrift = grp.hasDrift && driftSet.has(loc.dirPath)
+                            const checked = !isPlugin && batchDeleteUnmanagedKeys.has(key)
+                            return (
+                              <label
+                                key={key}
+                                className={clsx(
+                                  'flex items-start gap-2 rounded-lg px-2 py-1.5 text-xs transition-colors',
+                                  isPlugin
+                                    ? 'cursor-not-allowed bg-muted/25 opacity-70'
+                                    : checked
+                                      ? isDrift
+                                        ? 'cursor-pointer bg-amber-500/[0.08]'
+                                        : 'cursor-pointer bg-destructive/[0.05]'
+                                      : 'cursor-pointer hover:bg-muted/30'
+                                )}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={batchDeletingUnmanaged || isPlugin}
+                                  onChange={() => toggleBatchDeleteUnmanagedKey(key)}
+                                  className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded accent-destructive disabled:cursor-not-allowed"
+                                />
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] font-medium text-foreground">
+                                      {loc.agentLabels.join(' / ')}
+                                    </span>
+                                    {loc.isSymlink && (
+                                      <span className="inline-flex items-center gap-0.5 rounded bg-secondary px-1 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                        <Link2 className="size-2.5 shrink-0" strokeWidth={1.8} />
+                                        <span>软链</span>
+                                      </span>
+                                    )}
+                                    {isDrift && (
+                                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                                        差异
+                                      </span>
+                                    )}
+                                    {isPlugin && (
+                                      <span className="text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                                        插件内置，请通过插件卸载
+                                      </span>
+                                    )}
+                                  </div>
+                                  <code
+                                    title={loc.dirPath}
+                                    className="block truncate font-mono text-[10.5px] text-muted-foreground"
+                                  >
+                                    {loc.dirPath}
+                                  </code>
+                                </div>
+                              </label>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+
+                <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-3 py-2.5 text-[11.5px] leading-4.5 text-amber-900 dark:text-amber-200">
+                  <ShieldCheck
+                    className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+                    strokeWidth={1.8}
+                  />
+                  <span>
+                    真实目录删除前会自动备份至 ~/.sevo/trash/skills/；软链仅移除链接本身，不删除指向目录。
+                  </span>
+                </div>
+              </DialogBody>
+
+              <DialogActions>
+                <Button
+                  variant="ghost"
+                  disabled={batchDeletingUnmanaged}
+                  onClick={() => setBatchDeleteUnmanagedCollection(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  variant="destructive"
+                  data-confirm-batch-delete-unmanaged={batchDeleteUnmanagedCollection.collectionKey}
+                  disabled={batchDeletingUnmanaged || selectedCount === 0}
+                  onClick={() => void handleConfirmBatchDeleteUnmanaged()}
+                >
+                  {batchDeletingUnmanaged && <Loader2 className="size-3.5 animate-spin" />}
                   <span>确认删除 {selectedCount} 处</span>
                 </Button>
               </DialogActions>

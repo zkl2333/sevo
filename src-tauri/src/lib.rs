@@ -1970,6 +1970,61 @@ async fn delete_unmanaged_skill_locations(
 }
 
 #[tauri::command]
+async fn batch_adopt_unmanaged_skills(
+    state: State<'_, AppState>,
+    input: skill_hub::BatchAdoptUnmanagedSkillsInput,
+) -> Result<skill_hub::BatchAdoptUnmanagedSkillsResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir.clone())?;
+        skill_hub::batch_adopt_unmanaged_skills(&data_dir, &store, input)
+    })
+    .await
+    .map_err(|e| format!("后台批量接入未托管 Skill 异常: {e}"))?
+}
+
+#[tauri::command]
+async fn batch_update_external_skills(
+    state: State<'_, AppState>,
+    input: skill_hub::BatchUpdateExternalSkillsInput,
+) -> Result<skill_hub::BatchUpdateExternalSkillsResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        skill_hub::batch_update_external_skills(&data_dir, input)
+    })
+    .await
+    .map_err(|e| format!("后台批量更新外部 Skill 异常: {e}"))?
+}
+
+#[tauri::command]
+async fn batch_delete_workflow_skills(
+    state: State<'_, AppState>,
+    input: skill_hub::BatchDeleteWorkflowSkillsInput,
+) -> Result<skill_hub::BatchDeleteSkillsResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir.clone())?;
+        skill_hub::batch_delete_workflow_skills(&data_dir, &store, input)
+    })
+    .await
+    .map_err(|e| format!("后台批量删除托管工作流 Skill 异常: {e}"))?
+}
+
+#[tauri::command]
+async fn batch_delete_unmanaged_skills(
+    state: State<'_, AppState>,
+    input: skill_hub::BatchDeleteUnmanagedSkillsInput,
+) -> Result<skill_hub::BatchDeleteSkillsResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir.clone())?;
+        skill_hub::batch_delete_unmanaged_skills(&data_dir, &store, input)
+    })
+    .await
+    .map_err(|e| format!("后台批量删除未托管 Skill 异常: {e}"))?
+}
+
+#[tauri::command]
 async fn sync_all_skills_multi_agent(
     state: State<'_, AppState>,
     project_index_target_agents: Option<Vec<String>>,
@@ -3516,6 +3571,10 @@ pub fn run() {
             release_workflow_skill,
             delete_workflow_skill,
             delete_unmanaged_skill_locations,
+            batch_adopt_unmanaged_skills,
+            batch_update_external_skills,
+            batch_delete_workflow_skills,
+            batch_delete_unmanaged_skills,
             sync_all_skills_multi_agent,
         ])
         .build(tauri::generate_context!())

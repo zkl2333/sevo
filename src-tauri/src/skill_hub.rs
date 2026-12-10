@@ -78,6 +78,12 @@ pub struct ExternalSkillOrigin {
     pub can_update: bool,
     #[serde(default)]
     pub update_method: String,
+    #[serde(default)]
+    pub collection_key: String,
+    #[serde(default)]
+    pub collection_label: String,
+    #[serde(default)]
+    pub collection_kind: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -307,6 +313,101 @@ pub struct SkillDeleteResult {
     pub removed_symlinks_count: usize,
     pub deleted_paths: Vec<String>,
     pub backup_dir: String,
+    pub message: String,
+    pub state: SkillHubState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSkillFailure {
+    pub slug: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAdoptSkillItem {
+    pub slug: String,
+    pub source_dir_path: String,
+    #[serde(default)]
+    pub repo_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAdoptUnmanagedSkillsInput {
+    pub items: Vec<BatchAdoptSkillItem>,
+    #[serde(default)]
+    pub target_agents: Vec<String>,
+    #[serde(default)]
+    pub management_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAdoptUnmanagedSkillsResult {
+    pub total: usize,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+    pub synced_targets: usize,
+    pub failures: Vec<BatchSkillFailure>,
+    pub message: String,
+    pub state: SkillHubState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchUpdateExternalSkillsInput {
+    pub items: Vec<UpdateExternalSkillInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchUpdateExternalSkillsResult {
+    pub total: usize,
+    pub updated_count: usize,
+    pub up_to_date_count: usize,
+    pub failed_count: usize,
+    pub synced_targets: usize,
+    pub failures: Vec<BatchSkillFailure>,
+    pub message: String,
+    pub state: SkillHubState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDeleteWorkflowSkillsInput {
+    pub slugs: Vec<String>,
+    #[serde(default = "default_true", alias = "deleteTargetMirrors")]
+    pub delete_mirrors: bool,
+    #[serde(default)]
+    pub delete_external_source: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteUnmanagedSkillLocationsInput {
+    pub slug: String,
+    pub dir_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDeleteUnmanagedSkillsInput {
+    pub items: Vec<DeleteUnmanagedSkillLocationsInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDeleteSkillsResult {
+    pub total_skills: usize,
+    pub deleted_skills: usize,
+    pub deleted_paths: Vec<String>,
+    pub removed_symlinks: usize,
+    pub skipped_count: usize,
+    pub failed_count: usize,
+    pub backup_dir: String,
+    pub failures: Vec<BatchSkillFailure>,
     pub message: String,
     pub state: SkillHubState,
 }
@@ -855,6 +956,279 @@ fn extract_repo_short_detail(repo_url: &str) -> String {
     }
 }
 
+/// 解析 HTTP(S) URL 为 `(scheme_lower, host_with_non_default_port_lower, path_without_query_frag)`
+fn parse_http_url_parts(raw: &str) -> Option<(String, String, String)> {
+    let valid = validate_external_http_url(raw).ok()?;
+    let (scheme, rest) = if let Some(r) = valid.strip_prefix("https://") {
+        ("https".to_string(), r)
+    } else if let Some(r) = valid.strip_prefix("http://") {
+        ("http".to_string(), r)
+    } else {
+        return None;
+    };
+    let before_qf = rest.split(['?', '#']).next().unwrap_or("");
+    let (raw_host, raw_path) = match before_qf.find('/') {
+        Some(idx) => (&before_qf[..idx], &before_qf[idx..]),
+        None => (before_qf, ""),
+    };
+    let mut host_lower = raw_host.trim().to_ascii_lowercase();
+    if scheme == "https" {
+        if let Some(h) = host_lower.strip_suffix(":443") {
+            host_lower = h.to_string();
+        }
+    } else if scheme == "http" {
+        if let Some(h) = host_lower.strip_suffix(":80") {
+            host_lower = h.to_string();
+        }
+    }
+    if host_lower.is_empty() {
+        return None;
+    }
+    Some((scheme, host_lower, raw_path.to_string()))
+}
+
+/// 剥离代码仓 URL 中的 `/tree/...`、`/blob/...`、`/raw/...`、`/-/...` 子路径与 `.git` 后缀，
+/// 得到 `(canonical_http_url, canonical_host_lower, repo_display_path)`。
+fn canonicalize_repo_url_parts(url: &str) -> Option<(String, String, String)> {
+    let (scheme, host_lower, path) = parse_http_url_parts(url)?;
+    if path.to_ascii_lowercase().contains("/.well-known/skills") {
+        return None;
+    }
+    let raw_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if raw_segs.len() < 2 {
+        return None;
+    }
+    let marker_idx = raw_segs
+        .iter()
+        .enumerate()
+        .skip(2)
+        .find(|(_, seg)| matches!(seg.to_ascii_lowercase().as_str(), "-" | "tree" | "blob" | "raw"))
+        .map(|(idx, _)| idx);
+
+    let mut segs: Vec<String> = match marker_idx {
+        Some(idx) => raw_segs[..idx].iter().map(|s| (*s).to_string()).collect(),
+        None => raw_segs[..2].iter().map(|s| (*s).to_string()).collect(),
+    };
+    if segs.len() < 2 {
+        return None;
+    }
+    if let Some(last) = segs.last_mut() {
+        if let Some(stripped) = last.strip_suffix(".git") {
+            *last = stripped.to_string();
+        }
+    }
+    if segs.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+    let canonical_host = host_lower
+        .strip_prefix("www.")
+        .unwrap_or(&host_lower)
+        .to_string();
+    let display_path = segs.join("/");
+    let canonical_url = format!("{scheme}://{canonical_host}/{display_path}");
+    Some((canonical_url, canonical_host, display_path))
+}
+
+/// 统一 URL 来源聚合键推导：
+/// - 命中 `/.well-known/skills` -> `("well-known:<host>", "<host>", "well_known")`
+/// - 命中代码仓 URL（剥离 `/tree/...`、`/blob/...`、`/raw/...`、`.git`）-> `("repo:<host>/<owner>/<repo>", "<owner>/<repo>", "repo")`
+fn derive_collection_from_url(url: &str) -> Option<(String, String, String)> {
+    let (_scheme, host_lower, path) = parse_http_url_parts(url)?;
+    if path.to_ascii_lowercase().contains("/.well-known/skills") {
+        return Some((
+            format!("well-known:{host_lower}"),
+            host_lower,
+            "well_known".to_string(),
+        ));
+    }
+    let (_canonical_url, canonical_host, display_path) = canonicalize_repo_url_parts(url)?;
+    let canonical_repo = format!("{canonical_host}/{}", display_path.to_ascii_lowercase());
+    Some((format!("repo:{canonical_repo}"), display_path, "repo".to_string()))
+}
+
+fn strip_inline_yaml_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_space = true;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double && prev_space => return raw[..idx].trim_end(),
+            _ => {}
+        }
+        prev_space = ch.is_whitespace();
+    }
+    raw.trim_end()
+}
+
+fn clean_yaml_scalar(raw: &str) -> String {
+    strip_inline_yaml_comment(raw)
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string()
+}
+
+fn parse_inline_yaml_string_list(raw: &str) -> Option<Vec<String>> {
+    let cleaned = strip_inline_yaml_comment(raw).trim();
+    if !cleaned.starts_with('[') || !cleaned.ends_with(']') {
+        return None;
+    }
+    if let Ok(arr) = serde_json::from_str::<Vec<String>>(cleaned) {
+        return Some(
+            arr.into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+    }
+    let inner = cleaned[1..cleaned.len() - 1].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let items: Vec<String> = inner
+        .split(',')
+        .map(|part| part.trim().trim_matches('"').trim_matches('\'').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Some(items)
+}
+
+/// 解析 `SKILL.md` YAML frontmatter 中的 `metadata.requires.bins`；
+/// 仅当恰好包含 1 个非空可执行文件名时返回 `Some(bin)`（零厂商/白名单特例）。
+fn parse_frontmatter_single_required_bin(content: &str) -> Option<String> {
+    let normalized = content.replace("\r\n", "\n");
+    let trimmed = normalized.trim_start();
+    let rest = trimmed.strip_prefix("---")?;
+    let end_idx = rest.find("\n---")?;
+    let fm = &rest[..end_idx];
+
+    let lines: Vec<&str> = fm.lines().collect();
+    let mut metadata_indent: Option<usize> = None;
+    let mut requires_indent: Option<usize> = None;
+    let mut bins_indent: Option<usize> = None;
+    let mut found_bins: Option<Vec<String>> = None;
+
+    for raw_line in lines {
+        let trimmed_line = raw_line.trim();
+        if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .count();
+
+        if let Some(m_ind) = metadata_indent {
+            if indent <= m_ind {
+                metadata_indent = None;
+                requires_indent = None;
+                bins_indent = None;
+            }
+        }
+        if let Some(r_ind) = requires_indent {
+            if indent <= r_ind {
+                requires_indent = None;
+                bins_indent = None;
+            }
+        }
+        if let Some(b_ind) = bins_indent {
+            if indent < b_ind || (indent == b_ind && !trimmed_line.starts_with('-')) {
+                bins_indent = None;
+            }
+        }
+
+        if let Some(_b_ind) = bins_indent {
+            if let Some(item_raw) = trimmed_line.strip_prefix('-') {
+                if item_raw.is_empty()
+                    || item_raw.starts_with(' ')
+                    || item_raw.starts_with('\t')
+                {
+                    let val = clean_yaml_scalar(item_raw);
+                    if !val.is_empty() {
+                        found_bins.get_or_insert_with(Vec::new).push(val);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let Some((raw_key, raw_val)) = trimmed_line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val_trimmed = strip_inline_yaml_comment(raw_val).trim();
+
+        if metadata_indent.is_none() {
+            if indent == 0 && key == "metadata" {
+                if val_trimmed.starts_with('{') {
+                    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(val_trimmed) {
+                        if let Some(arr) = json_val
+                            .get("requires")
+                            .and_then(|r| r.get("bins"))
+                            .and_then(|b| b.as_array())
+                        {
+                            let bins: Vec<String> = arr
+                                .iter()
+                                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            found_bins = Some(bins);
+                            break;
+                        }
+                    }
+                } else if val_trimmed.is_empty() {
+                    metadata_indent = Some(indent);
+                }
+            }
+            continue;
+        }
+
+        if requires_indent.is_none() {
+            if key == "requires" {
+                if val_trimmed.starts_with('{') {
+                    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(val_trimmed) {
+                        if let Some(arr) = json_val.get("bins").and_then(|b| b.as_array()) {
+                            let bins: Vec<String> = arr
+                                .iter()
+                                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            found_bins = Some(bins);
+                            break;
+                        }
+                    }
+                } else if val_trimmed.is_empty() {
+                    requires_indent = Some(indent);
+                }
+            }
+            continue;
+        }
+
+        if key == "bins" {
+            if let Some(inline_items) = parse_inline_yaml_string_list(val_trimmed) {
+                found_bins = Some(inline_items);
+                break;
+            } else if val_trimmed.is_empty() {
+                bins_indent = Some(indent);
+                found_bins = Some(Vec::new());
+            }
+        }
+    }
+
+    let bins = found_bins?;
+    if bins.len() != 1 {
+        return None;
+    }
+    let bin = bins[0].trim().to_string();
+    if bin.is_empty() || bin.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(bin)
+}
+
 fn is_known_code_host_url(url: &str) -> bool {
     let rest = url
         .strip_prefix("https://")
@@ -898,7 +1272,31 @@ fn is_high_confidence_external_kind(kind: &str) -> bool {
     matches!(kind, "skills_lock" | "clawhub" | "git_repo")
 }
 
+fn collection_signal_priority(orig: &ExternalSkillOrigin) -> u8 {
+    if orig.collection_key.is_empty() {
+        return 0;
+    }
+    if orig.collection_kind == "well_known" || orig.source_kind == "skills_lock" {
+        return 40;
+    }
+    if orig.collection_kind == "plugin" || orig.source_kind == "plugin_manifest" {
+        return 30;
+    }
+    if orig.collection_kind == "repo" {
+        return 20;
+    }
+    if orig.collection_kind == "cli_bin" {
+        return 10;
+    }
+    5
+}
+
 fn merge_external_origins(origins: &[ExternalSkillOrigin]) -> ExternalSkillOrigin {
+    let best_collection = origins
+        .iter()
+        .filter(|o| !o.collection_key.is_empty())
+        .max_by_key(|o| collection_signal_priority(o));
+
     let mut best: Option<&ExternalSkillOrigin> = None;
     for orig in origins {
         if !orig.is_external {
@@ -922,7 +1320,13 @@ fn merge_external_origins(origins: &[ExternalSkillOrigin]) -> ExternalSkillOrigi
         }
     }
     let Some(primary) = best else {
-        return ExternalSkillOrigin::default();
+        let mut fallback = ExternalSkillOrigin::default();
+        if let Some(coll) = best_collection {
+            fallback.collection_key = coll.collection_key.clone();
+            fallback.collection_label = coll.collection_label.clone();
+            fallback.collection_kind = coll.collection_kind.clone();
+        }
+        return fallback;
     };
     let mut out = primary.clone();
 
@@ -963,6 +1367,21 @@ fn merge_external_origins(origins: &[ExternalSkillOrigin]) -> ExternalSkillOrigi
             out.update_method.clear();
         }
     }
+
+    if let Some(coll) = best_collection {
+        if collection_signal_priority(coll) > collection_signal_priority(&out) {
+            out.collection_key = coll.collection_key.clone();
+            out.collection_label = coll.collection_label.clone();
+            out.collection_kind = coll.collection_kind.clone();
+        }
+    }
+    if out.collection_key.is_empty() && !out.repo_url.is_empty() {
+        if let Some((ck, cl, ckind)) = derive_collection_from_url(&out.repo_url) {
+            out.collection_key = ck;
+            out.collection_label = cl;
+            out.collection_kind = ckind;
+        }
+    }
     out
 }
 
@@ -970,6 +1389,9 @@ fn merge_external_origins(origins: &[ExternalSkillOrigin]) -> ExternalSkillOrigi
 struct LockEntryInfo {
     repo_url: String,
     source_detail: String,
+    collection_key: String,
+    collection_label: String,
+    collection_kind: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1051,14 +1473,100 @@ impl ExternalSkillDetector {
                 .unwrap_or("")
                 .trim();
 
+            let is_well_known = source_type == "well-known"
+                || source_url.to_ascii_lowercase().contains("/.well-known/skills")
+                || source.to_ascii_lowercase().contains("/.well-known/skills");
+
+            if is_well_known {
+                let parsed = parse_http_url_parts(source_url)
+                    .or_else(|| parse_http_url_parts(source));
+                let (repo_url, host_lower) = if let Some((scheme, host, path)) = parsed {
+                    let norm_url = if path.to_ascii_lowercase().contains("/.well-known/skills") {
+                        format!("{scheme}://{host}/.well-known/skills/index.json")
+                    } else {
+                        format!("{scheme}://{host}")
+                    };
+                    (norm_url, host)
+                } else if source_type == "well-known" && !source.is_empty() {
+                    let candidate_host = source.trim().trim_end_matches('/').to_ascii_lowercase();
+                    let synthetic = format!("https://{candidate_host}/.well-known/skills/index.json");
+                    if let Some((_scheme, host, _path)) = parse_http_url_parts(&synthetic) {
+                        (format!("https://{host}/.well-known/skills/index.json"), host)
+                    } else {
+                        (String::new(), candidate_host)
+                    }
+                } else {
+                    (String::new(), String::new())
+                };
+
+                let (collection_key, collection_label, collection_kind, source_detail) =
+                    if !host_lower.is_empty() {
+                        (
+                            format!("well-known:{host_lower}"),
+                            host_lower.clone(),
+                            "well_known".to_string(),
+                            host_lower,
+                        )
+                    } else {
+                        (String::new(), String::new(), String::new(), source.to_string())
+                    };
+                out.insert(
+                    key,
+                    LockEntryInfo {
+                        repo_url,
+                        source_detail,
+                        collection_key,
+                        collection_label,
+                        collection_kind,
+                    },
+                );
+                continue;
+            }
+
             let host_for_shorthand = match source_type.as_str() {
                 "gitlab" => Some("gitlab.com"),
                 "github" | "" => Some("github.com"),
                 _ => None,
             };
-            let repo_url = normalize_repo_url(source_url, host_for_shorthand)
+            let raw_repo_url = normalize_repo_url(source_url, host_for_shorthand)
                 .or_else(|| normalize_repo_url(source, host_for_shorthand))
                 .unwrap_or_default();
+            let (repo_url, collection_key, collection_label, collection_kind) =
+                if !raw_repo_url.is_empty() {
+                    if let Some((canon_url, canon_host, display_path)) =
+                        canonicalize_repo_url_parts(&raw_repo_url)
+                    {
+                        let canon_repo =
+                            format!("{canon_host}/{}", display_path.to_ascii_lowercase());
+                        let label = extract_repo_short_detail(&canon_url);
+                        (
+                            canon_url,
+                            format!("repo:{canon_repo}"),
+                            if label.is_empty() { display_path } else { label },
+                            "repo".to_string(),
+                        )
+                    } else if let Some((ck, cl, ckind)) = derive_collection_from_url(&raw_repo_url) {
+                        (raw_repo_url, ck, cl, ckind)
+                    } else if !source.is_empty() {
+                        (
+                            raw_repo_url,
+                            format!("source:{}", source.to_ascii_lowercase()),
+                            source.to_string(),
+                            "repo".to_string(),
+                        )
+                    } else {
+                        (raw_repo_url, String::new(), String::new(), String::new())
+                    }
+                } else if !source.is_empty() {
+                    (
+                        String::new(),
+                        format!("source:{}", source.to_ascii_lowercase()),
+                        source.to_string(),
+                        "repo".to_string(),
+                    )
+                } else {
+                    (String::new(), String::new(), String::new(), String::new())
+                };
             let source_detail = if !source.is_empty() {
                 source.to_string()
             } else if !repo_url.is_empty() {
@@ -1071,6 +1579,9 @@ impl ExternalSkillDetector {
                 LockEntryInfo {
                     repo_url,
                     source_detail,
+                    collection_key,
+                    collection_label,
+                    collection_kind,
                 },
             );
         }
@@ -1176,6 +1687,9 @@ impl ExternalSkillDetector {
                 source_detail: lock_info.source_detail.clone(),
                 can_update: true,
                 update_method: "skills_cli".to_string(),
+                collection_key: lock_info.collection_key.clone(),
+                collection_label: lock_info.collection_label.clone(),
+                collection_kind: lock_info.collection_kind.clone(),
             });
         }
 
@@ -1207,10 +1721,11 @@ impl ExternalSkillDetector {
             signals.push(orig);
         }
 
-        // 5. SKILL.md Frontmatter 仓库声明
+        // 5. SKILL.md Frontmatter 仓库声明与 metadata.requires.bins 兜底解析
         let skill_md = dir.join("SKILL.md");
-        if let Ok(raw) = fs::read_to_string(&skill_md) {
-            let (fm_origin, fm_url) = detect_frontmatter_origin(&raw);
+        let skill_md_raw = fs::read_to_string(&skill_md).ok();
+        if let Some(ref raw) = skill_md_raw {
+            let (fm_origin, fm_url) = detect_frontmatter_origin(raw);
             if let Some(orig) = fm_origin {
                 signals.push(orig);
             } else if let Some(u) = fm_url {
@@ -1224,6 +1739,23 @@ impl ExternalSkillDetector {
                 merged.repo_url = url.clone();
                 if merged.source_detail.is_empty() {
                     merged.source_detail = extract_repo_short_detail(url);
+                }
+            }
+        }
+        if merged.collection_key.is_empty() && !merged.repo_url.is_empty() {
+            if let Some((ck, cl, ckind)) = derive_collection_from_url(&merged.repo_url) {
+                merged.collection_key = ck;
+                merged.collection_label = cl;
+                merged.collection_kind = ckind;
+            }
+        }
+        // 第 4 级兜底：仅当 1~3 级均未产出 collection_key 时，使用 metadata.requires.bins 单一 bin（绝不修改 is_external / source_kind / can_update）
+        if merged.collection_key.is_empty() {
+            if let Some(ref raw) = skill_md_raw {
+                if let Some(bin) = parse_frontmatter_single_required_bin(raw) {
+                    merged.collection_key = format!("cli:{}", bin.to_ascii_lowercase());
+                    merged.collection_label = bin;
+                    merged.collection_kind = "cli_bin".to_string();
                 }
             }
         }
@@ -1296,6 +1828,27 @@ impl ExternalSkillDetector {
                         .unwrap_or("")
                         .to_string()
                 };
+                let (collection_key, collection_label, collection_kind) = if !repo_url.is_empty() {
+                    derive_collection_from_url(&repo_url).unwrap_or_else(|| {
+                        let root_phys = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                        let dir_key = normalize_dir_key(&root_phys);
+                        let root_name = root_phys
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("local-git")
+                            .to_string();
+                        (format!("git-root:{dir_key}"), root_name, "repo".to_string())
+                    })
+                } else {
+                    let root_phys = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                    let dir_key = normalize_dir_key(&root_phys);
+                    let root_name = root_phys
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("local-git")
+                        .to_string();
+                    (format!("git-root:{dir_key}"), root_name, "repo".to_string())
+                };
                 return Some(ExternalSkillOrigin {
                     is_external: true,
                     source_kind: "git_repo".to_string(),
@@ -1308,6 +1861,9 @@ impl ExternalSkillDetector {
                     } else {
                         String::new()
                     },
+                    collection_key,
+                    collection_label,
+                    collection_kind,
                 });
             }
         }
@@ -1324,6 +1880,18 @@ impl ExternalSkillDetector {
                     .iter()
                     .any(|pk| dkey == *pk || dkey.starts_with(&format!("{pk}/")))
                 {
+                    let (collection_key, collection_label, collection_kind) =
+                        if !plug.plugin_name.trim().is_empty() {
+                            (
+                                format!("plugin:{}", plug.plugin_name.trim().to_ascii_lowercase()),
+                                plug.plugin_name.trim().to_string(),
+                                "plugin".to_string(),
+                            )
+                        } else if let Some(derived) = derive_collection_from_url(&plug.repo_url) {
+                            derived
+                        } else {
+                            (String::new(), String::new(), String::new())
+                        };
                     return Some(ExternalSkillOrigin {
                         is_external: true,
                         source_kind: "plugin_manifest".to_string(),
@@ -1332,6 +1900,9 @@ impl ExternalSkillDetector {
                         source_detail: plug.plugin_name.clone(),
                         can_update: false,
                         update_method: String::new(),
+                        collection_key,
+                        collection_label,
+                        collection_kind,
                     });
                 }
             }
@@ -1357,6 +1928,18 @@ impl ExternalSkillDetector {
                             .unwrap_or("")
                             .trim()
                             .to_string();
+                        let (collection_key, collection_label, collection_kind) = if !name.is_empty()
+                        {
+                            (
+                                format!("plugin:{}", name.to_ascii_lowercase()),
+                                name.clone(),
+                                "plugin".to_string(),
+                            )
+                        } else if let Some(derived) = derive_collection_from_url(&repo_url) {
+                            derived
+                        } else {
+                            (String::new(), String::new(), String::new())
+                        };
                         return Some(ExternalSkillOrigin {
                             is_external: true,
                             source_kind: "plugin_manifest".to_string(),
@@ -1369,6 +1952,9 @@ impl ExternalSkillDetector {
                             repo_url,
                             can_update: false,
                             update_method: String::new(),
+                            collection_key,
+                            collection_label,
+                            collection_kind,
                         });
                     }
                 }
@@ -1393,6 +1979,8 @@ impl ExternalSkillDetector {
                         .unwrap_or("")
                         .trim()
                         .to_string();
+                    let (collection_key, collection_label, collection_kind) =
+                        derive_collection_from_url(&repo_url).unwrap_or_default();
                     return Some(ExternalSkillOrigin {
                         is_external: true,
                         source_kind: "package_manifest".to_string(),
@@ -1405,6 +1993,9 @@ impl ExternalSkillDetector {
                         repo_url,
                         can_update: false,
                         update_method: String::new(),
+                        collection_key,
+                        collection_label,
+                        collection_kind,
                     });
                 }
             }
@@ -1464,6 +2055,8 @@ fn detect_clawhub_origin(dir: &Path) -> Option<ExternalSkillOrigin> {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| extract_repo_short_detail(&repo_url));
+        let (collection_key, collection_label, collection_kind) =
+            derive_collection_from_url(&repo_url).unwrap_or_default();
         return Some(ExternalSkillOrigin {
             is_external: true,
             source_kind: "clawhub".to_string(),
@@ -1472,6 +2065,9 @@ fn detect_clawhub_origin(dir: &Path) -> Option<ExternalSkillOrigin> {
             source_detail: detail,
             can_update: true,
             update_method: "clawhub_cli".to_string(),
+            collection_key,
+            collection_label,
+            collection_kind,
         });
     }
     None
@@ -1590,6 +2186,8 @@ fn detect_frontmatter_origin(content: &str) -> (Option<ExternalSkillOrigin>, Opt
     }
 
     if let Some(url) = declared_repo_url {
+        let (collection_key, collection_label, collection_kind) =
+            derive_collection_from_url(&url).unwrap_or_default();
         let origin = ExternalSkillOrigin {
             is_external: true,
             source_kind: "frontmatter".to_string(),
@@ -1598,6 +2196,9 @@ fn detect_frontmatter_origin(content: &str) -> (Option<ExternalSkillOrigin>, Opt
             repo_url: url.clone(),
             can_update: false,
             update_method: String::new(),
+            collection_key,
+            collection_label,
+            collection_kind,
         };
         (Some(origin), Some(url))
     } else {
@@ -1680,6 +2281,24 @@ fn resolve_managed_external_state(
             } else {
                 (false, String::new())
             };
+            let (collection_key, collection_label, collection_kind) =
+                if !detected.collection_key.is_empty() {
+                    (
+                        detected.collection_key.clone(),
+                        detected.collection_label.clone(),
+                        detected.collection_kind.clone(),
+                    )
+                } else if source_kind == "plugin_manifest" && !source_detail.is_empty() {
+                    (
+                        format!("plugin:{}", source_detail.to_ascii_lowercase()),
+                        source_detail.clone(),
+                        "plugin".to_string(),
+                    )
+                } else if let Some(derived) = derive_collection_from_url(&repo_url) {
+                    derived
+                } else {
+                    (String::new(), String::new(), String::new())
+                };
             return (
                 true,
                 src_dir,
@@ -1691,6 +2310,9 @@ fn resolve_managed_external_state(
                     source_detail,
                     can_update,
                     update_method,
+                    collection_key,
+                    collection_label,
+                    collection_kind,
                 },
                 source_missing,
             );
@@ -1730,6 +2352,13 @@ fn resolve_managed_external_state(
                 }
             }
         }
+        if origin.collection_key.is_empty() && !origin.repo_url.is_empty() {
+            if let Some((ck, cl, ckind)) = derive_collection_from_url(&origin.repo_url) {
+                origin.collection_key = ck;
+                origin.collection_label = cl;
+                origin.collection_kind = ckind;
+            }
+        }
         if source_missing {
             origin.can_update = false;
             origin.update_method.clear();
@@ -1738,7 +2367,13 @@ fn resolve_managed_external_state(
     }
 
     let source_missing = !cdir.join("SKILL.md").is_file();
-    (false, cdir, ExternalSkillOrigin::default(), source_missing)
+    let mut non_ext_origin = ExternalSkillOrigin::default();
+    if !merged.collection_key.is_empty() {
+        non_ext_origin.collection_key = merged.collection_key;
+        non_ext_origin.collection_label = merged.collection_label;
+        non_ext_origin.collection_kind = merged.collection_kind;
+    }
+    (false, cdir, non_ext_origin, source_missing)
 }
 
 /// 统一只读护栏：判断指定 slug 是否属于外部安装维护的只读 Skill（显式标记或高置信外部探测命中）
@@ -2212,39 +2847,42 @@ pub fn adopt_skill(
     adopt_skill_with_home(data_dir, &home, store, input)
 }
 
-pub fn adopt_skill_with_home(
+fn apply_adopt_skill_to_meta(
     data_dir: &Path,
-    home: &Path,
-    store: &SevoStore,
-    input: AdoptSkillInput,
-) -> Result<SkillHubState, String> {
-    let clean_slug = normalize_slug(&input.slug)?;
-    let src_dir = PathBuf::from(input.source_dir_path.trim());
+    specs: &[ResolvedAgentSpec],
+    detector: &ExternalSkillDetector,
+    meta: &mut SkillHubMeta,
+    item: &BatchAdoptSkillItem,
+    target_agents: &[String],
+    read_only: bool,
+    now: &str,
+) -> Result<(), String> {
+    let clean_slug = normalize_slug(&item.slug)?;
+    let src_dir = PathBuf::from(item.source_dir_path.trim());
     if !src_dir.is_dir() || !src_dir.join("SKILL.md").is_file() {
-        return Err(format!("源技能目录无效或缺少 SKILL.md: {}", src_dir.display()));
+        return Err(format!(
+            "源技能目录无效或缺少 SKILL.md: {}",
+            src_dir.display()
+        ));
     }
 
-    let custom_repo_url = if !input.repo_url.trim().is_empty() {
-        Some(validate_external_http_url(&input.repo_url)?)
+    let custom_repo_url = if !item.repo_url.trim().is_empty() {
+        Some(validate_external_http_url(&item.repo_url)?)
     } else {
         None
     };
 
-    let detector = ExternalSkillDetector::load(home, data_dir);
     let detected = detector.detect(&clean_slug, &src_dir);
-    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
     // 整理同步目标 Harness（自动纳入原目录归属的 Harness）
-    let specs = resolve_all_agents(data_dir, home);
-    let mut targets: BTreeSet<String> = input
-        .target_agents
-        .into_iter()
+    let mut targets: BTreeSet<String> = target_agents
+        .iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|id| specs.iter().any(|s| s.id == *id))
         .collect();
     if let Some(parent) = src_dir.parent() {
         let pkey = normalize_dir_key(parent);
-        for s in &specs {
+        for s in specs {
             if normalize_dir_key(&s.skills_dir) == pkey
                 || s.extra_scan_skills_dirs
                     .iter()
@@ -2255,20 +2893,16 @@ pub fn adopt_skill_with_home(
         }
     }
     if targets.is_empty() {
-        for id in default_project_index_targets(&specs) {
+        for id in default_project_index_targets(specs) {
             targets.insert(id);
         }
     }
 
-    let mut meta = load_meta(data_dir);
     let src_str = src_dir.to_string_lossy().to_string();
 
-    if input.read_only {
+    if read_only {
         // 外部只读跨端分发：不复制到 ~/.sevo/skills，绝不向外部原目录写 .sevo-managed.json 或改动正文
-        let entry = meta
-            .workflow_skills
-            .entry(clean_slug.clone())
-            .or_default();
+        let entry = meta.workflow_skills.entry(clean_slug).or_default();
         entry.enabled = true;
         entry.read_only = true;
         entry.external_source_path = src_str.clone();
@@ -2294,11 +2928,8 @@ pub fn adopt_skill_with_home(
         if !entry.adopted_from.contains(&src_str) {
             entry.adopted_from.push(src_str);
         }
-        entry.updated_at = now;
-        save_meta(data_dir, &meta)?;
-
-        let res = sync_all_skills_multi_agent_with_home(data_dir, home, store, None)?;
-        return Ok(res.state);
+        entry.updated_at = now.to_string();
+        return Ok(());
     }
 
     // 自有工作流收编：
@@ -2322,17 +2953,14 @@ pub fn adopt_skill_with_home(
         kind: WORKFLOW_KIND.to_string(),
         source_slug: clean_slug.clone(),
         content_hash: hash,
-        updated_at: now.clone(),
+        updated_at: now.to_string(),
         source_path: String::new(),
     };
     if let Ok(mj) = serde_json::to_string_pretty(&marker) {
         let _ = fs::write(src_dir.join(MANAGED_MARKER_FILE), format!("{mj}\n"));
     }
 
-    let entry = meta
-        .workflow_skills
-        .entry(clean_slug.clone())
-        .or_default();
+    let entry = meta.workflow_skills.entry(clean_slug).or_default();
     entry.enabled = true;
     entry.read_only = false;
     entry.external_source_path.clear();
@@ -2346,12 +2974,129 @@ pub fn adopt_skill_with_home(
     if !entry.adopted_from.contains(&src_str) {
         entry.adopted_from.push(src_str);
     }
-    entry.updated_at = now;
+    entry.updated_at = now.to_string();
+    Ok(())
+}
+
+pub fn adopt_skill_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    input: AdoptSkillInput,
+) -> Result<SkillHubState, String> {
+    let specs = resolve_all_agents(data_dir, home);
+    let detector = ExternalSkillDetector::load(home, data_dir);
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut meta = load_meta(data_dir);
+    let item = BatchAdoptSkillItem {
+        slug: input.slug,
+        source_dir_path: input.source_dir_path,
+        repo_url: input.repo_url,
+    };
+    apply_adopt_skill_to_meta(
+        data_dir,
+        &specs,
+        &detector,
+        &mut meta,
+        &item,
+        &input.target_agents,
+        input.read_only,
+        &now,
+    )?;
     save_meta(data_dir, &meta)?;
 
-    // 5. 立即镜像同步到所有勾选的目标 Agent
     let res = sync_all_skills_multi_agent_with_home(data_dir, home, store, None)?;
     Ok(res.state)
+}
+
+/// 整组批量接入未托管 Skills（单次读/写 meta 与单次全量同步，单项失败隔离不中断其余项）
+pub fn batch_adopt_unmanaged_skills(
+    data_dir: &Path,
+    store: &SevoStore,
+    input: BatchAdoptUnmanagedSkillsInput,
+) -> Result<BatchAdoptUnmanagedSkillsResult, String> {
+    let home = user_home_dir();
+    batch_adopt_unmanaged_skills_with_home(data_dir, &home, store, input)
+}
+
+pub fn batch_adopt_unmanaged_skills_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    input: BatchAdoptUnmanagedSkillsInput,
+) -> Result<BatchAdoptUnmanagedSkillsResult, String> {
+    if input.items.is_empty() {
+        return Err("请至少选择一个要接入的 Skill".to_string());
+    }
+    let read_only = match input.management_mode.trim() {
+        "" | "external_readonly" => true,
+        "sevo_managed" => false,
+        other => return Err(format!("不支持的接入模式: {other}")),
+    };
+
+    let specs = resolve_all_agents(data_dir, home);
+    let detector = ExternalSkillDetector::load(home, data_dir);
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut meta = load_meta(data_dir);
+
+    let total = input.items.len();
+    let mut succeeded_count = 0usize;
+    let mut failures = Vec::new();
+
+    for item in &input.items {
+        match apply_adopt_skill_to_meta(
+            data_dir,
+            &specs,
+            &detector,
+            &mut meta,
+            item,
+            &input.target_agents,
+            read_only,
+            &now,
+        ) {
+            Ok(()) => succeeded_count += 1,
+            Err(reason) => failures.push(BatchSkillFailure {
+                slug: item.slug.clone(),
+                reason,
+            }),
+        }
+    }
+
+    let (synced_targets, state) = if succeeded_count > 0 {
+        save_meta(data_dir, &meta)?;
+        let sync_res = sync_all_skills_multi_agent_with_home(data_dir, home, store, None)?;
+        (sync_res.workflow_mirrors_written, sync_res.state)
+    } else {
+        (0, get_skill_hub_state_with_home(data_dir, home, store)?)
+    };
+
+    let failed_count = failures.len();
+    let mode_text = if read_only {
+        "开启外部只读分发"
+    } else {
+        "收编为自有工作流"
+    };
+    let message = if failed_count == 0 {
+        if synced_targets > 0 {
+            format!("已为 {succeeded_count} 个 Skill {mode_text}，同步 {synced_targets} 处 Harness 副本")
+        } else {
+            format!("已为 {succeeded_count} 个 Skill {mode_text}")
+        }
+    } else if succeeded_count > 0 {
+        format!("已为 {succeeded_count} 个 Skill {mode_text}，另有 {failed_count} 个失败")
+    } else {
+        format!("批量接入未成功，共 {failed_count} 个失败")
+    };
+
+    Ok(BatchAdoptUnmanagedSkillsResult {
+        total,
+        succeeded_count,
+        failed_count,
+        synced_targets,
+        failures,
+        message,
+        state,
+    })
 }
 
 /// 更新工作流 Skill 的分发目标、官方仓库链接，或切换外部只读 / 自有工作流模式
@@ -2867,17 +3612,148 @@ pub fn update_external_workflow_skill_with_home(
     )
 }
 
-fn update_external_workflow_skill_with_home_and_bins(
+fn run_git_ff_pull(git_dir: &Path, bins: ExternalUpdateBins<'_>) -> Result<(), String> {
+    let git_envs = [("GIT_TERMINAL_PROMPT", "0")];
+    let status_out = run_external_cmd(
+        bins.git,
+        &["status", "--porcelain"],
+        Some(git_dir),
+        &git_envs,
+        EXTERNAL_UPDATE_TIMEOUT,
+    )
+    .map_err(|e| match e {
+        ExternalCmdError::NotFound(_) => "未检测到 git 命令，请先安装 Git 后重试".to_string(),
+        other => other.into_message(),
+    })?;
+    if !status_out.success {
+        return Err(format!(
+            "检查 Git 工作区状态失败：{}",
+            concise_cmd_error(&status_out)
+        ));
+    }
+    if !status_out.stdout.trim().is_empty() {
+        return Err("外部 Git 仓库存在本地未提交改动，已中止更新以避免覆盖".to_string());
+    }
+
+    let pull_out = run_external_cmd(
+        bins.git,
+        &["pull", "--ff-only"],
+        Some(git_dir),
+        &git_envs,
+        EXTERNAL_UPDATE_TIMEOUT,
+    )
+    .map_err(|e| match e {
+        ExternalCmdError::NotFound(_) => "未检测到 git 命令，请先安装 Git 后重试".to_string(),
+        other => other.into_message(),
+    })?;
+    if !pull_out.success {
+        return Err(format!("Git 拉取更新失败：{}", concise_cmd_error(&pull_out)));
+    }
+    Ok(())
+}
+
+fn run_skills_cli_update(
+    effective_slug: &str,
+    home_str: &str,
+    bins: ExternalUpdateBins<'_>,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let cli_envs: Vec<(&str, &str)> = vec![
+        ("CI", "1"),
+        ("NO_COLOR", "1"),
+        ("HOME", home_str),
+        ("USERPROFILE", home_str),
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let cli_envs: Vec<(&str, &str)> = vec![("CI", "1"), ("NO_COLOR", "1"), ("HOME", home_str)];
+
+    let out = match run_external_cmd(
+        bins.skills,
+        &["update", effective_slug],
+        None,
+        &cli_envs,
+        EXTERNAL_UPDATE_TIMEOUT,
+    ) {
+        Ok(o) => o,
+        Err(ExternalCmdError::NotFound(_)) => run_external_cmd(
+            bins.npx,
+            &["--yes", "skills", "update", effective_slug],
+            None,
+            &cli_envs,
+            EXTERNAL_UPDATE_TIMEOUT,
+        )
+        .map_err(|e| match e {
+            ExternalCmdError::NotFound(_) => {
+                "未检测到 skills 或 npx 命令，请先安装 Node.js 后重试".to_string()
+            }
+            other => other.into_message(),
+        })?,
+        Err(other) => return Err(other.into_message()),
+    };
+    if !out.success {
+        return Err(format!("执行 skills 更新失败：{}", concise_cmd_error(&out)));
+    }
+    Ok(())
+}
+
+fn run_clawhub_cli_update(
+    src_dir: &Path,
+    effective_slug: &str,
+    home_str: &str,
+    bins: ExternalUpdateBins<'_>,
+) -> Result<(), String> {
+    let raw_target =
+        read_clawhub_origin_slug(src_dir).unwrap_or_else(|| effective_slug.to_string());
+    let target_slug = validate_clawhub_slug(&raw_target)?;
+    #[cfg(target_os = "windows")]
+    let cli_envs: Vec<(&str, &str)> = vec![
+        ("CI", "1"),
+        ("NO_COLOR", "1"),
+        ("HOME", home_str),
+        ("USERPROFILE", home_str),
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let cli_envs: Vec<(&str, &str)> = vec![("CI", "1"), ("NO_COLOR", "1"), ("HOME", home_str)];
+
+    let out = run_external_cmd(
+        bins.openclaw,
+        &["skills", "update", &target_slug],
+        None,
+        &cli_envs,
+        EXTERNAL_UPDATE_TIMEOUT,
+    )
+    .map_err(|e| match e {
+        ExternalCmdError::NotFound(_) => {
+            "未检测到 openclaw 命令，请先安装 OpenClaw CLI 后重试".to_string()
+        }
+        other => other.into_message(),
+    })?;
+    if !out.success {
+        return Err(format!("执行 OpenClaw 更新失败：{}", concise_cmd_error(&out)));
+    }
+    Ok(())
+}
+
+struct ResolvedExternalUpdateTarget {
+    is_managed: bool,
+    effective_slug: String,
+    src_dir: PathBuf,
+    update_method: String,
+    target_agents: Vec<String>,
+    enabled: bool,
+    before_hash: String,
+}
+
+fn resolve_external_update_target(
     data_dir: &Path,
     home: &Path,
-    input: UpdateExternalSkillInput,
-    bins: ExternalUpdateBins<'_>,
-) -> Result<ExternalSkillUpdateResult, String> {
+    store: &SevoStore,
+    meta: &SkillHubMeta,
+    detector: &ExternalSkillDetector,
+    unmanaged_snapshot: &mut Option<SkillHubState>,
+    input: &UpdateExternalSkillInput,
+) -> Result<ResolvedExternalUpdateTarget, String> {
     let clean_slug = validate_external_skill_slug(&input.slug)?;
-    let store = SevoStore::open_with_skills_dir(data_dir.to_path_buf(), home.join(".agents/skills"))?;
-    let mut meta = load_meta(data_dir);
-    let detector = ExternalSkillDetector::load(home, data_dir);
-
     let normalized_opt = normalize_slug(&clean_slug).ok();
     let managed_key = if meta.workflow_skills.contains_key(&clean_slug) {
         Some(clean_slug.clone())
@@ -2903,7 +3779,7 @@ fn update_external_workflow_skill_with_home_and_bins(
         if let Some(mkey) = managed_key {
             let smeta_opt = meta.workflow_skills.get(&mkey);
             let (effective_read_only, resolved_src, resolved_origin, source_missing) =
-                resolve_managed_external_state(data_dir, &mkey, smeta_opt, &detector);
+                resolve_managed_external_state(data_dir, &mkey, smeta_opt, detector);
             if !effective_read_only {
                 return Err("该 Skill 由 Sevo 托管维护，不属于外部安装来源".to_string());
             }
@@ -2932,7 +3808,10 @@ fn update_external_workflow_skill_with_home_and_bins(
                 return Err("未找到对应的外部 Skill，请刷新后重试".to_string());
             }
             let requested_path = Path::new(requested_raw);
-            let current_state = get_skill_hub_state_with_home(data_dir, home, &store)?;
+            if unmanaged_snapshot.is_none() {
+                *unmanaged_snapshot = Some(get_skill_hub_state_with_home(data_dir, home, store)?);
+            }
+            let current_state = unmanaged_snapshot.as_ref().unwrap();
             let matched_loc = current_state
                 .unmanaged_skills
                 .iter()
@@ -2956,7 +3835,7 @@ fn update_external_workflow_skill_with_home_and_bins(
             }
             (
                 false,
-                clean_slug.clone(),
+                clean_slug,
                 resolved_src,
                 loc.origin.clone(),
                 Vec::new(),
@@ -2965,162 +3844,84 @@ fn update_external_workflow_skill_with_home_and_bins(
         };
 
     let (before_hash, _) = fnv1a_64_dir(&src_dir);
-    let update_method = origin.update_method.clone();
-    let home_str = home.to_string_lossy().to_string();
+    Ok(ResolvedExternalUpdateTarget {
+        is_managed,
+        effective_slug,
+        src_dir,
+        update_method: origin.update_method,
+        target_agents,
+        enabled,
+        before_hash,
+    })
+}
 
-    match update_method.as_str() {
+fn update_external_workflow_skill_with_home_and_bins(
+    data_dir: &Path,
+    home: &Path,
+    input: UpdateExternalSkillInput,
+    bins: ExternalUpdateBins<'_>,
+) -> Result<ExternalSkillUpdateResult, String> {
+    let store =
+        SevoStore::open_with_skills_dir(data_dir.to_path_buf(), home.join(".agents/skills"))?;
+    let mut meta = load_meta(data_dir);
+    let detector = ExternalSkillDetector::load(home, data_dir);
+    let mut snapshot = None;
+
+    let resolved = resolve_external_update_target(
+        data_dir,
+        home,
+        &store,
+        &meta,
+        &detector,
+        &mut snapshot,
+        &input,
+    )?;
+
+    let home_str = home.to_string_lossy().to_string();
+    match resolved.update_method.as_str() {
         "git_ff" => {
-            let Some(git_dir) = detector.resolve_standalone_git_repo_dir(&src_dir) else {
+            let Some(git_dir) = detector.resolve_standalone_git_repo_dir(&resolved.src_dir) else {
                 return Err("该目录不是独立的 Git 仓库，为避免误改父项目已中止更新".to_string());
             };
-            let git_envs = [("GIT_TERMINAL_PROMPT", "0")];
-            let status_out = run_external_cmd(
-                bins.git,
-                &["status", "--porcelain"],
-                Some(&git_dir),
-                &git_envs,
-                EXTERNAL_UPDATE_TIMEOUT,
-            )
-            .map_err(|e| match e {
-                ExternalCmdError::NotFound(_) => {
-                    "未检测到 git 命令，请先安装 Git 后重试".to_string()
-                }
-                other => other.into_message(),
-            })?;
-            if !status_out.success {
-                return Err(format!(
-                    "检查 Git 工作区状态失败：{}",
-                    concise_cmd_error(&status_out)
-                ));
-            }
-            if !status_out.stdout.trim().is_empty() {
-                return Err("外部 Git 仓库存在本地未提交改动，已中止更新以避免覆盖".to_string());
-            }
-
-            let pull_out = run_external_cmd(
-                bins.git,
-                &["pull", "--ff-only"],
-                Some(&git_dir),
-                &git_envs,
-                EXTERNAL_UPDATE_TIMEOUT,
-            )
-            .map_err(|e| match e {
-                ExternalCmdError::NotFound(_) => {
-                    "未检测到 git 命令，请先安装 Git 后重试".to_string()
-                }
-                other => other.into_message(),
-            })?;
-            if !pull_out.success {
-                return Err(format!("Git 拉取更新失败：{}", concise_cmd_error(&pull_out)));
-            }
+            run_git_ff_pull(&git_dir, bins)?;
         }
         "skills_cli" => {
-            #[cfg(target_os = "windows")]
-            let cli_envs: Vec<(&str, &str)> = vec![
-                ("CI", "1"),
-                ("NO_COLOR", "1"),
-                ("HOME", home_str.as_str()),
-                ("USERPROFILE", home_str.as_str()),
-            ];
-            #[cfg(not(target_os = "windows"))]
-            let cli_envs: Vec<(&str, &str)> = vec![
-                ("CI", "1"),
-                ("NO_COLOR", "1"),
-                ("HOME", home_str.as_str()),
-            ];
-
-            let out = match run_external_cmd(
-                bins.skills,
-                &["update", &effective_slug],
-                None,
-                &cli_envs,
-                EXTERNAL_UPDATE_TIMEOUT,
-            ) {
-                Ok(o) => o,
-                Err(ExternalCmdError::NotFound(_)) => run_external_cmd(
-                    bins.npx,
-                    &["--yes", "skills", "update", &effective_slug],
-                    None,
-                    &cli_envs,
-                    EXTERNAL_UPDATE_TIMEOUT,
-                )
-                .map_err(|e| match e {
-                    ExternalCmdError::NotFound(_) => {
-                        "未检测到 skills 或 npx 命令，请先安装 Node.js 后重试".to_string()
-                    }
-                    other => other.into_message(),
-                })?,
-                Err(other) => return Err(other.into_message()),
-            };
-            if !out.success {
-                return Err(format!("执行 skills 更新失败：{}", concise_cmd_error(&out)));
-            }
+            run_skills_cli_update(&resolved.effective_slug, &home_str, bins)?;
         }
         "clawhub_cli" => {
-            let raw_target =
-                read_clawhub_origin_slug(&src_dir).unwrap_or_else(|| effective_slug.clone());
-            let target_slug = validate_clawhub_slug(&raw_target)?;
-            #[cfg(target_os = "windows")]
-            let cli_envs: Vec<(&str, &str)> = vec![
-                ("CI", "1"),
-                ("NO_COLOR", "1"),
-                ("HOME", home_str.as_str()),
-                ("USERPROFILE", home_str.as_str()),
-            ];
-            #[cfg(not(target_os = "windows"))]
-            let cli_envs: Vec<(&str, &str)> = vec![
-                ("CI", "1"),
-                ("NO_COLOR", "1"),
-                ("HOME", home_str.as_str()),
-            ];
-
-            let out = run_external_cmd(
-                bins.openclaw,
-                &["skills", "update", &target_slug],
-                None,
-                &cli_envs,
-                EXTERNAL_UPDATE_TIMEOUT,
-            )
-            .map_err(|e| match e {
-                ExternalCmdError::NotFound(_) => {
-                    "未检测到 openclaw 命令，请先安装 OpenClaw CLI 后重试".to_string()
-                }
-                other => other.into_message(),
-            })?;
-            if !out.success {
-                return Err(format!("执行 OpenClaw 更新失败：{}", concise_cmd_error(&out)));
-            }
+            run_clawhub_cli_update(&resolved.src_dir, &resolved.effective_slug, &home_str, bins)?;
         }
         _ => {
             return Err("当前外部来源不支持一键更新，请前往官方仓库或原工具手动更新".to_string());
         }
     }
 
-    let (after_hash, _) = fnv1a_64_dir(&src_dir);
-    let updated = after_hash != before_hash;
+    let (after_hash, _) = fnv1a_64_dir(&resolved.src_dir);
+    let updated = after_hash != resolved.before_hash;
     let mut synced_targets = 0usize;
 
-    if is_managed {
+    if resolved.is_managed {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         if updated {
-            if let Some(entry) = meta.workflow_skills.get_mut(&effective_slug) {
+            if let Some(entry) = meta.workflow_skills.get_mut(&resolved.effective_slug) {
                 entry.updated_at = now.clone();
                 save_meta(data_dir, &meta)?;
             }
         }
-        if enabled {
+        if resolved.enabled {
             synced_targets = sync_single_external_readonly_mirrors(
                 data_dir,
                 home,
-                &effective_slug,
-                &src_dir,
-                &target_agents,
+                &resolved.effective_slug,
+                &resolved.src_dir,
+                &resolved.target_agents,
                 &now,
             );
         }
     }
 
     let state = get_skill_hub_state_with_home(data_dir, home, &store)?;
+    let effective_slug = resolved.effective_slug;
     let message = if updated && synced_targets > 0 {
         format!("已更新「{effective_slug}」并同步至 {synced_targets} 个 Harness")
     } else if updated {
@@ -3134,8 +3935,174 @@ fn update_external_workflow_skill_with_home_and_bins(
     Ok(ExternalSkillUpdateResult {
         slug: effective_slug,
         updated,
-        update_method,
+        update_method: resolved.update_method,
         synced_targets,
+        message,
+        state,
+    })
+}
+
+/// 整组批量更新外部 Skills（`git_ff` 同仓去重只拉取一次，单项失败隔离，末尾仅刷新一次全局状态）
+pub fn batch_update_external_skills(
+    data_dir: &Path,
+    input: BatchUpdateExternalSkillsInput,
+) -> Result<BatchUpdateExternalSkillsResult, String> {
+    let home = user_home_dir();
+    batch_update_external_skills_with_home(data_dir, &home, input)
+}
+
+pub fn batch_update_external_skills_with_home(
+    data_dir: &Path,
+    home: &Path,
+    input: BatchUpdateExternalSkillsInput,
+) -> Result<BatchUpdateExternalSkillsResult, String> {
+    batch_update_external_skills_with_home_and_bins(
+        data_dir,
+        home,
+        input,
+        ExternalUpdateBins::default(),
+    )
+}
+
+fn batch_update_external_skills_with_home_and_bins(
+    data_dir: &Path,
+    home: &Path,
+    input: BatchUpdateExternalSkillsInput,
+    bins: ExternalUpdateBins<'_>,
+) -> Result<BatchUpdateExternalSkillsResult, String> {
+    if input.items.is_empty() {
+        return Err("请至少选择一个要更新的外部 Skill".to_string());
+    }
+
+    let store =
+        SevoStore::open_with_skills_dir(data_dir.to_path_buf(), home.join(".agents/skills"))?;
+    let mut meta = load_meta(data_dir);
+    let detector = ExternalSkillDetector::load(home, data_dir);
+    let mut unmanaged_snapshot: Option<SkillHubState> = None;
+
+    let total = input.items.len();
+    let mut failures: Vec<BatchSkillFailure> = Vec::new();
+    let mut resolved_items: Vec<ResolvedExternalUpdateTarget> = Vec::new();
+
+    // 先统一解析所有待更新项并记录更新前内容哈希，确保同仓去重拉取后所有关联项都能准确检测内容变化
+    for item in &input.items {
+        match resolve_external_update_target(
+            data_dir,
+            home,
+            &store,
+            &meta,
+            &detector,
+            &mut unmanaged_snapshot,
+            item,
+        ) {
+            Ok(target) => resolved_items.push(target),
+            Err(reason) => failures.push(BatchSkillFailure {
+                slug: item.slug.clone(),
+                reason,
+            }),
+        }
+    }
+
+    let home_str = home.to_string_lossy().to_string();
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut git_pull_cache: BTreeMap<String, Result<(), String>> = BTreeMap::new();
+    let mut updated_count = 0usize;
+    let mut up_to_date_count = 0usize;
+    let mut synced_targets = 0usize;
+    let mut meta_dirty = false;
+
+    for target in resolved_items {
+        let exec_res = match target.update_method.as_str() {
+            "git_ff" => {
+                if let Some(git_dir) = detector.resolve_standalone_git_repo_dir(&target.src_dir) {
+                    let repo_key = dir_phys_key(&git_dir);
+                    if let Some(cached) = git_pull_cache.get(&repo_key) {
+                        cached.clone()
+                    } else {
+                        let res = run_git_ff_pull(&git_dir, bins);
+                        git_pull_cache.insert(repo_key, res.clone());
+                        res
+                    }
+                } else {
+                    Err("该目录不是独立的 Git 仓库，为避免误改父项目已中止更新".to_string())
+                }
+            }
+            "skills_cli" => run_skills_cli_update(&target.effective_slug, &home_str, bins),
+            "clawhub_cli" => {
+                run_clawhub_cli_update(&target.src_dir, &target.effective_slug, &home_str, bins)
+            }
+            _ => Err("当前外部来源不支持一键更新，请前往官方仓库或原工具手动更新".to_string()),
+        };
+
+        if let Err(reason) = exec_res {
+            failures.push(BatchSkillFailure {
+                slug: target.effective_slug,
+                reason,
+            });
+            continue;
+        }
+
+        let (after_hash, _) = fnv1a_64_dir(&target.src_dir);
+        let updated = after_hash != target.before_hash;
+        if updated {
+            updated_count += 1;
+        } else {
+            up_to_date_count += 1;
+        }
+
+        if target.is_managed {
+            if updated {
+                if let Some(entry) = meta.workflow_skills.get_mut(&target.effective_slug) {
+                    entry.updated_at = now.clone();
+                    meta_dirty = true;
+                }
+            }
+            if target.enabled {
+                synced_targets += sync_single_external_readonly_mirrors(
+                    data_dir,
+                    home,
+                    &target.effective_slug,
+                    &target.src_dir,
+                    &target.target_agents,
+                    &now,
+                );
+            }
+        }
+    }
+
+    if meta_dirty {
+        save_meta(data_dir, &meta)?;
+    }
+
+    let state = get_skill_hub_state_with_home(data_dir, home, &store)?;
+    let failed_count = failures.len();
+    let message = if failed_count == 0 {
+        if updated_count > 0 && synced_targets > 0 {
+            format!(
+                "已更新 {updated_count} 个 Skill，{up_to_date_count} 个已是最新，同步 {synced_targets} 处 Harness 副本"
+            )
+        } else if updated_count > 0 {
+            format!("已更新 {updated_count} 个 Skill，{up_to_date_count} 个已是最新")
+        } else if synced_targets > 0 {
+            format!("全部 {up_to_date_count} 个 Skill 已是最新，校准 {synced_targets} 处 Harness 副本")
+        } else {
+            format!("全部 {up_to_date_count} 个 Skill 均已是最新版本")
+        }
+    } else if updated_count > 0 || up_to_date_count > 0 {
+        format!(
+            "已更新 {updated_count} 个，{up_to_date_count} 个已是最新，{failed_count} 个失败"
+        )
+    } else {
+        format!("批量更新失败，共 {failed_count} 个 Skill 更新出错")
+    };
+
+    Ok(BatchUpdateExternalSkillsResult {
+        total,
+        updated_count,
+        up_to_date_count,
+        failed_count,
+        synced_targets,
+        failures,
         message,
         state,
     })
@@ -3891,6 +4858,460 @@ pub fn delete_unmanaged_skill_locations_with_home(
         removed_symlinks_count,
         deleted_paths: recorder.deleted_paths,
         backup_dir,
+        message,
+        state,
+    })
+}
+
+fn format_batch_delete_message(
+    deleted_skills: usize,
+    deleted_paths_count: usize,
+    removed_symlinks: usize,
+    archived_dirs_count: usize,
+    skipped_count: usize,
+    failed_count: usize,
+    backup_dir: &str,
+) -> String {
+    let base = if deleted_paths_count == 0 {
+        if deleted_skills > 0 {
+            format!("已移除 {deleted_skills} 个 Skill 托管记录，本地文件均已保留")
+        } else if failed_count > 0 {
+            format!("批量删除未执行，共 {failed_count} 项被拦截或失败")
+        } else {
+            "未删除任何本地目录".to_string()
+        }
+    } else if archived_dirs_count > 0 && removed_symlinks > 0 {
+        format!(
+            "已清理 {deleted_skills} 个 Skill 共 {deleted_paths_count} 处，其中 {removed_symlinks} 处软链仅移除链接，真实目录已备份至 {backup_dir}"
+        )
+    } else if archived_dirs_count > 0 {
+        format!(
+            "已清理 {deleted_skills} 个 Skill 共 {deleted_paths_count} 处，删前备份已保存至 {backup_dir}"
+        )
+    } else {
+        format!(
+            "已移除 {deleted_skills} 个 Skill 共 {removed_symlinks} 处软链，原指向目录未受影响"
+        )
+    };
+
+    if failed_count > 0 && deleted_paths_count > 0 {
+        format!("{base}；另有 {failed_count} 项被拦截或失败")
+    } else if skipped_count > 0 && deleted_skills > 0 && failed_count == 0 {
+        format!("{base}，跳过 {skipped_count} 项")
+    } else {
+        base
+    }
+}
+
+/// 整组安全删除托管工作流 Skills（整批共享同一个 TrashBatchSession 备份目录，严格沿用全部安全护栏）
+pub fn batch_delete_workflow_skills(
+    data_dir: &Path,
+    store: &SevoStore,
+    input: BatchDeleteWorkflowSkillsInput,
+) -> Result<BatchDeleteSkillsResult, String> {
+    let home = user_home_dir();
+    batch_delete_workflow_skills_with_home(data_dir, &home, store, input)
+}
+
+pub fn batch_delete_workflow_skills_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    input: BatchDeleteWorkflowSkillsInput,
+) -> Result<BatchDeleteSkillsResult, String> {
+    if input.slugs.is_empty() {
+        return Err("请至少选择一个要删除的托管 Skill".to_string());
+    }
+
+    let mut unique_slugs: Vec<String> = Vec::new();
+    let mut seen_slugs = BTreeSet::new();
+    for raw in input.slugs {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() && seen_slugs.insert(trimmed.to_ascii_lowercase()) {
+            unique_slugs.push(trimmed);
+        }
+    }
+    if unique_slugs.is_empty() {
+        return Err("请至少选择一个要删除的托管 Skill".to_string());
+    }
+
+    let total_skills = unique_slugs.len();
+    let mut meta = load_meta(data_dir);
+    let detector = ExternalSkillDetector::load(home, data_dir);
+    let specs = resolve_all_agents(data_dir, home);
+    let mut recorder = TrashBatchSession::new(data_dir, "batch-workflow");
+
+    let mut deleted_skills = 0usize;
+    let mut skipped_count = 0usize;
+    let mut failures: Vec<BatchSkillFailure> = Vec::new();
+    let mut meta_dirty = false;
+
+    for raw_slug in unique_slugs {
+        let clean_slug = match normalize_slug(&raw_slug) {
+            Ok(s) => s,
+            Err(reason) => {
+                failures.push(BatchSkillFailure {
+                    slug: raw_slug,
+                    reason,
+                });
+                continue;
+            }
+        };
+
+        let cdir = canonical_root(data_dir).join(&clean_slug);
+        let smeta_opt = meta.workflow_skills.get(&clean_slug).cloned();
+        if smeta_opt.is_none() && !path_exists_no_follow(&cdir) {
+            skipped_count += 1;
+            continue;
+        }
+
+        let (read_only, resolved_src_dir, resolved_origin, _source_missing) =
+            resolve_managed_external_state(data_dir, &clean_slug, smeta_opt.as_ref(), &detector);
+
+        // 外部只读删除源目录前置安全校验（先拦再删，绝不部分执行）
+        if read_only && input.delete_external_source {
+            let detected_now = if path_exists_no_follow(&resolved_src_dir) {
+                detector.detect(&clean_slug, &resolved_src_dir)
+            } else {
+                ExternalSkillOrigin::default()
+            };
+            if resolved_origin.source_kind == "plugin_manifest"
+                || detected_now.source_kind == "plugin_manifest"
+            {
+                failures.push(BatchSkillFailure {
+                    slug: clean_slug,
+                    reason: "插件内置 Skill 不支持直接删除，请在对应插件中卸载".to_string(),
+                });
+                continue;
+            }
+            if !path_exists_no_follow(&resolved_src_dir) {
+                failures.push(BatchSkillFailure {
+                    slug: clean_slug,
+                    reason: "外部源目录不存在，无法直接删除源目录".to_string(),
+                });
+                continue;
+            }
+            if !is_whitelisted_harness_skill_dir(data_dir, home, &clean_slug, &resolved_src_dir) {
+                failures.push(BatchSkillFailure {
+                    slug: clean_slug,
+                    reason:
+                        "外部源目录位于已知 Harness Skills 目录之外，已拒绝直接删除，请前往原目录手动处理"
+                            .to_string(),
+                });
+                continue;
+            }
+        }
+
+        let mut candidate_dirs: Vec<(PathBuf, String)> = Vec::new();
+        let mut seen_keys = BTreeSet::new();
+        for spec in &specs {
+            let mut dirs = vec![spec.skills_dir.join(&clean_slug)];
+            for e in &spec.extra_scan_skills_dirs {
+                dirs.push(e.join(&clean_slug));
+            }
+            for d in dirs {
+                let key = normalize_dir_key(&d);
+                if seen_keys.insert(key) {
+                    candidate_dirs.push((d, spec.id.clone()));
+                }
+            }
+        }
+
+        let mut item_err: Option<String> = None;
+
+        if !read_only {
+            let mut mirror_targets: Vec<(PathBuf, String, bool)> = Vec::new();
+            for (d, label) in candidate_dirs {
+                if !path_exists_no_follow(&d) {
+                    continue;
+                }
+                if let Some(m) = read_sevo_marker(&d) {
+                    if is_managed_skill_marker_kind(&m.kind) {
+                        if input.delete_mirrors {
+                            let is_sym = is_path_symlink_or_junction(&d);
+                            mirror_targets.push((d, label, is_sym));
+                        } else {
+                            let _ = fs::remove_file(d.join(MANAGED_MARKER_FILE));
+                        }
+                    }
+                }
+            }
+            mirror_targets.sort_by(|a, b| b.2.cmp(&a.2));
+            for (d, label, _) in mirror_targets {
+                if let Err(err) =
+                    recorder.archive_and_remove_skill_dir(&d, &format!("{clean_slug}-{label}"))
+                {
+                    item_err = Some(err);
+                    break;
+                }
+            }
+            if item_err.is_none() && path_exists_no_follow(&cdir) {
+                if let Err(err) =
+                    recorder.archive_and_remove_skill_dir(&cdir, &format!("{clean_slug}-canonical"))
+                {
+                    item_err = Some(err);
+                }
+            }
+        } else {
+            let mut mirror_targets: Vec<(PathBuf, String, bool)> = Vec::new();
+            for (d, label) in candidate_dirs {
+                if !path_exists_no_follow(&d) {
+                    continue;
+                }
+                if dirs_physically_same(&d, &resolved_src_dir) {
+                    continue;
+                }
+                if let Some(m) = read_sevo_marker(&d) {
+                    if is_managed_skill_marker_kind(&m.kind) {
+                        if input.delete_mirrors {
+                            let is_sym = is_path_symlink_or_junction(&d);
+                            mirror_targets.push((d, label, is_sym));
+                        } else {
+                            let _ = fs::remove_file(d.join(MANAGED_MARKER_FILE));
+                        }
+                    }
+                }
+            }
+            mirror_targets.sort_by(|a, b| b.2.cmp(&a.2));
+            for (d, label, _) in mirror_targets {
+                if let Err(err) =
+                    recorder.archive_and_remove_skill_dir(&d, &format!("{clean_slug}-{label}"))
+                {
+                    item_err = Some(err);
+                    break;
+                }
+            }
+
+            if item_err.is_none()
+                && path_exists_no_follow(&cdir)
+                && !dirs_physically_same(&cdir, &resolved_src_dir)
+            {
+                if let Err(err) =
+                    recorder.archive_and_remove_skill_dir(&cdir, &format!("{clean_slug}-canonical"))
+                {
+                    item_err = Some(err);
+                }
+            }
+
+            if item_err.is_none()
+                && input.delete_external_source
+                && path_exists_no_follow(&resolved_src_dir)
+            {
+                let label = derive_harness_archive_label(&resolved_src_dir, &specs);
+                if let Err(err) = recorder.archive_and_remove_skill_dir(
+                    &resolved_src_dir,
+                    &format!("{clean_slug}-source-{label}"),
+                ) {
+                    item_err = Some(err);
+                }
+            }
+        }
+
+        if let Some(reason) = item_err {
+            failures.push(BatchSkillFailure {
+                slug: clean_slug,
+                reason,
+            });
+            continue;
+        }
+
+        meta.workflow_skills.remove(&clean_slug);
+        meta_dirty = true;
+        deleted_skills += 1;
+    }
+
+    if meta_dirty {
+        save_meta(data_dir, &meta)?;
+    }
+
+    let backup_dir = recorder.finalize()?;
+    let failed_count = failures.len();
+    let removed_symlinks = recorder.removed_symlinks_count;
+    let message = format_batch_delete_message(
+        deleted_skills,
+        recorder.deleted_paths.len(),
+        removed_symlinks,
+        recorder.archived_dirs_count,
+        skipped_count,
+        failed_count,
+        &backup_dir,
+    );
+    let state = get_skill_hub_state_with_home(data_dir, home, store)?;
+
+    Ok(BatchDeleteSkillsResult {
+        total_skills,
+        deleted_skills,
+        deleted_paths: recorder.deleted_paths,
+        removed_symlinks,
+        skipped_count,
+        failed_count,
+        backup_dir,
+        failures,
+        message,
+        state,
+    })
+}
+
+/// 整组安全删除未托管 Skills 选定副本（共享单次 TrashBatchSession 备份目录，软链优先于真实目录删除，插件与越界路径记录跳过/失败而不误删）
+pub fn batch_delete_unmanaged_skills(
+    data_dir: &Path,
+    store: &SevoStore,
+    input: BatchDeleteUnmanagedSkillsInput,
+) -> Result<BatchDeleteSkillsResult, String> {
+    let home = user_home_dir();
+    batch_delete_unmanaged_skills_with_home(data_dir, &home, store, input)
+}
+
+pub fn batch_delete_unmanaged_skills_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    input: BatchDeleteUnmanagedSkillsInput,
+) -> Result<BatchDeleteSkillsResult, String> {
+    if input.items.is_empty() {
+        return Err("请至少选择一个要删除的未托管 Skill".to_string());
+    }
+
+    let total_skills = input.items.len();
+    let meta = load_meta(data_dir);
+    let croot = canonical_root(data_dir);
+    let detector = ExternalSkillDetector::load(home, data_dir);
+    let specs = resolve_all_agents(data_dir, home);
+
+    let mut seen_global_keys = BTreeSet::new();
+    let mut validated_targets: Vec<(String, PathBuf, String, bool)> = Vec::new();
+    let mut skipped_count = 0usize;
+    let mut failures: Vec<BatchSkillFailure> = Vec::new();
+
+    for item in input.items {
+        let clean_slug = match validate_external_skill_slug(&item.slug) {
+            Ok(s) => s,
+            Err(reason) => {
+                failures.push(BatchSkillFailure {
+                    slug: item.slug,
+                    reason,
+                });
+                continue;
+            }
+        };
+        if clean_slug.to_ascii_lowercase().starts_with("sevo-") {
+            failures.push(BatchSkillFailure {
+                slug: clean_slug,
+                reason: "`sevo-` 前缀保留给自动编译的项目知识索引，不支持在此删除".to_string(),
+            });
+            continue;
+        }
+
+        let raw_paths: Vec<String> = item
+            .dir_paths
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if raw_paths.is_empty() {
+            skipped_count += 1;
+            continue;
+        }
+
+        let normalized_slug_opt = normalize_slug(&clean_slug).ok();
+        let is_managed_slug = meta.workflow_skills.contains_key(&clean_slug)
+            || normalized_slug_opt.as_ref().is_some_and(|ns| {
+                meta.workflow_skills.contains_key(ns) || croot.join(ns).join("SKILL.md").is_file()
+            });
+
+        for raw in raw_paths {
+            let p = PathBuf::from(&raw);
+            let key = normalize_dir_key(&p);
+            if !seen_global_keys.insert(key) {
+                continue;
+            }
+            if !is_whitelisted_harness_skill_dir(data_dir, home, &clean_slug, &p) {
+                failures.push(BatchSkillFailure {
+                    slug: clean_slug.clone(),
+                    reason: format!(
+                        "路径不在已知 Harness Skills 白名单目录内，已拒绝删除: {}",
+                        p.display()
+                    ),
+                });
+                continue;
+            }
+            if !path_exists_no_follow(&p) {
+                skipped_count += 1;
+                continue;
+            }
+            if is_managed_slug
+                && read_sevo_marker(&p)
+                    .map(|m| is_managed_skill_marker_kind(&m.kind))
+                    .unwrap_or(false)
+            {
+                failures.push(BatchSkillFailure {
+                    slug: clean_slug.clone(),
+                    reason: format!(
+                        "「{clean_slug}」当前为已托管工作流 Skill，请前往「托管工作流」执行删除"
+                    ),
+                });
+                continue;
+            }
+            let origin = detector.detect(&clean_slug, &p);
+            if origin.source_kind == "plugin_manifest" {
+                failures.push(BatchSkillFailure {
+                    slug: clean_slug.clone(),
+                    reason: "插件内置 Skill 不支持直接删除，请在对应插件中卸载".to_string(),
+                });
+                continue;
+            }
+            let is_sym = is_path_symlink_or_junction(&p);
+            let label = derive_harness_archive_label(&p, &specs);
+            validated_targets.push((
+                clean_slug.clone(),
+                p,
+                format!("{clean_slug}-{label}"),
+                is_sym,
+            ));
+        }
+    }
+
+    // 全局排序：整批先移除所有软链/Junction，再归档并删除真实目录
+    validated_targets.sort_by(|a, b| b.3.cmp(&a.3));
+
+    let mut recorder = TrashBatchSession::new(data_dir, "batch-unmanaged");
+    let mut deleted_slugs = BTreeSet::new();
+
+    for (slug, p, label, _) in validated_targets {
+        match recorder.archive_and_remove_skill_dir(&p, &label) {
+            Ok(()) => {
+                deleted_slugs.insert(slug);
+            }
+            Err(reason) => {
+                failures.push(BatchSkillFailure { slug, reason });
+            }
+        }
+    }
+
+    let backup_dir = recorder.finalize()?;
+    let deleted_skills = deleted_slugs.len();
+    let failed_count = failures.len();
+    let removed_symlinks = recorder.removed_symlinks_count;
+    let message = format_batch_delete_message(
+        deleted_skills,
+        recorder.deleted_paths.len(),
+        removed_symlinks,
+        recorder.archived_dirs_count,
+        skipped_count,
+        failed_count,
+        &backup_dir,
+    );
+    let state = get_skill_hub_state_with_home(data_dir, home, store)?;
+
+    Ok(BatchDeleteSkillsResult {
+        total_skills,
+        deleted_skills,
+        deleted_paths: recorder.deleted_paths,
+        removed_symlinks,
+        skipped_count,
+        failed_count,
+        backup_dir,
+        failures,
         message,
         state,
     })
@@ -6851,6 +8272,656 @@ mod tests {
         assert_eq!(pkg_res.deleted_count, 1);
         assert!(!pkg_skill.exists());
         assert!(PathBuf::from(&pkg_res.backup_dir).join("manifest.json").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_collection_derivation_four_levels_zero_special_cases() {
+        let base = temp_dir("collection-four-levels");
+        let data_dir = base.join("data");
+        let home = base.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(home.join(".agents/skills")).unwrap();
+        fs::create_dir_all(home.join(".claude/skills")).unwrap();
+        fs::create_dir_all(home.join(".claude/plugins")).unwrap();
+
+        // Level 1: well-known（完整子路径 URL + 仅域名 + 非默认端口）与 GitHub/GitLab 带子路径仓级归一化
+        fs::write(
+            home.join(".agents/.skill-lock.json"),
+            r#"{
+  "skills": {
+    "wk-alpha": {
+      "source": "open.feishu.cn",
+      "sourceType": "well-known",
+      "sourceUrl": "https://open.feishu.cn/.well-known/skills/wk-alpha/SKILL.md"
+    },
+    "wk-beta": {
+      "source": "open.feishu.cn",
+      "sourceType": "well-known"
+    },
+    "wk-port": {
+      "sourceUrl": "http://skills.internal:8080/.well-known/skills/wk-port/SKILL.md"
+    },
+    "gh-one": {
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/vercel-labs/agent-skills/tree/main/skills/gh-one"
+    },
+    "gh-two": {
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/Vercel-Labs/Agent-Skills/blob/main/skills/gh-two/SKILL.md"
+    },
+    "gl-one": {
+      "sourceType": "gitlab",
+      "sourceUrl": "https://gitlab.com/team/skills-monorepo/-/tree/main/skills/gl-one"
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        for slug in ["wk-alpha", "wk-beta", "wk-port", "gh-one", "gh-two", "gl-one"] {
+            let d = home.join(".agents/skills").join(slug);
+            fs::create_dir_all(&d).unwrap();
+            // 故意写入 metadata.requires.bins，验证第 1 级优先级严格高于第 4 级兜底
+            fs::write(
+                d.join("SKILL.md"),
+                format!(
+                    "---\nname: {slug}\ndescription: \"Lock skill\"\nmetadata:\n  requires:\n    bins: [\"ignored-cli\"]\n---\n# {slug}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        // Level 2: 插件清单（installed_plugins.json 与 .claude-plugin/plugin.json）
+        let plugin_root = base.join("installed-plugin-pack");
+        let plug_a = plugin_root.join("skills/plug-a");
+        fs::create_dir_all(&plug_a).unwrap();
+        fs::write(plug_a.join("SKILL.md"), "---\nname: plug-a\n---\n# Plug A\n").unwrap();
+        fs::write(
+            home.join(".claude/plugins/installed_plugins.json"),
+            serde_json::json!({
+                "plugins": {
+                    "AcmeToolkit": [{
+                        "installPath": plugin_root.to_string_lossy().to_string(),
+                        "repository": "https://github.com/acme/toolkit"
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let plug_local = home.join(".claude/skills/plug-b");
+        fs::create_dir_all(plug_local.join(".claude-plugin")).unwrap();
+        fs::write(plug_local.join("SKILL.md"), "---\nname: plug-b\n---\n# Plug B\n").unwrap();
+        fs::write(
+            plug_local.join(".claude-plugin/plugin.json"),
+            r#"{"name":"AcmeToolkit"}"#,
+        )
+        .unwrap();
+
+        // Level 3: 无 remote origin 的本地共享父 Git 仓库（双 symlink 指向同一本地 git 仓）
+        #[cfg(unix)]
+        let (local_git_root, git_link_a, git_link_b) = {
+            let root = base.join("shared-local-repo");
+            fs::create_dir_all(root.join(".git")).unwrap();
+            fs::write(root.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n").unwrap();
+            let sa = root.join("skills/local-a");
+            let sb = root.join("skills/local-b");
+            fs::create_dir_all(&sa).unwrap();
+            fs::create_dir_all(&sb).unwrap();
+            fs::write(sa.join("SKILL.md"), "---\nname: local-a\n---\n# A\n").unwrap();
+            fs::write(sb.join("SKILL.md"), "---\nname: local-b\n---\n# B\n").unwrap();
+            let la = home.join(".claude/skills/local-a");
+            let lb = home.join(".claude/skills/local-b");
+            std::os::unix::fs::symlink(&sa, &la).unwrap();
+            std::os::unix::fs::symlink(&sb, &lb).unwrap();
+            (root, la, lb)
+        };
+
+        // Level 4: 标准 frontmatter metadata.requires.bins 兜底（单行数组 & 多行 YAML & 多依赖不触发）
+        let cli_inline = home.join(".claude/skills/cli-inline");
+        fs::create_dir_all(&cli_inline).unwrap();
+        fs::write(
+            cli_inline.join("SKILL.md"),
+            "---\nname: cli-inline\ndescription: \"Inline bins\"\nmetadata:\n  requires:\n    bins: [\"my-tool\"]\n---\n# Inline\n",
+        )
+        .unwrap();
+
+        let cli_yaml = home.join(".claude/skills/cli-yaml");
+        fs::create_dir_all(&cli_yaml).unwrap();
+        fs::write(
+            cli_yaml.join("SKILL.md"),
+            "---\nname: cli-yaml\ndescription: \"YAML bins\"\nmetadata:\n  requires:\n    bins:\n      - \"my-tool\"\n---\n# YAML\n",
+        )
+        .unwrap();
+
+        let cli_multi = home.join(".claude/skills/cli-multi");
+        fs::create_dir_all(&cli_multi).unwrap();
+        fs::write(
+            cli_multi.join("SKILL.md"),
+            "---\nname: cli-multi\ndescription: \"Multiple bins\"\nmetadata:\n  requires:\n    bins: [\"tool-a\", \"tool-b\"]\n---\n# Multi\n",
+        )
+        .unwrap();
+
+        let detector = ExternalSkillDetector::load(&home, &data_dir);
+
+        // 校验 Level 1a: well-known
+        let o_wk_a = detector.detect("wk-alpha", &home.join(".agents/skills/wk-alpha"));
+        let o_wk_b = detector.detect("wk-beta", &home.join(".agents/skills/wk-beta"));
+        assert!(o_wk_a.is_external);
+        assert_eq!(o_wk_a.collection_key, "well-known:open.feishu.cn");
+        assert_eq!(o_wk_a.collection_label, "open.feishu.cn");
+        assert_eq!(o_wk_a.collection_kind, "well_known");
+        assert_eq!(o_wk_a.source_detail, "open.feishu.cn");
+        assert_eq!(
+            o_wk_a.repo_url,
+            "https://open.feishu.cn/.well-known/skills/index.json"
+        );
+        assert_eq!(o_wk_b.collection_key, o_wk_a.collection_key);
+        assert_eq!(o_wk_b.repo_url, o_wk_a.repo_url);
+
+        let o_wk_p = detector.detect("wk-port", &home.join(".agents/skills/wk-port"));
+        assert_eq!(o_wk_p.collection_key, "well-known:skills.internal:8080");
+        assert_eq!(
+            o_wk_p.repo_url,
+            "http://skills.internal:8080/.well-known/skills/index.json"
+        );
+
+        // 校验 Level 1b: GitHub / GitLab 子路径剥离仓级聚合
+        let o_gh_1 = detector.detect("gh-one", &home.join(".agents/skills/gh-one"));
+        let o_gh_2 = detector.detect("gh-two", &home.join(".agents/skills/gh-two"));
+        assert_eq!(o_gh_1.collection_key, "repo:github.com/vercel-labs/agent-skills");
+        assert_eq!(o_gh_2.collection_key, o_gh_1.collection_key);
+        assert_eq!(o_gh_1.collection_kind, "repo");
+        assert_eq!(o_gh_1.repo_url, "https://github.com/vercel-labs/agent-skills");
+
+        let o_gl_1 = detector.detect("gl-one", &home.join(".agents/skills/gl-one"));
+        assert_eq!(o_gl_1.collection_key, "repo:gitlab.com/team/skills-monorepo");
+        assert_eq!(o_gl_1.collection_label, "team/skills-monorepo");
+        assert_eq!(o_gl_1.collection_kind, "repo");
+
+        // 校验 Level 2: 插件聚合
+        let o_plug_a = detector.detect("plug-a", &plug_a);
+        let o_plug_b = detector.detect("plug-b", &plug_local);
+        assert_eq!(o_plug_a.collection_key, "plugin:acmetoolkit");
+        assert_eq!(o_plug_a.collection_label, "AcmeToolkit");
+        assert_eq!(o_plug_a.collection_kind, "plugin");
+        assert_eq!(o_plug_b.collection_key, o_plug_a.collection_key);
+
+        // 校验 Level 3: 无 remote 本地共享 Git 仓聚合
+        #[cfg(unix)]
+        {
+            let o_la = detector.detect("local-a", &git_link_a);
+            let o_lb = detector.detect("local-b", &git_link_b);
+            assert!(o_la.collection_key.starts_with("git-root:"));
+            assert_eq!(o_la.collection_key, o_lb.collection_key);
+            assert_eq!(o_la.collection_label, "shared-local-repo");
+            assert_eq!(o_la.collection_kind, "repo");
+            let _ = local_git_root;
+        }
+
+        // 校验 Level 4: metadata.requires.bins 单一 bin 兜底且不修改 is_external / source_kind / can_update
+        let o_cli_1 = detector.detect("cli-inline", &cli_inline);
+        let o_cli_2 = detector.detect("cli-yaml", &cli_yaml);
+        let o_cli_m = detector.detect("cli-multi", &cli_multi);
+        assert!(!o_cli_1.is_external);
+        assert!(o_cli_1.source_kind.is_empty());
+        assert!(!o_cli_1.can_update);
+        assert_eq!(o_cli_1.collection_key, "cli:my-tool");
+        assert_eq!(o_cli_1.collection_label, "my-tool");
+        assert_eq!(o_cli_1.collection_kind, "cli_bin");
+        assert!(!o_cli_2.is_external);
+        assert_eq!(o_cli_2.collection_key, o_cli_1.collection_key);
+        assert!(!o_cli_m.is_external);
+        assert!(o_cli_m.collection_key.is_empty());
+
+        // 校验托管自有 Skill（非外部）在 resolve_managed_external_state 同样保留第 4 级 cli_bin 聚合键
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+        let st = save_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            SaveWorkflowSkillInput {
+                slug: "owned-cli-skill".to_string(),
+                name: "owned-cli-skill".to_string(),
+                description: "Owned CLI workflow".to_string(),
+                content: "---\nname: owned-cli-skill\ndescription: \"Owned\"\nmetadata:\n  requires:\n    bins: [\"my-tool\"]\n---\n# Owned\n".to_string(),
+                enabled: true,
+                target_agents: vec!["claude".to_string()],
+            },
+        )
+        .unwrap();
+        let owned = st
+            .workflow_skills
+            .iter()
+            .find(|w| w.slug == "owned-cli-skill")
+            .unwrap();
+        assert!(!owned.read_only);
+        assert!(!owned.origin.is_external);
+        assert_eq!(owned.origin.collection_key, "cli:my-tool");
+        assert_eq!(owned.origin.collection_kind, "cli_bin");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_batch_adopt_unmanaged_skills_readonly_and_failure_isolation() {
+        let base = temp_dir("batch-adopt");
+        let data_dir = base.join("data");
+        let home = base.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(home.join(".agents/skills")).unwrap();
+        fs::create_dir_all(home.join(".claude/skills")).unwrap();
+
+        fs::write(
+            home.join(".agents/.skill-lock.json"),
+            r#"{
+  "skills": {
+    "suite-a": {
+      "source": "open.feishu.cn",
+      "sourceType": "well-known",
+      "sourceUrl": "https://open.feishu.cn/.well-known/skills/suite-a/SKILL.md"
+    },
+    "suite-b": {
+      "source": "open.feishu.cn",
+      "sourceType": "well-known",
+      "sourceUrl": "https://open.feishu.cn/.well-known/skills/suite-b/SKILL.md"
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let dir_a = home.join(".agents/skills/suite-a");
+        let dir_b = home.join(".agents/skills/suite-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("SKILL.md"), "---\nname: suite-a\n---\n# A\n").unwrap();
+        fs::write(dir_b.join("SKILL.md"), "---\nname: suite-b\n---\n# B\n").unwrap();
+
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+        let res = batch_adopt_unmanaged_skills_with_home(
+            &data_dir,
+            &home,
+            &store,
+            BatchAdoptUnmanagedSkillsInput {
+                items: vec![
+                    BatchAdoptSkillItem {
+                        slug: "suite-a".to_string(),
+                        source_dir_path: dir_a.to_string_lossy().to_string(),
+                        repo_url: String::new(),
+                    },
+                    BatchAdoptSkillItem {
+                        slug: "suite-missing".to_string(),
+                        source_dir_path: home
+                            .join(".agents/skills/suite-missing")
+                            .to_string_lossy()
+                            .to_string(),
+                        repo_url: String::new(),
+                    },
+                    BatchAdoptSkillItem {
+                        slug: "suite-b".to_string(),
+                        source_dir_path: dir_b.to_string_lossy().to_string(),
+                        repo_url: String::new(),
+                    },
+                ],
+                target_agents: vec!["claude".to_string(), "antigravity".to_string()],
+                management_mode: "external_readonly".to_string(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res.total, 3);
+        assert_eq!(res.succeeded_count, 2);
+        assert_eq!(res.failed_count, 1);
+        assert_eq!(res.failures.len(), 1);
+        assert_eq!(res.failures[0].slug, "suite-missing");
+        assert!(res.synced_targets >= 4);
+
+        // 外部源目录绝不写入 .sevo-managed.json
+        assert!(!dir_a.join(MANAGED_MARKER_FILE).exists());
+        assert!(!dir_b.join(MANAGED_MARKER_FILE).exists());
+        // 目标 Harness 收到只读镜像
+        assert!(home.join(".claude/skills/suite-a/SKILL.md").is_file());
+        assert!(home.join(".claude/skills/suite-b/SKILL.md").is_file());
+        assert!(home.join(".gemini/config/skills/suite-a/SKILL.md").is_file());
+        assert!(home.join(".gemini/config/skills/suite-b/SKILL.md").is_file());
+
+        // 返回的状态中两项已托管并共享同一 well-known collection_key
+        let wf_a = res
+            .state
+            .workflow_skills
+            .iter()
+            .find(|w| w.slug == "suite-a")
+            .unwrap();
+        let wf_b = res
+            .state
+            .workflow_skills
+            .iter()
+            .find(|w| w.slug == "suite-b")
+            .unwrap();
+        assert!(wf_a.read_only);
+        assert!(wf_b.read_only);
+        assert_eq!(wf_a.origin.collection_key, "well-known:open.feishu.cn");
+        assert_eq!(wf_b.origin.collection_key, wf_a.origin.collection_key);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_batch_update_external_skills_git_dedup_and_failure_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_dir("batch-update-git-dedup");
+        let data_dir = base.join("data");
+        let home = base.join("home");
+        let bare_remote = base.join("remote.git");
+        let author_repo = base.join("author");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(home.join(".claude/skills")).unwrap();
+
+        let v1_md = "---\nname: shared-git-skill\ndescription: \"v1\"\n---\n# v1\n";
+        init_git_author_repo(&bare_remote, &author_repo, &[("SKILL.md", v1_md)]);
+
+        let cloned_repo = home.join(".claude/skills/shared-git-a");
+        run_git_checked(
+            &base,
+            &[
+                "clone",
+                &bare_remote.to_string_lossy(),
+                &cloned_repo.to_string_lossy(),
+            ],
+        );
+        // 第二个托管 Skill 通过软链指向同一个独立 Git 仓物理路径，用于验证同仓去重只拉取一次
+        let symlink_repo = home.join(".claude/skills/shared-git-b");
+        std::os::unix::fs::symlink(&cloned_repo, &symlink_repo).unwrap();
+
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+        let _ = batch_adopt_unmanaged_skills_with_home(
+            &data_dir,
+            &home,
+            &store,
+            BatchAdoptUnmanagedSkillsInput {
+                items: vec![
+                    BatchAdoptSkillItem {
+                        slug: "shared-git-a".to_string(),
+                        source_dir_path: cloned_repo.to_string_lossy().to_string(),
+                        repo_url: String::new(),
+                    },
+                    BatchAdoptSkillItem {
+                        slug: "shared-git-b".to_string(),
+                        source_dir_path: symlink_repo.to_string_lossy().to_string(),
+                        repo_url: String::new(),
+                    },
+                ],
+                target_agents: vec!["claude".to_string(), "antigravity".to_string()],
+                management_mode: "external_readonly".to_string(),
+            },
+        )
+        .unwrap();
+
+        // 远端推送 v2
+        fs::write(
+            author_repo.join("SKILL.md"),
+            "---\nname: shared-git-skill\ndescription: \"v2\"\n---\n# v2 updated\n",
+        )
+        .unwrap();
+        run_git_checked(&author_repo, &["add", "."]);
+        run_git_checked(&author_repo, &["commit", "-m", "v2"]);
+        run_git_checked(&author_repo, &["push", "origin", "main"]);
+
+        // 构造计数包装脚本统计实际 `git pull` 调用次数
+        let pull_log = base.join("git_pull_calls.log");
+        let git_wrapper = base.join("git-wrapper.sh");
+        fs::write(
+            &git_wrapper,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then\n  echo \"pull\" >> \"{}\"\nfi\nexec git \"$@\"\n",
+                pull_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&git_wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&git_wrapper, perms).unwrap();
+
+        let wrapper_str = git_wrapper.to_string_lossy().to_string();
+        let bins = ExternalUpdateBins {
+            git: &wrapper_str,
+            skills: "__missing_skills__",
+            npx: "__missing_npx__",
+            openclaw: "__missing_openclaw__",
+        };
+
+        let res = batch_update_external_skills_with_home_and_bins(
+            &data_dir,
+            &home,
+            BatchUpdateExternalSkillsInput {
+                items: vec![
+                    UpdateExternalSkillInput {
+                        slug: "shared-git-a".to_string(),
+                        source_dir_path: String::new(),
+                    },
+                    UpdateExternalSkillInput {
+                        slug: "non-existent-skill".to_string(),
+                        source_dir_path: String::new(),
+                    },
+                    UpdateExternalSkillInput {
+                        slug: "shared-git-b".to_string(),
+                        source_dir_path: String::new(),
+                    },
+                ],
+            },
+            bins,
+        )
+        .unwrap();
+
+        assert_eq!(res.total, 3);
+        assert_eq!(res.updated_count, 2);
+        assert_eq!(res.up_to_date_count, 0);
+        assert_eq!(res.failed_count, 1);
+        assert_eq!(res.failures[0].slug, "non-existent-skill");
+        assert!(res.synced_targets >= 2);
+
+        // 确认同仓去重：`git pull` 仅执行了 1 次
+        let pull_lines = fs::read_to_string(&pull_log).unwrap_or_default();
+        assert_eq!(
+            pull_lines.lines().count(),
+            1,
+            "same physical git repo must only be pulled once in a batch"
+        );
+        // 确认两个托管 Skill 的镜像均已更新至 v2
+        assert!(fs::read_to_string(home.join(".gemini/config/skills/shared-git-a/SKILL.md"))
+            .unwrap()
+            .contains("# v2 updated"));
+        assert!(fs::read_to_string(home.join(".gemini/config/skills/shared-git-b/SKILL.md"))
+            .unwrap()
+            .contains("# v2 updated"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_batch_delete_workflow_and_unmanaged_shared_trash_symlink_first_and_plugin_guard() {
+        let base = temp_dir("batch-delete-guards");
+        let data_dir = base.join("data");
+        let home = base.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(home.join(".claude/skills")).unwrap();
+        fs::create_dir_all(home.join(".agents/skills")).unwrap();
+        fs::create_dir_all(home.join(".cursor/skills")).unwrap();
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+
+        // === Part A: batch_delete_unmanaged_skills ===
+        let real_a = home.join(".agents/skills/unm-a");
+        let sym_a = home.join(".claude/skills/unm-a");
+        let real_b = home.join(".cursor/skills/unm-b");
+        let plugin_c = home.join(".claude/skills/unm-plugin");
+        let outside_dir = base.join("outside/unm-outside");
+
+        fs::create_dir_all(&real_a).unwrap();
+        fs::write(real_a.join("SKILL.md"), "---\nname: unm-a\n---\n# Real A\n").unwrap();
+        std::os::unix::fs::symlink(&real_a, &sym_a).unwrap();
+
+        fs::create_dir_all(&real_b).unwrap();
+        fs::write(real_b.join("SKILL.md"), "---\nname: unm-b\n---\n# Real B\n").unwrap();
+
+        fs::create_dir_all(plugin_c.join(".claude-plugin")).unwrap();
+        fs::write(plugin_c.join("SKILL.md"), "---\nname: unm-plugin\n---\n# Plug\n").unwrap();
+        fs::write(
+            plugin_c.join(".claude-plugin/plugin.json"),
+            r#"{"name":"protected-plugin"}"#,
+        )
+        .unwrap();
+
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("SKILL.md"), "---\nname: unm-outside\n---\n").unwrap();
+
+        let unm_res = batch_delete_unmanaged_skills_with_home(
+            &data_dir,
+            &home,
+            &store,
+            BatchDeleteUnmanagedSkillsInput {
+                items: vec![
+                    // 故意先传真实目录、再传指向它的软链，验证内部强制软链优先删除
+                    DeleteUnmanagedSkillLocationsInput {
+                        slug: "unm-a".to_string(),
+                        dir_paths: vec![
+                            real_a.to_string_lossy().to_string(),
+                            sym_a.to_string_lossy().to_string(),
+                        ],
+                    },
+                    DeleteUnmanagedSkillLocationsInput {
+                        slug: "unm-b".to_string(),
+                        dir_paths: vec![real_b.to_string_lossy().to_string()],
+                    },
+                    DeleteUnmanagedSkillLocationsInput {
+                        slug: "unm-plugin".to_string(),
+                        dir_paths: vec![plugin_c.to_string_lossy().to_string()],
+                    },
+                    DeleteUnmanagedSkillLocationsInput {
+                        slug: "unm-outside".to_string(),
+                        dir_paths: vec![outside_dir.to_string_lossy().to_string()],
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(unm_res.total_skills, 4);
+        assert_eq!(unm_res.deleted_skills, 2);
+        assert_eq!(unm_res.removed_symlinks, 1);
+        assert_eq!(unm_res.deleted_paths.len(), 3);
+        assert_eq!(unm_res.failed_count, 2);
+        // 共享同一个备份目录和 manifest.json，且第一条为软链
+        let manifest_path = PathBuf::from(&unm_res.backup_dir).join("manifest.json");
+        assert!(manifest_path.is_file());
+        let manifest: SkillDeleteManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest.items.len(), 3);
+        assert!(manifest.items[0].is_symlink, "symlink must be removed before real dirs");
+        // 真实目录与软链均已删，插件与白名单外目录均完好保留
+        assert!(!path_exists_no_follow(&sym_a));
+        assert!(!real_a.exists());
+        assert!(!real_b.exists());
+        assert!(plugin_c.join("SKILL.md").is_file());
+        assert!(outside_dir.join("SKILL.md").is_file());
+
+        // === Part B: batch_delete_workflow_skills ===
+        // 1. 自有工作流 Skill
+        let _ = save_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            SaveWorkflowSkillInput {
+                slug: "wf-own".to_string(),
+                name: "wf-own".to_string(),
+                description: "own".to_string(),
+                content: "---\nname: wf-own\n---\n# Own\n".to_string(),
+                enabled: true,
+                target_agents: vec!["claude".to_string(), "antigravity".to_string()],
+            },
+        )
+        .unwrap();
+        // 2. 外部只读普通 Skill
+        let ext_src = home.join(".agents/skills/wf-ext");
+        fs::create_dir_all(&ext_src).unwrap();
+        fs::write(ext_src.join("SKILL.md"), "---\nname: wf-ext\n---\n# Ext\n").unwrap();
+        let _ = adopt_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            AdoptSkillInput {
+                slug: "wf-ext".to_string(),
+                source_dir_path: ext_src.to_string_lossy().to_string(),
+                target_agents: vec!["claude".to_string(), "antigravity".to_string()],
+                read_only: true,
+                repo_url: "https://github.com/acme/repo".to_string(),
+            },
+        )
+        .unwrap();
+        // 3. 外部只读插件内置 Skill
+        let _ = adopt_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            AdoptSkillInput {
+                slug: "unm-plugin".to_string(),
+                source_dir_path: plugin_c.to_string_lossy().to_string(),
+                target_agents: vec!["claude".to_string(), "antigravity".to_string()],
+                read_only: true,
+                repo_url: String::new(),
+            },
+        )
+        .unwrap();
+
+        // 整批删（delete_external_source = true）：plugin_manifest 拦截，自有与外部普通项共享同一备份目录清理
+        let wf_res = batch_delete_workflow_skills_with_home(
+            &data_dir,
+            &home,
+            &store,
+            BatchDeleteWorkflowSkillsInput {
+                slugs: vec![
+                    "wf-own".to_string(),
+                    "wf-ext".to_string(),
+                    "unm-plugin".to_string(),
+                ],
+                delete_mirrors: true,
+                delete_external_source: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(wf_res.total_skills, 3);
+        assert_eq!(wf_res.deleted_skills, 2);
+        assert_eq!(wf_res.failed_count, 1);
+        assert_eq!(wf_res.failures[0].slug, "unm-plugin");
+        assert!(wf_res.failures[0].reason.contains("插件内置"));
+        // 单一共享备份目录与 manifest
+        let wf_manifest_path = PathBuf::from(&wf_res.backup_dir).join("manifest.json");
+        assert!(wf_manifest_path.is_file());
+        // 插件内置项完全未被误删（源与托管记录仍在）
+        assert!(plugin_c.join("SKILL.md").is_file());
+        assert!(wf_res
+            .state
+            .workflow_skills
+            .iter()
+            .any(|w| w.slug == "unm-plugin"));
+        // wf-own 与 wf-ext 已彻底移除
+        assert!(!wf_res
+            .state
+            .workflow_skills
+            .iter()
+            .any(|w| w.slug == "wf-own" || w.slug == "wf-ext"));
+        assert!(!ext_src.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

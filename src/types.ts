@@ -803,6 +803,9 @@ export interface ExternalSkillOrigin {
   sourceDetail: string
   canUpdate?: boolean
   updateMethod?: string
+  collectionKey?: string
+  collectionLabel?: string
+  collectionKind?: 'well_known' | 'repo' | 'plugin' | 'cli_bin' | '' | string
 }
 
 export interface SkillTargetSyncStatus {
@@ -948,6 +951,76 @@ export interface SkillDeleteResult {
   removedSymlinksCount: number
   deletedPaths: string[]
   backupDir: string
+  message: string
+  state: SkillHubState
+}
+
+export interface BatchSkillFailure {
+  slug: string
+  reason: string
+}
+
+export interface BatchAdoptSkillItem {
+  slug: string
+  sourceDirPath: string
+  repoUrl?: string
+}
+
+export interface BatchAdoptUnmanagedSkillsInput {
+  items: BatchAdoptSkillItem[]
+  targetAgents: string[]
+  managementMode: 'external_readonly' | 'sevo_managed' | string
+}
+
+export interface BatchAdoptUnmanagedSkillsResult {
+  total: number
+  succeededCount: number
+  failedCount: number
+  syncedTargets: number
+  failures: BatchSkillFailure[]
+  message: string
+  state: SkillHubState
+}
+
+export interface BatchUpdateExternalSkillsInput {
+  items: UpdateExternalSkillInput[]
+}
+
+export interface BatchUpdateExternalSkillsResult {
+  total: number
+  updatedCount: number
+  upToDateCount: number
+  failedCount: number
+  syncedTargets: number
+  failures: BatchSkillFailure[]
+  message: string
+  state: SkillHubState
+}
+
+export interface BatchDeleteWorkflowSkillsInput {
+  slugs: string[]
+  deleteMirrors?: boolean
+  deleteExternalSource?: boolean
+}
+
+export interface DeleteUnmanagedSkillLocationsInput {
+  slug: string
+  dirPaths: string[]
+}
+
+export interface BatchDeleteUnmanagedSkillsInput {
+  items: DeleteUnmanagedSkillLocationsInput[]
+}
+
+export interface BatchDeleteSkillsResult {
+  totalSkills: number
+  deletedSkills: number
+  deletedPaths: string[]
+  removedSymlinks: number
+  skippedCount: number
+  failedCount: number
+  backupDir: string
+  failures: BatchSkillFailure[]
   message: string
   state: SkillHubState
 }

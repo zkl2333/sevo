@@ -6,6 +6,13 @@ import type {
   ApproveResult,
   AutomationRuntimeState,
   AutomationSettings,
+  BatchAdoptUnmanagedSkillsInput,
+  BatchAdoptUnmanagedSkillsResult,
+  BatchDeleteSkillsResult,
+  BatchDeleteUnmanagedSkillsInput,
+  BatchDeleteWorkflowSkillsInput,
+  BatchUpdateExternalSkillsInput,
+  BatchUpdateExternalSkillsResult,
   BootstrapPack,
   Clue,
   CurateResult,
@@ -359,6 +366,18 @@ export const api = {
 
   deleteUnmanagedSkillLocations: (input: DeleteUnmanagedSkillInput) =>
     callCommand<SkillDeleteResult>('delete_unmanaged_skill_locations', { input }),
+
+  batchAdoptUnmanagedSkills: (input: BatchAdoptUnmanagedSkillsInput) =>
+    callCommand<BatchAdoptUnmanagedSkillsResult>('batch_adopt_unmanaged_skills', { input }),
+
+  batchUpdateExternalSkills: (input: BatchUpdateExternalSkillsInput) =>
+    callCommand<BatchUpdateExternalSkillsResult>('batch_update_external_skills', { input }),
+
+  batchDeleteWorkflowSkills: (input: BatchDeleteWorkflowSkillsInput) =>
+    callCommand<BatchDeleteSkillsResult>('batch_delete_workflow_skills', { input }),
+
+  batchDeleteUnmanagedSkills: (input: BatchDeleteUnmanagedSkillsInput) =>
+    callCommand<BatchDeleteSkillsResult>('batch_delete_unmanaged_skills', { input }),
 
   syncAllSkillsMultiAgent: (projectIndexTargetAgents?: string[]) =>
     callCommand<SkillSyncMultiResult>('sync_all_skills_multi_agent', {
