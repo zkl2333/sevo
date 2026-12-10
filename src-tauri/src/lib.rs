@@ -629,8 +629,8 @@ fn open_external_url(url: String) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &clean_url])
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &clean_url])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("打开外部链接失败: {e}"))?;

@@ -1221,9 +1221,11 @@ export function SkillsView({
             <>
               <DialogTitle className="flex flex-wrap items-center gap-2">
                 <span>{previewSkill.name || previewSkill.slug}</span>
-                <code className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground">
-                  {previewSkill.slug}
-                </code>
+                {previewSkill.name && previewSkill.name !== previewSkill.slug && (
+                  <code className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground">
+                    {previewSkill.slug}
+                  </code>
+                )}
                 {isExternal && <Badge tone="sky">{externalLabel}</Badge>}
                 {isExternal && repoUrl && renderRepoLink(repoUrl)}
                 {previewSkill.sourceMissing && <Badge tone="amber">外部源目录缺失</Badge>}
