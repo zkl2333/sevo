@@ -38,3 +38,7 @@ cargo check --bins --manifest-path src-tauri/Cargo.toml
 # 完整打包（编译 sevo-mcp 与桌面端安装包）
 pnpm tauri:build
 ```
+
+## 许可证
+
+本项目基于 [WTFPL](./LICENSE) 开源。

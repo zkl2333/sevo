@@ -4994,7 +4994,7 @@ dependencies = [
 
 [[package]]
 name = "sevo"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "chrono",
  "futures-util",

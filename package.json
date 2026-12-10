@@ -1,7 +1,8 @@
 {
   "name": "sevo",
   "private": true,
-  "version": "0.8.9",
+  "version": "0.8.10",
+  "license": "WTFPL",
   "type": "module",
   "scripts": {
     "dev": "vite",
