@@ -53,6 +53,9 @@ import type {
   CustomAgentInput,
   SaveWorkflowSkillInput,
   AdoptSkillInput,
+  DeleteWorkflowSkillInput,
+  DeleteUnmanagedSkillInput,
+  SkillDeleteResult,
   ExternalSkillOrigin,
   ExternalSkillUpdateResult,
 } from './types'
@@ -516,19 +519,19 @@ let mockSkillHubState: SkillHubState = {
       locations: [
         ...(
           [
-            ['claude', 'Claude Code', '~/.claude/skills/frontend-design'],
-            ['codex', 'Codex CLI', '~/.agents/skills/frontend-design'],
-            ['antigravity', 'Antigravity', '~/.gemini/config/skills/frontend-design'],
-            ['cursor', 'Cursor', '~/.cursor/skills/frontend-design'],
-            ['windsurf', 'Windsurf', '~/.codeium/windsurf/skills/frontend-design'],
-            ['opencode', 'OpenCode', '~/.config/opencode/skills/frontend-design'],
-            ['cline', 'Cline', '~/.cline/skills/frontend-design'],
-            ['roo', 'Roo Code', '~/.roo/skills/frontend-design'],
-            ['copilot', 'GitHub Copilot', '~/.copilot/skills/frontend-design'],
-            ['amp', 'Amp', '~/.amp/skills/frontend-design'],
-            ['kilo', 'Kilo Code', '~/.kilo/skills/frontend-design'],
+            ['claude', 'Claude Code', '~/.claude/skills/frontend-design', true],
+            ['codex', 'Codex CLI', '~/.agents/skills/frontend-design', false],
+            ['antigravity', 'Antigravity', '~/.gemini/config/skills/frontend-design', false],
+            ['cursor', 'Cursor', '~/.cursor/skills/frontend-design', true],
+            ['windsurf', 'Windsurf', '~/.codeium/windsurf/skills/frontend-design', true],
+            ['opencode', 'OpenCode', '~/.config/opencode/skills/frontend-design', true],
+            ['cline', 'Cline', '~/.cline/skills/frontend-design', true],
+            ['roo', 'Roo Code', '~/.roo/skills/frontend-design', true],
+            ['copilot', 'GitHub Copilot', '~/.copilot/skills/frontend-design', true],
+            ['amp', 'Amp', '~/.amp/skills/frontend-design', true],
+            ['kilo', 'Kilo Code', '~/.kilo/skills/frontend-design', true],
           ] as const
-        ).map(([agentId, agentLabel, dirPath]) => ({
+        ).map(([agentId, agentLabel, dirPath, isSymlink]) => ({
           agentIds: [agentId],
           agentLabels: [agentLabel],
           dirPath,
@@ -541,6 +544,7 @@ let mockSkillHubState: SkillHubState = {
           updatedAt: '2026-12-10 09:50',
           preview:
             '---\nname: frontend-design\ndescription: Create distinctive, production-grade frontend interfaces\n---\n\n# Frontend Design\n1. Define typography and spacing scale\n2. Keep information density crisp\n3. Verify light and dark mode contrast',
+          isSymlink,
           origin: {
             isExternal: true,
             sourceKind: 'skills_lock',
@@ -564,6 +568,7 @@ let mockSkillHubState: SkillHubState = {
           updatedAt: '2026-12-10 11:20',
           preview:
             '---\nname: frontend-design\ndescription: Create distinctive, production-grade frontend interfaces\n---\n\n# Frontend Design\n1. Define typography and spacing scale\n2. Keep information density crisp\n3. Verify light and dark mode contrast\n4. Factory Droid local override for token audit',
+          isSymlink: false,
           origin: {
             isExternal: true,
             sourceKind: 'skills_lock',
@@ -3792,6 +3797,152 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         (w) => w.slug !== slug
       )
       return structuredClone(mockSkillHubState)
+    }
+    case 'delete_workflow_skill': {
+      const input = (args.input ?? {}) as DeleteWorkflowSkillInput
+      const slug = String(input.slug ?? '').trim()
+      const target = mockSkillHubState.workflowSkills.find((w) => w.slug === slug)
+      if (!target) {
+        throw new Error(`未找到指定托管工作流 Skill: ${slug}`)
+      }
+      const deleteTargetMirrors = input.deleteTargetMirrors !== false
+      const deleteExternalSource = Boolean(input.deleteExternalSource)
+      if (target.readOnly && deleteExternalSource) {
+        if (target.origin?.sourceKind === 'plugin_manifest') {
+          throw new Error('插件内置 Skill 不支持直接删除，请在对应插件中卸载')
+        }
+        if (target.sourceMissing) {
+          throw new Error('外部源目录不存在，无法直接删除源目录')
+        }
+      }
+
+      const deletedPaths: string[] = []
+      if (!target.readOnly) {
+        if (deleteTargetMirrors) {
+          for (const ts of target.targetStatuses) {
+            const p = `${ts.skillsDir}/${slug}`
+            if (!deletedPaths.includes(p)) deletedPaths.push(p)
+          }
+        }
+        deletedPaths.push(target.canonicalPath || `~/.sevo/skills/${slug}`)
+      } else {
+        if (deleteTargetMirrors) {
+          for (const ts of target.targetStatuses) {
+            if (ts.status === 'source') continue
+            const p = `${ts.skillsDir}/${slug}`
+            if (!deletedPaths.includes(p)) deletedPaths.push(p)
+          }
+        }
+        if (deleteExternalSource) {
+          const extPath = target.externalSourcePath || target.canonicalPath
+          if (extPath && !deletedPaths.includes(extPath)) {
+            deletedPaths.push(extPath)
+          }
+        }
+      }
+
+      mockSkillHubState.workflowSkills = mockSkillHubState.workflowSkills.filter(
+        (w) => w.slug !== slug
+      )
+      delete mockSkillContents[slug]
+
+      for (const agent of mockSkillHubState.agentTargets) {
+        agent.managedWorkflowCount = mockSkillHubState.workflowSkills.filter((w) =>
+          w.targetAgents.includes(agent.id)
+        ).length
+      }
+
+      const tsStamp = new Date()
+        .toISOString()
+        .replace(/[-:]/g, '')
+        .replace('T', '-')
+        .slice(0, 15)
+      const backupDir =
+        deletedPaths.length > 0 ? `~/.sevo/trash/skills/${tsStamp}-${slug}` : ''
+      const message =
+        deletedPaths.length === 0
+          ? target.readOnly
+            ? `已移除「${slug}」外部分发记录，本地文件均已保留`
+            : `已移除「${slug}」托管记录，本地文件均已保留`
+          : `已删除「${slug}」共 ${deletedPaths.length} 处，删前备份已保存至 ${backupDir}`
+
+      return {
+        slug,
+        deletedCount: deletedPaths.length,
+        removedSymlinksCount: 0,
+        deletedPaths,
+        backupDir,
+        message,
+        state: structuredClone(mockSkillHubState),
+      } satisfies SkillDeleteResult
+    }
+    case 'delete_unmanaged_skill_locations': {
+      const input = (args.input ?? {}) as DeleteUnmanagedSkillInput
+      const slug = String(input.slug ?? '').trim()
+      const rawPaths = Array.isArray(input.dirPaths)
+        ? input.dirPaths.map((p) => String(p).trim()).filter(Boolean)
+        : []
+      if (rawPaths.length === 0) {
+        throw new Error('请至少选择一处要删除的 Skill 目录')
+      }
+      const grp = mockSkillHubState.unmanagedSkills.find((g) => g.slug === slug)
+      if (!grp) {
+        throw new Error('所选 Skill 目录不存在或已被移除')
+      }
+      const selectedSet = new Set(rawPaths)
+      const matchedLocs = grp.locations.filter((l) => selectedSet.has(l.dirPath))
+      if (matchedLocs.length === 0) {
+        throw new Error('所选 Skill 目录不存在或已被移除')
+      }
+      if (matchedLocs.some((l) => l.origin?.sourceKind === 'plugin_manifest')) {
+        throw new Error('插件内置 Skill 不支持直接删除，请在对应插件中卸载')
+      }
+
+      const orderedLocs = [...matchedLocs].sort(
+        (a, b) => Number(Boolean(b.isSymlink)) - Number(Boolean(a.isSymlink))
+      )
+      const removedSymlinksCount = orderedLocs.filter((l) => Boolean(l.isSymlink)).length
+      const archivedDirsCount = orderedLocs.length - removedSymlinksCount
+      const deletedPaths = orderedLocs.map((l) => l.dirPath)
+
+      grp.locations = grp.locations.filter((l) => !selectedSet.has(l.dirPath))
+      if (grp.locations.length === 0) {
+        mockSkillHubState.unmanagedSkills = mockSkillHubState.unmanagedSkills.filter(
+          (g) => g.slug !== slug
+        )
+      } else {
+        grp.hasDuplicate = grp.locations.length > 1
+        grp.hasDrift = new Set(grp.locations.map((l) => l.contentHash)).size > 1
+      }
+
+      for (const agent of mockSkillHubState.agentTargets) {
+        agent.unmanagedCount = mockSkillHubState.unmanagedSkills.filter((g) =>
+          g.locations.some((l) => l.agentIds.includes(agent.id))
+        ).length
+      }
+
+      const tsStamp = new Date()
+        .toISOString()
+        .replace(/[-:]/g, '')
+        .replace('T', '-')
+        .slice(0, 15)
+      const backupDir = `~/.sevo/trash/skills/${tsStamp}-${slug}`
+      const message =
+        archivedDirsCount > 0 && removedSymlinksCount > 0
+          ? `已删除「${slug}」共 ${deletedPaths.length} 处，其中 ${removedSymlinksCount} 处软链仅移除链接，真实目录已备份至 ${backupDir}`
+          : archivedDirsCount > 0
+            ? `已删除「${slug}」共 ${deletedPaths.length} 处，删前备份已保存至 ${backupDir}`
+            : `已移除「${slug}」共 ${removedSymlinksCount} 处软链，原指向目录未受影响`
+
+      return {
+        slug,
+        deletedCount: deletedPaths.length,
+        removedSymlinksCount,
+        deletedPaths,
+        backupDir,
+        message,
+        state: structuredClone(mockSkillHubState),
+      } satisfies SkillDeleteResult
     }
     case 'sync_all_skills_multi_agent': {
       if (Array.isArray(args.projectIndexTargetAgents)) {

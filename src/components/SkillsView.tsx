@@ -11,6 +11,7 @@ import {
   FileCode2,
   FolderOpen,
   Layers,
+  Link2,
   Loader2,
   Lock,
   Pencil,
@@ -22,6 +23,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Unlink,
   X,
 } from 'lucide-react'
@@ -226,6 +228,19 @@ export function SkillsView({
   const [localSynthesizing, setLocalSynthesizing] = useState(false)
   const synthesizing = localSynthesizing || synthesizingSkillKey === 'skills-view'
   const synthBlocked = synthesizing || aiBusy
+
+  // 托管工作流删除确认弹窗状态
+  const [deleteManagedSkill, setDeleteManagedSkill] = useState<ManagedWorkflowSkill | null>(null)
+  const [deleteManagedMirrors, setDeleteManagedMirrors] = useState(true)
+  const [deleteManagedExternalSource, setDeleteManagedExternalSource] = useState(false)
+  const [deletingManaged, setDeletingManaged] = useState(false)
+
+  // 未托管发现删除确认弹窗状态
+  const [deleteUnmanagedGroup, setDeleteUnmanagedGroup] = useState<DiscoveredSkillGroup | null>(
+    null
+  )
+  const [deleteUnmanagedPaths, setDeleteUnmanagedPaths] = useState<Set<string>>(() => new Set())
+  const [deletingUnmanaged, setDeletingUnmanaged] = useState(false)
 
   const refreshHub = useCallback(async () => {
     try {
@@ -588,6 +603,77 @@ export function SkillsView({
     }
   }
 
+  const openDeleteManagedModal = (skill: ManagedWorkflowSkill) => {
+    setDeleteManagedSkill(skill)
+    setDeleteManagedMirrors(true)
+    setDeleteManagedExternalSource(false)
+  }
+
+  const handleConfirmDeleteManaged = async () => {
+    if (!deleteManagedSkill) return
+    const isExternal =
+      deleteManagedSkill.readOnly || Boolean(deleteManagedSkill.origin?.isExternal)
+    setDeletingManaged(true)
+    try {
+      const res = await api.deleteWorkflowSkill({
+        slug: deleteManagedSkill.slug,
+        deleteTargetMirrors: deleteManagedMirrors,
+        deleteExternalSource: isExternal ? deleteManagedExternalSource : false,
+      })
+      setHub(res.state)
+      if (previewSkill?.slug === deleteManagedSkill.slug) {
+        setPreviewSkill(null)
+      }
+      setDeleteManagedSkill(null)
+      onNotify(res.message, 'success')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setDeletingManaged(false)
+    }
+  }
+
+  const deleteUnmanagedVersionGroups = useMemo(
+    () =>
+      deleteUnmanagedGroup ? groupLocationsByContent(deleteUnmanagedGroup.locations, 'majority') : [],
+    [deleteUnmanagedGroup]
+  )
+
+  const openDeleteUnmanagedModal = (grp: DiscoveredSkillGroup) => {
+    const selectable = grp.locations
+      .filter((loc) => loc.origin?.sourceKind !== 'plugin_manifest')
+      .map((loc) => loc.dirPath)
+    setDeleteUnmanagedGroup(grp)
+    setDeleteUnmanagedPaths(new Set(selectable))
+  }
+
+  const toggleDeleteUnmanagedPath = (dirPath: string) => {
+    setDeleteUnmanagedPaths((prev) => {
+      const next = new Set(prev)
+      if (next.has(dirPath)) next.delete(dirPath)
+      else next.add(dirPath)
+      return next
+    })
+  }
+
+  const handleConfirmDeleteUnmanaged = async () => {
+    if (!deleteUnmanagedGroup || deleteUnmanagedPaths.size === 0) return
+    setDeletingUnmanaged(true)
+    try {
+      const res = await api.deleteUnmanagedSkillLocations({
+        slug: deleteUnmanagedGroup.slug,
+        dirPaths: Array.from(deleteUnmanagedPaths),
+      })
+      setHub(res.state)
+      setDeleteUnmanagedGroup(null)
+      onNotify(res.message, 'success')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setDeletingUnmanaged(false)
+    }
+  }
+
   const handleSynthesizeSkill = async () => {
     if (synthBlocked) return
     if (onSynthesizeSkill) {
@@ -775,6 +861,15 @@ export function SkillsView({
         >
           {loc.agentLabels.join(' / ')}
         </span>
+        {loc.isSymlink && (
+          <span
+            title="符号链接，删除时仅移除链接本身"
+            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-muted-foreground"
+          >
+            <Link2 className="size-2.5 shrink-0" strokeWidth={1.8} />
+            <span>软链</span>
+          </span>
+        )}
         <code
           title={loc.dirPath}
           className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-muted-foreground group-hover:text-foreground"
@@ -1150,6 +1245,17 @@ export function SkillsView({
                                 </Button>
                               </>
                             )}
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`删除 ${skill.slug}`}
+                              title="删除 Skill"
+                              data-delete-managed-skill={skill.slug}
+                              className="px-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                              onClick={() => openDeleteManagedModal(skill)}
+                            >
+                              <Trash2 className="size-3.5" strokeWidth={1.75} />
+                            </Button>
                           </div>
                         </li>
                       )
@@ -1374,6 +1480,15 @@ export function SkillsView({
                                       <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
                                         {loc.agentLabels.join(' / ')}
                                       </span>
+                                      {loc.isSymlink && (
+                                        <span
+                                          title="符号链接，删除时仅移除链接本身"
+                                          className="inline-flex shrink-0 items-center gap-0.5 rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-muted-foreground"
+                                        >
+                                          <Link2 className="size-2.5 shrink-0" strokeWidth={1.8} />
+                                          <span>软链</span>
+                                        </span>
+                                      )}
                                       <button
                                         type="button"
                                         title={`打开目录：${loc.dirPath}`}
@@ -1486,6 +1601,17 @@ export function SkillsView({
                                     <span>接入分发</span>
                                   </>
                                 )}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                aria-label={`删除 ${grp.slug}`}
+                                title="删除本地副本"
+                                data-delete-unmanaged-skill={grp.slug}
+                                className="px-2 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                onClick={() => openDeleteUnmanagedModal(grp)}
+                              >
+                                <Trash2 className="size-3.5" strokeWidth={1.75} />
                               </Button>
                             </div>
                           </div>
@@ -2415,6 +2541,401 @@ export function SkillsView({
             </span>
           </Button>
         </DialogActions>
+      </Dialog>
+
+      {/* 托管工作流 Skill 安全删除确认弹窗 */}
+      <Dialog
+        open={Boolean(deleteManagedSkill)}
+        onClose={() => {
+          if (!deletingManaged) setDeleteManagedSkill(null)
+        }}
+        size="md"
+      >
+        {deleteManagedSkill && (() => {
+          const isExternal =
+            deleteManagedSkill.readOnly || Boolean(deleteManagedSkill.origin?.isExternal)
+          const isPlugin = deleteManagedSkill.origin?.sourceKind === 'plugin_manifest'
+          const sourcePath =
+            deleteManagedSkill.externalSourcePath || deleteManagedSkill.canonicalPath
+          const mirrorStatuses = deleteManagedSkill.targetStatuses.filter(
+            (ts) => ts.status !== 'source'
+          )
+          const externalSourceDisabled = isPlugin || deleteManagedSkill.sourceMissing
+          return (
+            <>
+              <DialogTitle
+                data-delete-managed-dialog={deleteManagedSkill.slug}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <span>
+                  {isExternal
+                    ? `移除外部 Skill · ${deleteManagedSkill.slug}`
+                    : `删除工作流 Skill · ${deleteManagedSkill.slug}`}
+                </span>
+                {isExternal && (
+                  <Badge tone="sky">
+                    {deleteManagedSkill.origin?.sourceLabel || '外部维护'}
+                  </Badge>
+                )}
+              </DialogTitle>
+              <DialogDescription>
+                {isExternal
+                  ? '从 Sevo 托管列表中移除该外部 Skill，默认仅清理 Sevo 分发的只读镜像并保留外部源目录。'
+                  : '删除 Sevo 真源中的该工作流 Skill，并可选择是否同时清理各 Harness 的托管副本。'}
+              </DialogDescription>
+
+              <DialogBody className="space-y-3">
+                {!isExternal ? (
+                  <>
+                    <div className="space-y-1.5 rounded-xl border border-border/70 bg-muted/25 p-3 text-xs">
+                      <div className="font-medium text-foreground">将删除 Sevo 真源目录</div>
+                      <code className="block break-all rounded-md bg-card/90 px-2 py-1 font-mono text-[11px] text-muted-foreground ring-1 ring-border/60">
+                        {deleteManagedSkill.canonicalPath || `~/.sevo/skills/${deleteManagedSkill.slug}`}
+                      </code>
+                    </div>
+
+                    {mirrorStatuses.length > 0 ? (
+                      <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border/75 bg-card p-3 text-xs transition-colors hover:border-foreground/20">
+                        <input
+                          type="checkbox"
+                          checked={deleteManagedMirrors}
+                          disabled={deletingManaged}
+                          onChange={(e) => setDeleteManagedMirrors(e.target.checked)}
+                          className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded accent-destructive"
+                        />
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div className="font-medium text-foreground">
+                            同时清理已同步的 Harness 副本
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {mirrorStatuses.map((ts) => (
+                              <span
+                                key={ts.agentId}
+                                title={ts.skillsDir}
+                                className="rounded-md bg-muted px-1.5 py-0.5 text-[10.5px] font-medium text-foreground"
+                              >
+                                {ts.agentLabel}
+                              </span>
+                            ))}
+                          </div>
+                          {!deleteManagedMirrors && (
+                            <p className="text-[11px] leading-4.5 text-muted-foreground">
+                              取消勾选后仅移除 Sevo 托管标记，各 Harness 中的原文件将保持原样。
+                            </p>
+                          )}
+                        </div>
+                      </label>
+                    ) : (
+                      <div className="rounded-xl border border-border/60 bg-muted/20 px-3 py-2.5 text-xs text-muted-foreground">
+                        当前无已同步的 Harness 副本，本次仅删除 Sevo 真源目录。
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {mirrorStatuses.length > 0 && (
+                      <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border/75 bg-card p-3 text-xs transition-colors hover:border-foreground/20">
+                        <input
+                          type="checkbox"
+                          checked={deleteManagedMirrors}
+                          disabled={deletingManaged}
+                          onChange={(e) => setDeleteManagedMirrors(e.target.checked)}
+                          className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded accent-destructive"
+                        />
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div className="font-medium text-foreground">
+                            同时清理 Sevo 分发的只读镜像副本
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {mirrorStatuses.map((ts) => (
+                              <span
+                                key={ts.agentId}
+                                title={ts.skillsDir}
+                                className="rounded-md bg-muted px-1.5 py-0.5 text-[10.5px] font-medium text-foreground"
+                              >
+                                {ts.agentLabel}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      </label>
+                    )}
+
+                    <label
+                      className={clsx(
+                        'flex items-start gap-2.5 rounded-xl border p-3 text-xs transition-colors',
+                        externalSourceDisabled
+                          ? 'cursor-not-allowed border-border/60 bg-muted/20 opacity-80'
+                          : deleteManagedExternalSource
+                            ? 'cursor-pointer border-destructive/45 bg-destructive/[0.05]'
+                            : 'cursor-pointer border-border/75 bg-card hover:border-foreground/20'
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={deleteManagedExternalSource}
+                        disabled={deletingManaged || externalSourceDisabled}
+                        onChange={(e) => setDeleteManagedExternalSource(e.target.checked)}
+                        className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded accent-destructive disabled:cursor-not-allowed"
+                      />
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-foreground">同时删除外部源目录</span>
+                          <Badge tone="zinc">默认保护</Badge>
+                        </div>
+                        <code
+                          title={sourcePath}
+                          className="block truncate rounded-md bg-muted/60 px-2 py-1 font-mono text-[10.5px] text-muted-foreground"
+                        >
+                          {sourcePath}
+                        </code>
+                        {isPlugin ? (
+                          <p className="text-[11px] leading-4.5 text-amber-700 dark:text-amber-300">
+                            插件内置 Skill 请在对应插件中卸载
+                          </p>
+                        ) : deleteManagedSkill.sourceMissing ? (
+                          <p className="text-[11px] leading-4.5 text-muted-foreground">
+                            外部源目录当前不存在，无需清理。
+                          </p>
+                        ) : (
+                          <p className="text-[11px] leading-4.5 text-muted-foreground">
+                            默认不勾选以保护外部安装源；仅允许删除位于已知 Harness Skills 目录内的源目录。
+                          </p>
+                        )}
+                      </div>
+                    </label>
+                  </>
+                )}
+
+                <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-3 py-2.5 text-[11.5px] leading-4.5 text-amber-900 dark:text-amber-200">
+                  <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={1.8} />
+                  <span>
+                    真实目录删除前会自动备份至 ~/.sevo/trash/skills/；软链仅移除链接本身。
+                  </span>
+                </div>
+              </DialogBody>
+
+              <DialogActions>
+                <Button
+                  variant="ghost"
+                  disabled={deletingManaged}
+                  onClick={() => setDeleteManagedSkill(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  variant="destructive"
+                  data-confirm-delete-managed={deleteManagedSkill.slug}
+                  disabled={deletingManaged}
+                  onClick={() => void handleConfirmDeleteManaged()}
+                >
+                  {deletingManaged && <Loader2 className="size-3.5 animate-spin" />}
+                  <span>{isExternal ? '确认移除' : '确认删除'}</span>
+                </Button>
+              </DialogActions>
+            </>
+          )
+        })()}
+      </Dialog>
+
+      {/* 未托管发现按副本勾选安全删除弹窗 */}
+      <Dialog
+        open={Boolean(deleteUnmanagedGroup)}
+        onClose={() => {
+          if (!deletingUnmanaged) setDeleteUnmanagedGroup(null)
+        }}
+        size="lg"
+      >
+        {deleteUnmanagedGroup && (() => {
+          const allLocs = deleteUnmanagedGroup.locations
+          const selectablePaths = allLocs
+            .filter((l) => l.origin?.sourceKind !== 'plugin_manifest')
+            .map((l) => l.dirPath)
+          const driftSelectablePaths = deleteUnmanagedVersionGroups
+            .slice(1)
+            .flatMap((ver) => ver.locations)
+            .filter((l) => l.origin?.sourceKind !== 'plugin_manifest')
+            .map((l) => l.dirPath)
+          const selectedCount = allLocs.filter((l) => deleteUnmanagedPaths.has(l.dirPath)).length
+          return (
+            <>
+              <DialogTitle
+                data-delete-unmanaged-dialog={deleteUnmanagedGroup.slug}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <span>删除未托管 Skill · {deleteUnmanagedGroup.slug}</span>
+                {deleteUnmanagedGroup.hasDrift && <Badge tone="amber">内容漂移</Badge>}
+              </DialogTitle>
+              <DialogDescription>
+                勾选需要清理的本地副本目录，未勾选的副本会保持完好无损。
+              </DialogDescription>
+
+              <DialogBody className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/65 bg-muted/25 px-3 py-2 text-xs">
+                  <span className="font-medium tabular-nums text-foreground" data-delete-selected-summary>
+                    已选 {selectedCount} / {allLocs.length} 处副本
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {deleteUnmanagedGroup.hasDrift && driftSelectablePaths.length > 0 && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        data-select-drift-only
+                        disabled={deletingUnmanaged}
+                        onClick={() => setDeleteUnmanagedPaths(new Set(driftSelectablePaths))}
+                      >
+                        <AlertTriangle className="size-3 text-amber-500" strokeWidth={1.8} />
+                        <span>仅选差异副本</span>
+                      </Button>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={deletingUnmanaged || selectablePaths.length === 0}
+                      onClick={() => setDeleteUnmanagedPaths(new Set(selectablePaths))}
+                    >
+                      全选
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={deletingUnmanaged || selectedCount === 0}
+                      onClick={() => setDeleteUnmanagedPaths(new Set())}
+                    >
+                      清空
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="max-h-[42vh] space-y-2.5 overflow-y-auto pr-1">
+                  {deleteUnmanagedVersionGroups.map((ver, verIdx) => {
+                    const isDriftVer = deleteUnmanagedVersionGroups.length > 1 && verIdx > 0
+                    return (
+                      <div
+                        key={ver.hash}
+                        className={clsx(
+                          'space-y-1.5 rounded-xl border p-2.5',
+                          isDriftVer
+                            ? 'border-amber-500/35 bg-amber-500/[0.04]'
+                            : 'border-border/70 bg-muted/15'
+                        )}
+                      >
+                        {deleteUnmanagedVersionGroups.length > 1 && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge tone={isDriftVer ? 'amber' : 'zinc'}>
+                                {isDriftVer ? `差异版本 ${verIdx}` : '主版本'}
+                              </Badge>
+                              <span className="tabular-nums text-muted-foreground">
+                                {ver.locations.length} 处副本 · {ver.lineCount} 行
+                                {ver.extraFilesCount > 0 ? ` · ${ver.extraFilesCount} 个附属文件` : ''}
+                              </span>
+                            </div>
+                            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                              #{ver.hash.slice(0, 6)}
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="space-y-1.5">
+                          {ver.locations.map((loc) => {
+                            const isPlugin = loc.origin?.sourceKind === 'plugin_manifest'
+                            const checked = !isPlugin && deleteUnmanagedPaths.has(loc.dirPath)
+                            return (
+                              <label
+                                key={loc.dirPath}
+                                data-delete-location-row={loc.dirPath}
+                                className={clsx(
+                                  'flex items-start gap-2.5 rounded-lg border px-2.5 py-2 text-xs transition-colors',
+                                  isPlugin
+                                    ? 'cursor-not-allowed border-border/55 bg-muted/25 opacity-75'
+                                    : checked
+                                      ? isDriftVer
+                                        ? 'cursor-pointer border-amber-500/50 bg-card'
+                                        : 'cursor-pointer border-destructive/40 bg-card'
+                                      : 'cursor-pointer border-border/65 bg-card/70 hover:border-foreground/20 hover:bg-card'
+                                )}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={deletingUnmanaged || isPlugin}
+                                  onChange={() => toggleDeleteUnmanagedPath(loc.dirPath)}
+                                  className="mt-0.5 size-3.5 shrink-0 cursor-pointer rounded accent-destructive disabled:cursor-not-allowed"
+                                />
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-foreground">
+                                        {loc.agentLabels.join(' / ')}
+                                      </span>
+                                      {loc.isSymlink && (
+                                        <span className="inline-flex items-center gap-0.5 rounded bg-secondary px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+                                          <Link2 className="size-2.5 shrink-0" strokeWidth={1.8} />
+                                          <span>软链</span>
+                                        </span>
+                                      )}
+                                      {isDriftVer && (
+                                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 dark:text-amber-300">
+                                          差异
+                                        </span>
+                                      )}
+                                      {isPlugin && (
+                                        <span className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                                          插件内置，请通过插件卸载
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                                      {loc.lineCount} 行
+                                      {loc.extraFilesCount > 0 ? ` · ${loc.extraFilesCount} 附属` : ''}
+                                    </span>
+                                  </div>
+                                  <code
+                                    title={loc.dirPath}
+                                    className="block truncate font-mono text-[10.5px] text-muted-foreground"
+                                  >
+                                    {loc.dirPath}
+                                  </code>
+                                </div>
+                              </label>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+
+                <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-3 py-2.5 text-[11.5px] leading-4.5 text-amber-900 dark:text-amber-200">
+                  <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={1.8} />
+                  <span>
+                    真实目录删除前会自动备份至 ~/.sevo/trash/skills/；软链仅移除链接本身，不删除指向目录。
+                  </span>
+                </div>
+              </DialogBody>
+
+              <DialogActions>
+                <Button
+                  variant="ghost"
+                  disabled={deletingUnmanaged}
+                  onClick={() => setDeleteUnmanagedGroup(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  variant="destructive"
+                  data-confirm-delete-unmanaged={deleteUnmanagedGroup.slug}
+                  disabled={deletingUnmanaged || selectedCount === 0}
+                  onClick={() => void handleConfirmDeleteUnmanaged()}
+                >
+                  {deletingUnmanaged && <Loader2 className="size-3.5 animate-spin" />}
+                  <span>确认删除 {selectedCount} 处</span>
+                </Button>
+              </DialogActions>
+            </>
+          )
+        })()}
       </Dialog>
     </div>
   )

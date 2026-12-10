@@ -161,6 +161,8 @@ pub struct DiscoveredSkillLocation {
     pub preview: String,
     #[serde(default)]
     pub origin: ExternalSkillOrigin,
+    #[serde(default)]
+    pub is_symlink: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,6 +280,52 @@ pub struct SkillSyncMultiResult {
     pub project_index_synced: usize,
     pub warnings: Vec<String>,
     pub state: SkillHubState,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteWorkflowSkillInput {
+    pub slug: String,
+    #[serde(default = "default_true")]
+    pub delete_target_mirrors: bool,
+    #[serde(default)]
+    pub delete_external_source: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteUnmanagedSkillInput {
+    pub slug: String,
+    pub dir_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDeleteResult {
+    pub slug: String,
+    pub deleted_count: usize,
+    pub removed_symlinks_count: usize,
+    pub deleted_paths: Vec<String>,
+    pub backup_dir: String,
+    pub message: String,
+    pub state: SkillHubState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillDeleteManifestItem {
+    original_path: String,
+    is_symlink: bool,
+    symlink_target: String,
+    archived_subdir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillDeleteManifest {
+    deleted_at: String,
+    slug: String,
+    items: Vec<SkillDeleteManifestItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -1131,9 +1179,7 @@ impl ExternalSkillDetector {
         }
 
         // 准备待检查目录（原路径 + canonical 真实路径）
-        let is_symlink = fs::symlink_metadata(dir)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
+        let is_symlink = is_path_symlink_or_junction(dir);
         let canonical = fs::canonicalize(dir).ok();
         let mut check_dirs: Vec<PathBuf> = vec![dir.to_path_buf()];
         if let Some(ref cp) = canonical {
@@ -1707,9 +1753,20 @@ pub fn is_external_read_only_skill(data_dir: &Path, home: &Path, slug: &str) -> 
     read_only
 }
 
-/// 检查目标路径是否位于已登记的外部 Skill 源目录或已知 Harness Skills 目录内（供资源管理器打开目录安全放行）
+/// 检查目标路径是否位于已登记的外部 Skill 源目录、已知 Harness Skills 目录或删除归档目录内（供资源管理器打开目录安全放行）
 pub fn is_allowed_skill_reveal_path(data_dir: &Path, home: &Path, canonical_target: &Path) -> bool {
     let target_key = normalize_dir_key(canonical_target);
+    let trash_skills_dir = data_dir.join("trash").join("skills");
+    let raw_trash_key = normalize_dir_key(&trash_skills_dir);
+    if target_key == raw_trash_key || target_key.starts_with(&format!("{raw_trash_key}/")) {
+        return true;
+    }
+    if let Ok(ct) = fs::canonicalize(&trash_skills_dir) {
+        let tkey = normalize_dir_key(&ct);
+        if target_key == tkey || target_key.starts_with(&format!("{tkey}/")) {
+            return true;
+        }
+    }
     let meta = load_meta(data_dir);
     for smeta in meta.workflow_skills.values() {
         let mut candidates: Vec<&str> = Vec::new();
@@ -1888,6 +1945,7 @@ pub fn get_skill_hub_state_with_home(
                         };
                     let (hash, extra) = fnv1a_64_dir_cached(&p, &mut hash_cache);
                     let origin = detector.detect(&slug, &p);
+                    let is_symlink = is_path_symlink_or_junction(&p);
                     slug_display
                         .entry(slug.clone())
                         .or_insert_with(|| (name, desc.clone()));
@@ -1906,6 +1964,7 @@ pub fn get_skill_hub_state_with_home(
                             updated_at,
                             preview,
                             origin,
+                            is_symlink,
                         });
                 }
             }
@@ -3202,6 +3261,638 @@ pub fn release_workflow_skill_with_home(
     }
 
     get_skill_hub_state_with_home(data_dir, home, store)
+}
+
+// ============================================================================
+// Cross-platform Symlink / Junction Guard, Trash Backup & Safe Delete
+// ============================================================================
+
+fn path_exists_no_follow(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn is_path_symlink_or_junction(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_symlink_only(path: &Path) -> Result<(), String> {
+    if !is_path_symlink_or_junction(path) {
+        return Err(format!("目标不是符号链接，已拒绝按软链移除: {}", path.display()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if fs::remove_dir(path).is_ok() {
+            return Ok(());
+        }
+        fs::remove_file(path)
+            .map_err(|e| format!("移除符号链接失败 ({}): {e}", path.display()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::remove_file(path)
+            .map_err(|e| format!("移除符号链接失败 ({}): {e}", path.display()))
+    }
+}
+
+fn copy_dir_recursive_for_backup(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_recursive_for_backup_inner(src, dst, 0)
+}
+
+fn copy_dir_recursive_for_backup_inner(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+    const MAX_BACKUP_DEPTH: usize = 32;
+    if depth > MAX_BACKUP_DEPTH {
+        return Ok(());
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("创建备份目录失败 ({}): {e}", dst.display()))?;
+    let entries =
+        fs::read_dir(src).map_err(|e| format!("读取待备份目录失败 ({}): {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".DS_Store" || name == "Thumbs.db" || is_windows_reserved_name(&name) {
+            continue;
+        }
+        let from = entry.path();
+        if is_path_symlink_or_junction(&from) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let to = dst.join(&name);
+        if ft.is_dir() {
+            copy_dir_recursive_for_backup_inner(&from, &to, depth + 1)?;
+        } else if ft.is_file() {
+            fs::copy(&from, &to).map_err(|e| {
+                format!("备份文件 {} -> {} 失败: {e}", from.display(), to.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_archive_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let clean = out.trim_matches('-').to_string();
+    if clean.is_empty() {
+        "copy".to_string()
+    } else {
+        clean.chars().take(40).collect()
+    }
+}
+
+struct TrashBatchSession {
+    data_dir: PathBuf,
+    slug: String,
+    batch_dir: Option<PathBuf>,
+    items: Vec<SkillDeleteManifestItem>,
+    deleted_paths: Vec<String>,
+    removed_symlinks_count: usize,
+    archived_dirs_count: usize,
+}
+
+impl TrashBatchSession {
+    fn new(data_dir: &Path, slug: &str) -> Self {
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            slug: slug.to_string(),
+            batch_dir: None,
+            items: Vec::new(),
+            deleted_paths: Vec::new(),
+            removed_symlinks_count: 0,
+            archived_dirs_count: 0,
+        }
+    }
+
+    fn ensure_batch_dir(&mut self) -> Result<PathBuf, String> {
+        if let Some(ref existing) = self.batch_dir {
+            return Ok(existing.clone());
+        }
+        let root = self.data_dir.join("trash").join("skills");
+        fs::create_dir_all(&root).map_err(|e| format!("创建删除归档根目录失败: {e}"))?;
+        let ts = Local::now().format("%Y%m%d-%H%M%S");
+        let safe_slug = sanitize_archive_label(&self.slug);
+        let base_name = format!("{ts}-{safe_slug}");
+        let mut candidate = root.join(&base_name);
+        let mut suffix = 2usize;
+        while candidate.exists() {
+            candidate = root.join(format!("{base_name}-{suffix}"));
+            suffix += 1;
+        }
+        fs::create_dir_all(&candidate)
+            .map_err(|e| format!("创建本次删除备份目录失败 ({}): {e}", candidate.display()))?;
+        self.batch_dir = Some(candidate.clone());
+        Ok(candidate)
+    }
+
+    fn archive_and_remove_skill_dir(&mut self, target: &Path, label: &str) -> Result<(), String> {
+        if !path_exists_no_follow(target) {
+            return Ok(());
+        }
+        let original_path = target.to_string_lossy().to_string();
+        if is_path_symlink_or_junction(target) {
+            let symlink_target = fs::read_link(target)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            remove_symlink_only(target)?;
+            self.items.push(SkillDeleteManifestItem {
+                original_path: original_path.clone(),
+                is_symlink: true,
+                symlink_target,
+                archived_subdir: String::new(),
+            });
+            self.deleted_paths.push(original_path);
+            self.removed_symlinks_count += 1;
+            return Ok(());
+        }
+
+        let batch_dir = self.ensure_batch_dir()?;
+        let idx = self.items.len() + 1;
+        let safe_label = sanitize_archive_label(label);
+        let subdir_name = format!("{idx:02}-{safe_label}");
+        let archive_dst = batch_dir.join(&subdir_name);
+        let had_skill_md = target.join("SKILL.md").is_file();
+
+        copy_dir_recursive_for_backup(target, &archive_dst)?;
+        if !archive_dst.is_dir() || (had_skill_md && !archive_dst.join("SKILL.md").is_file()) {
+            return Err(format!(
+                "删前备份校验失败，已中止删除原目录: {}",
+                target.display()
+            ));
+        }
+
+        fs::remove_dir_all(target)
+            .map_err(|e| format!("删除目录失败 ({}): {e}", target.display()))?;
+
+        self.items.push(SkillDeleteManifestItem {
+            original_path: original_path.clone(),
+            is_symlink: false,
+            symlink_target: String::new(),
+            archived_subdir: subdir_name,
+        });
+        self.deleted_paths.push(original_path);
+        self.archived_dirs_count += 1;
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> Result<String, String> {
+        if self.items.is_empty() {
+            return Ok(String::new());
+        }
+        let batch_dir = self.ensure_batch_dir()?;
+        let manifest = SkillDeleteManifest {
+            deleted_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            slug: self.slug.clone(),
+            items: self.items.clone(),
+        };
+        let text = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("序列化删除备份清单失败: {e}"))?;
+        fs::write(batch_dir.join("manifest.json"), format!("{text}\n"))
+            .map_err(|e| format!("写入删除备份清单失败: {e}"))?;
+        Ok(batch_dir.to_string_lossy().to_string())
+    }
+}
+
+fn is_forbidden_or_ancestor_root(candidate: &Path, home: &Path, data_dir: &Path) -> bool {
+    let mut forbidden = BTreeSet::new();
+    for root in [home, data_dir] {
+        forbidden.insert(normalize_dir_key(root));
+        if let Ok(cp) = fs::canonicalize(root) {
+            forbidden.insert(normalize_dir_key(&cp));
+        }
+    }
+    let mut check_keys = vec![normalize_dir_key(candidate)];
+    if !is_path_symlink_or_junction(candidate) {
+        if let Ok(cp) = fs::canonicalize(candidate) {
+            check_keys.push(normalize_dir_key(&cp));
+        }
+    }
+    for ck in &check_keys {
+        if ck.is_empty() {
+            return true;
+        }
+        for fk in &forbidden {
+            if ck == fk || fk.starts_with(&format!("{ck}/")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_whitelisted_harness_skill_dir(
+    data_dir: &Path,
+    home: &Path,
+    clean_slug: &str,
+    candidate: &Path,
+) -> bool {
+    if !candidate.is_absolute() {
+        return false;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(fname) = candidate.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let slug_matches = if cfg!(target_os = "windows") || cfg!(target_os = "macos") {
+        fname.eq_ignore_ascii_case(clean_slug)
+    } else {
+        fname == clean_slug
+    };
+    if !slug_matches {
+        return false;
+    }
+    if is_forbidden_or_ancestor_root(candidate, home, data_dir) {
+        return false;
+    }
+    let Some(parent) = candidate.parent() else {
+        return false;
+    };
+    if is_forbidden_or_ancestor_root(parent, home, data_dir) {
+        return false;
+    }
+
+    let mut parent_keys = BTreeSet::new();
+    parent_keys.insert(normalize_dir_key(parent));
+    if let Ok(cp) = fs::canonicalize(parent) {
+        parent_keys.insert(normalize_dir_key(&cp));
+    }
+
+    let specs = resolve_all_agents(data_dir, home);
+    for spec in specs {
+        let mut allowed_dirs = vec![spec.skills_dir];
+        allowed_dirs.extend(spec.extra_scan_skills_dirs);
+        for d in allowed_dirs {
+            if parent_keys.contains(&normalize_dir_key(&d)) {
+                return true;
+            }
+            if let Ok(cd) = fs::canonicalize(&d) {
+                if parent_keys.contains(&normalize_dir_key(&cd)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn derive_harness_archive_label(path: &Path, specs: &[ResolvedAgentSpec]) -> String {
+    if let Some(parent) = path.parent() {
+        let mut parent_keys = BTreeSet::new();
+        parent_keys.insert(normalize_dir_key(parent));
+        if let Ok(cp) = fs::canonicalize(parent) {
+            parent_keys.insert(normalize_dir_key(&cp));
+        }
+        for spec in specs {
+            let mut dirs = vec![&spec.skills_dir];
+            for e in &spec.extra_scan_skills_dirs {
+                dirs.push(e);
+            }
+            for d in dirs {
+                if parent_keys.contains(&normalize_dir_key(d))
+                    || fs::canonicalize(d)
+                        .map(|cd| parent_keys.contains(&normalize_dir_key(&cd)))
+                        .unwrap_or(false)
+                {
+                    return spec.id.clone();
+                }
+            }
+        }
+        if let Some(p_name) = parent.file_name().and_then(|s| s.to_str()) {
+            return p_name.to_string();
+        }
+    }
+    "copy".to_string()
+}
+
+fn format_delete_result_message(
+    slug: &str,
+    deleted_count: usize,
+    removed_symlinks_count: usize,
+    archived_dirs_count: usize,
+    backup_dir: &str,
+    is_external: bool,
+) -> String {
+    if deleted_count == 0 {
+        if is_external {
+            return format!("已移除「{slug}」外部分发记录，本地文件均已保留");
+        }
+        return format!("已移除「{slug}」托管记录，本地文件均已保留");
+    }
+    if archived_dirs_count > 0 && removed_symlinks_count > 0 {
+        format!(
+            "已删除「{slug}」共 {deleted_count} 处，其中 {removed_symlinks_count} 处软链仅移除链接，真实目录已备份至 {backup_dir}"
+        )
+    } else if archived_dirs_count > 0 {
+        format!("已删除「{slug}」共 {deleted_count} 处，删前备份已保存至 {backup_dir}")
+    } else {
+        format!("已移除「{slug}」共 {removed_symlinks_count} 处软链，原指向目录未受影响")
+    }
+}
+
+/// 安全删除托管工作流 Skill（含自有工作流彻底删除与外部只读分发镜像/源目录可控清理）
+pub fn delete_workflow_skill(
+    data_dir: &Path,
+    store: &SevoStore,
+    input: DeleteWorkflowSkillInput,
+) -> Result<SkillDeleteResult, String> {
+    let home = user_home_dir();
+    delete_workflow_skill_with_home(data_dir, &home, store, input)
+}
+
+pub fn delete_workflow_skill_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    input: DeleteWorkflowSkillInput,
+) -> Result<SkillDeleteResult, String> {
+    let clean_slug = normalize_slug(&input.slug)?;
+    let mut meta = load_meta(data_dir);
+    let cdir = canonical_root(data_dir).join(&clean_slug);
+    let smeta_opt = meta.workflow_skills.get(&clean_slug).cloned();
+
+    if smeta_opt.is_none() && !path_exists_no_follow(&cdir) {
+        return Err(format!("未找到指定托管工作流 Skill: {clean_slug}"));
+    }
+
+    let detector = ExternalSkillDetector::load(home, data_dir);
+    let (read_only, resolved_src_dir, resolved_origin, _source_missing) =
+        resolve_managed_external_state(data_dir, &clean_slug, smeta_opt.as_ref(), &detector);
+
+    // 外部只读删除源目录前置安全校验（先拦再删，杜绝部分执行）
+    if read_only && input.delete_external_source {
+        let detected_now = if path_exists_no_follow(&resolved_src_dir) {
+            detector.detect(&clean_slug, &resolved_src_dir)
+        } else {
+            ExternalSkillOrigin::default()
+        };
+        if resolved_origin.source_kind == "plugin_manifest"
+            || detected_now.source_kind == "plugin_manifest"
+        {
+            return Err("插件内置 Skill 不支持直接删除，请在对应插件中卸载".to_string());
+        }
+        if !path_exists_no_follow(&resolved_src_dir) {
+            return Err("外部源目录不存在，无法直接删除源目录".to_string());
+        }
+        if !is_whitelisted_harness_skill_dir(data_dir, home, &clean_slug, &resolved_src_dir) {
+            return Err(
+                "外部源目录位于已知 Harness Skills 目录之外，已拒绝直接删除，请前往原目录手动处理"
+                    .to_string(),
+            );
+        }
+    }
+
+    let specs = resolve_all_agents(data_dir, home);
+    let mut candidate_dirs: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_keys = BTreeSet::new();
+    for spec in &specs {
+        let mut dirs = vec![spec.skills_dir.join(&clean_slug)];
+        for e in &spec.extra_scan_skills_dirs {
+            dirs.push(e.join(&clean_slug));
+        }
+        for d in dirs {
+            let key = normalize_dir_key(&d);
+            if seen_keys.insert(key) {
+                candidate_dirs.push((d, spec.id.clone()));
+            }
+        }
+    }
+
+    let mut recorder = TrashBatchSession::new(data_dir, &clean_slug);
+
+    if !read_only {
+        // 自有工作流：收集所有带 Sevo 托管标记的 Harness 镜像目录
+        let mut mirror_targets: Vec<(PathBuf, String, bool)> = Vec::new();
+        for (d, label) in candidate_dirs {
+            if !path_exists_no_follow(&d) {
+                continue;
+            }
+            if let Some(m) = read_sevo_marker(&d) {
+                if is_managed_skill_marker_kind(&m.kind) {
+                    if input.delete_target_mirrors {
+                        let is_sym = is_path_symlink_or_junction(&d);
+                        mirror_targets.push((d, label, is_sym));
+                    } else {
+                        let _ = fs::remove_file(d.join(MANAGED_MARKER_FILE));
+                    }
+                }
+            }
+        }
+        // 先删软链再归档删除真实镜像目录
+        mirror_targets.sort_by(|a, b| b.2.cmp(&a.2));
+        for (d, label, _) in mirror_targets {
+            recorder.archive_and_remove_skill_dir(&d, &label)?;
+        }
+        // 归档并删除 ~/.sevo/skills/<slug> 真源目录
+        if path_exists_no_follow(&cdir) {
+            recorder.archive_and_remove_skill_dir(&cdir, "canonical")?;
+        }
+    } else {
+        // 外部只读分发：先清理 Sevo 分发的只读镜像副本（跳过外部源目录自身）
+        let mut mirror_targets: Vec<(PathBuf, String, bool)> = Vec::new();
+        for (d, label) in candidate_dirs {
+            if !path_exists_no_follow(&d) {
+                continue;
+            }
+            if dirs_physically_same(&d, &resolved_src_dir) {
+                continue;
+            }
+            if let Some(m) = read_sevo_marker(&d) {
+                if is_managed_skill_marker_kind(&m.kind) {
+                    if input.delete_target_mirrors {
+                        let is_sym = is_path_symlink_or_junction(&d);
+                        mirror_targets.push((d, label, is_sym));
+                    } else {
+                        let _ = fs::remove_file(d.join(MANAGED_MARKER_FILE));
+                    }
+                }
+            }
+        }
+        mirror_targets.sort_by(|a, b| b.2.cmp(&a.2));
+        for (d, label, _) in mirror_targets {
+            recorder.archive_and_remove_skill_dir(&d, &label)?;
+        }
+
+        // 若存在历史遗留的 ~/.sevo/skills/<slug> 且并非外部源目录自身，一并归档移除避免重新浮现
+        if path_exists_no_follow(&cdir) && !dirs_physically_same(&cdir, &resolved_src_dir) {
+            recorder.archive_and_remove_skill_dir(&cdir, "canonical")?;
+        }
+
+        // 仅在用户显式勾选且通过全部白名单与插件护栏时，归档移除外部源目录
+        if input.delete_external_source && path_exists_no_follow(&resolved_src_dir) {
+            let label = derive_harness_archive_label(&resolved_src_dir, &specs);
+            recorder.archive_and_remove_skill_dir(&resolved_src_dir, &format!("source-{label}"))?;
+        }
+    }
+
+    meta.workflow_skills.remove(&clean_slug);
+    save_meta(data_dir, &meta)?;
+
+    let backup_dir = recorder.finalize()?;
+    let deleted_count = recorder.deleted_paths.len();
+    let removed_symlinks_count = recorder.removed_symlinks_count;
+    let message = format_delete_result_message(
+        &clean_slug,
+        deleted_count,
+        removed_symlinks_count,
+        recorder.archived_dirs_count,
+        &backup_dir,
+        read_only,
+    );
+    let state = get_skill_hub_state_with_home(data_dir, home, store)?;
+
+    Ok(SkillDeleteResult {
+        slug: clean_slug,
+        deleted_count,
+        removed_symlinks_count,
+        deleted_paths: recorder.deleted_paths,
+        backup_dir,
+        message,
+        state,
+    })
+}
+
+/// 安全按副本勾选删除未托管 Skill 目录（严格白名单、软链优先删、删前归档、插件内置拦截）
+pub fn delete_unmanaged_skill_locations(
+    data_dir: &Path,
+    store: &SevoStore,
+    input: DeleteUnmanagedSkillInput,
+) -> Result<SkillDeleteResult, String> {
+    let home = user_home_dir();
+    delete_unmanaged_skill_locations_with_home(data_dir, &home, store, input)
+}
+
+pub fn delete_unmanaged_skill_locations_with_home(
+    data_dir: &Path,
+    home: &Path,
+    store: &SevoStore,
+    input: DeleteUnmanagedSkillInput,
+) -> Result<SkillDeleteResult, String> {
+    let clean_slug = validate_external_skill_slug(&input.slug)?;
+    if clean_slug.to_ascii_lowercase().starts_with("sevo-") {
+        return Err("`sevo-` 前缀保留给自动编译的项目知识索引，不支持在此删除".to_string());
+    }
+
+    let raw_paths: Vec<String> = input
+        .dir_paths
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_paths.is_empty() {
+        return Err("请至少选择一处要删除的 Skill 目录".to_string());
+    }
+
+    let meta = load_meta(data_dir);
+    let croot = canonical_root(data_dir);
+    let detector = ExternalSkillDetector::load(home, data_dir);
+    let specs = resolve_all_agents(data_dir, home);
+    let normalized_slug_opt = normalize_slug(&clean_slug).ok();
+    let is_managed_slug = meta.workflow_skills.contains_key(&clean_slug)
+        || normalized_slug_opt.as_ref().is_some_and(|ns| {
+            meta.workflow_skills.contains_key(ns) || croot.join(ns).join("SKILL.md").is_file()
+        });
+
+    let mut seen_keys = BTreeSet::new();
+    let mut validated_targets: Vec<(PathBuf, String, bool)> = Vec::new();
+
+    for raw in raw_paths {
+        let p = PathBuf::from(&raw);
+        let key = normalize_dir_key(&p);
+        if !seen_keys.insert(key) {
+            continue;
+        }
+        if !is_whitelisted_harness_skill_dir(data_dir, home, &clean_slug, &p) {
+            return Err(format!(
+                "路径不在已知 Harness Skills 白名单目录内，已拒绝删除: {}",
+                p.display()
+            ));
+        }
+        if !path_exists_no_follow(&p) {
+            continue;
+        }
+        if is_managed_slug
+            && read_sevo_marker(&p)
+                .map(|m| is_managed_skill_marker_kind(&m.kind))
+                .unwrap_or(false)
+        {
+            return Err(format!(
+                "「{clean_slug}」当前为已托管工作流 Skill，请前往「托管工作流」执行删除"
+            ));
+        }
+        let origin = detector.detect(&clean_slug, &p);
+        if origin.source_kind == "plugin_manifest" {
+            return Err("插件内置 Skill 不支持直接删除，请在对应插件中卸载".to_string());
+        }
+        let is_sym = is_path_symlink_or_junction(&p);
+        let label = derive_harness_archive_label(&p, &specs);
+        validated_targets.push((p, label, is_sym));
+    }
+
+    if validated_targets.is_empty() {
+        return Err("所选 Skill 目录不存在或已被移除".to_string());
+    }
+
+    // 排序：先删除所有软链/Junction，再归档并删除真实目录
+    validated_targets.sort_by(|a, b| b.2.cmp(&a.2));
+
+    let mut recorder = TrashBatchSession::new(data_dir, &clean_slug);
+    for (p, label, _) in validated_targets {
+        recorder.archive_and_remove_skill_dir(&p, &label)?;
+    }
+
+    let backup_dir = recorder.finalize()?;
+    let deleted_count = recorder.deleted_paths.len();
+    let removed_symlinks_count = recorder.removed_symlinks_count;
+    let message = format_delete_result_message(
+        &clean_slug,
+        deleted_count,
+        removed_symlinks_count,
+        recorder.archived_dirs_count,
+        &backup_dir,
+        false,
+    );
+    let state = get_skill_hub_state_with_home(data_dir, home, store)?;
+
+    Ok(SkillDeleteResult {
+        slug: clean_slug,
+        deleted_count,
+        removed_symlinks_count,
+        deleted_paths: recorder.deleted_paths,
+        backup_dir,
+        message,
+        state,
+    })
 }
 
 /// 一键多端同步：同时镜像工作流 Skills 与 `sevo-*` 项目知识索引到全部勾选的 Agent 目录
@@ -5539,6 +6230,599 @@ mod tests {
             err_own.contains("由 Sevo 托管维护"),
             "unexpected own skill err: {err_own}"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_delete_own_workflow_skill_with_mirrors_and_trash_backup() {
+        let base = temp_dir("del-own-full");
+        let data_dir = base.join("data");
+        let home = base.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+
+        let _ = save_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            SaveWorkflowSkillInput {
+                slug: "release-check".to_string(),
+                name: "release-check".to_string(),
+                description: "Release checklist".to_string(),
+                content: "---\nname: release-check\ndescription: \"Release checklist\"\n---\n# Check\n"
+                    .to_string(),
+                enabled: true,
+                target_agents: vec!["claude".to_string(), "codex".to_string()],
+            },
+        )
+        .unwrap();
+
+        // 附加脚本文件到真源并同步，同时在 cursor 放一个无托管标记的同名无关目录
+        let cdir = canonical_root(&data_dir).join("release-check");
+        fs::create_dir_all(cdir.join("scripts")).unwrap();
+        fs::write(cdir.join("scripts/check.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        let _ = sync_all_skills_multi_agent_with_home(&data_dir, &home, &store, None).unwrap();
+
+        let claude_mirror = home.join(".claude/skills/release-check");
+        let codex_mirror = home.join(".agents/skills/release-check");
+        let unmanaged_cursor = home.join(".cursor/skills/release-check");
+        fs::create_dir_all(&unmanaged_cursor).unwrap();
+        fs::write(
+            unmanaged_cursor.join("SKILL.md"),
+            "---\nname: release-check\n---\n# Unmanaged local copy\n",
+        )
+        .unwrap();
+        assert!(claude_mirror.join("SKILL.md").is_file());
+        assert!(codex_mirror.join("SKILL.md").is_file());
+
+        let res = delete_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteWorkflowSkillInput {
+                slug: "release-check".to_string(),
+                delete_target_mirrors: true,
+                delete_external_source: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res.slug, "release-check");
+        assert_eq!(res.deleted_count, 3);
+        assert_eq!(res.removed_symlinks_count, 0);
+        assert!(!cdir.exists(), "真源目录应已被移除");
+        assert!(!claude_mirror.exists(), "Claude 托管镜像应已被移除");
+        assert!(!codex_mirror.exists(), "Codex 托管镜像应已被移除");
+        assert!(
+            unmanaged_cursor.join("SKILL.md").is_file(),
+            "未带托管标记的无关目录必须保持完好"
+        );
+        assert!(
+            !res.state
+                .workflow_skills
+                .iter()
+                .any(|w| w.slug == "release-check")
+        );
+
+        // 校验删前归档目录与 manifest.json，以及 is_allowed_skill_reveal_path 放行
+        let backup_path = PathBuf::from(&res.backup_dir);
+        assert!(backup_path.is_dir());
+        assert!(backup_path.starts_with(data_dir.join("trash").join("skills")));
+        assert!(is_allowed_skill_reveal_path(
+            &data_dir,
+            &home,
+            &fs::canonicalize(&backup_path).unwrap()
+        ));
+
+        let manifest_raw = fs::read_to_string(backup_path.join("manifest.json")).unwrap();
+        let manifest: SkillDeleteManifest = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest.slug, "release-check");
+        assert_eq!(manifest.items.len(), 3);
+        for item in &manifest.items {
+            assert!(!item.is_symlink);
+            assert!(!item.archived_subdir.is_empty());
+            assert!(backup_path.join(&item.archived_subdir).join("SKILL.md").is_file());
+        }
+        assert!(
+            manifest.items.iter().any(|item| {
+                backup_path
+                    .join(&item.archived_subdir)
+                    .join("scripts/check.sh")
+                    .is_file()
+            }),
+            "归档目录应保留完整附属脚本"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_delete_own_workflow_skill_keep_mirrors_strips_markers() {
+        let base = temp_dir("del-own-keep-mirrors");
+        let data_dir = base.join("data");
+        let home = base.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+
+        let _ = save_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            SaveWorkflowSkillInput {
+                slug: "keep-mirrors".to_string(),
+                name: "keep-mirrors".to_string(),
+                description: "Keep mirrors".to_string(),
+                content: "---\nname: keep-mirrors\n---\n# Body\n".to_string(),
+                enabled: true,
+                target_agents: vec!["claude".to_string(), "codex".to_string()],
+            },
+        )
+        .unwrap();
+
+        let cdir = canonical_root(&data_dir).join("keep-mirrors");
+        let claude_mirror = home.join(".claude/skills/keep-mirrors");
+        let codex_mirror = home.join(".agents/skills/keep-mirrors");
+        assert!(claude_mirror.join(MANAGED_MARKER_FILE).is_file());
+        assert!(codex_mirror.join(MANAGED_MARKER_FILE).is_file());
+
+        let res = delete_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteWorkflowSkillInput {
+                slug: "keep-mirrors".to_string(),
+                delete_target_mirrors: false,
+                delete_external_source: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res.deleted_count, 1);
+        assert!(!cdir.exists(), "真源目录应已被删除");
+        assert!(claude_mirror.join("SKILL.md").is_file(), "Claude 原文件应保留");
+        assert!(codex_mirror.join("SKILL.md").is_file(), "Codex 原文件应保留");
+        assert!(
+            !claude_mirror.join(MANAGED_MARKER_FILE).exists(),
+            "Claude 托管标记应被移除"
+        );
+        assert!(
+            !codex_mirror.join(MANAGED_MARKER_FILE).exists(),
+            "Codex 托管标记应被移除"
+        );
+        assert!(Path::new(&res.backup_dir).join("manifest.json").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_delete_external_readonly_skill_protects_source_and_allows_explicit_whitelisted() {
+        let base = temp_dir("del-ext-ro");
+        let data_dir = base.join("data");
+        let home = base.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+
+        let ext_src = home.join(".claude/skills/ext-browser");
+        fs::create_dir_all(&ext_src).unwrap();
+        fs::write(
+            ext_src.join("SKILL.md"),
+            "---\nname: ext-browser\ndescription: \"External browser\"\n---\n# Ext\n",
+        )
+        .unwrap();
+
+        let _ = adopt_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            AdoptSkillInput {
+                slug: "ext-browser".to_string(),
+                source_dir_path: ext_src.to_string_lossy().to_string(),
+                target_agents: vec!["claude".to_string(), "codex".to_string()],
+                read_only: true,
+                repo_url: "https://github.com/vercel-labs/agent-browser".to_string(),
+            },
+        )
+        .unwrap();
+
+        let codex_mirror = home.join(".agents/skills/ext-browser");
+        assert!(codex_mirror.join("SKILL.md").is_file());
+        assert_eq!(
+            read_sevo_marker(&codex_mirror).unwrap().kind,
+            EXTERNAL_MIRROR_KIND
+        );
+
+        // 1. 默认 delete_external_source = false：仅清理分发镜像，外部源目录完好无损
+        let res_keep_src = delete_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteWorkflowSkillInput {
+                slug: "ext-browser".to_string(),
+                delete_target_mirrors: true,
+                delete_external_source: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(res_keep_src.deleted_count, 1);
+        assert!(!codex_mirror.exists(), "分发镜像应被移除");
+        assert!(ext_src.join("SKILL.md").is_file(), "默认保护下外部源目录不得删除");
+        assert!(
+            !res_keep_src
+                .state
+                .workflow_skills
+                .iter()
+                .any(|w| w.slug == "ext-browser")
+        );
+
+        // 2. 重新登记后显式 delete_external_source = true（位于白名单 Harness 目录内）
+        let _ = adopt_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            AdoptSkillInput {
+                slug: "ext-browser".to_string(),
+                source_dir_path: ext_src.to_string_lossy().to_string(),
+                target_agents: vec!["claude".to_string(), "codex".to_string()],
+                read_only: true,
+                repo_url: "https://github.com/vercel-labs/agent-browser".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(codex_mirror.join("SKILL.md").is_file());
+
+        let res_del_src = delete_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteWorkflowSkillInput {
+                slug: "ext-browser".to_string(),
+                delete_target_mirrors: true,
+                delete_external_source: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(res_del_src.deleted_count, 2);
+        assert!(!codex_mirror.exists());
+        assert!(!ext_src.exists(), "显式勾选且在白名单内时外部源目录应被归档删除");
+        assert!(Path::new(&res_del_src.backup_dir).join("manifest.json").is_file());
+
+        // 3. 外部源目录位于项目代码仓库（非白名单目录），显式删源目录必须被拒绝
+        let repo_ext = base.join("my-project/skills/outside-ext");
+        fs::create_dir_all(&repo_ext).unwrap();
+        fs::write(repo_ext.join("SKILL.md"), "---\nname: outside-ext\n---\n# Outside\n").unwrap();
+        let _ = adopt_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            AdoptSkillInput {
+                slug: "outside-ext".to_string(),
+                source_dir_path: repo_ext.to_string_lossy().to_string(),
+                target_agents: vec!["codex".to_string()],
+                read_only: true,
+                repo_url: String::new(),
+            },
+        )
+        .unwrap();
+        let err_outside = delete_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteWorkflowSkillInput {
+                slug: "outside-ext".to_string(),
+                delete_target_mirrors: true,
+                delete_external_source: true,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err_outside.contains("白名单") || err_outside.contains("已知 Harness Skills 目录之外"),
+            "unexpected outside err: {err_outside}"
+        );
+        assert!(repo_ext.join("SKILL.md").is_file(), "被拒绝后项目目录必须完好无损");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_delete_unmanaged_skill_locations_partial_copy_clears_drift() {
+        let base = temp_dir("del-unm-partial");
+        let data_dir = base.join("data");
+        let home = base.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+
+        let claude_copy = home.join(".claude/skills/deploy-app");
+        let cursor_drift = home.join(".cursor/skills/deploy-app");
+        fs::create_dir_all(&claude_copy).unwrap();
+        fs::create_dir_all(&cursor_drift).unwrap();
+        fs::write(
+            claude_copy.join("SKILL.md"),
+            "---\nname: deploy-app\ndescription: \"v2\"\n---\n# New version\n",
+        )
+        .unwrap();
+        fs::write(
+            cursor_drift.join("SKILL.md"),
+            "---\nname: deploy-app\ndescription: \"v1\"\n---\n# Old drifted version\n",
+        )
+        .unwrap();
+
+        let before = get_skill_hub_state_with_home(&data_dir, &home, &store).unwrap();
+        let grp_before = before
+            .unmanaged_skills
+            .iter()
+            .find(|g| g.slug == "deploy-app")
+            .unwrap();
+        assert!(grp_before.has_duplicate);
+        assert!(grp_before.has_drift);
+        assert_eq!(grp_before.locations.len(), 2);
+
+        let res = delete_unmanaged_skill_locations_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteUnmanagedSkillInput {
+                slug: "deploy-app".to_string(),
+                dir_paths: vec![cursor_drift.to_string_lossy().to_string()],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res.deleted_count, 1);
+        assert_eq!(res.removed_symlinks_count, 0);
+        assert!(!cursor_drift.exists(), "被勾选的漂移副本应已删除");
+        assert!(claude_copy.join("SKILL.md").is_file(), "未勾选副本应完好保留");
+
+        let grp_after = res
+            .state
+            .unmanaged_skills
+            .iter()
+            .find(|g| g.slug == "deploy-app")
+            .unwrap();
+        assert_eq!(grp_after.locations.len(), 1);
+        assert!(!grp_after.has_duplicate);
+        assert!(!grp_after.has_drift, "删掉漂移副本后 has_drift 应自动消失");
+
+        let backup_path = PathBuf::from(&res.backup_dir);
+        let manifest_raw = fs::read_to_string(backup_path.join("manifest.json")).unwrap();
+        let manifest: SkillDeleteManifest = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest.items.len(), 1);
+        let archived_md = fs::read_to_string(
+            backup_path
+                .join(&manifest.items[0].archived_subdir)
+                .join("SKILL.md"),
+        )
+        .unwrap();
+        assert!(archived_md.contains("Old drifted version"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_delete_unmanaged_symlink_protects_target_and_orders_before_real() {
+        let base = temp_dir("del-unm-symlink");
+        let data_dir = base.join("data");
+        let home = base.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(home.join(".claude/skills")).unwrap();
+        fs::create_dir_all(home.join(".cursor/skills")).unwrap();
+        fs::create_dir_all(home.join(".agents/skills")).unwrap();
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+
+        // 1. 指向外部代码仓库子目录的软链
+        let repo_subdir = base.join("my-repo/skills/repo-skill");
+        fs::create_dir_all(&repo_subdir).unwrap();
+        fs::write(
+            repo_subdir.join("SKILL.md"),
+            "---\nname: repo-skill\ndescription: \"Repo linked skill\"\n---\n# Keep me\n",
+        )
+        .unwrap();
+        fs::write(repo_subdir.join("README.md"), "precious repo file\n").unwrap();
+
+        let claude_link = home.join(".claude/skills/repo-skill");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&repo_subdir, &claude_link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&repo_subdir, &claude_link).unwrap();
+
+        let state = get_skill_hub_state_with_home(&data_dir, &home, &store).unwrap();
+        let grp = state
+            .unmanaged_skills
+            .iter()
+            .find(|g| g.slug == "repo-skill")
+            .unwrap();
+        assert!(grp.locations[0].is_symlink, "盘点结果应识别 is_symlink = true");
+
+        let res = delete_unmanaged_skill_locations_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteUnmanagedSkillInput {
+                slug: "repo-skill".to_string(),
+                dir_paths: vec![claude_link.to_string_lossy().to_string()],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res.deleted_count, 1);
+        assert_eq!(res.removed_symlinks_count, 1);
+        assert!(!path_exists_no_follow(&claude_link), "软链本身应被移除");
+        assert!(repo_subdir.join("SKILL.md").is_file(), "源仓库目录必须完好无损");
+        assert_eq!(
+            fs::read_to_string(repo_subdir.join("README.md")).unwrap(),
+            "precious repo file\n"
+        );
+        let manifest_raw = fs::read_to_string(Path::new(&res.backup_dir).join("manifest.json")).unwrap();
+        let manifest: SkillDeleteManifest = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest.items.len(), 1);
+        assert!(manifest.items[0].is_symlink);
+        assert!(manifest.items[0].archived_subdir.is_empty());
+
+        // 2. 同时勾选软链与真实目标（故意把真实目录放前面传入），验证软链优先删除顺序
+        let agents_real = home.join(".agents/skills/shared-linked");
+        fs::create_dir_all(&agents_real).unwrap();
+        fs::write(
+            agents_real.join("SKILL.md"),
+            "---\nname: shared-linked\n---\n# Shared\n",
+        )
+        .unwrap();
+        let cursor_link = home.join(".cursor/skills/shared-linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&agents_real, &cursor_link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&agents_real, &cursor_link).unwrap();
+
+        let res_both = delete_unmanaged_skill_locations_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteUnmanagedSkillInput {
+                slug: "shared-linked".to_string(),
+                dir_paths: vec![
+                    agents_real.to_string_lossy().to_string(),
+                    cursor_link.to_string_lossy().to_string(),
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(res_both.deleted_count, 2);
+        assert_eq!(res_both.removed_symlinks_count, 1);
+        assert!(!path_exists_no_follow(&cursor_link));
+        assert!(!agents_real.exists());
+        assert_eq!(res_both.deleted_paths[0], cursor_link.to_string_lossy());
+        assert_eq!(res_both.deleted_paths[1], agents_real.to_string_lossy());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_delete_safety_guards_reject_non_whitelisted_traversal_and_plugin_manifest() {
+        let base = temp_dir("del-guards");
+        let data_dir = base.join("data");
+        let home = base.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(home.join(".claude/skills")).unwrap();
+        let store =
+            SevoStore::open_with_skills_dir(data_dir.clone(), home.join(".agents/skills")).unwrap();
+
+        // 1. 非白名单目录 ~/Documents/foo
+        let docs_foo = home.join("Documents/foo");
+        fs::create_dir_all(&docs_foo).unwrap();
+        fs::write(docs_foo.join("SKILL.md"), "---\nname: foo\n---\n# Doc\n").unwrap();
+        let err_non_wl = delete_unmanaged_skill_locations_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteUnmanagedSkillInput {
+                slug: "foo".to_string(),
+                dir_paths: vec![docs_foo.to_string_lossy().to_string()],
+            },
+        )
+        .unwrap_err();
+        assert!(err_non_wl.contains("白名单"), "unexpected err: {err_non_wl}");
+        assert!(docs_foo.join("SKILL.md").is_file());
+
+        // 2. 带 `..` 路径穿越
+        let traversal = home.join(".claude/skills/../Documents/foo");
+        let err_trav = delete_unmanaged_skill_locations_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteUnmanagedSkillInput {
+                slug: "foo".to_string(),
+                dir_paths: vec![traversal.to_string_lossy().to_string()],
+            },
+        )
+        .unwrap_err();
+        assert!(err_trav.contains("白名单"), "unexpected traversal err: {err_trav}");
+        assert!(docs_foo.join("SKILL.md").is_file());
+
+        // 3. slug 与目录名不匹配
+        let other_dir = home.join(".claude/skills/other-skill");
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(other_dir.join("SKILL.md"), "---\nname: other-skill\n---\n").unwrap();
+        let err_mismatch = delete_unmanaged_skill_locations_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteUnmanagedSkillInput {
+                slug: "foo".to_string(),
+                dir_paths: vec![other_dir.to_string_lossy().to_string()],
+            },
+        )
+        .unwrap_err();
+        assert!(err_mismatch.contains("白名单"), "unexpected mismatch err: {err_mismatch}");
+        assert!(other_dir.join("SKILL.md").is_file());
+
+        // 4. plugin_manifest 插件内置 Skill 禁止删除（未托管与托管外部删源双拦截）
+        let plugin_skill = home.join(".claude/skills/builtin-plugin-skill");
+        fs::create_dir_all(plugin_skill.join(".claude-plugin")).unwrap();
+        fs::write(
+            plugin_skill.join("SKILL.md"),
+            "---\nname: builtin-plugin-skill\n---\n# Plugin\n",
+        )
+        .unwrap();
+        fs::write(
+            plugin_skill.join(".claude-plugin/plugin.json"),
+            r#"{"name":"demo-plugin","repository":"https://github.com/acme/demo-plugin"}"#,
+        )
+        .unwrap();
+
+        let err_plugin_unm = delete_unmanaged_skill_locations_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteUnmanagedSkillInput {
+                slug: "builtin-plugin-skill".to_string(),
+                dir_paths: vec![plugin_skill.to_string_lossy().to_string()],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_plugin_unm,
+            "插件内置 Skill 不支持直接删除，请在对应插件中卸载"
+        );
+        assert!(plugin_skill.join("SKILL.md").is_file());
+
+        // 托管为外部只读后再尝试 delete_external_source = true 也必须拦截
+        let _ = adopt_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            AdoptSkillInput {
+                slug: "builtin-plugin-skill".to_string(),
+                source_dir_path: plugin_skill.to_string_lossy().to_string(),
+                target_agents: vec!["claude".to_string(), "codex".to_string()],
+                read_only: true,
+                repo_url: String::new(),
+            },
+        )
+        .unwrap();
+        let err_plugin_wf = delete_workflow_skill_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteWorkflowSkillInput {
+                slug: "builtin-plugin-skill".to_string(),
+                delete_target_mirrors: true,
+                delete_external_source: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_plugin_wf,
+            "插件内置 Skill 不支持直接删除，请在对应插件中卸载"
+        );
+        assert!(plugin_skill.join("SKILL.md").is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

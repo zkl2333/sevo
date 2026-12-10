@@ -14,6 +14,8 @@ import type {
   CuratorEngineTestResult,
   CuratorModelOption,
   CustomAgentInput,
+  DeleteUnmanagedSkillInput,
+  DeleteWorkflowSkillInput,
   DiscoveredRepo,
   DropClueInput,
   EngineCooldownInfo,
@@ -41,6 +43,7 @@ import type {
   ScanSessionsResult,
   SelfCheckResult,
   SelfHealResult,
+  SkillDeleteResult,
   SkillHubState,
   SkillSyncMultiResult,
   SkillSyncState,
@@ -350,6 +353,12 @@ export const api = {
 
   releaseWorkflowSkill: (slug: string, deleteCanonical = false) =>
     callCommand<SkillHubState>('release_workflow_skill', { slug, deleteCanonical }),
+
+  deleteWorkflowSkill: (input: DeleteWorkflowSkillInput) =>
+    callCommand<SkillDeleteResult>('delete_workflow_skill', { input }),
+
+  deleteUnmanagedSkillLocations: (input: DeleteUnmanagedSkillInput) =>
+    callCommand<SkillDeleteResult>('delete_unmanaged_skill_locations', { input }),
 
   syncAllSkillsMultiAgent: (projectIndexTargetAgents?: string[]) =>
     callCommand<SkillSyncMultiResult>('sync_all_skills_multi_agent', {

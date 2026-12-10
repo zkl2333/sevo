@@ -844,6 +844,7 @@ export interface DiscoveredSkillLocation {
   updatedAt?: string
   preview?: string
   origin: ExternalSkillOrigin
+  isSymlink?: boolean
 }
 
 export interface DiscoveredSkillGroup {
@@ -927,5 +928,26 @@ export interface SkillSyncMultiResult {
   workflowMirrorsWritten: number
   projectIndexSynced: number
   warnings: string[]
+  state: SkillHubState
+}
+
+export interface DeleteWorkflowSkillInput {
+  slug: string
+  deleteTargetMirrors?: boolean
+  deleteExternalSource?: boolean
+}
+
+export interface DeleteUnmanagedSkillInput {
+  slug: string
+  dirPaths: string[]
+}
+
+export interface SkillDeleteResult {
+  slug: string
+  deletedCount: number
+  removedSymlinksCount: number
+  deletedPaths: string[]
+  backupDir: string
+  message: string
   state: SkillHubState
 }
