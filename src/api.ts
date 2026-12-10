@@ -17,6 +17,7 @@ import type {
   DiscoveredRepo,
   DropClueInput,
   EngineCooldownInfo,
+  ExternalSkillUpdateResult,
   ImportFileInput,
   ImportMcpsResult,
   IngestState,
@@ -48,6 +49,7 @@ import type {
   TeamInboxItem,
   TeamState,
   TriageResult,
+  UpdateExternalSkillInput,
   UpdateSkillDistributionInput,
   UpdateStateSnapshot,
   WorkflowSkillDetail,
@@ -342,6 +344,9 @@ export const api = {
 
   updateWorkflowSkillDistribution: (input: UpdateSkillDistributionInput) =>
     callCommand<SkillHubState>('update_workflow_skill_distribution', { input }),
+
+  updateExternalWorkflowSkill: (input: UpdateExternalSkillInput) =>
+    callCommand<ExternalSkillUpdateResult>('update_external_workflow_skill', { input }),
 
   releaseWorkflowSkill: (slug: string, deleteCanonical = false) =>
     callCommand<SkillHubState>('release_workflow_skill', { slug, deleteCanonical }),

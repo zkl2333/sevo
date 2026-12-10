@@ -1909,6 +1909,19 @@ async fn update_workflow_skill_distribution(
 }
 
 #[tauri::command]
+async fn update_external_workflow_skill(
+    state: State<'_, AppState>,
+    input: skill_hub::UpdateExternalSkillInput,
+) -> Result<skill_hub::ExternalSkillUpdateResult, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        skill_hub::update_external_workflow_skill(&data_dir, input)
+    })
+    .await
+    .map_err(|e| format!("后台更新外部 Skill 异常: {e}"))?
+}
+
+#[tauri::command]
 async fn release_workflow_skill(
     state: State<'_, AppState>,
     slug: String,
@@ -3471,6 +3484,7 @@ pub fn run() {
             adopt_skill,
             save_workflow_skill,
             update_workflow_skill_distribution,
+            update_external_workflow_skill,
             release_workflow_skill,
             sync_all_skills_multi_agent,
         ])
