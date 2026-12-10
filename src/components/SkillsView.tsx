@@ -24,7 +24,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Share2,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -1738,17 +1737,8 @@ export function SkillsView({
               </Button>
             )}
             <Button variant="outline" size="sm" onClick={() => openAdoptModal(grp)}>
-              {isExternal ? (
-                <>
-                  <Share2 className="size-3.5" strokeWidth={1.8} />
-                  <span>只读分发</span>
-                </>
-              ) : (
-                <>
-                  <ShieldCheck className="size-3.5" strokeWidth={1.8} />
-                  <span>接入分发</span>
-                </>
-              )}
+              <ShieldCheck className="size-3.5" strokeWidth={1.8} />
+              <span>纳入管理</span>
             </Button>
             <Button
               variant="ghost"
@@ -2493,8 +2483,8 @@ export function SkillsView({
                                 data-batch-adopt-collection={col.collectionKey}
                                 onClick={() => openBatchAdoptModal(col)}
                               >
-                                <Share2 className="size-3.5" strokeWidth={1.8} />
-                                <span>整组接入</span>
+                                <ShieldCheck className="size-3.5" strokeWidth={1.8} />
+                                <span>整组纳入</span>
                               </Button>
                               <Button
                                 variant="ghost"
@@ -2790,19 +2780,15 @@ export function SkillsView({
         size="lg"
       >
         <DialogTitle className="flex flex-wrap items-center gap-2">
-          <span>
-            {adoptMode === 'readonly'
-              ? `跨端分发「${adoptGroup?.slug}」`
-              : `收编「${adoptGroup?.slug}」为统一真源`}
-          </span>
+          <span>纳入管理 · {adoptGroup?.slug}</span>
           {adoptGroup?.origin?.isExternal && (
             <Badge tone="sky">{adoptGroup.origin.sourceLabel || '外部安装'}</Badge>
           )}
         </DialogTitle>
         <DialogDescription>
           {adoptMode === 'readonly'
-            ? '以外部原目录为唯一真源单向同步到所选 Harness，绝不修改原目录正文或写入托管标记。'
-            : `将实体复制到 ~/.sevo/skills/${adoptGroup?.slug}，原位置保留文件并转交托管，同时同步到所选 Harness。`}
+            ? '保留外部原目录由原渠道维护，仅单向同步到所选 Harness，绝不改写原目录正文或写入托管标记。'
+            : `将内容复制到 ~/.sevo/skills/${adoptGroup?.slug} 统一托管，原位置保留文件并同步到所选 Harness。`}
         </DialogDescription>
 
         <DialogBody className="space-y-4">
@@ -2821,11 +2807,11 @@ export function SkillsView({
               >
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Lock className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" strokeWidth={1.8} />
-                  <span className="text-xs font-semibold text-foreground">外部维护与只读分发</span>
+                  <span className="text-xs font-semibold text-foreground">仅多端同步</span>
                   <Badge tone="sky">默认推荐</Badge>
                 </div>
                 <p className="text-[11.5px] leading-4.5 text-muted-foreground">
-                  保留原目录为唯一真源，Sevo 与 AI 不修改正文，仅向其他勾选 Harness 单向同步。
+                  保留原目录由外部维护，不改写正文，仅向所选 Harness 单向同步。
                 </p>
               </button>
 
@@ -2844,10 +2830,10 @@ export function SkillsView({
                     className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
                     strokeWidth={1.8}
                   />
-                  <span className="text-xs font-semibold text-foreground">交给 Sevo 托管演进</span>
+                  <span className="text-xs font-semibold text-foreground">交给 Sevo 托管编辑</span>
                 </div>
                 <p className="text-[11.5px] leading-4.5 text-muted-foreground">
-                  纳入 ~/.sevo/skills，允许手动编辑及 AI 在后续整理中演进完善。
+                  复制到 ~/.sevo/skills 统一管理，支持手动编辑及随经验持续完善。
                 </p>
               </button>
             </div>
@@ -3075,7 +3061,7 @@ export function SkillsView({
           </Button>
           <Button variant="default" disabled={adopting} onClick={() => void handleConfirmAdopt()}>
             {adopting && <Loader2 className="size-3.5 animate-spin" />}
-            <span>{adoptMode === 'readonly' ? '确认单向分发' : '确认收编并同步'}</span>
+            <span>确认纳入</span>
           </Button>
         </DialogActions>
       </Dialog>
@@ -3793,7 +3779,7 @@ export function SkillsView({
                 data-batch-adopt-dialog={batchAdoptCollection.collectionKey}
                 className="flex flex-wrap items-center gap-2"
               >
-                <span>整组接入 · {batchAdoptCollection.collectionLabel}</span>
+                <span>整组纳入 · {batchAdoptCollection.collectionLabel}</span>
                 <Badge tone="zinc" className="tabular-nums">
                   {batchAdoptCollection.items.length} 个 Skill
                 </Badge>
@@ -3801,8 +3787,8 @@ export function SkillsView({
               </DialogTitle>
               <DialogDescription>
                 {batchAdoptMode === 'external_readonly'
-                  ? '以外部原目录为只读真源单向分发到所选 Harness，绝不改写原目录正文或写入托管标记。'
-                  : '将所选 Skill 实体复制到 ~/.sevo/skills/ 统一托管，原位置保留文件并同步到所选 Harness。'}
+                  ? '保留外部原目录由原渠道维护，仅单向同步到所选 Harness，绝不改写原目录正文或写入托管标记。'
+                  : '将所选 Skill 复制到 ~/.sevo/skills/ 统一托管，原位置保留文件并同步到所选 Harness。'}
               </DialogDescription>
 
               <DialogBody className="space-y-4">
@@ -3822,13 +3808,11 @@ export function SkillsView({
                         className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400"
                         strokeWidth={1.8}
                       />
-                      <span className="text-xs font-semibold text-foreground">
-                        外部维护与只读分发
-                      </span>
+                      <span className="text-xs font-semibold text-foreground">仅多端同步</span>
                       <Badge tone="sky">推荐</Badge>
                     </div>
                     <p className="text-[11.5px] leading-4.5 text-muted-foreground">
-                      保留各原目录为只读真源，仅向勾选的 Harness 单向同步副本。
+                      保留各原目录由外部维护，不改写正文，仅向所选 Harness 单向同步。
                     </p>
                   </button>
 
@@ -3848,18 +3832,18 @@ export function SkillsView({
                         strokeWidth={1.8}
                       />
                       <span className="text-xs font-semibold text-foreground">
-                        交给 Sevo 托管演进
+                        交给 Sevo 托管编辑
                       </span>
                     </div>
                     <p className="text-[11.5px] leading-4.5 text-muted-foreground">
-                      纳入 ~/.sevo/skills 统一编辑，后续可随经验持续更新完善。
+                      复制到 ~/.sevo/skills 统一管理，支持手动编辑及随经验持续完善。
                     </p>
                   </button>
                 </div>
 
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-xs">
-                    <label className="font-medium text-foreground">单向分发目标 Harness</label>
+                    <label className="font-medium text-foreground">同步目标 Harness</label>
                     <span className="tabular-nums text-muted-foreground">
                       已选 {batchAdoptTargets.length} 个
                     </span>
@@ -3986,11 +3970,7 @@ export function SkillsView({
                   onClick={() => void handleConfirmBatchAdopt()}
                 >
                   {batchAdopting && <Loader2 className="size-3.5 animate-spin" />}
-                  <span>
-                    {batchAdoptMode === 'external_readonly'
-                      ? `确认分发 ${selectedCount} 个`
-                      : `确认收编 ${selectedCount} 个`}
-                  </span>
+                  <span>确认纳入 {selectedCount} 个</span>
                 </Button>
               </DialogActions>
             </>
