@@ -1385,7 +1385,7 @@ export function SkillsView({
         data-managed-skill={skill.slug}
         className={clsx(
           'flex flex-wrap items-start justify-between gap-3 transition-colors',
-          isChild ? 'py-2.5 pr-4 pl-9 hover:bg-muted/25' : 'px-4 py-3.5 hover:bg-muted/20'
+          isChild ? 'py-2.5 pr-4 pl-9 hover:bg-muted/30' : 'px-4 py-3.5 hover:bg-muted/20'
         )}
       >
         <div className="min-w-0 flex-1 space-y-1.5">
@@ -1599,7 +1599,7 @@ export function SkillsView({
         data-unmanaged-skill={grp.slug}
         className={clsx(
           'transition-colors',
-          isChild ? 'py-2.5 pr-4 pl-9 hover:bg-muted/25' : 'px-4 py-3.5 hover:bg-muted/15'
+          isChild ? 'py-2.5 pr-4 pl-9 hover:bg-muted/30' : 'px-4 py-3.5 hover:bg-muted/15'
         )}
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -2079,27 +2079,28 @@ export function SkillsView({
                                   aria-expanded={isExpanded}
                                   data-collection-toggle={col.collectionKey}
                                   onClick={() => toggleManagedCollectionExpanded(col.collectionKey)}
-                                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md py-0.5 pr-1 text-left transition-colors hover:text-foreground"
+                                  className="group inline-flex cursor-pointer items-center gap-1.5 rounded-md text-left transition-colors"
                                 >
-                                  {isExpanded ? (
-                                    <ChevronDown
-                                      className="size-3.5 shrink-0 text-muted-foreground"
-                                      strokeWidth={1.8}
-                                    />
-                                  ) : (
-                                    <ChevronRight
-                                      className="size-3.5 shrink-0 text-muted-foreground"
-                                      strokeWidth={1.8}
-                                    />
-                                  )}
                                   {renderCollectionIcon(col.collectionKind)}
-                                  <span className="font-mono text-[13px] font-semibold text-foreground">
+                                  <span className="font-mono text-[13px] font-semibold text-foreground transition-colors group-hover:text-foreground/80">
                                     {col.collectionLabel}
                                   </span>
+                                  <span
+                                    className={clsx(
+                                      'inline-flex items-center gap-0.5 rounded-md border px-1.5 py-[2px] text-[11px] leading-none font-medium tabular-nums transition-colors',
+                                      isExpanded
+                                        ? 'border-foreground/20 bg-muted text-foreground'
+                                        : 'border-border/80 bg-muted/50 text-muted-foreground group-hover:border-foreground/20 group-hover:bg-muted group-hover:text-foreground'
+                                    )}
+                                  >
+                                    <span>{col.totalCount} 个 Skill</span>
+                                    {isExpanded ? (
+                                      <ChevronDown className="size-3 shrink-0" strokeWidth={1.85} />
+                                    ) : (
+                                      <ChevronRight className="size-3 shrink-0" strokeWidth={1.85} />
+                                    )}
+                                  </span>
                                 </button>
-                                <Badge tone="zinc" className="tabular-nums">
-                                  {col.totalCount} 个 Skill
-                                </Badge>
                                 <Badge tone={kindMeta.tone}>{kindMeta.label}</Badge>
                                 {col.repoUrl && (
                                   <button
@@ -2122,7 +2123,7 @@ export function SkillsView({
                                 )}
                               </div>
 
-                              <div className="flex flex-wrap items-center gap-1.5 pl-5 text-[11px]">
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                                 {visibleHarnesses.map((lbl) => (
                                   <span
                                     key={lbl}
@@ -2192,9 +2193,9 @@ export function SkillsView({
                           {isExpanded && (
                             <div
                               data-managed-collection-body={col.collectionKey}
-                              className="border-t border-border/60 bg-muted/[0.18]"
+                              className="border-t border-border/55 bg-muted/[0.22]"
                             >
-                              <ul className="divide-y divide-border/50">
+                              <ul className="divide-y divide-border/45">
                                 {col.items.map((skill) => renderManagedSkillRow(skill, true))}
                               </ul>
                             </div>
@@ -2396,27 +2397,28 @@ export function SkillsView({
                                   onClick={() =>
                                     toggleUnmanagedCollectionExpanded(col.collectionKey)
                                   }
-                                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md py-0.5 pr-1 text-left transition-colors hover:text-foreground"
+                                  className="group inline-flex cursor-pointer items-center gap-1.5 rounded-md text-left transition-colors"
                                 >
-                                  {isExpanded ? (
-                                    <ChevronDown
-                                      className="size-3.5 shrink-0 text-muted-foreground"
-                                      strokeWidth={1.8}
-                                    />
-                                  ) : (
-                                    <ChevronRight
-                                      className="size-3.5 shrink-0 text-muted-foreground"
-                                      strokeWidth={1.8}
-                                    />
-                                  )}
                                   {renderCollectionIcon(col.collectionKind)}
-                                  <span className="font-mono text-[13px] font-semibold text-foreground">
+                                  <span className="font-mono text-[13px] font-semibold text-foreground transition-colors group-hover:text-foreground/80">
                                     {col.collectionLabel}
                                   </span>
+                                  <span
+                                    className={clsx(
+                                      'inline-flex items-center gap-0.5 rounded-md border px-1.5 py-[2px] text-[11px] leading-none font-medium tabular-nums transition-colors',
+                                      isExpanded
+                                        ? 'border-foreground/20 bg-muted text-foreground'
+                                        : 'border-border/80 bg-muted/50 text-muted-foreground group-hover:border-foreground/20 group-hover:bg-muted group-hover:text-foreground'
+                                    )}
+                                  >
+                                    <span>{col.totalCount} 个 Skill</span>
+                                    {isExpanded ? (
+                                      <ChevronDown className="size-3 shrink-0" strokeWidth={1.85} />
+                                    ) : (
+                                      <ChevronRight className="size-3 shrink-0" strokeWidth={1.85} />
+                                    )}
+                                  </span>
                                 </button>
-                                <Badge tone="zinc" className="tabular-nums">
-                                  {col.totalCount} 个 Skill
-                                </Badge>
                                 <Badge tone={kindMeta.tone}>{kindMeta.label}</Badge>
                                 {col.repoUrl && (
                                   <button
@@ -2439,7 +2441,7 @@ export function SkillsView({
                                 )}
                               </div>
 
-                              <div className="flex flex-wrap items-center gap-1.5 pl-5 text-[11px]">
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                                 {visibleHarnesses.map((lbl) => (
                                   <span
                                     key={lbl}
@@ -2511,9 +2513,9 @@ export function SkillsView({
                           {isExpanded && (
                             <div
                               data-unmanaged-collection-body={col.collectionKey}
-                              className="border-t border-border/60 bg-muted/[0.18]"
+                              className="border-t border-border/55 bg-muted/[0.22]"
                             >
-                              <ul className="divide-y divide-border/50">
+                              <ul className="divide-y divide-border/45">
                                 {col.items.map((grp) => renderUnmanagedSkillRow(grp, true))}
                               </ul>
                             </div>
