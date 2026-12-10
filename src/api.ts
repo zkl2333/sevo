@@ -48,6 +48,7 @@ import type {
   TeamInboxItem,
   TeamState,
   TriageResult,
+  UpdateSkillDistributionInput,
   UpdateStateSnapshot,
   WorkflowSkillDetail,
 } from './types'
@@ -129,6 +130,7 @@ export const api = {
   importMarkdownFiles: (project: string, files: ImportFileInput[]) =>
     callCommand<NoteDetail[]>('import_markdown_files', { project, files }),
   revealInExplorer: (path: string) => callCommand<void>('reveal_in_explorer', { path }),
+  openExternalUrl: (url: string) => callCommand<void>('open_external_url', { url }),
   listRevisions: (noteId: string) =>
     callCommand<NoteRevision[]>('list_revisions', { noteId }),
   rollbackNote: (noteId: string, revisionId: number) =>
@@ -337,6 +339,9 @@ export const api = {
 
   saveWorkflowSkill: (input: SaveWorkflowSkillInput) =>
     callCommand<SkillHubState>('save_workflow_skill', { input }),
+
+  updateWorkflowSkillDistribution: (input: UpdateSkillDistributionInput) =>
+    callCommand<SkillHubState>('update_workflow_skill_distribution', { input }),
 
   releaseWorkflowSkill: (slug: string, deleteCanonical = false) =>
     callCommand<SkillHubState>('release_workflow_skill', { slug, deleteCanonical }),

@@ -46,11 +46,13 @@ import type {
   TeamState,
   TriageResult,
   TrustedPeerView,
+  UpdateSkillDistributionInput,
   UpdateStateSnapshot,
   WorkflowSkillDetail,
   CustomAgentInput,
   SaveWorkflowSkillInput,
   AdoptSkillInput,
+  ExternalSkillOrigin,
 } from './types'
 
 let mockDismissedRsiPairs = new Set<string>()
@@ -242,11 +244,67 @@ let mockAgentHubState: AgentHubState = {
   ],
 }
 
+const EMPTY_EXTERNAL_ORIGIN: ExternalSkillOrigin = {
+  isExternal: false,
+  sourceKind: '',
+  sourceLabel: '',
+  repoUrl: '',
+  sourceDetail: '',
+}
+
+const mockSkillContents: Record<string, string> = {
+  'release-desktop-app': `---
+name: release-desktop-app
+description: "打包并发布桌面端签名安装包前的版本校验与构建检查流程"
+---
+
+# 桌面端打包发布检查
+
+## 适用场景
+- 准备发布新版本桌面安装包或更新 CHANGELOG.md 前执行。
+
+## 执行步骤
+1. 核对根目录 CHANGELOG.md 是否已补充对应版本中文日志。
+2. 运行前端类型检查与构建：\`pnpm exec tsc --noEmit && pnpm build\`。
+3. 运行后端全量单测与二进制编译检查：\`cargo test && cargo check --bins\`。
+`,
+  'agent-browser': `---
+name: agent-browser
+description: "Browser automation CLI for AI agents to navigate pages, inspect DOM, and capture screenshots"
+---
+
+# agent-browser
+
+由外部安装器维护的浏览器自动化 Skill，Sevo 仅只读读取外部原目录并单向分发至其他勾选的 Harness。
+
+## 常用命令
+- \`agent-browser open https://example.com\`
+- \`agent-browser snapshot -i\`
+- \`agent-browser screenshot page.png\`
+
+## 更新说明
+- 请通过外部安装器升级原目录内容，下次多端同步会自动推送至其他 Harness。
+`,
+  'douyin-open-cli': `---
+name: douyin-open-cli
+description: "抖音开放平台命令行工具使用说明，由 CLI 自身更新并维护"
+---
+
+# douyin-open-cli
+
+由外部 CLI 工具自动写入并维护的 Skill 目录，包含 \`.douyin-open-cli-managed\` 自管标记。
+
+## 维护边界
+- Sevo 绝不修改该目录正文，也不会向源目录写入托管标记。
+- 使用过程中的本机环境踩坑建议沉淀至 Sevo 笔记。
+`,
+}
+
 let mockSkillHubState: SkillHubState = {
   canonicalDir: '~/.sevo/skills',
   projectIndexEnabled: true,
   projectIndexTargetAgents: ['codex', 'antigravity', 'claude'],
-  lastSyncedAt: '2026-12-04 10:50:00',
+  lastSyncedAt: '2026-12-10 10:30:00',
   agentTargets: mockAgentHubState.agents.map((a) => ({
     id: a.id,
     label: a.label,
@@ -255,18 +313,175 @@ let mockSkillHubState: SkillHubState = {
     installed: a.installed,
     skillsDir: a.skillsDir,
     canonicalSkillsShared: a.canonicalSkillsShared,
-    managedWorkflowCount: 0,
+    managedWorkflowCount: a.installed ? 3 : 0,
     projectIndexCount: a.installed ? 2 : 0,
-    unmanagedCount: a.id === 'codex' ? 1 : 0,
+    unmanagedCount: a.id === 'codex' ? 2 : 0,
   })),
-  workflowSkills: [],
+  workflowSkills: [
+    {
+      slug: 'release-desktop-app',
+      name: 'release-desktop-app',
+      description: '打包并发布桌面端签名安装包前的版本校验与构建检查流程',
+      canonicalPath: '~/.sevo/skills/release-desktop-app',
+      contentHash: 'own1234567890abc',
+      lineCount: 28,
+      extraFilesCount: 1,
+      enabled: true,
+      targetAgents: ['claude', 'codex', 'antigravity'],
+      adoptedFrom: [],
+      updatedAt: '2026-12-10 09:40:00',
+      hasDrift: false,
+      targetStatuses: [
+        {
+          agentId: 'claude',
+          agentLabel: 'Claude Code',
+          skillsDir: '~/.claude/skills',
+          status: 'synced',
+        },
+        {
+          agentId: 'codex',
+          agentLabel: 'Codex CLI',
+          skillsDir: '~/.agents/skills',
+          status: 'synced',
+        },
+        {
+          agentId: 'antigravity',
+          agentLabel: 'Antigravity',
+          skillsDir: '~/.gemini/config/skills',
+          status: 'synced',
+        },
+      ],
+      readOnly: false,
+      externalSourcePath: '',
+      sourceMissing: false,
+      origin: { ...EMPTY_EXTERNAL_ORIGIN },
+    },
+    {
+      slug: 'agent-browser',
+      name: 'agent-browser',
+      description: 'Browser automation CLI for AI agents to navigate pages, inspect DOM, and capture screenshots',
+      canonicalPath: '~/.claude/skills/agent-browser',
+      contentHash: 'ext8899aabbccdde',
+      lineCount: 64,
+      extraFilesCount: 2,
+      enabled: true,
+      targetAgents: ['claude', 'codex', 'antigravity'],
+      adoptedFrom: ['~/.claude/skills/agent-browser'],
+      updatedAt: '2026-12-10 10:12:00',
+      hasDrift: false,
+      targetStatuses: [
+        {
+          agentId: 'claude',
+          agentLabel: 'Claude Code',
+          skillsDir: '~/.claude/skills',
+          status: 'source',
+        },
+        {
+          agentId: 'codex',
+          agentLabel: 'Codex CLI',
+          skillsDir: '~/.agents/skills',
+          status: 'synced',
+        },
+        {
+          agentId: 'antigravity',
+          agentLabel: 'Antigravity',
+          skillsDir: '~/.gemini/config/skills',
+          status: 'synced',
+        },
+      ],
+      readOnly: true,
+      externalSourcePath: '~/.claude/skills/agent-browser',
+      sourceMissing: false,
+      origin: {
+        isExternal: true,
+        sourceKind: 'skills_lock',
+        sourceLabel: '外部安装',
+        repoUrl: 'https://github.com/vercel-labs/agent-browser',
+        sourceDetail: 'vercel-labs/agent-browser',
+      },
+    },
+    {
+      slug: 'douyin-open-cli',
+      name: 'douyin-open-cli',
+      description: '抖音开放平台命令行工具使用说明，由 CLI 自身更新并维护',
+      canonicalPath: '~/.claude/skills/douyin-open-cli',
+      contentHash: 'cli554433221100f',
+      lineCount: 48,
+      extraFilesCount: 0,
+      enabled: true,
+      targetAgents: ['claude', 'antigravity'],
+      adoptedFrom: ['~/.claude/skills/douyin-open-cli'],
+      updatedAt: '2026-12-09 18:20:00',
+      hasDrift: false,
+      targetStatuses: [
+        {
+          agentId: 'claude',
+          agentLabel: 'Claude Code',
+          skillsDir: '~/.claude/skills',
+          status: 'source',
+        },
+        {
+          agentId: 'antigravity',
+          agentLabel: 'Antigravity',
+          skillsDir: '~/.gemini/config/skills',
+          status: 'synced',
+        },
+      ],
+      readOnly: true,
+      externalSourcePath: '~/.claude/skills/douyin-open-cli',
+      sourceMissing: false,
+      origin: {
+        isExternal: true,
+        sourceKind: 'external_marker',
+        sourceLabel: 'CLI 自管',
+        repoUrl: '',
+        sourceDetail: '.douyin-open-cli-managed',
+      },
+    },
+  ],
   unmanagedSkills: [
+    {
+      slug: 'vercel-react-best-practices',
+      name: 'vercel-react-best-practices',
+      description: 'React and Next.js performance optimization guidelines maintained by Vercel',
+      hasDuplicate: false,
+      hasDrift: false,
+      origin: {
+        isExternal: true,
+        sourceKind: 'skills_lock',
+        sourceLabel: '外部安装',
+        repoUrl: 'https://github.com/vercel-labs/agent-skills',
+        sourceDetail: 'vercel-labs/agent-skills',
+      },
+      locations: [
+        {
+          agentIds: ['codex'],
+          agentLabels: ['Codex CLI'],
+          dirPath: '~/.agents/skills/vercel-react-best-practices',
+          skillFilePath: '~/.agents/skills/vercel-react-best-practices/SKILL.md',
+          contentHash: 'vrb9988776655443',
+          lineCount: 92,
+          extraFilesCount: 3,
+          description: 'React and Next.js performance optimization guidelines maintained by Vercel',
+          updatedAt: '2026-12-10 08:15',
+          preview: '---\nname: vercel-react-best-practices\ndescription: React and Next.js performance optimization guidelines\n---\n\n# React Best Practices\n1. Eliminate waterfalls\n2. Reduce bundle size',
+          origin: {
+            isExternal: true,
+            sourceKind: 'skills_lock',
+            sourceLabel: '外部安装',
+            repoUrl: 'https://github.com/vercel-labs/agent-skills',
+            sourceDetail: 'vercel-labs/agent-skills',
+          },
+        },
+      ],
+    },
     {
       slug: 'tscli-workbench',
       name: 'tscli-workbench',
-      description: '示例：在 ~/.codex/skills 中发现的未托管 Skill',
+      description: '示例：在 ~/.codex/skills 中发现的普通散落 Skill',
       hasDuplicate: false,
       hasDrift: false,
+      origin: { ...EMPTY_EXTERNAL_ORIGIN },
       locations: [
         {
           agentIds: ['codex'],
@@ -276,7 +491,10 @@ let mockSkillHubState: SkillHubState = {
           contentHash: 'demo1234567890ab',
           lineCount: 42,
           extraFilesCount: 1,
-          description: '示例：在 ~/.codex/skills 中发现的未托管 Skill',
+          description: '示例：在 ~/.codex/skills 中发现的普通散落 Skill',
+          updatedAt: '2026-12-08 16:40',
+          preview: '---\nname: tscli-workbench\ndescription: Local helper workflow\n---\n\n# tscli-workbench\n1. Check workspace',
+          origin: { ...EMPTY_EXTERNAL_ORIGIN },
         },
       ],
     },
@@ -3121,6 +3339,16 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       mockAgentHubState.agents = mockAgentHubState.agents.filter((a) => a.id !== aid)
       return structuredClone(mockAgentHubState)
     }
+    case 'open_external_url': {
+      const url = String(args.url ?? '').trim()
+      if (!url.startsWith('http://') && !url.startsWith('https://')) {
+        throw new Error('仅允许打开 http:// 或 https:// 协议的外部链接')
+      }
+      if (typeof window !== 'undefined') {
+        window.open(url, '_blank', 'noopener,noreferrer')
+      }
+      return undefined
+    }
     case 'get_skill_hub_state': {
       return structuredClone(mockSkillHubState)
     }
@@ -3131,42 +3359,73 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         slug,
         name: wf?.name ?? slug,
         description: wf?.description ?? '',
-        content: `---\nname: ${slug}\ndescription: "${wf?.description ?? ''}"\n---\n\n# ${slug}\n`,
+        content:
+          mockSkillContents[slug] ??
+          `---\nname: ${slug}\ndescription: "${wf?.description ?? ''}"\n---\n\n# ${slug}\n`,
         canonicalPath: wf?.canonicalPath ?? `~/.sevo/skills/${slug}`,
-        extraFiles: [],
+        extraFiles: wf && wf.extraFilesCount > 0 ? ['scripts/check.sh'] : [],
         targetAgents: wf?.targetAgents ?? ['codex', 'claude'],
         enabled: wf?.enabled ?? true,
+        readOnly: wf?.readOnly ?? false,
+        externalSourcePath: wf?.externalSourcePath ?? '',
+        sourceMissing: wf?.sourceMissing ?? false,
+        origin: wf?.origin ? structuredClone(wf.origin) : { ...EMPTY_EXTERNAL_ORIGIN },
       } satisfies WorkflowSkillDetail
     }
     case 'adopt_skill': {
       const input = args.input as AdoptSkillInput
+      const prevGrp = mockSkillHubState.unmanagedSkills.find((g) => g.slug === input.slug)
       mockSkillHubState.unmanagedSkills = mockSkillHubState.unmanagedSkills.filter(
         (g) => g.slug !== input.slug
       )
+      const isReadOnly = Boolean(input.readOnly)
+      const cleanRepoUrl = (input.repoUrl ?? '').trim()
+      const origin: ExternalSkillOrigin = isReadOnly
+        ? {
+            isExternal: true,
+            sourceKind: prevGrp?.origin?.sourceKind || 'manual',
+            sourceLabel: prevGrp?.origin?.sourceLabel || '外部安装',
+            repoUrl: cleanRepoUrl || prevGrp?.origin?.repoUrl || '',
+            sourceDetail: prevGrp?.origin?.sourceDetail || '',
+          }
+        : { ...EMPTY_EXTERNAL_ORIGIN }
+      const srcAgentIds = new Set(prevGrp?.locations.flatMap((l) => l.agentIds) ?? [])
+      const targetAgents = Array.from(new Set([...input.targetAgents, ...srcAgentIds]))
+      const labelById = new Map(mockSkillHubState.agentTargets.map((a) => [a.id, a]))
       mockSkillHubState.workflowSkills.push({
         slug: input.slug,
-        name: input.slug,
-        description: '已收编进 Sevo 统一真源',
-        canonicalPath: `~/.sevo/skills/${input.slug}`,
+        name: prevGrp?.name || input.slug,
+        description: prevGrp?.description || '已加入 Sevo Skills 中心',
+        canonicalPath: isReadOnly ? input.sourceDirPath : `~/.sevo/skills/${input.slug}`,
         contentHash: 'adopted123456789',
-        lineCount: 40,
-        extraFilesCount: 0,
+        lineCount: prevGrp?.locations[0]?.lineCount ?? 40,
+        extraFilesCount: prevGrp?.locations[0]?.extraFilesCount ?? 0,
         enabled: true,
-        targetAgents: input.targetAgents,
+        targetAgents,
         adoptedFrom: [input.sourceDirPath],
         updatedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
         hasDrift: false,
-        targetStatuses: input.targetAgents.map((aid) => ({
+        targetStatuses: targetAgents.map((aid) => ({
           agentId: aid,
-          agentLabel: aid,
-          skillsDir: '~/.agents/skills',
-          status: 'synced',
+          agentLabel: labelById.get(aid)?.label ?? aid,
+          skillsDir: labelById.get(aid)?.skillsDir ?? '~/.agents/skills',
+          status: isReadOnly && srcAgentIds.has(aid) ? 'source' : 'synced',
         })),
+        readOnly: isReadOnly,
+        externalSourcePath: isReadOnly ? input.sourceDirPath : '',
+        sourceMissing: false,
+        origin,
       })
       return structuredClone(mockSkillHubState)
     }
     case 'save_workflow_skill': {
       const input = args.input as SaveWorkflowSkillInput
+      const existing = mockSkillHubState.workflowSkills.find((w) => w.slug === input.slug)
+      if (existing?.readOnly) {
+        throw new Error('该 Skill 由外部安装维护，Sevo 不会修改其正文，请通过外部来源更新')
+      }
+      const labelById = new Map(mockSkillHubState.agentTargets.map((a) => [a.id, a]))
+      mockSkillContents[input.slug] = input.content
       mockSkillHubState.workflowSkills = mockSkillHubState.workflowSkills.filter(
         (w) => w.slug !== input.slug
       )
@@ -3177,18 +3436,72 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         canonicalPath: `~/.sevo/skills/${input.slug}`,
         contentHash: 'saved1234567890a',
         lineCount: input.content.split('\n').length,
-        extraFilesCount: 0,
+        extraFilesCount: existing?.extraFilesCount ?? 0,
         enabled: input.enabled,
         targetAgents: input.targetAgents,
-        adoptedFrom: [],
+        adoptedFrom: existing?.adoptedFrom ?? [],
         updatedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
         hasDrift: false,
         targetStatuses: input.targetAgents.map((aid) => ({
           agentId: aid,
-          agentLabel: aid,
-          skillsDir: '~/.agents/skills',
+          agentLabel: labelById.get(aid)?.label ?? aid,
+          skillsDir: labelById.get(aid)?.skillsDir ?? '~/.agents/skills',
           status: 'synced',
         })),
+        readOnly: false,
+        externalSourcePath: '',
+        sourceMissing: false,
+        origin: { ...EMPTY_EXTERNAL_ORIGIN },
+      })
+      return structuredClone(mockSkillHubState)
+    }
+    case 'update_workflow_skill_distribution': {
+      const input = args.input as UpdateSkillDistributionInput
+      const target = mockSkillHubState.workflowSkills.find((w) => w.slug === input.slug)
+      if (!target) {
+        throw new Error(`未找到托管工作流 Skill: ${input.slug}`)
+      }
+      if (input.repoUrl !== undefined) {
+        const cleanUrl = input.repoUrl.trim()
+        if (cleanUrl && !cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
+          throw new Error('仅允许 http:// 或 https:// 协议的外部链接')
+        }
+        target.origin.repoUrl = cleanUrl
+      }
+      if (input.readOnly !== undefined) {
+        target.readOnly = input.readOnly
+        if (input.readOnly) {
+          target.externalSourcePath =
+            input.externalSourcePath?.trim() ||
+            target.externalSourcePath ||
+            target.adoptedFrom[0] ||
+            target.canonicalPath
+          target.canonicalPath = target.externalSourcePath
+          target.origin.isExternal = true
+          if (!target.origin.sourceKind) target.origin.sourceKind = 'manual'
+          if (!target.origin.sourceLabel) target.origin.sourceLabel = '外部安装'
+        } else {
+          target.externalSourcePath = ''
+          target.canonicalPath = `~/.sevo/skills/${target.slug}`
+          target.origin = { ...EMPTY_EXTERNAL_ORIGIN }
+        }
+      }
+      const labelById = new Map(mockSkillHubState.agentTargets.map((a) => [a.id, a]))
+      target.enabled = input.enabled
+      target.targetAgents = [...input.targetAgents]
+      target.updatedAt = new Date().toLocaleString('zh-CN', { hour12: false })
+      target.targetStatuses = input.targetAgents.map((aid) => {
+        const info = labelById.get(aid)
+        const isSource =
+          target.readOnly &&
+          Boolean(info) &&
+          target.externalSourcePath.startsWith(info!.skillsDir)
+        return {
+          agentId: aid,
+          agentLabel: info?.label ?? aid,
+          skillsDir: info?.skillsDir ?? '~/.agents/skills',
+          status: isSource ? 'source' : 'synced',
+        }
       })
       return structuredClone(mockSkillHubState)
     }
