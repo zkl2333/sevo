@@ -887,6 +887,7 @@ fn external_source_priority(kind: &str) -> u8 {
         "clawhub" => 40,
         "plugin_manifest" => 30,
         "git_repo" => 20,
+        "package_manifest" => 15,
         "frontmatter" => 10,
         "manual" => 5,
         _ => 0,
@@ -1394,8 +1395,8 @@ impl ExternalSkillDetector {
                         .to_string();
                     return Some(ExternalSkillOrigin {
                         is_external: true,
-                        source_kind: "plugin_manifest".to_string(),
-                        source_label: "插件安装".to_string(),
+                        source_kind: "package_manifest".to_string(),
+                        source_label: "外部安装".to_string(),
                         source_detail: if !name.is_empty() {
                             name
                         } else {
@@ -6823,6 +6824,33 @@ mod tests {
             "插件内置 Skill 不支持直接删除，请在对应插件中卸载"
         );
         assert!(plugin_skill.join("SKILL.md").is_file());
+
+        // 5. 仅含普通 package.json 的脚本类 Skill 不应被误判为插件拦截，应允许正常备份删除
+        let pkg_skill = home.join(".claude/skills/node-script-skill");
+        fs::create_dir_all(&pkg_skill).unwrap();
+        fs::write(
+            pkg_skill.join("SKILL.md"),
+            "---\nname: node-script-skill\n---\n# Script Skill\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_skill.join("package.json"),
+            r#"{"name":"node-script-skill","private":true}"#,
+        )
+        .unwrap();
+        let pkg_res = delete_unmanaged_skill_locations_with_home(
+            &data_dir,
+            &home,
+            &store,
+            DeleteUnmanagedSkillInput {
+                slug: "node-script-skill".to_string(),
+                dir_paths: vec![pkg_skill.to_string_lossy().to_string()],
+            },
+        )
+        .expect("普通带 package.json 的 Skill 应允许正常删除");
+        assert_eq!(pkg_res.deleted_count, 1);
+        assert!(!pkg_skill.exists());
+        assert!(PathBuf::from(&pkg_res.backup_dir).join("manifest.json").is_file());
 
         let _ = fs::remove_dir_all(&base);
     }
