@@ -613,6 +613,41 @@ fn reveal_in_explorer(state: State<AppState>, path: String) -> Result<(), String
 }
 
 #[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let clean_url = skill_hub::validate_external_http_url(&url)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&clean_url)
+            .spawn()
+            .map_err(|e| format!("打开外部链接失败: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &clean_url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("打开外部链接失败: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&clean_url)
+            .spawn()
+            .map_err(|e| format!("打开外部链接失败: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
 fn dismiss_proposal(state: State<AppState>, proposal_id: String) -> Result<(), String> {
     lock_store(&state)?.dismiss_proposal(&proposal_id)
 }
@@ -1857,6 +1892,20 @@ async fn save_workflow_skill(
     })
     .await
     .map_err(|e| format!("后台保存工作流 Skill 异常: {e}"))?
+}
+
+#[tauri::command]
+async fn update_workflow_skill_distribution(
+    state: State<'_, AppState>,
+    input: skill_hub::UpdateSkillDistributionInput,
+) -> Result<skill_hub::SkillHubState, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SevoStore::open(data_dir.clone())?;
+        skill_hub::update_workflow_skill_distribution(&data_dir, &store, input)
+    })
+    .await
+    .map_err(|e| format!("后台更新工作流 Skill 分发设置异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3351,6 +3400,7 @@ pub fn run() {
             move_note_project,
             import_markdown_files,
             reveal_in_explorer,
+            open_external_url,
             dismiss_proposal,
             clear_approved_proposals,
             list_clues,
@@ -3420,6 +3470,7 @@ pub fn run() {
             read_workflow_skill,
             adopt_skill,
             save_workflow_skill,
+            update_workflow_skill_distribution,
             release_workflow_skill,
             sync_all_skills_multi_agent,
         ])

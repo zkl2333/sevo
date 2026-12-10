@@ -795,11 +795,19 @@ export interface AgentSkillTargetInfo {
   unmanagedCount: number
 }
 
+export interface ExternalSkillOrigin {
+  isExternal: boolean
+  sourceKind: string
+  sourceLabel: string
+  repoUrl: string
+  sourceDetail: string
+}
+
 export interface SkillTargetSyncStatus {
   agentId: string
   agentLabel: string
   skillsDir: string
-  status: 'synced' | 'drifted' | 'missing' | 'conflict' | string
+  status: 'source' | 'synced' | 'drifted' | 'missing' | 'conflict' | string
 }
 
 export interface ManagedWorkflowSkill {
@@ -816,6 +824,10 @@ export interface ManagedWorkflowSkill {
   updatedAt: string
   hasDrift: boolean
   targetStatuses: SkillTargetSyncStatus[]
+  readOnly: boolean
+  externalSourcePath: string
+  sourceMissing: boolean
+  origin: ExternalSkillOrigin
 }
 
 export interface DiscoveredSkillLocation {
@@ -829,6 +841,7 @@ export interface DiscoveredSkillLocation {
   description: string
   updatedAt?: string
   preview?: string
+  origin: ExternalSkillOrigin
 }
 
 export interface DiscoveredSkillGroup {
@@ -838,6 +851,7 @@ export interface DiscoveredSkillGroup {
   hasDuplicate: boolean
   hasDrift: boolean
   locations: DiscoveredSkillLocation[]
+  origin: ExternalSkillOrigin
 }
 
 export interface SkillHubState {
@@ -860,6 +874,10 @@ export interface WorkflowSkillDetail {
   extraFiles: string[]
   targetAgents: string[]
   enabled: boolean
+  readOnly: boolean
+  externalSourcePath: string
+  sourceMissing: boolean
+  origin: ExternalSkillOrigin
 }
 
 export interface SaveWorkflowSkillInput {
@@ -875,6 +893,17 @@ export interface AdoptSkillInput {
   slug: string
   sourceDirPath: string
   targetAgents: string[]
+  readOnly?: boolean
+  repoUrl?: string
+}
+
+export interface UpdateSkillDistributionInput {
+  slug: string
+  enabled: boolean
+  targetAgents: string[]
+  readOnly?: boolean
+  externalSourcePath?: string
+  repoUrl?: string
 }
 
 export interface SkillSyncMultiResult {

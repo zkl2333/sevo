@@ -177,10 +177,17 @@ pub fn self_heal_rsi_skill(
     overlap_slug: Option<&str>,
     preferred_engine: Option<&str>,
 ) -> Result<SelfHealResult, String> {
+    let clean_slug = slug.trim().to_ascii_lowercase();
+    let home = crate::agent_hub::user_home_dir();
+    if skill_hub::is_external_read_only_skill(&data_dir, &home, &clean_slug) {
+        return Err(skill_hub::EXTERNAL_READONLY_GUARD_MSG.to_string());
+    }
     let _guard = SingleFlightGuard::acquire_labeled("升级工作流 Skill")?;
     let store = SevoStore::open(data_dir.clone())?;
-    let clean_slug = slug.trim().to_ascii_lowercase();
     let detail = skill_hub::read_workflow_skill(&data_dir, &clean_slug)?;
+    if detail.read_only {
+        return Err(skill_hub::EXTERNAL_READONLY_GUARD_MSG.to_string());
+    }
     let _ = resolve_slot_chain(&store, SlotRole::Quality, preferred_engine)?;
 
     let mut repo_dirs: Vec<String> = Vec::new();
@@ -442,12 +449,19 @@ pub fn synthesize_workflow_skill(
     }
 
     if !existing_skills.is_empty() {
-        prompt.push_str("## 现有已托管工作流 Skills（避免重复，优先复用 slug 升级）\n");
+        prompt.push_str("## 现有已托管工作流 Skills（避免重复，仅自有项可复用 slug 升级，外部只读项严禁改写）\n");
         for sk in &existing_skills {
-            prompt.push_str(&format!(
-                "- `{}` ({}): {}\n",
-                sk.slug, sk.name, sk.description
-            ));
+            if sk.read_only {
+                prompt.push_str(&format!(
+                    "- `{}` ({}): {} [外部安装·只读，严禁改写]\n",
+                    sk.slug, sk.name, sk.description
+                ));
+            } else {
+                prompt.push_str(&format!(
+                    "- `{}` ({}): {}\n",
+                    sk.slug, sk.name, sk.description
+                ));
+            }
         }
         prompt.push('\n');
     }
@@ -534,6 +548,9 @@ pub fn synthesize_workflow_skill(
     let slug = sanitize_generated_skill_slug(&parsed.slug);
     if slug.is_empty() {
         return Err("AI 引擎生成的 Skill slug 不合法，请重试或补充主题说明".to_string());
+    }
+    if skill_hub::is_external_read_only_skill(&data_dir, &crate::agent_hub::user_home_dir(), &slug) {
+        return Err(skill_hub::EXTERNAL_READONLY_GUARD_MSG.to_string());
     }
     let skill_markdown = parsed.skill_markdown.trim().to_string();
     if skill_markdown.is_empty() {

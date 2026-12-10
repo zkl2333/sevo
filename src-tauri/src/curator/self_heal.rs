@@ -870,20 +870,21 @@ pub(crate) fn find_repo_doc_or_skill_duplicate_candidates(
             }
         };
 
-    // 1. 托管 Skills 召回全库非置顶个人笔记候选
-    for (slug, name, desc) in skill_hub::list_managed_skill_summaries(store.data_dir()) {
-        let skill_md = store.data_dir().join("skills").join(&slug).join("SKILL.md");
+    // 1. 托管 Skills（含外部安装只读项，外部项从 external_source_path 读取）召回全库非置顶个人笔记候选
+    let home = crate::agent_hub::user_home_dir();
+    for entry in skill_hub::list_all_enabled_skill_entries(store.data_dir(), &home) {
+        let skill_md = entry.source_dir.join("SKILL.md");
         let Ok(content) = fs::read_to_string(&skill_md) else {
             continue;
         };
         if content.trim().is_empty() {
             continue;
         }
-        let query = format!("{slug} {name} {desc}");
+        let query = format!("{} {} {}", entry.slug, entry.name, entry.description);
         let Ok(hits) = store.recall_similar_personal_notes_for_hygiene(None, &query, None, 8) else {
             continue;
         };
-        let source_ref = format!("skill:{slug}");
+        let source_ref = format!("skill:{}", entry.slug);
         for cand in hits {
             if cand.matched_tokens >= 2
                 && (cand.matched_ascii >= 1 || (cand.title_hits >= 2 && cand.score >= 0.55))
@@ -1594,6 +1595,13 @@ pub fn self_heal_rsi_note(
         let slug = sanitize_generated_skill_slug(&draft.slug);
         if slug.is_empty() {
             return Err("promote_skill 生成的 Skill slug 不合法".to_string());
+        }
+        if skill_hub::is_external_read_only_skill(
+            &data_dir,
+            &crate::agent_hub::user_home_dir(),
+            &slug,
+        ) {
+            return Err(skill_hub::EXTERNAL_READONLY_GUARD_MSG.to_string());
         }
         let skill_md_text = draft.skill_markdown.trim();
         if skill_md_text.is_empty() {

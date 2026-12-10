@@ -501,21 +501,35 @@ pub(crate) fn collect_repo_agent_docs_digest(
 }
 
 pub(crate) fn collect_managed_skills_digest(data_dir: &Path, max_chars: usize) -> String {
+    let home = crate::agent_hub::user_home_dir();
+    collect_managed_skills_digest_with_home(data_dir, &home, max_chars)
+}
+
+pub(crate) fn collect_managed_skills_digest_with_home(
+    data_dir: &Path,
+    home: &Path,
+    max_chars: usize,
+) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let summaries = skill_hub::list_managed_skill_summaries(data_dir);
-    if summaries.is_empty() {
+    let entries = skill_hub::list_all_enabled_skill_entries(data_dir, home);
+    if entries.is_empty() {
         return String::new();
     }
-    let lines: Vec<String> = summaries
+    let lines: Vec<String> = entries
         .into_iter()
-        .map(|(slug, name, desc)| {
-            let clean_desc = truncate_chars(desc.trim(), 120);
-            if clean_desc.is_empty() {
-                format!("- `{slug}` · {name}")
+        .map(|entry| {
+            let clean_desc = truncate_chars(entry.description.trim(), 120);
+            let ro_tag = if entry.read_only {
+                " [外部安装·只读，严禁生成 skill_upgrade 改写，若使用中踩坑请沉淀为 Sevo 笔记]"
             } else {
-                format!("- `{slug}` · {name}: {clean_desc}")
+                ""
+            };
+            if clean_desc.is_empty() {
+                format!("- `{}` · {}{ro_tag}", entry.slug, entry.name)
+            } else {
+                format!("- `{}` · {}: {}{ro_tag}", entry.slug, entry.name, clean_desc)
             }
         })
         .collect();
@@ -1732,6 +1746,16 @@ pub fn curate_clues_with_cli(
                     warnings.push("promote_skill 的 slug 或 skill_markdown 不合法，已跳过".to_string());
                     continue;
                 }
+                if skill_hub::is_external_read_only_skill(
+                    &data_dir,
+                    &crate::agent_hub::user_home_dir(),
+                    &slug,
+                ) {
+                    warnings.push(format!(
+                        "promote_skill 目标 `{slug}` 为外部安装只读 Skill，已跳过改写"
+                    ));
+                    continue;
+                }
                 let existing_skill = skill_hub::read_workflow_skill(&data_dir, &slug).ok();
                 let (skill_kind, skill_before) = match existing_skill {
                     Some(existing) => ("修正", existing.content),
@@ -2388,7 +2412,8 @@ pub fn triage_pending_clues_with_progress(
         }
     }
 
-    let managed_skills = skill_hub::list_managed_skill_summaries(&data_dir);
+    let home = crate::agent_hub::user_home_dir();
+    let managed_skills = skill_hub::list_editable_skill_summaries(&data_dir, &home);
     let mut canonical_skill_by_lower: HashMap<String, String> = HashMap::new();
     let skills_index: Vec<Value> = managed_skills
         .into_iter()

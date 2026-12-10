@@ -894,7 +894,13 @@ impl SevoStore {
             .flatten()
             .is_some_and(|canonical_skills| canonical_target.starts_with(&canonical_skills));
 
-        if !canonical_target.starts_with(&canonical_base) && !in_skills_dir {
+        let in_external_skill = crate::skill_hub::is_allowed_skill_reveal_path(
+            &self.data_dir,
+            &self.resolve_skill_hub_home(),
+            &canonical_target,
+        );
+
+        if !canonical_target.starts_with(&canonical_base) && !in_skills_dir && !in_external_skill {
             return Err("安全校验未通过：仅允许访问 Sevo 数据目录或全局 Skills 目录内的文件或目录".to_string());
         }
 

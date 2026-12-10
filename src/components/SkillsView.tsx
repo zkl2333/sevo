@@ -6,17 +6,21 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   Eye,
   FileCode2,
   FolderOpen,
   Layers,
   Loader2,
+  Lock,
   Pencil,
   Pin,
   Plus,
   RefreshCw,
   Search,
+  Share2,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Unlink,
 } from 'lucide-react'
@@ -27,6 +31,7 @@ import type {
   DiscoveredSkillLocation,
   ManagedWorkflowSkill,
   SkillHubState,
+  SkillTargetSyncStatus,
   WorkflowSkillDetail,
 } from '../types'
 import { MarkdownViewer } from './MarkdownViewer'
@@ -118,13 +123,23 @@ export function SkillsView({
   // 只读预览弹窗状态
   const [previewSkill, setPreviewSkill] = useState<WorkflowSkillDetail | null>(null)
 
-  // 一键收编弹窗状态
+  // 一键收编 / 外部跨端分发弹窗状态
   const [adoptGroup, setAdoptGroup] = useState<DiscoveredSkillGroup | null>(null)
+  const [adoptMode, setAdoptMode] = useState<'readonly' | 'adopt'>('adopt')
   const [adoptSourcePath, setAdoptSourcePath] = useState('')
+  const [adoptRepoUrl, setAdoptRepoUrl] = useState('')
   const [adoptTargets, setAdoptTargets] = useState<string[]>([])
   const [adopting, setAdopting] = useState(false)
   const [adoptPreviewHash, setAdoptPreviewHash] = useState<string | null>(null)
   const [showAllAdoptTargets, setShowAllAdoptTargets] = useState(false)
+
+  // 外部只读 / 分发设置弹窗状态
+  const [distSkill, setDistSkill] = useState<ManagedWorkflowSkill | null>(null)
+  const [distReadOnly, setDistReadOnly] = useState(true)
+  const [distRepoUrl, setDistRepoUrl] = useState('')
+  const [distTargets, setDistTargets] = useState<string[]>([])
+  const [distShowAllTargets, setDistShowAllTargets] = useState(false)
+  const [savingDist, setSavingDist] = useState(false)
 
   // 新建 / 编辑工作流 Skill 弹窗状态
   const [editorOpen, setEditorOpen] = useState(false)
@@ -340,7 +355,9 @@ export function SkillsView({
     })
     const bestLoc: DiscoveredSkillLocation | undefined = sorted[0]
     setAdoptGroup(group)
+    setAdoptMode(group.origin?.isExternal ? 'readonly' : 'adopt')
     setAdoptSourcePath(bestLoc?.dirPath ?? '')
+    setAdoptRepoUrl(group.origin?.repoUrl ?? '')
     setAdoptPreviewHash(null)
     setShowAllAdoptTargets(false)
     const defaultIds = Array.from(
@@ -354,23 +371,90 @@ export function SkillsView({
 
   const handleConfirmAdopt = async () => {
     if (!adoptGroup || !adoptSourcePath) return
+    const isReadOnly = adoptMode === 'readonly'
+    const cleanRepoUrl = isReadOnly ? adoptRepoUrl.trim() : ''
+    if (
+      cleanRepoUrl &&
+      !cleanRepoUrl.startsWith('http://') &&
+      !cleanRepoUrl.startsWith('https://')
+    ) {
+      onNotify('官方仓库链接仅支持 http:// 或 https:// 协议', 'error')
+      return
+    }
     setAdopting(true)
     try {
       const next = await api.adoptSkill({
         slug: adoptGroup.slug,
         sourceDirPath: adoptSourcePath,
         targetAgents: adoptTargets,
+        readOnly: isReadOnly,
+        repoUrl: cleanRepoUrl,
       })
       setHub(next)
       setAdoptGroup(null)
       onNotify(
-        `已收编「${adoptGroup.slug}」并镜像同步到 ${adoptTargets.length} 个 Harness`,
+        isReadOnly
+          ? `已开启「${adoptGroup.slug}」外部只读单向分发，覆盖 ${adoptTargets.length} 个 Harness`
+          : `已收编「${adoptGroup.slug}」并镜像同步到 ${adoptTargets.length} 个 Harness`,
         'success'
       )
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error')
     } finally {
       setAdopting(false)
+    }
+  }
+
+  const openDistributionModal = (skill: ManagedWorkflowSkill, forceReadOnly?: boolean) => {
+    setPreviewSkill(null)
+    setEditorOpen(false)
+    setDistSkill(skill)
+    setDistReadOnly(forceReadOnly ?? (skill.readOnly || Boolean(skill.origin?.isExternal)))
+    setDistRepoUrl(skill.origin?.repoUrl ?? '')
+    setDistTargets([...skill.targetAgents])
+    setDistShowAllTargets(false)
+  }
+
+  const handleSaveDistribution = async () => {
+    if (!distSkill) return
+    const cleanRepoUrl = distRepoUrl.trim()
+    if (
+      cleanRepoUrl &&
+      !cleanRepoUrl.startsWith('http://') &&
+      !cleanRepoUrl.startsWith('https://')
+    ) {
+      onNotify('官方仓库链接仅支持 http:// 或 https:// 协议', 'error')
+      return
+    }
+    setSavingDist(true)
+    try {
+      const next = await api.updateWorkflowSkillDistribution({
+        slug: distSkill.slug,
+        enabled: distSkill.enabled,
+        targetAgents: distTargets,
+        readOnly: distReadOnly,
+        repoUrl: cleanRepoUrl,
+      })
+      setHub(next)
+      setDistSkill(null)
+      onNotify(
+        distReadOnly
+          ? `已更新「${distSkill.slug}」外部只读分发设置并完成同步`
+          : `已将「${distSkill.slug}」转为自有工作流并完成同步`,
+        'success'
+      )
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setSavingDist(false)
+    }
+  }
+
+  const handleOpenRepoUrl = async (url: string) => {
+    try {
+      await api.openExternalUrl(url)
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error')
     }
   }
 
@@ -432,12 +516,15 @@ export function SkillsView({
   }
 
   const handleReleaseSkill = async (skill: ManagedWorkflowSkill) => {
+    const isExternal = skill.readOnly || Boolean(skill.origin?.isExternal)
     setBusyKey(`release:${skill.slug}`)
     try {
       const next = await api.releaseWorkflowSkill(skill.slug, false)
       setHub(next)
       onNotify(
-        `已解除「${skill.slug}」托管标记，各 Harness 目录内文件已原样保留`,
+        isExternal
+          ? `已停止「${skill.slug}」单向分发，外部源目录与各 Harness 文件均已原样保留`
+          : `已解除「${skill.slug}」托管标记，各 Harness 目录内文件已原样保留`,
         'info'
       )
     } catch (err) {
@@ -488,6 +575,59 @@ export function SkillsView({
     } finally {
       setLocalSynthesizing(false)
     }
+  }
+
+  const renderRepoLink = (url: string) => (
+    <button
+      type="button"
+      title={url}
+      onClick={(e) => {
+        e.stopPropagation()
+        void handleOpenRepoUrl(url)
+      }}
+      className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-1.5 py-[2.5px] text-[11px] leading-none font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-muted hover:text-foreground"
+    >
+      <ExternalLink className="size-3 shrink-0" strokeWidth={1.75} />
+      <span>官方仓库</span>
+    </button>
+  )
+
+  const renderTargetStatusChip = (ts: SkillTargetSyncStatus) => {
+    const isSource = ts.status === 'source'
+    const isSynced = ts.status === 'synced'
+    const statusLabel = isSource
+      ? '外部只读源目录'
+      : isSynced
+        ? '已同步'
+        : ts.status === 'drifted'
+          ? '镜像落后'
+          : ts.status === 'conflict'
+            ? '目标存在未托管同名目录'
+            : '尚未同步'
+    return (
+      <span
+        key={ts.agentId}
+        title={`${ts.skillsDir} · ${statusLabel}`}
+        className={clsx(
+          'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium',
+          isSource
+            ? 'bg-sky-500/12 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300'
+            : isSynced
+              ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+              : 'bg-amber-500/12 text-amber-800 dark:text-amber-300'
+        )}
+      >
+        {isSource ? (
+          <Lock className="size-2.5 shrink-0" />
+        ) : isSynced ? (
+          <CheckCircle2 className="size-2.5 shrink-0" />
+        ) : (
+          <AlertTriangle className="size-2.5 shrink-0" />
+        )}
+        <span>{ts.agentLabel}</span>
+        {isSource && <span className="opacity-80">· 源目录</span>}
+      </span>
+    )
   }
 
   const renderTargetChip = (
@@ -702,15 +842,23 @@ export function SkillsView({
                   <ul className="divide-y divide-border/60">
                     {workflowSkills.map((skill) => {
                       const isPreviewLoading = busyKey === `preview:${skill.slug}`
+                      const isExternal = skill.readOnly || Boolean(skill.origin?.isExternal)
+                      const externalLabel = skill.origin?.sourceLabel || '外部安装'
+                      const repoUrl = skill.origin?.repoUrl || ''
                       return (
                         <li
                           key={skill.slug}
                           className="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-muted/20"
                         >
                           <div className="min-w-0 flex-1 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <FileCode2
-                                className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                                className={clsx(
+                                  'size-3.5 shrink-0',
+                                  isExternal
+                                    ? 'text-sky-600 dark:text-sky-400'
+                                    : 'text-emerald-600 dark:text-emerald-400'
+                                )}
                                 strokeWidth={1.8}
                               />
                               <button
@@ -724,6 +872,9 @@ export function SkillsView({
                               {skill.name && skill.name !== skill.slug && (
                                 <span className="text-xs text-muted-foreground">{skill.name}</span>
                               )}
+                              {isExternal && <Badge tone="sky">{externalLabel}</Badge>}
+                              {isExternal && repoUrl && renderRepoLink(repoUrl)}
+                              {skill.sourceMissing && <Badge tone="amber">外部源目录缺失</Badge>}
                               {skill.extraFilesCount > 0 && (
                                 <Badge tone="zinc">含 {skill.extraFilesCount} 个附属文件</Badge>
                               )}
@@ -737,27 +888,11 @@ export function SkillsView({
                             )}
 
                             <div className="flex flex-wrap items-center gap-1.5">
-                              {skill.targetStatuses.map((ts) => (
-                                <span
-                                  key={ts.agentId}
-                                  title={`${ts.skillsDir} · 状态：${ts.status}`}
-                                  className={clsx(
-                                    'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium',
-                                    ts.status === 'synced'
-                                      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                                      : 'bg-amber-500/12 text-amber-800 dark:text-amber-300'
-                                  )}
-                                >
-                                  {ts.status === 'synced' ? (
-                                    <CheckCircle2 className="size-2.5" />
-                                  ) : (
-                                    <AlertTriangle className="size-2.5" />
-                                  )}
-                                  <span>{ts.agentLabel}</span>
-                                </span>
-                              ))}
+                              {skill.targetStatuses.map((ts) => renderTargetStatusChip(ts))}
                               <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
-                                {skill.lineCount} 行 · 更新于 {skill.updatedAt || '刚刚'}
+                                {skill.sourceMissing
+                                  ? `更新于 ${skill.updatedAt || '刚刚'}`
+                                  : `${skill.lineCount} 行 · 更新于 ${skill.updatedAt || '刚刚'}`}
                               </span>
                             </div>
                           </div>
@@ -776,25 +911,50 @@ export function SkillsView({
                               )}
                               <span>查看</span>
                             </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              disabled={busyKey === `read:${skill.slug}`}
-                              onClick={() => void openExistingSkillEditor(skill)}
-                            >
-                              <Pencil className="size-3.5" strokeWidth={1.75} />
-                              <span>编辑</span>
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              disabled={busyKey === `release:${skill.slug}`}
-                              onClick={() => void handleReleaseSkill(skill)}
-                              title="仅移除托管标记，各 Harness 目录内文件完好保留"
-                            >
-                              <Unlink className="size-3.5" strokeWidth={1.75} />
-                              <span>解除托管</span>
-                            </Button>
+                            {isExternal ? (
+                              <>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => openDistributionModal(skill)}
+                                >
+                                  <SlidersHorizontal className="size-3.5" strokeWidth={1.75} />
+                                  <span>分发设置</span>
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={busyKey === `release:${skill.slug}`}
+                                  onClick={() => void handleReleaseSkill(skill)}
+                                  title="停止单向分发并移除镜像标记，外部源目录与各 Harness 文件均保留"
+                                >
+                                  <Unlink className="size-3.5" strokeWidth={1.75} />
+                                  <span>停止分发</span>
+                                </Button>
+                              </>
+                            ) : (
+                              <>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={busyKey === `read:${skill.slug}`}
+                                  onClick={() => void openExistingSkillEditor(skill)}
+                                >
+                                  <Pencil className="size-3.5" strokeWidth={1.75} />
+                                  <span>编辑</span>
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={busyKey === `release:${skill.slug}`}
+                                  onClick={() => void handleReleaseSkill(skill)}
+                                  title="仅移除托管标记，各 Harness 目录内文件完好保留"
+                                >
+                                  <Unlink className="size-3.5" strokeWidth={1.75} />
+                                  <span>解除托管</span>
+                                </Button>
+                              </>
+                            )}
                           </div>
                         </li>
                       )
@@ -830,66 +990,87 @@ export function SkillsView({
                   </div>
                 ) : (
                   <ul className="divide-y divide-border/60">
-                    {unmanagedSkills.map((grp) => (
-                      <li
-                        key={grp.slug}
-                        className="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5"
-                      >
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Archive
-                              className="size-3.5 shrink-0 text-muted-foreground"
-                              strokeWidth={1.75}
-                            />
-                            <span className="font-mono text-[13px] font-semibold text-foreground">
-                              {grp.slug}
-                            </span>
-                            {grp.hasDrift ? (
-                              <Badge tone="amber">多处同名 · 内容漂移</Badge>
-                            ) : grp.hasDuplicate ? (
-                              <Badge tone="zinc">多处重复副本</Badge>
-                            ) : (
-                              <Badge tone="zinc">单处散落</Badge>
+                    {unmanagedSkills.map((grp) => {
+                      const isExternal = Boolean(grp.origin?.isExternal)
+                      const externalLabel = grp.origin?.sourceLabel || '外部安装'
+                      const repoUrl = grp.origin?.repoUrl || ''
+                      return (
+                        <li
+                          key={grp.slug}
+                          className="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Archive
+                                className={clsx(
+                                  'size-3.5 shrink-0',
+                                  isExternal
+                                    ? 'text-sky-600 dark:text-sky-400'
+                                    : 'text-muted-foreground'
+                                )}
+                                strokeWidth={1.75}
+                              />
+                              <span className="font-mono text-[13px] font-semibold text-foreground">
+                                {grp.slug}
+                              </span>
+                              {isExternal && <Badge tone="sky">{externalLabel}</Badge>}
+                              {isExternal && repoUrl && renderRepoLink(repoUrl)}
+                              {grp.hasDrift ? (
+                                <Badge tone="amber">多处同名 · 内容漂移</Badge>
+                              ) : grp.hasDuplicate ? (
+                                <Badge tone="zinc">多处重复副本</Badge>
+                              ) : !isExternal ? (
+                                <Badge tone="zinc">单处散落</Badge>
+                              ) : null}
+                            </div>
+
+                            {grp.description && (
+                              <p className="text-[12px] leading-5 text-muted-foreground">
+                                {grp.description}
+                              </p>
                             )}
+
+                            <div className="space-y-1">
+                              {grp.locations.map((loc) => (
+                                <div
+                                  key={loc.dirPath}
+                                  className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
+                                >
+                                  <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
+                                    {loc.agentLabels.join(' / ')}
+                                  </span>
+                                  <code className="truncate font-mono text-[10.5px]">
+                                    {loc.dirPath}
+                                  </code>
+                                  <span className="tabular-nums">
+                                    {loc.lineCount} 行
+                                    {loc.extraFilesCount > 0
+                                      ? ` · ${loc.extraFilesCount} 个附属文件`
+                                      : ''}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
                           </div>
 
-                          {grp.description && (
-                            <p className="text-[12px] leading-5 text-muted-foreground">
-                              {grp.description}
-                            </p>
-                          )}
-
-                          <div className="space-y-1">
-                            {grp.locations.map((loc) => (
-                              <div
-                                key={loc.dirPath}
-                                className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
-                              >
-                                <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
-                                  {loc.agentLabels.join(' / ')}
-                                </span>
-                                <code className="truncate font-mono text-[10.5px]">
-                                  {loc.dirPath}
-                                </code>
-                                <span className="tabular-nums">
-                                  {loc.lineCount} 行
-                                  {loc.extraFilesCount > 0
-                                    ? ` · ${loc.extraFilesCount} 个附属文件`
-                                    : ''}
-                                </span>
-                              </div>
-                            ))}
+                          <div className="shrink-0">
+                            <Button variant="outline" size="sm" onClick={() => openAdoptModal(grp)}>
+                              {isExternal ? (
+                                <>
+                                  <Share2 className="size-3.5" strokeWidth={1.8} />
+                                  <span>跨端分发</span>
+                                </>
+                              ) : (
+                                <>
+                                  <ShieldCheck className="size-3.5" strokeWidth={1.8} />
+                                  <span>一键收编托管</span>
+                                </>
+                              )}
+                            </Button>
                           </div>
-                        </div>
-
-                        <div className="shrink-0">
-                          <Button variant="outline" size="sm" onClick={() => openAdoptModal(grp)}>
-                            <ShieldCheck className="size-3.5" strokeWidth={1.8} />
-                            <span>一键收编托管</span>
-                          </Button>
-                        </div>
-                      </li>
-                    ))}
+                        </li>
+                      )
+                    })}
                   </ul>
                 )}
               </div>
@@ -1031,97 +1212,176 @@ export function SkillsView({
         onClose={() => setPreviewSkill(null)}
         size="lg"
       >
-        {previewSkill && (
-          <>
-            <DialogTitle className="flex flex-wrap items-center gap-2">
-              <span>{previewSkill.name || previewSkill.slug}</span>
-              <code className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground">
-                {previewSkill.slug}
-              </code>
-            </DialogTitle>
+        {previewSkill && (() => {
+          const isExternal = previewSkill.readOnly || Boolean(previewSkill.origin?.isExternal)
+          const externalLabel = previewSkill.origin?.sourceLabel || '外部安装'
+          const repoUrl = previewSkill.origin?.repoUrl || ''
+          const sourceDirPath = previewSkill.externalSourcePath || previewSkill.canonicalPath
+          return (
+            <>
+              <DialogTitle className="flex flex-wrap items-center gap-2">
+                <span>{previewSkill.name || previewSkill.slug}</span>
+                <code className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground">
+                  {previewSkill.slug}
+                </code>
+                {isExternal && <Badge tone="sky">{externalLabel}</Badge>}
+                {isExternal && repoUrl && renderRepoLink(repoUrl)}
+                {previewSkill.sourceMissing && <Badge tone="amber">外部源目录缺失</Badge>}
+              </DialogTitle>
 
-            <DialogBody className="space-y-3">
-              <div className="space-y-2 rounded-xl border border-border bg-muted/35 p-3.5">
-                <div className="text-xs leading-5 text-foreground">
-                  <span className="font-medium text-muted-foreground">触发场景：</span>
-                  <span>{previewSkill.description || '未设置'}</span>
+              <DialogBody className="space-y-3">
+                <div className="space-y-2 rounded-xl border border-border bg-muted/35 p-3.5">
+                  {isExternal && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="font-medium text-muted-foreground">外部源目录：</span>
+                      <code className="break-all font-mono text-[11px] text-foreground">
+                        {sourceDirPath}
+                      </code>
+                    </div>
+                  )}
+
+                  <div className="text-xs leading-5 text-foreground">
+                    <span className="font-medium text-muted-foreground">触发场景：</span>
+                    <span>{previewSkill.description || '未设置'}</span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {previewSkillMeta ? (
+                      previewSkillMeta.targetStatuses.map((ts) => renderTargetStatusChip(ts))
+                    ) : (
+                      previewSkill.targetAgents.map((agentId) => (
+                        <Badge key={agentId} tone="emerald">
+                          {agentLabelMap.get(agentId) || agentId}
+                        </Badge>
+                      ))
+                    )}
+
+                    {previewSkill.extraFiles.length > 0 && (
+                      <Badge tone="zinc">含 {previewSkill.extraFiles.length} 个附属文件</Badge>
+                    )}
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {previewSkillMeta ? (
-                    previewSkillMeta.targetStatuses.map((ts) => (
-                      <span
-                        key={ts.agentId}
-                        title={`${ts.skillsDir} · 状态：${ts.status}`}
-                        className={clsx(
-                          'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium',
-                          ts.status === 'synced'
-                            ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                            : 'bg-amber-500/12 text-amber-800 dark:text-amber-300'
-                        )}
+                {previewSkill.sourceMissing ? (
+                  <div className="rounded-xl border border-amber-500/35 bg-amber-500/[0.06] px-4 py-6 text-center text-xs leading-5 text-amber-800 dark:text-amber-300">
+                    外部源目录当前缺少 SKILL.md，Sevo 已保留其他 Harness 现有副本。请检查外部安装位置或打开分发设置调整。
+                  </div>
+                ) : (
+                  <div className="max-h-[58vh] overflow-y-auto rounded-xl border border-border bg-muted/20 p-4">
+                    <MarkdownViewer content={stripYamlFrontmatter(previewSkill.content)} />
+                  </div>
+                )}
+              </DialogBody>
+
+              <DialogActions className="justify-between sm:flex-row">
+                <Button
+                  variant="ghost"
+                  onClick={() => void handleRevealDir(sourceDirPath)}
+                >
+                  <FolderOpen className="size-3.5" strokeWidth={1.75} />
+                  <span>{isExternal ? '打开源目录' : '打开真源目录'}</span>
+                </Button>
+
+                <div className="flex items-center gap-2">
+                  {isExternal ? (
+                    previewSkillMeta && (
+                      <Button
+                        variant="outline"
+                        onClick={() => openDistributionModal(previewSkillMeta)}
                       >
-                        {ts.status === 'synced' ? (
-                          <CheckCircle2 className="size-2.5" />
-                        ) : (
-                          <AlertTriangle className="size-2.5" />
-                        )}
-                        <span>{ts.agentLabel}</span>
-                      </span>
-                    ))
+                        <SlidersHorizontal className="size-3.5" strokeWidth={1.75} />
+                        <span>分发设置</span>
+                      </Button>
+                    )
                   ) : (
-                    previewSkill.targetAgents.map((agentId) => (
-                      <Badge key={agentId} tone="emerald">
-                        {agentLabelMap.get(agentId) || agentId}
-                      </Badge>
-                    ))
+                    <Button variant="outline" onClick={() => openEditorFromDetail(previewSkill)}>
+                      <Pencil className="size-3.5" strokeWidth={1.75} />
+                      <span>编辑</span>
+                    </Button>
                   )}
-
-                  {previewSkill.extraFiles.length > 0 && (
-                    <Badge tone="zinc">含 {previewSkill.extraFiles.length} 个附属文件</Badge>
-                  )}
+                  <Button variant="default" onClick={() => setPreviewSkill(null)}>
+                    关闭
+                  </Button>
                 </div>
-              </div>
-
-              <div className="max-h-[58vh] overflow-y-auto rounded-xl border border-border bg-muted/20 p-4">
-                <MarkdownViewer content={stripYamlFrontmatter(previewSkill.content)} />
-              </div>
-            </DialogBody>
-
-            <DialogActions className="justify-between sm:flex-row">
-              <Button
-                variant="ghost"
-                onClick={() => void handleRevealDir(previewSkill.canonicalPath)}
-              >
-                <FolderOpen className="size-3.5" strokeWidth={1.75} />
-                <span>打开真源目录</span>
-              </Button>
-
-              <div className="flex items-center gap-2">
-                <Button variant="outline" onClick={() => openEditorFromDetail(previewSkill)}>
-                  <Pencil className="size-3.5" strokeWidth={1.75} />
-                  <span>编辑</span>
-                </Button>
-                <Button variant="default" onClick={() => setPreviewSkill(null)}>
-                  关闭
-                </Button>
-              </div>
-            </DialogActions>
-          </>
-        )}
+              </DialogActions>
+            </>
+          )
+        })()}
       </Dialog>
 
-      {/* 一键收编确认弹窗 */}
+      {/* 一键收编 / 外部跨端分发确认弹窗 */}
       <Dialog
         open={Boolean(adoptGroup)}
         onClose={() => !adopting && setAdoptGroup(null)}
         size="lg"
       >
-        <DialogTitle>收编「{adoptGroup?.slug}」为统一真源</DialogTitle>
+        <DialogTitle className="flex flex-wrap items-center gap-2">
+          <span>
+            {adoptMode === 'readonly'
+              ? `跨端分发「${adoptGroup?.slug}」`
+              : `收编「${adoptGroup?.slug}」为统一真源`}
+          </span>
+          {adoptGroup?.origin?.isExternal && (
+            <Badge tone="sky">{adoptGroup.origin.sourceLabel || '外部安装'}</Badge>
+          )}
+        </DialogTitle>
         <DialogDescription>
-          将实体复制到 ~/.sevo/skills/{adoptGroup?.slug}，原位置保留文件并转交托管，同时同步到所选 Harness。
+          {adoptMode === 'readonly'
+            ? '以外部原目录为唯一真源单向同步到所选 Harness，绝不修改原目录正文或写入托管标记。'
+            : `将实体复制到 ~/.sevo/skills/${adoptGroup?.slug}，原位置保留文件并转交托管，同时同步到所选 Harness。`}
         </DialogDescription>
 
         <DialogBody className="space-y-4">
+          {/* 维护模式切换 */}
+          <div className="space-y-2">
+            <div className="inline-flex items-center rounded-lg bg-muted p-0.5">
+              <button
+                type="button"
+                onClick={() => setAdoptMode('readonly')}
+                className={clsx(
+                  'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors',
+                  adoptMode === 'readonly'
+                    ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                    : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                <Lock className="size-3" strokeWidth={1.8} />
+                <span>外部只读分发</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAdoptMode('adopt')}
+                className={clsx(
+                  'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors',
+                  adoptMode === 'adopt'
+                    ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                    : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                <ShieldCheck className="size-3" strokeWidth={1.8} />
+                <span>收编为自有工作流</span>
+              </button>
+            </div>
+
+            {adoptMode === 'readonly' && (
+              <div className="space-y-2.5 rounded-xl border border-sky-500/30 bg-sky-500/[0.05] p-3">
+                <p className="text-[11.5px] leading-5 text-muted-foreground">
+                  外部安装维护的 Skill 仅做只读单向分发，Sevo 不会改写其正文；使用中若遇到本机环境问题，建议沉淀为 Sevo 笔记。
+                </p>
+                <div className="space-y-1">
+                  <label className="text-[11.5px] font-medium text-foreground">
+                    官方仓库链接
+                  </label>
+                  <Input
+                    value={adoptRepoUrl}
+                    onChange={(e) => setAdoptRepoUrl(e.target.value)}
+                    placeholder="可选，例如 https://github.com/owner/repo"
+                    className="h-8 font-mono text-xs"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
           {adoptGroup && adoptVersionGroups.length === 1 && (() => {
             const ver = adoptVersionGroups[0]
             const showPrev = adoptPreviewHash === ver.hash
@@ -1331,9 +1591,153 @@ export function SkillsView({
           </Button>
           <Button variant="default" disabled={adopting} onClick={() => void handleConfirmAdopt()}>
             {adopting && <Loader2 className="size-3.5 animate-spin" />}
-            <span>确认收编并同步</span>
+            <span>{adoptMode === 'readonly' ? '确认单向分发' : '确认收编并同步'}</span>
           </Button>
         </DialogActions>
+      </Dialog>
+
+      {/* 分发设置与外部维护切换弹窗 */}
+      <Dialog
+        open={Boolean(distSkill)}
+        onClose={() => !savingDist && setDistSkill(null)}
+        size="lg"
+      >
+        {distSkill && (() => {
+          const sourceDirPath =
+            distSkill.externalSourcePath || distSkill.adoptedFrom[0] || distSkill.canonicalPath
+          const externalLabel = distSkill.origin?.sourceLabel || '外部安装'
+          const validPreviewUrl =
+            distRepoUrl.trim().startsWith('http://') || distRepoUrl.trim().startsWith('https://')
+          return (
+            <>
+              <DialogTitle className="flex flex-wrap items-center gap-2">
+                <span>分发设置 · {distSkill.slug}</span>
+                {distReadOnly && <Badge tone="sky">{externalLabel}</Badge>}
+                {distSkill.sourceMissing && distReadOnly && (
+                  <Badge tone="amber">外部源目录缺失</Badge>
+                )}
+              </DialogTitle>
+              <DialogDescription>
+                {distReadOnly
+                  ? '以外部原目录为只读真源单向同步到所选 Harness，绝不改写原目录正文。'
+                  : '保存后将切换为 Sevo 自有工作流真源，可在本地编辑并参与自动维护。'}
+              </DialogDescription>
+
+              <DialogBody className="space-y-4">
+                <div
+                  className={clsx(
+                    'space-y-2 rounded-xl border p-3.5 text-xs',
+                    distReadOnly
+                      ? 'border-sky-500/30 bg-sky-500/[0.05]'
+                      : 'border-emerald-500/30 bg-emerald-500/[0.05]'
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-foreground">
+                      {distReadOnly ? '只读外部源目录' : '目标真源目录'}
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => void handleRevealDir(sourceDirPath)}
+                    >
+                      <FolderOpen className="size-3.5" strokeWidth={1.75} />
+                      <span>打开源目录</span>
+                    </Button>
+                  </div>
+                  <code className="block break-all rounded-md bg-card/80 px-2.5 py-1.5 font-mono text-[11px] text-foreground ring-1 ring-border/60">
+                    {distReadOnly ? sourceDirPath : `~/.sevo/skills/${distSkill.slug}`}
+                  </code>
+                  <p className="text-[11.5px] leading-5 text-muted-foreground">
+                    {distReadOnly
+                      ? '外部来源升级原目录后，点击多端同步会自动推送至其他勾选的 Harness。'
+                      : '若该 Skill 原本由外部 CLI 或插件安装器更新，建议保持外部只读维护以避免覆盖冲突。'}
+                  </p>
+                </div>
+
+                {distReadOnly && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-foreground">官方仓库链接</label>
+                      {validPreviewUrl && renderRepoLink(distRepoUrl.trim())}
+                    </div>
+                    <Input
+                      value={distRepoUrl}
+                      onChange={(e) => setDistRepoUrl(e.target.value)}
+                      placeholder="可选，仅接受 http:// 或 https:// 链接"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <label className="font-medium text-foreground">跨端分发目标 Harness</label>
+                    <span className="tabular-nums text-muted-foreground">
+                      已选 {distTargets.length} 个
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(distShowAllTargets ? agentTargets : installedTargets).map((t) =>
+                      renderTargetChip(t, distTargets.includes(t.id), () =>
+                        setDistTargets((prev) =>
+                          prev.includes(t.id) ? prev.filter((x) => x !== t.id) : [...prev, t.id]
+                        )
+                      )
+                    )}
+                  </div>
+                  {agentTargets.length > installedTargets.length && (
+                    <button
+                      type="button"
+                      onClick={() => setDistShowAllTargets((v) => !v)}
+                      className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      {distShowAllTargets ? (
+                        <ChevronUp className="size-3" />
+                      ) : (
+                        <ChevronDown className="size-3" />
+                      )}
+                      <span>
+                        {distShowAllTargets
+                          ? '仅显示本机已安装的 Harness'
+                          : `展开其余 ${agentTargets.length - installedTargets.length} 个未安装 Harness`}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </DialogBody>
+
+              <DialogActions className="justify-between sm:flex-row">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={savingDist}
+                  onClick={() => setDistReadOnly((prev) => !prev)}
+                >
+                  {distReadOnly ? '转回自有工作流' : '转为外部只读维护'}
+                </Button>
+
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="ghost"
+                    disabled={savingDist}
+                    onClick={() => setDistSkill(null)}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    variant="default"
+                    disabled={savingDist}
+                    onClick={() => void handleSaveDistribution()}
+                  >
+                    {savingDist && <Loader2 className="size-3.5 animate-spin" />}
+                    <span>保存并同步</span>
+                  </Button>
+                </div>
+              </DialogActions>
+            </>
+          )
+        })()}
       </Dialog>
 
       {/* 新建 / 编辑工作流 Skill 弹窗 */}
@@ -1400,14 +1804,32 @@ export function SkillsView({
           </div>
         </DialogBody>
 
-        <DialogActions>
-          <Button variant="ghost" disabled={savingSkill} onClick={() => setEditorOpen(false)}>
-            取消
-          </Button>
-          <Button variant="default" disabled={savingSkill} onClick={() => void handleSaveSkill()}>
-            {savingSkill && <Loader2 className="size-3.5 animate-spin" />}
-            <span>保存并同步</span>
-          </Button>
+        <DialogActions className={editingExisting ? 'justify-between sm:flex-row' : undefined}>
+          {editingExisting && (() => {
+            const matchedSkill = workflowSkills.find((s) => s.slug === editSlug)
+            return matchedSkill ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={savingSkill}
+                onClick={() => openDistributionModal(matchedSkill, true)}
+              >
+                <Lock className="size-3.5" strokeWidth={1.75} />
+                <span>转为外部维护</span>
+              </Button>
+            ) : (
+              <span />
+            )
+          })()}
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" disabled={savingSkill} onClick={() => setEditorOpen(false)}>
+              取消
+            </Button>
+            <Button variant="default" disabled={savingSkill} onClick={() => void handleSaveSkill()}>
+              {savingSkill && <Loader2 className="size-3.5 animate-spin" />}
+              <span>保存并同步</span>
+            </Button>
+          </div>
         </DialogActions>
       </Dialog>
 

@@ -239,6 +239,8 @@ pub use triage_and_curate::{
     select_priority_curation_batch, should_flush_kept_clues, triage_pending_clues,
     triage_pending_clues_with_progress, AUTO_NOTE_COOLDOWN_SECS, KEPT_CLUES_TAIL_FLUSH_SECS,
 };
+#[cfg(test)]
+pub(crate) use triage_and_curate::collect_managed_skills_digest_with_home;
 pub use self_heal::{
     build_bloat_compact_fingerprint, build_duplicate_merge_fingerprint,
     build_global_scope_fingerprint, build_recurrence_fingerprint,

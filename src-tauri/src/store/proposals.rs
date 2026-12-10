@@ -751,7 +751,7 @@ impl SevoStore {
         Ok(proposal)
     }
 
-    fn resolve_skill_hub_home(&self) -> PathBuf {
+    pub(super) fn resolve_skill_hub_home(&self) -> PathBuf {
         if let Some(ref h) = self.home_override {
             return h.clone();
         }
