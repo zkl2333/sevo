@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useState } from 'react'
 import { Dialog as BaseDialog } from '@base-ui/react/dialog'
 import { Menu, X } from 'lucide-react'
 import { cn } from '../../lib/utils'
@@ -81,28 +81,6 @@ export function AppShell({
   topChrome?: React.ReactNode
 }>) {
   const [mobileOpen, setMobileOpen] = useState(false)
-  const scrollRef = useRef<HTMLDivElement | null>(null)
-  const contentRef = useRef<HTMLDivElement | null>(null)
-  const [fadeTop, setFadeTop] = useState(false)
-  const [fadeBottom, setFadeBottom] = useState(false)
-
-  const updateScrollFades = useCallback(() => {
-    const el = scrollRef.current
-    if (!el) return
-    setFadeTop(el.scrollTop > 6)
-    setFadeBottom(el.scrollHeight - el.clientHeight - el.scrollTop > 6)
-  }, [])
-
-  useEffect(() => {
-    updateScrollFades()
-    const scrollEl = scrollRef.current
-    const contentEl = contentRef.current
-    if (!scrollEl || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(updateScrollFades)
-    observer.observe(scrollEl)
-    if (contentEl) observer.observe(contentEl)
-    return () => observer.disconnect()
-  }, [updateScrollFades])
 
   return (
     <div className="relative isolate flex min-h-0 w-full flex-1 overflow-clip bg-surface max-lg:flex-col lg:bg-sidebar">
@@ -166,33 +144,15 @@ export function AppShell({
             <div data-tauri-drag-region className="hidden h-6 shrink-0 lg:block" />
           )}
           <div className="relative flex min-h-0 flex-1 flex-col">
-            <div
-              aria-hidden="true"
-              className={cn(
-                'pointer-events-none absolute inset-x-0 top-0 z-10 h-8 bg-gradient-to-b from-surface via-surface/80 to-transparent transition-opacity duration-200',
-                fadeTop ? 'opacity-100' : 'opacity-0'
-              )}
-            />
             <ScrollArea
-              viewportRef={scrollRef}
-              onScroll={updateScrollFades}
               viewportClassName={
                 topChrome || macOverlay
                   ? 'px-5 pt-1.5 pb-4 lg:px-6 lg:pt-2 lg:pb-5'
                   : 'px-5 py-4 lg:px-6 lg:py-5'
               }
             >
-              <div ref={contentRef} className="mx-auto max-w-6xl">
-                {children}
-              </div>
+              <div className="mx-auto max-w-6xl">{children}</div>
             </ScrollArea>
-            <div
-              aria-hidden="true"
-              className={cn(
-                'pointer-events-none absolute inset-x-0 bottom-0 z-10 h-8 bg-gradient-to-t from-surface via-surface/80 to-transparent transition-opacity duration-200',
-                fadeBottom ? 'opacity-100' : 'opacity-0'
-              )}
-            />
           </div>
         </div>
       </main>

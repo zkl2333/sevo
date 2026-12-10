@@ -23,6 +23,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Unlink,
+  X,
 } from 'lucide-react'
 import { api } from '../api'
 import type {
@@ -51,6 +52,66 @@ import { Switch } from './ui/switch'
 import { HelpTip } from './ui/tooltip'
 
 export type SkillsSubTab = 'workflow' | 'unmanaged' | 'indexes'
+
+type UnmanagedFilterMode = 'all' | 'external' | 'drift'
+
+interface LocationVersionGroup {
+  hash: string
+  primaryLoc: DiscoveredSkillLocation
+  locations: DiscoveredSkillLocation[]
+  agentLabels: string[]
+  lineCount: number
+  extraFilesCount: number
+  updatedAt: string
+  preview: string
+}
+
+function groupLocationsByContent(
+  locations: DiscoveredSkillLocation[],
+  sortMode: 'majority' | 'latest' = 'majority'
+): LocationVersionGroup[] {
+  const byHash = new Map<string, LocationVersionGroup>()
+  for (const loc of locations) {
+    const key = loc.contentHash || loc.dirPath
+    const existing = byHash.get(key)
+    if (!existing) {
+      byHash.set(key, {
+        hash: key,
+        primaryLoc: loc,
+        locations: [loc],
+        agentLabels: [...loc.agentLabels],
+        lineCount: loc.lineCount,
+        extraFilesCount: loc.extraFilesCount,
+        updatedAt: loc.updatedAt || '',
+        preview: loc.preview || '',
+      })
+    } else {
+      existing.locations.push(loc)
+      for (const lbl of loc.agentLabels) {
+        if (!existing.agentLabels.includes(lbl)) existing.agentLabels.push(lbl)
+      }
+      if ((loc.updatedAt || '') > existing.updatedAt) {
+        existing.updatedAt = loc.updatedAt || ''
+        existing.primaryLoc = loc
+      }
+      if (!existing.preview && loc.preview) {
+        existing.preview = loc.preview
+      }
+    }
+  }
+  return Array.from(byHash.values()).sort((a, b) => {
+    if (sortMode === 'majority') {
+      if (a.locations.length !== b.locations.length) {
+        return b.locations.length - a.locations.length
+      }
+      if (a.updatedAt !== b.updatedAt) return b.updatedAt.localeCompare(a.updatedAt)
+      return b.lineCount - a.lineCount
+    }
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt.localeCompare(a.updatedAt)
+    if (a.lineCount !== b.lineCount) return b.lineCount - a.lineCount
+    return b.locations.length - a.locations.length
+  })
+}
 
 interface SkillsViewProps {
   projectIndexEnabled: boolean
@@ -119,6 +180,12 @@ export function SkillsView({
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [showAllTargets, setShowAllTargets] = useState(false)
   const [targetQuery, setTargetQuery] = useState('')
+  const [unmanagedQuery, setUnmanagedQuery] = useState('')
+  const [unmanagedFilter, setUnmanagedFilter] = useState<UnmanagedFilterMode>('all')
+  const [expandedUnmanagedSlugs, setExpandedUnmanagedSlugs] = useState<Set<string>>(
+    () => new Set()
+  )
+  const [expandedManagedSlugs, setExpandedManagedSlugs] = useState<Set<string>>(() => new Set())
 
   // 只读预览弹窗状态
   const [previewSkill, setPreviewSkill] = useState<WorkflowSkillDetail | null>(null)
@@ -296,55 +363,10 @@ export function SkillsView({
     }
   }
 
-  const adoptVersionGroups = useMemo(() => {
-    if (!adoptGroup) return []
-    const byHash = new Map<
-      string,
-      {
-        hash: string
-        primaryLoc: DiscoveredSkillLocation
-        locations: DiscoveredSkillLocation[]
-        agentLabels: string[]
-        lineCount: number
-        extraFilesCount: number
-        updatedAt: string
-        preview: string
-      }
-    >()
-    for (const loc of adoptGroup.locations) {
-      const key = loc.contentHash || loc.dirPath
-      const existing = byHash.get(key)
-      if (!existing) {
-        byHash.set(key, {
-          hash: key,
-          primaryLoc: loc,
-          locations: [loc],
-          agentLabels: [...loc.agentLabels],
-          lineCount: loc.lineCount,
-          extraFilesCount: loc.extraFilesCount,
-          updatedAt: loc.updatedAt || '',
-          preview: loc.preview || '',
-        })
-      } else {
-        existing.locations.push(loc)
-        for (const lbl of loc.agentLabels) {
-          if (!existing.agentLabels.includes(lbl)) existing.agentLabels.push(lbl)
-        }
-        if ((loc.updatedAt || '') > existing.updatedAt) {
-          existing.updatedAt = loc.updatedAt || ''
-          existing.primaryLoc = loc
-        }
-        if (!existing.preview && loc.preview) {
-          existing.preview = loc.preview
-        }
-      }
-    }
-    return Array.from(byHash.values()).sort((a, b) => {
-      if (a.updatedAt !== b.updatedAt) return b.updatedAt.localeCompare(a.updatedAt)
-      if (a.lineCount !== b.lineCount) return b.lineCount - a.lineCount
-      return b.locations.length - a.locations.length
-    })
-  }, [adoptGroup])
+  const adoptVersionGroups = useMemo(
+    () => (adoptGroup ? groupLocationsByContent(adoptGroup.locations, 'latest') : []),
+    [adoptGroup]
+  )
 
   const openAdoptModal = (group: DiscoveredSkillGroup) => {
     const sorted = [...group.locations].sort((a, b) => {
@@ -685,7 +707,88 @@ export function SkillsView({
     </button>
   )
 
-  const driftCount = unmanagedSkills.filter((u) => u.hasDrift).length
+  const externalUnmanagedCount = useMemo(
+    () => unmanagedSkills.filter((u) => Boolean(u.origin?.isExternal)).length,
+    [unmanagedSkills]
+  )
+  const driftCount = useMemo(
+    () => unmanagedSkills.filter((u) => u.hasDrift).length,
+    [unmanagedSkills]
+  )
+  const filteredUnmanagedSkills = useMemo(() => {
+    const q = unmanagedQuery.trim().toLowerCase()
+    return unmanagedSkills.filter((grp) => {
+      if (unmanagedFilter === 'external' && !grp.origin?.isExternal) return false
+      if (unmanagedFilter === 'drift' && !grp.hasDrift) return false
+      if (!q) return true
+      if (grp.slug.toLowerCase().includes(q)) return true
+      if (grp.name.toLowerCase().includes(q)) return true
+      if (grp.description.toLowerCase().includes(q)) return true
+      if (grp.origin?.sourceLabel?.toLowerCase().includes(q)) return true
+      return grp.locations.some(
+        (loc) =>
+          loc.dirPath.toLowerCase().includes(q) ||
+          loc.agentLabels.some((lbl) => lbl.toLowerCase().includes(q))
+      )
+    })
+  }, [unmanagedSkills, unmanagedQuery, unmanagedFilter])
+
+  const toggleUnmanagedExpanded = (slug: string) => {
+    setExpandedUnmanagedSlugs((prev) => {
+      const next = new Set(prev)
+      if (next.has(slug)) next.delete(slug)
+      else next.add(slug)
+      return next
+    })
+  }
+
+  const toggleManagedExpanded = (slug: string) => {
+    setExpandedManagedSlugs((prev) => {
+      const next = new Set(prev)
+      if (next.has(slug)) next.delete(slug)
+      else next.add(slug)
+      return next
+    })
+  }
+
+  const renderLocationGridItem = (loc: DiscoveredSkillLocation, isDrift = false) => (
+    <button
+      key={loc.dirPath}
+      type="button"
+      title={`打开目录：${loc.dirPath}`}
+      onClick={() => void handleRevealDir(loc.dirPath)}
+      className={clsx(
+        'group flex min-w-0 cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left text-[11px] transition-colors',
+        isDrift
+          ? 'border-amber-500/30 bg-card/85 hover:border-amber-500/55 hover:bg-card'
+          : 'border-border/60 bg-card/75 hover:border-foreground/25 hover:bg-card'
+      )}
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span
+          className={clsx(
+            'shrink-0 rounded px-1.5 py-0.5 font-medium',
+            isDrift
+              ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+              : 'bg-muted text-foreground'
+          )}
+        >
+          {loc.agentLabels.join(' / ')}
+        </span>
+        <code
+          title={loc.dirPath}
+          className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-muted-foreground group-hover:text-foreground"
+        >
+          {loc.dirPath}
+        </code>
+      </div>
+      <FolderOpen
+        className="size-3 shrink-0 text-muted-foreground/60 transition-colors group-hover:text-foreground"
+        strokeWidth={1.75}
+      />
+    </button>
+  )
+
   const synthProjectOptions = useMemo(
     () => [
       { value: '', label: '全部项目近期经验' },
@@ -871,9 +974,31 @@ export function SkillsView({
                       const externalLabel = skill.origin?.sourceLabel || '外部维护'
                       const repoUrl = skill.origin?.repoUrl || ''
                       const canUpdate = Boolean(skill.origin?.canUpdate) && !skill.sourceMissing
+                      const isManagedExpanded = expandedManagedSlugs.has(skill.slug)
+                      const shouldCollapseTargets = skill.targetStatuses.length > 6
+                      const priorityStatuses = skill.targetStatuses.filter(
+                        (ts) => ts.status !== 'synced'
+                      )
+                      const syncedStatuses = skill.targetStatuses.filter(
+                        (ts) => ts.status === 'synced'
+                      )
+                      const syncedLimit = Math.max(0, 5 - priorityStatuses.length)
+                      const visibleStatuses =
+                        shouldCollapseTargets && !isManagedExpanded
+                          ? [...priorityStatuses, ...syncedStatuses.slice(0, syncedLimit)]
+                          : skill.targetStatuses
+                      const hiddenSyncedCount =
+                        shouldCollapseTargets && !isManagedExpanded
+                          ? Math.max(0, syncedStatuses.length - syncedLimit)
+                          : 0
+                      const canCollapseManaged =
+                        shouldCollapseTargets &&
+                        isManagedExpanded &&
+                        syncedStatuses.length > syncedLimit
                       return (
                         <li
                           key={skill.slug}
+                          data-managed-skill={skill.slug}
                           className="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-muted/20"
                         >
                           <div className="min-w-0 flex-1 space-y-1.5">
@@ -908,13 +1033,42 @@ export function SkillsView({
                             </div>
 
                             {skill.description && (
-                              <p className="text-[12px] leading-5 text-muted-foreground">
+                              <p
+                                title={skill.description}
+                                className="line-clamp-2 text-[12px] leading-5 text-muted-foreground"
+                              >
                                 {skill.description}
                               </p>
                             )}
 
                             <div className="flex flex-wrap items-center gap-1.5">
-                              {skill.targetStatuses.map((ts) => renderTargetStatusChip(ts))}
+                              {visibleStatuses.map((ts) => renderTargetStatusChip(ts))}
+                              {hiddenSyncedCount > 0 && (
+                                <button
+                                  type="button"
+                                  aria-expanded={false}
+                                  data-managed-targets-toggle={skill.slug}
+                                  title={`展开其余 ${hiddenSyncedCount} 个已同步目标`}
+                                  onClick={() => toggleManagedExpanded(skill.slug)}
+                                  className="inline-flex cursor-pointer items-center gap-0.5 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-muted hover:text-foreground"
+                                >
+                                  <span>+{hiddenSyncedCount} 已同步</span>
+                                  <ChevronDown className="size-2.5 shrink-0" />
+                                </button>
+                              )}
+                              {canCollapseManaged && (
+                                <button
+                                  type="button"
+                                  aria-expanded={true}
+                                  data-managed-targets-toggle={skill.slug}
+                                  title="收起多余已同步目标"
+                                  onClick={() => toggleManagedExpanded(skill.slug)}
+                                  className="inline-flex cursor-pointer items-center gap-0.5 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-muted hover:text-foreground"
+                                >
+                                  <span>收起</span>
+                                  <ChevronUp className="size-2.5 shrink-0" />
+                                </button>
+                              )}
                               <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
                                 {skill.sourceMissing
                                   ? `更新于 ${skill.updatedAt || '刚刚'}`
@@ -1024,14 +1178,119 @@ export function SkillsView({
                 </Button>
               </div>
 
+              {unmanagedSkills.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative w-full sm:w-72">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      value={unmanagedQuery}
+                      onChange={(e) => setUnmanagedQuery(e.target.value)}
+                      placeholder="搜索 Skill 名称、描述或 Harness…"
+                      aria-label="搜索未托管 Skill"
+                      className={clsx('h-8 pl-8 text-xs', unmanagedQuery && 'pr-7')}
+                    />
+                    {unmanagedQuery && (
+                      <button
+                        type="button"
+                        aria-label="清空搜索"
+                        onClick={() => setUnmanagedQuery('')}
+                        className="absolute top-1/2 right-2 inline-flex size-4 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        <X className="size-3" strokeWidth={1.8} />
+                      </button>
+                    )}
+                  </div>
+
+                  <div
+                    role="group"
+                    aria-label="未托管状态筛选"
+                    className="inline-flex items-center rounded-lg bg-muted p-0.5"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={unmanagedFilter === 'all'}
+                      onClick={() => setUnmanagedFilter('all')}
+                      className={clsx(
+                        'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+                        unmanagedFilter === 'all'
+                          ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                          : 'text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      <span>全部</span>
+                      <span className="rounded bg-secondary px-1 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
+                        {unmanagedSkills.length}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-pressed={unmanagedFilter === 'external'}
+                      onClick={() => setUnmanagedFilter('external')}
+                      className={clsx(
+                        'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+                        unmanagedFilter === 'external'
+                          ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                          : 'text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      <span>外部安装</span>
+                      <span className="rounded bg-secondary px-1 py-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">
+                        {externalUnmanagedCount}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-pressed={unmanagedFilter === 'drift'}
+                      onClick={() => setUnmanagedFilter('drift')}
+                      className={clsx(
+                        'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs leading-none font-medium transition-[background-color,color,box-shadow] duration-150',
+                        unmanagedFilter === 'drift'
+                          ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                          : driftCount > 0
+                            ? 'text-muted-foreground hover:text-foreground'
+                            : 'text-muted-foreground/60 hover:text-muted-foreground'
+                      )}
+                    >
+                      <span>内容漂移</span>
+                      <span
+                        className={clsx(
+                          'rounded px-1 py-0.5 text-[10.5px] leading-none tabular-nums',
+                          driftCount > 0
+                            ? 'bg-amber-500/20 font-medium text-amber-800 dark:text-amber-300'
+                            : 'bg-secondary text-muted-foreground'
+                        )}
+                      >
+                        {driftCount}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="overflow-hidden rounded-xl border border-border/70 bg-card shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
                 {unmanagedSkills.length === 0 ? (
                   <div className="px-4 py-10 text-center text-xs text-muted-foreground">
                     本机暂未发现散落的未托管 Skill。
                   </div>
+                ) : filteredUnmanagedSkills.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-2.5 px-4 py-10 text-center text-xs text-muted-foreground">
+                    <span>未找到匹配的未托管 Skill</span>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => {
+                        setUnmanagedQuery('')
+                        setUnmanagedFilter('all')
+                      }}
+                    >
+                      重置筛选
+                    </Button>
+                  </div>
                 ) : (
                   <ul className="divide-y divide-border/60">
-                    {unmanagedSkills.map((grp) => {
+                    {filteredUnmanagedSkills.map((grp) => {
                       const isExternal = Boolean(grp.origin?.isExternal)
                       const externalLabel = grp.origin?.sourceLabel || '外部安装'
                       const repoUrl = grp.origin?.repoUrl || ''
@@ -1039,97 +1298,256 @@ export function SkillsView({
                         grp.locations.find((l) => l.origin?.canUpdate) ?? grp.locations[0]
                       const canUpdate = Boolean(grp.origin?.canUpdate) && Boolean(updatableLoc)
                       const isUpdating = busyKey === `update:${grp.slug}`
+                      const versionGroups = groupLocationsByContent(grp.locations, 'majority')
+                      const primaryGroup = versionGroups[0]
+                      const driftGroups = versionGroups.slice(1)
+                      const isExpanded = expandedUnmanagedSlugs.has(grp.slug)
+
+                      const driftAgentLabels: string[] = []
+                      const driftAgentSet = new Set<string>()
+                      for (const dg of driftGroups) {
+                        for (const lbl of dg.agentLabels) {
+                          if (!driftAgentSet.has(lbl)) {
+                            driftAgentSet.add(lbl)
+                            driftAgentLabels.push(lbl)
+                          }
+                        }
+                      }
+                      const primaryAgentLabels: string[] = []
+                      if (primaryGroup) {
+                        for (const lbl of primaryGroup.agentLabels) {
+                          if (!driftAgentSet.has(lbl) && !primaryAgentLabels.includes(lbl)) {
+                            primaryAgentLabels.push(lbl)
+                          }
+                        }
+                      }
+                      const summaryChips = [
+                        ...driftAgentLabels.map((label) => ({ label, isDrift: true })),
+                        ...primaryAgentLabels.map((label) => ({ label, isDrift: false })),
+                      ]
+                      const visibleSummaryChips = summaryChips.slice(0, 5)
+                      const hiddenHarnessCount = Math.max(
+                        0,
+                        summaryChips.length - visibleSummaryChips.length
+                      )
+
                       return (
                         <li
                           key={grp.slug}
-                          className="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5"
+                          data-unmanaged-skill={grp.slug}
+                          className="px-4 py-3.5 transition-colors hover:bg-muted/15"
                         >
-                          <div className="min-w-0 flex-1 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Archive
-                                className={clsx(
-                                  'size-3.5 shrink-0',
-                                  isExternal
-                                    ? 'text-sky-600 dark:text-sky-400'
-                                    : 'text-muted-foreground'
-                                )}
-                                strokeWidth={1.75}
-                              />
-                              <span className="font-mono text-[13px] font-semibold text-foreground">
-                                {grp.slug}
-                              </span>
-                              {isExternal && <Badge tone="sky">{externalLabel}</Badge>}
-                              {isExternal && repoUrl && renderRepoLink(repoUrl)}
-                              {grp.hasDrift ? (
-                                <Badge tone="amber">多处同名 · 内容漂移</Badge>
-                              ) : grp.hasDuplicate ? (
-                                <Badge tone="zinc">多处重复副本</Badge>
-                              ) : !isExternal ? (
-                                <Badge tone="zinc">单处散落</Badge>
-                              ) : null}
-                            </div>
-
-                            {grp.description && (
-                              <p className="text-[12px] leading-5 text-muted-foreground">
-                                {grp.description}
-                              </p>
-                            )}
-
-                            <div className="space-y-1">
-                              {grp.locations.map((loc) => (
-                                <div
-                                  key={loc.dirPath}
-                                  className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
-                                >
-                                  <span className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
-                                    {loc.agentLabels.join(' / ')}
-                                  </span>
-                                  <code className="truncate font-mono text-[10.5px]">
-                                    {loc.dirPath}
-                                  </code>
-                                  <span className="tabular-nums">
-                                    {loc.lineCount} 行
-                                    {loc.extraFilesCount > 0
-                                      ? ` · ${loc.extraFilesCount} 个附属文件`
-                                      : ''}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {canUpdate && updatableLoc && (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                disabled={isUpdating}
-                                onClick={() =>
-                                  void handleUpdateExternalSkill(grp.slug, updatableLoc.dirPath)
-                                }
-                                title="拉取外部最新版本"
-                              >
-                                <RefreshCw
-                                  className={clsx('size-3.5', isUpdating && 'animate-spin')}
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Archive
+                                  className={clsx(
+                                    'size-3.5 shrink-0',
+                                    isExternal
+                                      ? 'text-sky-600 dark:text-sky-400'
+                                      : 'text-muted-foreground'
+                                  )}
                                   strokeWidth={1.75}
                                 />
-                                <span>{isUpdating ? '更新中…' : '更新'}</span>
+                                <span className="font-mono text-[13px] font-semibold text-foreground">
+                                  {grp.slug}
+                                </span>
+                                {isExternal && <Badge tone="sky">{externalLabel}</Badge>}
+                                {isExternal && repoUrl && renderRepoLink(repoUrl)}
+                                {grp.hasDrift && <Badge tone="amber">内容漂移</Badge>}
+                              </div>
+
+                              {grp.description && (
+                                <p
+                                  title={grp.description}
+                                  className="line-clamp-2 text-[12px] leading-5 text-muted-foreground"
+                                >
+                                  {grp.description}
+                                </p>
+                              )}
+
+                              {grp.locations.length === 1 ? (
+                                (() => {
+                                  const loc = grp.locations[0]
+                                  return (
+                                    <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
+                                        {loc.agentLabels.join(' / ')}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        title={`打开目录：${loc.dirPath}`}
+                                        onClick={() => void handleRevealDir(loc.dirPath)}
+                                        className="min-w-0 max-w-full cursor-pointer truncate font-mono text-[10.5px] text-muted-foreground transition-colors hover:text-foreground hover:underline"
+                                      >
+                                        {loc.dirPath}
+                                      </button>
+                                      <span className="shrink-0 tabular-nums">
+                                        {loc.lineCount} 行
+                                        {loc.extraFilesCount > 0
+                                          ? ` · ${loc.extraFilesCount} 个附属文件`
+                                          : ''}
+                                      </span>
+                                    </div>
+                                  )
+                                })()
+                              ) : (
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                  {visibleSummaryChips.map((chip) => (
+                                    <span
+                                      key={chip.label}
+                                      className={clsx(
+                                        'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium',
+                                        chip.isDrift
+                                          ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                          : 'bg-muted text-foreground'
+                                      )}
+                                    >
+                                      {chip.isDrift && (
+                                        <AlertTriangle className="size-2.5 shrink-0" />
+                                      )}
+                                      <span>
+                                        {chip.isDrift ? `差异 · ${chip.label}` : chip.label}
+                                      </span>
+                                    </span>
+                                  ))}
+                                  {hiddenHarnessCount > 0 && (
+                                    <span className="rounded bg-muted/80 px-1.5 py-0.5 font-medium tabular-nums text-muted-foreground">
+                                      +{hiddenHarnessCount}
+                                    </span>
+                                  )}
+                                  {primaryGroup && (
+                                    <span className="tabular-nums text-muted-foreground">
+                                      共 {grp.locations.length} 处 · {primaryGroup.lineCount} 行
+                                      {primaryGroup.extraFilesCount > 0
+                                        ? ` · ${primaryGroup.extraFilesCount} 个附属文件`
+                                        : ''}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    aria-expanded={isExpanded}
+                                    data-unmanaged-paths-toggle={grp.slug}
+                                    onClick={() => toggleUnmanagedExpanded(grp.slug)}
+                                    className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                                  >
+                                    <span>{isExpanded ? '收起路径' : '查看路径'}</span>
+                                    {isExpanded ? (
+                                      <ChevronUp className="size-3 shrink-0" />
+                                    ) : (
+                                      <ChevronDown className="size-3 shrink-0" />
+                                    )}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {canUpdate && updatableLoc && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={isUpdating}
+                                  onClick={() =>
+                                    void handleUpdateExternalSkill(grp.slug, updatableLoc.dirPath)
+                                  }
+                                  title="拉取外部最新版本"
+                                >
+                                  <RefreshCw
+                                    className={clsx('size-3.5', isUpdating && 'animate-spin')}
+                                    strokeWidth={1.75}
+                                  />
+                                  <span>{isUpdating ? '更新中…' : '更新'}</span>
+                                </Button>
+                              )}
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => openAdoptModal(grp)}
+                              >
+                                {isExternal ? (
+                                  <>
+                                    <Share2 className="size-3.5" strokeWidth={1.8} />
+                                    <span>只读分发</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <ShieldCheck className="size-3.5" strokeWidth={1.8} />
+                                    <span>接入分发</span>
+                                  </>
+                                )}
                               </Button>
-                            )}
-                            <Button variant="outline" size="sm" onClick={() => openAdoptModal(grp)}>
-                              {isExternal ? (
+                            </div>
+                          </div>
+
+                          {isExpanded && grp.locations.length >= 2 && (
+                            <div
+                              data-unmanaged-paths-panel={grp.slug}
+                              className="mt-2.5 space-y-2 rounded-lg border border-border/60 bg-muted/20 p-2.5"
+                            >
+                              {versionGroups.length === 1 && primaryGroup ? (
                                 <>
-                                  <Share2 className="size-3.5" strokeWidth={1.8} />
-                                  <span>只读分发</span>
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                                    <span className="font-medium tabular-nums text-foreground">
+                                      共 {primaryGroup.locations.length} 处一致副本 ·{' '}
+                                      {primaryGroup.lineCount} 行
+                                      {primaryGroup.extraFilesCount > 0
+                                        ? ` · ${primaryGroup.extraFilesCount} 个附属文件`
+                                        : ''}
+                                    </span>
+                                    {primaryGroup.updatedAt && (
+                                      <span className="tabular-nums">
+                                        更新于 {primaryGroup.updatedAt}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                                    {primaryGroup.locations.map((loc) =>
+                                      renderLocationGridItem(loc, false)
+                                    )}
+                                  </div>
                                 </>
                               ) : (
-                                <>
-                                  <ShieldCheck className="size-3.5" strokeWidth={1.8} />
-                                  <span>接入分发</span>
-                                </>
+                                versionGroups.map((ver, idx) => {
+                                  const isDriftVer = idx > 0
+                                  return (
+                                    <div
+                                      key={ver.hash}
+                                      className={clsx(
+                                        'space-y-1.5 rounded-md border p-2',
+                                        isDriftVer
+                                          ? 'border-amber-500/35 bg-amber-500/[0.05]'
+                                          : 'border-border/60 bg-card/40'
+                                      )}
+                                    >
+                                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <Badge tone={isDriftVer ? 'amber' : 'zinc'}>
+                                            {isDriftVer ? `差异版本 ${idx}` : '主版本'}
+                                          </Badge>
+                                          <span className="tabular-nums text-muted-foreground">
+                                            {ver.locations.length} 处副本 · {ver.lineCount} 行
+                                            {ver.extraFilesCount > 0
+                                              ? ` · ${ver.extraFilesCount} 个附属文件`
+                                              : ''}
+                                            {ver.updatedAt ? ` · ${ver.updatedAt}` : ''}
+                                          </span>
+                                        </div>
+                                        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                          #{ver.hash.slice(0, 6)}
+                                        </span>
+                                      </div>
+                                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                                        {ver.locations.map((loc) =>
+                                          renderLocationGridItem(loc, isDriftVer)
+                                        )}
+                                      </div>
+                                    </div>
+                                  )
+                                })
                               )}
-                            </Button>
-                          </div>
+                            </div>
+                          )}
                         </li>
                       )
                     })}
