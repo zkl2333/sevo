@@ -374,7 +374,20 @@ export function DashboardView({
   const skillIssues = rsiReport?.skillIssues ?? []
   const skillDriftCount = skillIssues.filter((i) => i.issueKind === 'drift').length
   const skillOtherIssueCount = skillIssues.filter((i) => i.issueKind !== 'drift').length
-  const healthPendingCount = staleCount + recurCount + skillIssues.length
+  const funnel = rsiReport?.funnel
+  const recentWindowDays = funnel?.recentWindowDays ?? 14
+  const recentExposed = funnel?.recentExposed ?? 0
+  const recentReads = funnel?.recentReads ?? 0
+  const recentReadRatePct =
+    recentExposed > 0 ? Math.min(100, Math.round((recentReads / recentExposed) * 100)) : null
+  const lowReadRescueCount = funnel?.lowReadRescueCount ?? 0
+  const obsVerifiedCount = funnel?.observationVerifiedCount ?? 0
+  const obsRolledBackCount = funnel?.observationRolledBackCount ?? 0
+  const obsPendingCount = funnel?.observationPendingCount ?? 0
+  const obsTotalCount = obsVerifiedCount + obsRolledBackCount + obsPendingCount
+  const postHitRecurCount = funnel?.postHitRecurrenceCount ?? 0
+  const exposedUnreadRecurCount = funnel?.exposedUnreadRecurrenceCount ?? 0
+  const healthPendingCount = staleCount + recurCount + skillIssues.length + lowReadRescueCount
 
   const peers = p2pState?.peers ?? []
   const peerSummary =
@@ -915,7 +928,14 @@ export function DashboardView({
                     {recurCount === 0 ? '0 项未处理' : `${recurCount} 项跟进中`}
                   </div>
                   <p className="mt-0.5 text-[11px] leading-4 text-muted-foreground">
-                    发现重复问题会自动补充规则
+                    {postHitRecurCount > 0 || exposedUnreadRecurCount > 0
+                      ? [
+                          postHitRecurCount > 0 ? `${postHitRecurCount} 项已读复发` : '',
+                          exposedUnreadRecurCount > 0 ? `${exposedUnreadRecurCount} 项未点阅` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')
+                      : '发现重复问题会自动补充规则'}
                   </p>
                 </div>
 
@@ -934,14 +954,33 @@ export function DashboardView({
                 </div>
 
                 <div className="rounded-lg border border-border/70 bg-muted/25 p-3">
-                  <div className="text-[11.5px] font-medium text-muted-foreground">实际使用率</div>
+                  <div className="text-[11.5px] font-medium text-muted-foreground">目录点阅转化</div>
                   <div className="mt-1 text-[14px] font-semibold tabular-nums text-foreground">
-                    {activeNotePct}%
+                    {recentReadRatePct !== null ? `${recentReadRatePct}%` : `${activeNotePct}%`}
                   </div>
-                  <p className="mt-0.5 text-[11px] leading-4 text-muted-foreground">
-                    长期不用的笔记会自动归档
+                  <p className="mt-0.5 text-[11px] leading-4 tabular-nums text-muted-foreground">
+                    {lowReadRescueCount > 0
+                      ? `${lowReadRescueCount} 篇待优化触发词`
+                      : recentReadRatePct !== null
+                        ? `近 ${recentWindowDays} 天点阅 ${recentReads} / ${recentExposed} 场`
+                        : '长期不用的笔记会自动归档'}
                   </p>
                 </div>
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-border/65 pt-2.5 text-[11px] tabular-nums text-muted-foreground">
+                <span>
+                  {recentExposed > 0
+                    ? `近 ${recentWindowDays} 天目录曝光 ${recentExposed} 场 · 点阅 ${recentReads} 次`
+                    : `活跃笔记 ${activeNotePct}% · 累计曝光 ${(funnel?.totalExposed ?? 0).toLocaleString()} 场`}
+                </span>
+                <span>
+                  {obsTotalCount > 0
+                    ? `生效验证 ${obsVerifiedCount} 通过 · ${obsRolledBackCount} 回退${obsPendingCount > 0 ? ` · ${obsPendingCount} 观察中` : ''}`
+                    : lowReadRescueCount > 0
+                      ? `待优化触发词 ${lowReadRescueCount} 篇`
+                      : '近期无待观察变更'}
+                </span>
               </div>
             </CardContent>
           </Card>

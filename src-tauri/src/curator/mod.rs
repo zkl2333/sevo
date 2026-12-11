@@ -243,12 +243,12 @@ pub use triage_and_curate::{
 pub(crate) use triage_and_curate::collect_managed_skills_digest_with_home;
 pub use self_heal::{
     build_bloat_compact_fingerprint, build_duplicate_merge_fingerprint,
-    build_global_scope_fingerprint, build_recurrence_fingerprint,
-    build_repo_or_skill_dup_fingerprint, build_skill_issue_fingerprint,
-    build_stale_anchor_fingerprint, gather_stale_anchor_repo_evidence,
-    is_repo_clean_and_settled_on_default_branch, run_autonomous_rsi_self_heal_pass,
-    run_observation_audit_pass, self_heal_rsi_note, AutoSelfHealPassResult,
-    ObservationAuditPassResult,
+    build_global_scope_fingerprint, build_low_read_rescue_fingerprint,
+    build_recurrence_fingerprint, build_repo_or_skill_dup_fingerprint,
+    build_skill_issue_fingerprint, build_stale_anchor_fingerprint,
+    gather_stale_anchor_repo_evidence, is_repo_clean_and_settled_on_default_branch,
+    run_autonomous_rsi_self_heal_pass, run_observation_audit_pass, self_heal_rsi_note,
+    AutoSelfHealPassResult, ObservationAuditPassResult,
 };
 pub use skills_and_projects::{
     self_heal_rsi_skill, suggest_project_organization, synthesize_workflow_skill,

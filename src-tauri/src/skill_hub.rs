@@ -5870,7 +5870,7 @@ pub fn compute_skill_drift_issues(data_dir: &Path, home: &Path) -> Vec<RsiSkillI
 pub fn compute_skill_rsi_issues(
     data_dir: &Path,
     home: &Path,
-    _store: &SevoStore,
+    store: &SevoStore,
     repo_dirs: &[String],
     recent_clues: &[Clue],
 ) -> Vec<RsiSkillIssueItem> {
@@ -5878,6 +5878,7 @@ pub fn compute_skill_rsi_issues(
     if entries.is_empty() {
         return Vec::new();
     }
+    let meta = load_meta(data_dir);
 
     let mut issues = compute_skill_drift_issues(data_dir, home);
     let mut skill_contents: Vec<(String, String, String, String, BTreeSet<String>)> = Vec::new();
@@ -5969,12 +5970,48 @@ pub fn compute_skill_rsi_issues(
 
         // 3. 流程踩坑复发（仅认快模型语义关联 `related_skill_slug` 或会话直接提及 Skill 标识符的确定性硬证据，杜绝双字滑窗跨领域误报）
         let slug_lower = slug.to_ascii_lowercase();
-        for clue in recent_clues.iter().take(80) {
-            if clue.status != "pending"
-                || clue.triage_status == "dismissed"
-                || clue.triage_status == "dismiss"
-            {
+        let skill_updated_at = meta
+            .workflow_skills
+            .get(&slug)
+            .map(|m| m.updated_at.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fs::metadata(&skill_md)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(|st| {
+                        chrono::DateTime::<Local>::from(st)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+            })
+            .unwrap_or_default();
+        for clue in recent_clues.iter().take(600) {
+            if clue.triage_status == "dismissed" || clue.triage_status == "dismiss" {
                 continue;
+            }
+            if clue.status != "pending" {
+                if !matches!(clue.status.as_str(), "curated" | "dismissed")
+                    || clue.triage_status != "keep"
+                {
+                    continue;
+                }
+                if !crate::store::is_timestamp_strictly_later(
+                    clue.effective_occurred_at(),
+                    &skill_updated_at,
+                ) {
+                    continue;
+                }
+                if let Some(pid) = clue
+                    .proposal_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if store.is_proposal_targeting_skill(pid, &slug) {
+                        continue;
+                    }
+                }
             }
             if matches!(
                 clue.signal_kind.as_str(),

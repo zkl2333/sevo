@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension};
 use crate::collector::{self, CollectorRoots};
 use crate::models::{
     Clue, DismissalFeedbackItem,
-    DropClueInput, IngestState, NoteSummary, RsiDormantNoteItem, RsiHealthReport,
+    DropClueInput, IngestState, NoteSummary, RsiDormantNoteItem, RsiFunnelMetrics, RsiHealthReport,
     RsiRecurringItem, RsiSkillIssueItem, RsiStaleAnchorItem, SanitizeCluesResult,
     SessionNoteContacts, SourceCursor,
 };
@@ -1136,8 +1136,8 @@ impl SevoStore {
             .conn
             .query_row("SELECT COUNT(*) FROM note_session_usage", [], |r| r.get(0))
             .unwrap_or(0);
-        if total > 6000 {
-            let excess = total - 6000;
+        if total > NOTE_SESSION_USAGE_MAX_ROWS {
+            let excess = total - NOTE_SESSION_USAGE_MAX_ROWS;
             self.conn
                 .execute(
                     "DELETE FROM note_session_usage
@@ -2120,6 +2120,148 @@ impl SevoStore {
         (pending_note_ids, pending_skill_slugs, pending_clue_ids)
     }
 
+    pub fn list_recent_kept_non_pending_clues(
+        &self,
+        window_days: i64,
+        limit: usize,
+    ) -> Result<Vec<Clue>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let cutoff = (Local::now() - chrono::Duration::days(window_days.max(1)))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source, canonical_thread_id, project_path, project, signal_kind,
+                        title, summary, anchors_json, snippet, status, proposal_id, created_at,
+                        triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug,
+                        COALESCE(occurred_at, '')
+                 FROM clues
+                 WHERE status IN ('curated', 'dismissed')
+                   AND triage_status = 'keep'
+                   AND COALESCE(NULLIF(TRIM(occurred_at), ''), created_at) >= ?1
+                 ORDER BY COALESCE(NULLIF(TRIM(occurred_at), ''), created_at) DESC, rowid DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("查询近期已处理保留线索失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![cutoff, limit as i64], Self::parse_clue_row)
+            .map_err(|e| format!("映射近期已处理保留线索失败: {e}"))?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| format!("读取近期已处理保留线索失败: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn get_proposal_target(&self, proposal_id: &str) -> Option<(String, String, String)> {
+        let pid = proposal_id.trim();
+        if pid.is_empty() {
+            return None;
+        }
+        self.conn
+            .query_row(
+                "SELECT COALESCE(target_type, 'note'), COALESCE(target_note_id, ''), COALESCE(target_slug, '')
+                 FROM proposals
+                 WHERE id = ?1",
+                params![pid],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .unwrap_or(None)
+    }
+
+    pub fn is_proposal_targeting_skill(&self, proposal_id: &str, slug: &str) -> bool {
+        let target_slug = slug.trim();
+        if target_slug.is_empty() {
+            return false;
+        }
+        self.get_proposal_target(proposal_id)
+            .map(|(target_type, _, p_slug)| {
+                target_type == "skill" && p_slug.trim().eq_ignore_ascii_case(target_slug)
+            })
+            .unwrap_or(false)
+    }
+
+    fn load_auto_heal_fingerprint_set(&self) -> HashSet<String> {
+        let raw = self
+            .get_setting("auto_self_heal_fingerprints_json", "[]")
+            .unwrap_or_else(|_| "[]".to_string());
+        serde_json::from_str::<Vec<String>>(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
+    fn list_low_read_rescue_candidates_with_ctx(
+        &self,
+        pending_note_ids: &HashSet<String>,
+        dismissed_pairs: &HashSet<String>,
+        limit: usize,
+    ) -> Result<Vec<RsiDormantNoteItem>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let auto_heal_fps = self.load_auto_heal_fingerprint_set();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, project, title, updated_at, exposed_count
+                 FROM notes
+                 WHERE scope = 'personal'
+                   AND pinned = 0
+                   AND hit_count = 0
+                   AND exposed_count >= ?1
+                 ORDER BY exposed_count DESC, updated_at ASC",
+            )
+            .map_err(|e| format!("查询待优化触发词候选失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![LOW_READ_RESCUE_EXPOSURE_THRESHOLD], |row| {
+                Ok(RsiDormantNoteItem {
+                    note_id: row.get(0)?,
+                    project: row.get(1)?,
+                    title: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    exposed_count: row.get(4)?,
+                })
+            })
+            .map_err(|e| format!("映射待优化触发词候选失败: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows.flatten() {
+            let id_trimmed = item.note_id.trim();
+            let id_lower = id_trimmed.to_ascii_lowercase();
+            if pending_note_ids.contains(id_trimmed)
+                || dismissed_pairs.contains(&format!("dormant:{id_lower}"))
+                || dismissed_pairs.contains(&format!("low_read_rescue:{id_lower}"))
+                || auto_heal_fps.contains(&format!("trigger_rescue:{id_trimmed}"))
+            {
+                continue;
+            }
+            out.push(item);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_low_read_rescue_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RsiDormantNoteItem>, String> {
+        let (pending_note_ids, _, _) = self.collect_pending_proposal_targets();
+        let dismissed_pairs = self.list_dismissed_rsi_pairs();
+        self.list_low_read_rescue_candidates_with_ctx(&pending_note_ids, &dismissed_pairs, limit)
+    }
+
     /// 显式刷新知识库健康与自进化持久化诊断表 `rsi_diagnostics`（仅检查确定性路径锚点、复发线索与 Skill 非漂移问题）
     pub fn refresh_rsi_diagnostics(&self) -> Result<RsiHealthReport, String> {
         let summaries = self.search_notes(None, Some("personal"), None)?;
@@ -2219,7 +2361,7 @@ impl SevoStore {
             }
         }
 
-        // 2. 同类踩坑复发检测 + 三级因果状态归因（先静默规范清洗存量待处理线索）
+        // 2. 同类踩坑复发检测 + 三级因果状态归因（仅对存量 pending 线索执行静默规范清洗，同时补扫近 14 天已处理 keep 线索）
         let clue_contacts_map = self.load_all_clue_session_contacts();
         let mut pending_clues = self.list_clues(Some("pending"))?;
         if !pending_clues.is_empty() {
@@ -2231,7 +2373,35 @@ impl SevoStore {
                 let _ = self.sanitize_existing_clues();
                 pending_clues = self.list_clues(Some("pending"))?;
             }
+        }
+        let recent_kept_clues =
+            self.list_recent_kept_non_pending_clues(RSI_FUNNEL_WINDOW_DAYS as i64, 200)?;
 
+        let mut candidate_clues: Vec<Clue> = Vec::with_capacity(
+            pending_clues.len().min(400) + recent_kept_clues.len(),
+        );
+        let mut seen_candidate_ids: HashSet<String> = HashSet::new();
+        for clue in pending_clues.into_iter().take(400) {
+            if seen_candidate_ids.insert(clue.id.clone()) {
+                candidate_clues.push(clue);
+            }
+        }
+        let mut proposal_targets: HashMap<String, (String, String, String)> = HashMap::new();
+        for clue in recent_kept_clues {
+            if let Some(pid) = clue.proposal_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                if !proposal_targets.contains_key(pid) {
+                    if let Some(target) = self.get_proposal_target(pid) {
+                        proposal_targets.insert(pid.to_string(), target);
+                    }
+                }
+            }
+            if seen_candidate_ids.insert(clue.id.clone()) {
+                candidate_clues.push(clue);
+            }
+        }
+
+        if !candidate_clues.is_empty() {
             let mut note_cache: HashMap<String, Vec<(String, String, String, String)>> =
                 HashMap::new();
             let load_notes = |project: &str,
@@ -2264,7 +2434,7 @@ impl SevoStore {
 
             let mut seen_pair: HashSet<(String, String)> = HashSet::new();
             let mut rec_count = 0usize;
-            for clue in pending_clues.iter().take(400) {
+            for clue in &candidate_clues {
                 if matches!(
                     clue.signal_kind.as_str(),
                     "外部记忆" | "仓库规则" | "全局规则" | "记忆规则"
@@ -2419,6 +2589,27 @@ impl SevoStore {
                 };
 
                 if let Some((note_id, note_title, mut reason, high_confidence_match)) = matched_note {
+                    let meta = note_meta.get(&note_id).copied();
+                    if clue.status != "pending" {
+                        let note_updated_at = meta.map(|m| m.updated_at.as_str()).unwrap_or("");
+                        if !is_timestamp_strictly_later(clue.effective_occurred_at(), note_updated_at)
+                        {
+                            continue;
+                        }
+                        if let Some(pid) = clue
+                            .proposal_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some((target_type, target_note_id, _)) = proposal_targets.get(pid)
+                            {
+                                if target_type != "skill" && target_note_id.trim() == note_id {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     if dismissed_pairs
                         .contains(&format!("{}:{}", clue.id, note_id.to_ascii_lowercase()))
                     {
@@ -2427,7 +2618,6 @@ impl SevoStore {
                     if !seen_pair.insert((clue.id.clone(), note_id.clone())) {
                         continue;
                     }
-                    let meta = note_meta.get(&note_id).copied();
                     let note_hit_count = meta.map(|m| m.hit_count).unwrap_or(0);
                     let note_pinned = meta.map(|m| m.pinned).unwrap_or(false);
                     let target_version = meta.map(|m| m.version).unwrap_or(0);
@@ -2440,7 +2630,7 @@ impl SevoStore {
                             .map(|m| {
                                 m.pinned
                                     && high_confidence_match
-                                    && clue.created_at.as_str() >= m.updated_at.as_str()
+                                    && clue.effective_occurred_at() >= m.updated_at.as_str()
                             })
                             .unwrap_or(false);
 
@@ -2515,7 +2705,7 @@ impl SevoStore {
             &home_dir,
             self,
             &all_repo_dirs,
-            &pending_clues,
+            &candidate_clues,
         );
         for item in skill_issues {
             if item.issue_kind == "drift" {
@@ -2642,14 +2832,15 @@ impl SevoStore {
             }
         }
 
-        let mut active_pending_clues: HashSet<String> = HashSet::new();
-        if let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT id FROM clues WHERE status = 'pending'")
-        {
+        let mut active_diag_clues: HashSet<String> = HashSet::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id FROM clues
+             WHERE status = 'pending'
+                OR (status IN ('curated', 'dismissed') AND triage_status = 'keep')",
+        ) {
             if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
                 for cid in rows.flatten() {
-                    active_pending_clues.insert(cid);
+                    active_diag_clues.insert(cid);
                 }
             }
         }
@@ -2688,7 +2879,7 @@ impl SevoStore {
                 let (diag_kind, target_id, target_version, related_clue_id, payload_json) = row;
                 let clue_trimmed = related_clue_id.trim();
                 if !clue_trimmed.is_empty()
-                    && (!active_pending_clues.contains(clue_trimmed)
+                    && (!active_diag_clues.contains(clue_trimmed)
                         || pending_clue_ids.contains(clue_trimmed))
                 {
                     continue;
@@ -2826,6 +3017,113 @@ impl SevoStore {
             &home_dir,
         ));
 
+        // 确定性实时漏斗统计（O(1) SQLite 聚合）
+        let (total_exposed, total_reads): (u32, u32) = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(exposed_count), 0), COALESCE(SUM(hit_count), 0)
+                 FROM notes
+                 WHERE scope = 'personal' AND pinned = 0",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as u32,
+                        row.get::<_, i64>(1)?.max(0) as u32,
+                    ))
+                },
+            )
+            .unwrap_or((0, 0));
+
+        let cutoff_14d = (Local::now() - chrono::Duration::days(RSI_FUNNEL_WINDOW_DAYS as i64))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let (recent_exposed, recent_reads): (u32, u32) = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN event_kind = 'expose' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN event_kind = 'read' THEN 1 ELSE 0 END), 0)
+                 FROM note_session_usage
+                 WHERE created_at >= ?1",
+                params![cutoff_14d],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as u32,
+                        row.get::<_, i64>(1)?.max(0) as u32,
+                    ))
+                },
+            )
+            .unwrap_or((0, 0));
+
+        let mut post_hit_recurrence_count = 0u32;
+        let mut exposed_unread_recurrence_count = 0u32;
+        let mut recall_miss_recurrence_count = 0u32;
+        for item in &recurring_pitfalls {
+            match item.recurrence_kind.as_str() {
+                "post_hit_recurrence" => post_hit_recurrence_count += 1,
+                "exposed_unread" => exposed_unread_recurrence_count += 1,
+                _ => recall_miss_recurrence_count += 1,
+            }
+        }
+
+        let low_read_rescue_count = self
+            .list_low_read_rescue_candidates_with_ctx(&pending_note_ids, &dismissed_pairs, usize::MAX)
+            .map(|list| list.len() as u32)
+            .unwrap_or(0);
+
+        let (observation_verified_count, observation_rolled_back_count, observation_pending_count): (
+            u32,
+            u32,
+            u32,
+        ) = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN observation_status = 'verified' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN observation_status IN ('auto_rolled_back', 'rolled_back') THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN observation_status = 'observing' THEN 1 ELSE 0 END), 0)
+                 FROM proposals",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as u32,
+                        row.get::<_, i64>(1)?.max(0) as u32,
+                        row.get::<_, i64>(2)?.max(0) as u32,
+                    ))
+                },
+            )
+            .unwrap_or((0, 0, 0));
+
+        let weakest_stage = if post_hit_recurrence_count > 0 {
+            "post_hit_recurrence"
+        } else if exposed_unread_recurrence_count > 0 {
+            "exposed_unread"
+        } else if low_read_rescue_count > 0
+            || (recent_exposed >= LOW_READ_RESCUE_EXPOSURE_THRESHOLD
+                && recent_reads.saturating_mul(100) < recent_exposed.saturating_mul(10))
+        {
+            "low_read_rate"
+        } else if !stale_anchors.is_empty() {
+            "stale_anchors"
+        } else {
+            "healthy"
+        }
+        .to_string();
+
+        let funnel = RsiFunnelMetrics {
+            total_exposed,
+            total_reads,
+            recent_window_days: RSI_FUNNEL_WINDOW_DAYS,
+            recent_exposed,
+            recent_reads,
+            post_hit_recurrence_count,
+            exposed_unread_recurrence_count,
+            recall_miss_recurrence_count,
+            low_read_rescue_count,
+            observation_verified_count,
+            observation_rolled_back_count,
+            observation_pending_count,
+            weakest_stage,
+        };
+
         Ok(RsiHealthReport {
             checked_at: last_checked_at,
             total_notes,
@@ -2837,6 +3135,7 @@ impl SevoStore {
             recurring_pitfalls,
             dormant_notes,
             skill_issues,
+            funnel,
         })
     }
 

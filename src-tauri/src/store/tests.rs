@@ -6497,3 +6497,483 @@
         assert_eq!(requeued_item.tone, "info");
         assert!(requeued_item.detail.contains("待提炼队列"));
     }
+
+    #[test]
+    fn test_refresh_rsi_diagnostics_captures_recent_kept_non_pending_recurrences_with_causal_gates() {
+        let tmp = TempDirGuard::new("rsi-non-pending-recurrence");
+        let data_dir = tmp.path.join("sevo-data");
+        let home_dir = tmp.path.join("home");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let store = SevoStore::open_with_home(data_dir.clone(), home_dir).expect("open store");
+
+        let note = store
+            .create_note(
+                "sevo",
+                "异步锁释放顺序规范",
+                "# 异步锁释放顺序规范\n\n- 禁止跨 await 持有 `MutexGuard`。\n",
+            )
+            .expect("create note");
+        let other_note = store
+            .create_note(
+                "sevo",
+                "其他笔记",
+                "# 其他笔记\n\n- 仅作对照组。\n",
+            )
+            .expect("create other note");
+
+        let days_ago = |d: i64| {
+            (Local::now() - chrono::Duration::days(d))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        };
+        let ts_3d = days_ago(3);
+        let ts_1d = days_ago(1);
+        let ts_5d = days_ago(5);
+        let ts_20d = days_ago(20);
+
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET updated_at = ?1 WHERE id = ?2",
+                params![ts_3d, note.id],
+            )
+            .expect("set note updated_at");
+
+        // Prepare a managed workflow skill whose updated_at is 3 days ago
+        let skill_dir = data_dir.join("skills").join("deploy-check");
+        fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: deploy-check\ndescription: \"发布前检查流程\"\n---\n# deploy-check\n",
+        )
+        .expect("write skill");
+        fs::write(
+            data_dir.join("skill_hub_meta.json"),
+            serde_json::json!({
+                "workflowSkills": {
+                    "deploy-check": {
+                        "enabled": true,
+                        "updatedAt": ts_3d
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write skill meta");
+
+        // Proposals:
+        // - prop-source-note targets `note.id` (must exclude its source clue)
+        // - prop-other-note targets `other_note.id` (clue curated into another note still counts as recurrence on `note.id`)
+        // - prop-source-skill targets `deploy-check` skill (must exclude its source clue)
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, target_type, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, status, created_at)
+                 VALUES
+                   ('prop-source-note', '修正', 'note', '源提案', 'sevo', ?1, '', '', '', '', '', 'approved', ?2),
+                   ('prop-other-note', '修正', 'note', '他笔记提案', 'sevo', ?3, '', '', '', '', '', 'approved', ?2),
+                   ('prop-source-skill', '修正', 'skill', '源 Skill 提案', 'sevo', '', 'deploy-check', '', '', '', '', 'approved', ?2)",
+                params![note.id, ts_1d, other_note.id],
+            )
+            .expect("insert proposals");
+
+        // 1. Curated (keep) 1d ago -> after note.updated_at (3d), proposal targets OTHER note -> MUST detect
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES ('clue-curated-hit', 'tspace', 's-1', '', 'sevo', '踩坑排障', '再次跨 await 持锁死锁', '异步锁问题复发', '[\"src/lock.rs\"]', '', 'curated', 'prop-other-note', ?1, ?1, 'keep', 4, '同一异步锁死锁机制', ?2, '')",
+                params![ts_1d, note.id],
+            )
+            .expect("insert clue-curated-hit");
+
+        // 2. Dismissed (keep) 1d ago -> after note.updated_at (3d) -> MUST detect
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES ('clue-dismissed-keep-hit', 'tspace', 's-2', '', 'sevo', '用户纠正', '锁释放顺序再次被纠正', '再次触发同类纠偏', '[\"src/lock.rs\"]', '', 'dismissed', NULL, ?1, ?1, 'keep', 4, '同类锁释放顺序复发', ?2, '')",
+                params![ts_1d, note.id],
+            )
+            .expect("insert clue-dismissed-keep-hit");
+
+        // 3. Curated (keep) 1d ago BUT proposal_id targets `note.id` itself (source clue) -> MUST exclude
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES ('clue-source-excluded', 'tspace', 's-3', '', 'sevo', '用户纠正', '产出原笔记的源线索', '本身就是该笔记来源', '[\"src/lock.rs\"]', '', 'curated', 'prop-source-note', ?1, ?1, 'keep', 4, '源线索', ?2, '')",
+                params![ts_1d, note.id],
+            )
+            .expect("insert clue-source-excluded");
+
+        // 4. Curated (keep) 5d ago -> BEFORE note.updated_at (3d) -> MUST exclude
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES ('clue-older-than-note', 'tspace', 's-4', '', 'sevo', '踩坑排障', '笔记更新前的旧坑', '已修订过不应再告警', '[\"src/lock.rs\"]', '', 'curated', NULL, ?1, ?1, 'keep', 4, '旧坑', ?2, '')",
+                params![ts_5d, note.id],
+            )
+            .expect("insert clue-older-than-note");
+
+        // 5. Dismissed (keep) 20d ago -> outside 14-day window -> MUST exclude
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES ('clue-outside-window', 'tspace', 's-5', '', 'sevo', '踩坑排障', '20天前的超窗旧线索', '超过14天窗口', '[\"src/lock.rs\"]', '', 'dismissed', NULL, ?1, ?1, 'keep', 4, '超窗', ?2, '')",
+                params![ts_20d, note.id],
+            )
+            .expect("insert clue-outside-window");
+
+        // 6. Dismissed (triage_status = 'dismissed') 1d ago -> noise -> MUST exclude
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES ('clue-triage-dismissed', 'tspace', 's-6', '', 'sevo', '踩坑排障', '初筛已忽略杂音', '杂音', '[\"src/lock.rs\"]', '', 'dismissed', NULL, ?1, ?1, 'dismissed', 0, '杂音', ?2, '')",
+                params![ts_1d, note.id],
+            )
+            .expect("insert clue-triage-dismissed");
+
+        // 7. Curated (keep) 1d ago targeting skill `deploy-check` (source proposal -> MUST exclude)
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES ('clue-skill-source', 'tspace', 's-7', '', 'sevo', '用户纠正', 'deploy-check 源线索', '产出该 Skill 修订的线索', '[]', '', 'curated', 'prop-source-skill', ?1, ?1, 'keep', 4, '源线索', '', 'deploy-check')",
+                params![ts_1d],
+            )
+            .expect("insert clue-skill-source");
+
+        // 8. Dismissed (keep) 1d ago targeting skill `deploy-check` (after skill.updated_at -> MUST detect)
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES ('clue-skill-recur', 'tspace', 's-8', '', 'sevo', '用户纠正', 'deploy-check 再次遗漏校验', '流程复发', '[]', '', 'dismissed', NULL, ?1, ?1, 'keep', 4, '流程再次缺步', '', 'deploy-check')",
+                params![ts_1d],
+            )
+            .expect("insert clue-skill-recur");
+
+        // Even with ZERO pending clues, refresh_rsi_diagnostics must find the 2 valid note recurrences and 1 valid skill recurrence
+        assert!(store.list_clues(Some("pending")).unwrap().is_empty());
+        let report = store.refresh_rsi_diagnostics().expect("refresh rsi");
+        let rec_ids: Vec<&str> = report
+            .recurring_pitfalls
+            .iter()
+            .map(|r| r.clue_id.as_str())
+            .collect();
+        assert!(rec_ids.contains(&"clue-curated-hit"), "got: {:?}", rec_ids);
+        assert!(
+            rec_ids.contains(&"clue-dismissed-keep-hit"),
+            "got: {:?}",
+            rec_ids
+        );
+        assert!(
+            !rec_ids.contains(&"clue-source-excluded"),
+            "source clue must be excluded: {:?}",
+            rec_ids
+        );
+        assert!(
+            !rec_ids.contains(&"clue-older-than-note"),
+            "clue older than note.updated_at must be excluded: {:?}",
+            rec_ids
+        );
+        assert!(
+            !rec_ids.contains(&"clue-outside-window"),
+            "clue older than 14d must be excluded: {:?}",
+            rec_ids
+        );
+        assert!(
+            !rec_ids.contains(&"clue-triage-dismissed"),
+            "triage dismissed clue must be excluded: {:?}",
+            rec_ids
+        );
+
+        let skill_clue_ids: Vec<&str> = report
+            .skill_issues
+            .iter()
+            .filter(|s| s.issue_kind == "post_use_correction" && s.slug == "deploy-check")
+            .map(|s| s.related_clue_id.as_str())
+            .collect();
+        assert_eq!(skill_clue_ids, vec!["clue-skill-recur"]);
+
+        // O(1) cached read must preserve the non-pending recurrences
+        let cached = store.get_rsi_health_report().expect("cached read");
+        assert_eq!(cached.recurring_pitfalls.len(), 2);
+
+        // Once the target note is updated (new version & updated_at = now > 1d ago),
+        // both O(1) read and refreshed diagnostics must clear those recurrences.
+        store
+            .save_note(
+                &note.id,
+                "异步锁释放顺序规范",
+                "# 异步锁释放顺序规范\n\n- 禁止跨 await 持有 `MutexGuard`，需在进入异步前显式 drop。\n",
+                None,
+            )
+            .expect("update note");
+        assert!(store.get_rsi_health_report().unwrap().recurring_pitfalls.is_empty());
+        assert!(store.refresh_rsi_diagnostics().unwrap().recurring_pitfalls.is_empty());
+    }
+
+    #[test]
+    fn test_low_read_rescue_candidate_selection_and_single_shot_fingerprint_then_dormant() {
+        let tmp = TempDirGuard::new("low-read-rescue-selection");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let note_low = store
+            .create_note("sevo", "刚达标候选", "# 刚达标候选\n\n- 经验 A。\n")
+            .expect("create note_low");
+        let note_high = store
+            .create_note("sevo", "高曝光沉睡候选", "# 高曝光沉睡候选\n\n- 经验 B。\n")
+            .expect("create note_high");
+        let note_pinned = store
+            .create_note("sevo", "置顶笔记", "# 置顶笔记\n\n- 置顶规则。\n")
+            .expect("create note_pinned");
+        store.toggle_note_pin(&note_pinned.id, true).expect("pin");
+
+        // Set exposures: note_low = 11 (below 12), note_high = 25 (dormant threshold), note_pinned = 20
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 11 WHERE id = ?1",
+                params![note_low.id],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = ?1 WHERE id = ?2",
+                params![DORMANT_EXPOSURE_THRESHOLD, note_high.id],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 20 WHERE id = ?1",
+                params![note_pinned.id],
+            )
+            .unwrap();
+
+        let cands1 = store.list_low_read_rescue_candidates(10).expect("list cands 1");
+        assert_eq!(cands1.len(), 1);
+        assert_eq!(cands1[0].note_id, note_high.id);
+
+        // Raise note_low to 12 (= LOW_READ_RESCUE_EXPOSURE_THRESHOLD) -> both appear, high first
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = ?1 WHERE id = ?2",
+                params![LOW_READ_RESCUE_EXPOSURE_THRESHOLD, note_low.id],
+            )
+            .unwrap();
+        let cands2 = store.list_low_read_rescue_candidates(10).expect("list cands 2");
+        assert_eq!(cands2.len(), 2);
+        assert_eq!(cands2[0].note_id, note_high.id);
+        assert_eq!(cands2[1].note_id, note_low.id);
+
+        // Consuming single-shot fingerprint `trigger_rescue:<id>` removes note_high from rescue queue permanently
+        // (even after clear_note_auto_heal_fingerprints!), while note_high remains in dormant_notes.
+        store.record_auto_heal_fingerprint(&format!("trigger_rescue:{}", note_high.id));
+        store.clear_note_auto_heal_fingerprints(&note_high.id);
+        let cands3 = store.list_low_read_rescue_candidates(10).expect("list cands 3");
+        assert_eq!(cands3.len(), 1);
+        assert_eq!(cands3[0].note_id, note_low.id);
+
+        let report = store.refresh_rsi_diagnostics().expect("refresh rsi");
+        assert_eq!(report.funnel.low_read_rescue_count, 1);
+        assert!(
+            report.dormant_notes.iter().any(|d| d.note_id == note_high.id),
+            "note_high (>=25 exposures, already rescued once) must enter dormant_notes"
+        );
+
+        // Dismissing low_read_rescue:<id> excludes note_low
+        store
+            .record_dismissed_rsi_pair(&format!("low_read_rescue:{}", note_low.id.to_ascii_lowercase()))
+            .expect("dismiss rescue");
+        assert!(store.list_low_read_rescue_candidates(10).unwrap().is_empty());
+        let report_after = store.get_rsi_health_report().expect("report after dismiss");
+        assert_eq!(report_after.funnel.low_read_rescue_count, 0);
+    }
+
+    #[test]
+    fn test_rsi_health_report_funnel_metrics_and_weakest_stage_priority() {
+        let tmp = TempDirGuard::new("rsi-funnel-metrics");
+        let repo_dir = tmp.path.join("funnel-repo");
+        fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+        let live_file = repo_dir.join("src/mod.rs");
+        fs::write(&live_file, "pub fn ok() {}\n").expect("write mod.rs");
+
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        store
+            .add_project_path("funnel-repo", &repo_dir.to_string_lossy())
+            .expect("bind repo");
+
+        let note = store
+            .create_note(
+                "funnel-repo",
+                "接口重试规则",
+                "# 接口重试规则\n\n- 入口位于 `src/mod.rs`。\n",
+            )
+            .expect("create note");
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 10, hit_count = 4 WHERE id = ?1",
+                params![note.id],
+            )
+            .unwrap();
+
+        let recent_ts = (Local::now() - chrono::Duration::days(2))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let old_ts = (Local::now() - chrono::Duration::days(20))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        store
+            .conn
+            .execute(
+                "INSERT INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                 VALUES
+                   ('s1', ?1, 'expose', '', ?2),
+                   ('s2', ?1, 'expose', '', ?2),
+                   ('s3', ?1, 'expose', '', ?2),
+                   ('s1', ?1, 'read', '', ?2),
+                   ('s-old', ?1, 'expose', '', ?3),
+                   ('s-old', ?1, 'read', '', ?3)",
+                params![note.id, recent_ts, old_ts],
+            )
+            .expect("insert usage rows");
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO proposals (id, kind, target_type, title, project, target_note_id, target_slug, source_context, before_text, after_text, compact_after_text, status, created_at, observation_status)
+                 VALUES
+                   ('p-ver-1', '修正', 'note', '已验证1', 'funnel-repo', ?1, '', '', '', '', '', 'approved', ?2, 'verified'),
+                   ('p-ver-2', '修正', 'note', '已验证2', 'funnel-repo', ?1, '', '', '', '', '', 'approved', ?2, 'verified'),
+                   ('p-rb-1', '修正', 'note', '自动回退1', 'funnel-repo', ?1, '', '', '', '', '', 'undone', ?2, 'auto_rolled_back'),
+                   ('p-obs-1', '修正', 'note', '观察中1', 'funnel-repo', ?1, '', '', '', '', '', 'approved', ?2, 'observing')",
+                params![note.id, recent_ts],
+            )
+            .expect("insert observation proposals");
+
+        // 1. Healthy baseline
+        let r_healthy = store.refresh_rsi_diagnostics().expect("healthy report");
+        assert_eq!(r_healthy.funnel.total_exposed, 10);
+        assert_eq!(r_healthy.funnel.total_reads, 4);
+        assert_eq!(r_healthy.funnel.recent_window_days, 14);
+        assert_eq!(r_healthy.funnel.recent_exposed, 3);
+        assert_eq!(r_healthy.funnel.recent_reads, 1);
+        assert_eq!(r_healthy.funnel.observation_verified_count, 2);
+        assert_eq!(r_healthy.funnel.observation_rolled_back_count, 1);
+        assert_eq!(r_healthy.funnel.observation_pending_count, 1);
+        assert_eq!(r_healthy.funnel.weakest_stage, "healthy");
+
+        // 2. Stale anchor -> weakest_stage = "stale_anchors"
+        fs::remove_file(&live_file).expect("remove mod.rs");
+        let r_stale = store.refresh_rsi_diagnostics().expect("stale report");
+        assert_eq!(r_stale.funnel.weakest_stage, "stale_anchors");
+
+        // 3. Add a low_read_rescue candidate -> overrides stale_anchors -> "low_read_rate"
+        let note_low = store
+            .create_note("funnel-repo", "零点阅笔记", "# 零点阅笔记\n\n- 待优化触发词。\n")
+            .expect("create note_low");
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 14, hit_count = 0 WHERE id = ?1",
+                params![note_low.id],
+            )
+            .unwrap();
+        let r_low = store.get_rsi_health_report().expect("low read report");
+        assert_eq!(r_low.funnel.low_read_rescue_count, 1);
+        assert_eq!(r_low.funnel.weakest_stage, "low_read_rate");
+
+        // 4. Add exposed_unread recurrence -> overrides low_read_rate -> "exposed_unread"
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES ('c-eu', 'tspace', 'sess-eu', '', 'funnel-repo', '踩坑排障', '未点阅复发', '摘要', '[]', '', 'pending', NULL, ?1, ?1, 'keep', 4, '目录已展示未点阅', ?2, '')",
+                params![recent_ts, note.id],
+            )
+            .unwrap();
+        store
+            .record_clue_session_contacts(
+                "c-eu",
+                &SessionNoteContacts {
+                    pinned_ids: vec![],
+                    read_ids: vec![],
+                    exposed_unread_ids: vec![note.id.clone()],
+                },
+            )
+            .unwrap();
+        let r_eu = store.refresh_rsi_diagnostics().expect("exposed unread report");
+        assert_eq!(r_eu.funnel.exposed_unread_recurrence_count, 1);
+        assert_eq!(r_eu.funnel.weakest_stage, "exposed_unread");
+
+        // 5. Add post_hit_recurrence -> highest priority -> "post_hit_recurrence"
+        store
+            .conn
+            .execute(
+                "INSERT INTO clues (id, source, canonical_thread_id, project_path, project, signal_kind, title, summary, anchors_json, snippet, status, proposal_id, created_at, occurred_at, triage_status, triage_priority, triage_reason, related_note_id, related_skill_slug)
+                 VALUES ('c-ph', 'tspace', 'sess-ph', '', 'funnel-repo', '用户纠正', '读过仍复发', '摘要', '[]', '', 'pending', NULL, ?1, ?1, 'keep', 5, '已读仍复发', ?2, '')",
+                params![recent_ts, note.id],
+            )
+            .unwrap();
+        store
+            .record_clue_session_contacts(
+                "c-ph",
+                &SessionNoteContacts {
+                    pinned_ids: vec![],
+                    read_ids: vec![note.id.clone()],
+                    exposed_unread_ids: vec![],
+                },
+            )
+            .unwrap();
+        let r_ph = store.refresh_rsi_diagnostics().expect("post hit report");
+        assert_eq!(r_ph.funnel.post_hit_recurrence_count, 1);
+        assert_eq!(r_ph.funnel.weakest_stage, "post_hit_recurrence");
+    }
+
+    #[test]
+    fn test_note_session_usage_max_rows_constant_preserves_history_beyond_old_cap() {
+        assert_eq!(NOTE_SESSION_USAGE_MAX_ROWS, 50_000);
+        let tmp = TempDirGuard::new("usage-max-rows");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let note = store
+            .create_note("sevo", "高频笔记", "# 高频笔记\n\n- 正文。\n")
+            .expect("create note");
+
+        let now = now_str();
+        {
+            let tx = store.conn.unchecked_transaction().expect("begin tx");
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO note_session_usage (session_id, note_id, event_kind, cwd, created_at)
+                         VALUES (?1, ?2, 'expose', '', ?3)",
+                    )
+                    .expect("prepare");
+                for idx in 0..6100 {
+                    stmt.execute(params![format!("sess-{idx}"), note.id, now])
+                        .expect("insert usage");
+                }
+            }
+            tx.commit().expect("commit");
+        }
+
+        // Trigger trim via a new exposure -> 6101 rows is well under 50,000, none must be dropped
+        let added = store
+            .record_session_note_exposures("sess-6100", "", std::slice::from_ref(&note.id))
+            .expect("record exposure");
+        assert_eq!(added, 1);
+        let count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM note_session_usage", [], |r| r.get(0))
+            .expect("count usage");
+        assert_eq!(count, 6101);
+    }

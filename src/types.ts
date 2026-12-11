@@ -468,6 +468,30 @@ export interface RsiDormantNoteItem {
   exposedCount?: number
 }
 
+export type RsiWeakestStage =
+  | 'post_hit_recurrence'
+  | 'exposed_unread'
+  | 'low_read_rate'
+  | 'stale_anchors'
+  | 'healthy'
+  | string
+
+export interface RsiFunnelMetrics {
+  totalExposed: number
+  totalReads: number
+  recentWindowDays: number
+  recentExposed: number
+  recentReads: number
+  postHitRecurrenceCount: number
+  exposedUnreadRecurrenceCount: number
+  recallMissRecurrenceCount: number
+  lowReadRescueCount: number
+  observationVerifiedCount: number
+  observationRolledBackCount: number
+  observationPendingCount: number
+  weakestStage: RsiWeakestStage
+}
+
 export interface RsiHealthReport {
   checkedAt: string
   totalNotes: number
@@ -479,6 +503,7 @@ export interface RsiHealthReport {
   recurringPitfalls: RsiRecurringItem[]
   dormantNotes: RsiDormantNoteItem[]
   skillIssues?: RsiSkillIssueItem[]
+  funnel?: RsiFunnelMetrics
 }
 
 export interface RsiSkillIssueItem {
