@@ -1,27 +1,43 @@
 # Sevo
 
-本地优先的 **AI 编程自进化系统（Autonomous RSI）**，基于 Tauri 2、Rust、React 19、TypeScript 与 Tailwind CSS v4 构建。
+Sevo 是我自己在日常开发中使用的本地优先 AI 编程工具，也是我对递归自我改进（Recursive Self-Improvement，RSI）的一次实践。
 
-Sevo 连接本机各类编程 Harness（Claude Code、Codex、Antigravity、Cursor、OpenCode 等），在日常开发会话中自动采集踩坑与纠偏信号，对笔记与工作流 `Skills` 执行提炼、去重、效用验证与过时淘汰，通过分层按需注入与负反馈回滚形成零人工值守的经验进化闭环。工程与架构准则见 [AGENTS.md](./AGENTS.md)。
+我经常在 Claude Code、Codex 等编程工具之间切换。上一个会话里刚纠正过的问题，换个工具或开个新会话，又得从头解释。比如每次发版前，我都得提醒 AI 这个项目有哪些检查不能漏。我做 Sevo，就是想少重复这些话。
 
-## 核心能力
+> **欢迎下载体验，也欢迎反馈。Sevo 还不是成熟软件。** 我会根据自己的实际需要持续调整功能和工作流程。初次使用时，建议先选一个熟悉的项目，选择「先经我确认」，看看 Sevo 会保留和修改哪些内容。
 
-- **多源会话采集**：增量解析本机各 Harness 会话中的纠偏与排障转折信号，支持跨端去重，并自动隔离内部提炼进程防止循环采集。
-- **自主提炼与健康清理**：结合关联仓库的 `AGENTS.md`、`Skills` 与真实代码符号自动归并、精简或清理过时经验；所有自动变更均留存前序快照，支持一键撤回或负反馈回滚。
-- **分层按需注入与效用统计**：`SessionStart` 仅注入精简常驻底线与前置动作型按需目录，由模型按需调用 `sevo_read` / `sevo_recall` 读取全文，并按独立会话去重统计曝光与真实点阅。
-- **Skills 托管与加密直连同步**：统一托管工作流 `Skills` 并分发至本机各 Harness，支持多设备间端到端加密直连（E2EE）同步。
+[下载 macOS 或 Windows 版本](https://github.com/zkl2333/sevo/releases/latest) · [更新日志](./CHANGELOG.md) · [反馈问题](https://github.com/zkl2333/sevo/issues)
 
-## 目录结构
+## 我想用 Sevo 验证什么
 
-- `src/`：桌面端前端界面（总览、记录与待处理、知识库、Skills、Harness 接入、同步与共享、设置）
-- `src-tauri/`：Rust 后端、SQLite FTS5 存储、采集与提炼引擎、集成门禁测试及独立 MCP 可执行文件 `sevo-mcp`
-- 本地数据目录（默认 `~/.sevo`，可通过 `SEVO_DATA_DIR` 覆盖）：`personal/`（个人笔记）、`team/`（项目共享只读副本）、`sevo.db`（SQLite 索引与状态）
+**如果同一个问题再次出现，工具能不能找出上次的经验为什么没起作用，再改进它？**
 
-## 环境准备
+以发版前漏做检查为例，Sevo 可以从纠正记录中整理出一条笔记，在下一次准备发版时供 AI 查阅。如果笔记出现在目录里却没人读，可能需要写清楚什么时候该看。如果 AI 读过仍然漏做，就值得把检查步骤整理成可复用的 Skill。
 
-需要已安装 Node.js、pnpm 以及 Rust 工具链（`rustup` / `cargo`）。
+这里的 RSI 发生在编程工作流里。Sevo 调整的是笔记、Skills 和提供经验的方式，不涉及训练底层模型。我关心的是后续同类任务里还要不要反复提醒。让这套过程逐渐减少对人工维护的依赖，是我还在探索的目标。
 
-## 本地开发与校验
+## Sevo 现在能做什么
+
+- 从本机已接入的编程工具（Harness）中读取会话记录，整理可复用的项目约定和排障经验。
+- 在会话开始时提供少量常用规则和笔记目录。AI 可以通过 `sevo_read` 或 `sevo_recall` 按需查阅详情。
+- 按会话记录笔记是否出现在目录中、是否被查阅，结合后续纠正记录评估改动，支持撤回和自动回滚。
+- 集中管理多个 Harness 使用的 Skills，通过加密直连 (E2EE) 在自己的设备间同步。
+
+## 开发说明
+
+Sevo 基于 Tauri 2、Rust、React 19、TypeScript 和 Tailwind CSS v4 构建。工程与架构约定见 [AGENTS.md](./AGENTS.md)。
+
+### 目录结构
+
+- `src/` 包含桌面端界面。
+- `src-tauri/` 包含 Rust 后端、SQLite FTS5 索引、会话采集与整理逻辑、集成测试和独立的 MCP 程序 `sevo-mcp`。
+- `site/` 包含项目介绍和下载页面。
+
+本地数据默认保存在 `~/.sevo`，可通过 `SEVO_DATA_DIR` 指定其他目录。其中 `personal/` 保存个人笔记，`team/` 保存项目共享只读副本，`sevo.db` 保存索引与运行状态。
+
+### 本地开发与校验
+
+请先安装 Node.js、pnpm 和 Rust 工具链。
 
 ```sh
 pnpm install
