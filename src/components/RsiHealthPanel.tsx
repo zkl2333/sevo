@@ -105,6 +105,34 @@ export function RsiHealthPanel({
           {report ? (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
               <span>累计点阅 {report.totalHits} 次</span>
+              {report.funnel && report.funnel.recentExposed > 0 && (
+                <>
+                  <span className="text-border">·</span>
+                  <span>
+                    近 {report.funnel.recentWindowDays} 天点阅 {report.funnel.recentReads}/
+                    {report.funnel.recentExposed}
+                  </span>
+                </>
+              )}
+              {report.funnel && report.funnel.lowReadRescueCount > 0 && (
+                <>
+                  <span className="text-border">·</span>
+                  <span>待优化触发词 {report.funnel.lowReadRescueCount} 篇</span>
+                </>
+              )}
+              {report.funnel &&
+                report.funnel.observationVerifiedCount +
+                  report.funnel.observationRolledBackCount +
+                  report.funnel.observationPendingCount >
+                  0 && (
+                  <>
+                    <span className="text-border">·</span>
+                    <span>
+                      生效验证 {report.funnel.observationVerifiedCount} 通过 ·{' '}
+                      {report.funnel.observationRolledBackCount} 回退
+                    </span>
+                  </>
+                )}
               <span className="text-border">·</span>
               <span>通用跨项目经验 {report.globalNoteCount} 篇</span>
               <span className="text-border">·</span>

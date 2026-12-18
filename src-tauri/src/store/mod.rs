@@ -53,7 +53,10 @@ fn should_refresh_observations_in_overview(data_dir: &Path) -> bool {
     true
 }
 
+pub const LOW_READ_RESCUE_EXPOSURE_THRESHOLD: u32 = 12;
 pub const DORMANT_EXPOSURE_THRESHOLD: u32 = 25;
+pub const NOTE_SESSION_USAGE_MAX_ROWS: i64 = 50_000;
+pub const RSI_FUNNEL_WINDOW_DAYS: u32 = 14;
 
 pub fn resolve_mcp_binary_path() -> String {
     let bin_name = if cfg!(windows) {
@@ -206,6 +209,18 @@ pub fn parse_local_datetime(ts: &str) -> Option<chrono::DateTime<Local>> {
     use chrono::TimeZone;
     let naive = chrono::NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
     Local.from_local_datetime(&naive).earliest()
+}
+
+pub fn is_timestamp_strictly_later(later: &str, earlier: &str) -> bool {
+    let l = later.trim();
+    let e = earlier.trim();
+    if l.is_empty() || e.is_empty() {
+        return false;
+    }
+    match (parse_local_datetime(l), parse_local_datetime(e)) {
+        (Some(ld), Some(ed)) => ld > ed,
+        _ => l > e,
+    }
 }
 
 fn now_hhmm() -> String {

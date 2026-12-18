@@ -3829,6 +3829,25 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           noteExcerpt: '排查多区域与异步订单问题时，按环境选择对应入口：主集群 logs.internal.example、华东集群 logs-east.internal.example。',
         },
       ].filter((item) => !mockDismissedRsiPairs.has(`${item.clueId}:${item.noteId.toLowerCase()}`))
+      const postHitRecurrenceCount = sampleRecurring.filter(
+        (item) => item.recurrenceKind === 'post_hit_recurrence'
+      ).length
+      const exposedUnreadRecurrenceCount = sampleRecurring.filter(
+        (item) => item.recurrenceKind === 'exposed_unread'
+      ).length
+      const recallMissRecurrenceCount =
+        sampleRecurring.length - postHitRecurrenceCount - exposedUnreadRecurrenceCount
+      const lowReadRescueCount = 2
+      const recentExposed = 46
+      const recentReads = 12
+      const weakestStage =
+        postHitRecurrenceCount > 0
+          ? 'post_hit_recurrence'
+          : exposedUnreadRecurrenceCount > 0
+            ? 'exposed_unread'
+            : lowReadRescueCount > 0
+              ? 'low_read_rate'
+              : 'healthy'
       return {
         checkedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
         totalNotes: notesDb.filter((n) => n.scope === 'personal').length,
@@ -3840,6 +3859,21 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         recurringPitfalls: sampleRecurring,
         dormantNotes: [],
         skillIssues: [],
+        funnel: {
+          totalExposed: 148,
+          totalReads: 34,
+          recentWindowDays: 14,
+          recentExposed,
+          recentReads,
+          postHitRecurrenceCount,
+          exposedUnreadRecurrenceCount,
+          recallMissRecurrenceCount,
+          lowReadRescueCount,
+          observationVerifiedCount: 5,
+          observationRolledBackCount: 1,
+          observationPendingCount: 1,
+          weakestStage,
+        },
       } satisfies RsiHealthReport
     }
     case 'dismiss_rsi_recurrence': {

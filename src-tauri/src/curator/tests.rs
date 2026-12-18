@@ -2948,3 +2948,152 @@ while True:
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_low_read_rescue_self_heal_and_autonomous_priority_before_dormant() {
+        assert_eq!(
+            build_low_read_rescue_fingerprint("note-abc"),
+            "trigger_rescue:note-abc"
+        );
+        // parse_self_heal_output_with_options accepts trigger_hint-only update JSON for low_read_rescue
+        let parsed = self_heal::parse_self_heal_output_with_options(
+            r#"{"decision":"update","title":"优化触发词","trigger_hint":"修改支付回调重试配置前查阅","scene":"原触发词过于宽泛","before_text":"","after_text":""}"#,
+            true,
+        )
+        .expect("trigger_hint-only update should be valid for low_read_rescue");
+        assert_eq!(parsed.decision, "update");
+        assert_eq!(parsed.trigger_hint, "修改支付回调重试配置前查阅");
+
+        let base = std::env::temp_dir().join(format!(
+            "sevo-curator-low-read-rescue-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let store = SevoStore::open(base.clone()).unwrap();
+
+        // Create an unpinned note that has ALREADY reached 25 exposures with 0 reads
+        let note = store
+            .create_note(
+                "sevo",
+                "日志分片排查说明",
+                "# 日志分片排查说明\n\n- 排查跨区导出超时时优先检查华东慢查询分片范围。\n",
+            )
+            .expect("create note");
+        store
+            .update_note_trigger(&note.id, "遇导出报错后查阅")
+            .expect("set weak trigger");
+        for i in 0..crate::store::DORMANT_EXPOSURE_THRESHOLD {
+            store
+                .record_session_note_exposures(
+                    &format!("sess-rescue-{i}"),
+                    "",
+                    std::slice::from_ref(&note.id),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.read_note(&note.id).unwrap().exposed_count,
+            crate::store::DORMANT_EXPOSURE_THRESHOLD
+        );
+
+        let payload = json!({
+            "choices": [{
+                "message": {
+                    "content": json!({
+                        "decision": "update",
+                        "title": "优化《日志分片排查说明》触发词",
+                        "trigger_hint": "修改跨区订单导出或日志分片查询前查阅",
+                        "scene": "原触发词为事后报错描述，改为前置动作条件",
+                        "summary_points": ["将触发场景改为动手前的前置动作条件"],
+                        "before_text": "",
+                        "after_text": ""
+                    }).to_string()
+                }
+            }]
+        })
+        .to_string();
+        let (mock_url, _handle) = spawn_raw_mock_openai_server(move |_body| {
+            (200, "application/json", vec![payload.as_bytes().to_vec()])
+        });
+        store
+            .save_curator_engine_override(&CuratorEngineConfigInput {
+                id: "mock-rescue-engine".to_string(),
+                label: "Mock Rescue Engine".to_string(),
+                protocol: "openai_api".to_string(),
+                command: String::new(),
+                args: vec![],
+                env: BTreeMap::new(),
+                model: "mock-model".to_string(),
+                base_url: mock_url,
+                api_key: "sk-mock".to_string(),
+                enabled: true,
+                note: String::new(),
+            })
+            .unwrap();
+        let mut settings = store.get_automation_settings().unwrap();
+        settings.mode = "autonomous".to_string();
+        settings.quality_slots = vec![crate::models::ModelSlotTarget {
+            engine_id: "mock-rescue-engine".to_string(),
+            model: "mock-model".to_string(),
+            reasoning_effort: String::new(),
+        }];
+        store.save_automation_settings(&settings).unwrap();
+
+        // Pass 1: >=25 exposure note without `trigger_rescue:<id>` MUST get rescued (NOT deleted by dormant!)
+        let pass1 = run_autonomous_rsi_self_heal_pass(base.clone(), 4, 0, None)
+            .expect("autonomous self heal pass 1");
+        assert_eq!(pass1.proposals_created, 1);
+        assert!(
+            pass1
+                .step_items
+                .iter()
+                .any(|item| item.action == "优化触发词"),
+            "step_items should contain 优化触发词: {:?}",
+            pass1.step_items
+        );
+        assert!(
+            store.has_auto_heal_fingerprint(&build_low_read_rescue_fingerprint(&note.id)),
+            "single-shot rescue fingerprint must be recorded"
+        );
+        let props1 = store.list_proposals().unwrap();
+        assert_eq!(props1.len(), 1);
+        assert_eq!(props1[0].kind, "修正");
+        assert_eq!(props1[0].trigger_hint, "修改跨区订单导出或日志分片查询前查阅");
+
+        // Approve rescue proposal -> exposed_count resets to 0
+        let approved = store.approve_proposal(&props1[0].id).expect("approve rescue");
+        assert_eq!(approved.updated_note.exposed_count, 0);
+
+        // Simulate another 25 exposures with 0 reads -> now `trigger_rescue:<id>` is already consumed,
+        // so Pass 2 MUST fall through to `dormant` cleanup proposal ("清理").
+        for i in 0..crate::store::DORMANT_EXPOSURE_THRESHOLD {
+            store
+                .record_session_note_exposures(
+                    &format!("sess-after-rescue-{i}"),
+                    "",
+                    std::slice::from_ref(&note.id),
+                )
+                .unwrap();
+        }
+        let pass2 = run_autonomous_rsi_self_heal_pass(base.clone(), 4, 0, None)
+            .expect("autonomous self heal pass 2");
+        assert_eq!(pass2.proposals_created, 1);
+        assert!(
+            pass2
+                .step_items
+                .iter()
+                .any(|item| item.action == "清理笔记"),
+            "after rescue fingerprint is consumed, 25 exposures must enter dormant cleanup: {:?}",
+            pass2.step_items
+        );
+        let props2 = store.list_proposals().unwrap();
+        assert!(
+            props2
+                .iter()
+                .any(|p| p.status == "pending" && p.kind == "清理" && p.target_note_id == note.id),
+            "pending dormant cleanup proposal must be created"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

@@ -1151,6 +1151,24 @@ pub struct RsiSkillIssueItem {
     pub overlap_slug: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RsiFunnelMetrics {
+    pub total_exposed: u32,
+    pub total_reads: u32,
+    pub recent_window_days: u32,
+    pub recent_exposed: u32,
+    pub recent_reads: u32,
+    pub post_hit_recurrence_count: u32,
+    pub exposed_unread_recurrence_count: u32,
+    pub recall_miss_recurrence_count: u32,
+    pub low_read_rescue_count: u32,
+    pub observation_verified_count: u32,
+    pub observation_rolled_back_count: u32,
+    pub observation_pending_count: u32,
+    pub weakest_stage: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RsiHealthReport {
@@ -1166,6 +1184,8 @@ pub struct RsiHealthReport {
     pub dormant_notes: Vec<RsiDormantNoteItem>,
     #[serde(default)]
     pub skill_issues: Vec<RsiSkillIssueItem>,
+    #[serde(default)]
+    pub funnel: RsiFunnelMetrics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

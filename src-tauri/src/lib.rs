@@ -832,6 +832,7 @@ async fn self_heal_rsi_note(
         "repo_or_skill_dup" => "正在核查文档与 Skill 重复…",
         "duplicate_merge" => "正在归并同项目重复笔记…",
         "bloat_compact" => "正在精简超长笔记…",
+        "low_read_rescue" => "正在优化笔记触发词…",
         _ => "正在合并复发笔记…",
     };
     let claimed = state

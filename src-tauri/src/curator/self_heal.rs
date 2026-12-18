@@ -105,7 +105,7 @@ fn self_heal_output_schema() -> Value {
     })
 }
 
-fn is_valid_self_heal_output(parsed: &RawSelfHealOutput) -> bool {
+fn is_valid_self_heal_output(parsed: &RawSelfHealOutput, allow_trigger_only_update: bool) -> bool {
     let decision = parsed.decision.trim().to_ascii_lowercase();
     match decision.as_str() {
         "delete" | "keep" => true,
@@ -113,6 +113,7 @@ fn is_valid_self_heal_output(parsed: &RawSelfHealOutput) -> bool {
             !parsed.after_text.trim().is_empty()
                 || parsed.pinned.is_some()
                 || !parsed.target_project.trim().is_empty()
+                || (allow_trigger_only_update && !parsed.trigger_hint.trim().is_empty())
         }
         "re_route" => !parsed.target_project.trim().is_empty(),
         "split_scope" => {
@@ -130,20 +131,25 @@ fn is_valid_self_heal_output(parsed: &RawSelfHealOutput) -> bool {
     }
 }
 
-pub(super) fn parse_self_heal_output(raw: &str) -> Result<RawSelfHealOutput, String> {
+pub(super) fn parse_self_heal_output_with_options(
+    raw: &str,
+    allow_trigger_only_update: bool,
+) -> Result<RawSelfHealOutput, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("AI 引擎返回为空".to_string());
     }
     if let Ok(parsed) = serde_json::from_str::<RawSelfHealOutput>(trimmed) {
-        if is_valid_self_heal_output(&parsed) {
+        if is_valid_self_heal_output(&parsed, allow_trigger_only_update) {
             return Ok(parsed);
         }
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         for key in ["result", "text", "content", "output", "message"] {
             if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
-                if let Ok(parsed) = parse_self_heal_output(s) {
+                if let Ok(parsed) =
+                    parse_self_heal_output_with_options(s, allow_trigger_only_update)
+                {
                     return Ok(parsed);
                 }
             }
@@ -151,12 +157,19 @@ pub(super) fn parse_self_heal_output(raw: &str) -> Result<RawSelfHealOutput, Str
     }
     if let Some(slice) = extract_json_object_slice(trimmed) {
         if slice != trimmed {
-            if let Ok(parsed) = parse_self_heal_output(slice) {
+            if let Ok(parsed) =
+                parse_self_heal_output_with_options(slice, allow_trigger_only_update)
+            {
                 return Ok(parsed);
             }
         }
     }
     Err("未能从 AI 输出中解析出合法的笔记自愈修订 JSON".to_string())
+}
+
+#[cfg(test)]
+pub(super) fn parse_self_heal_output(raw: &str) -> Result<RawSelfHealOutput, String> {
+    parse_self_heal_output_with_options(raw, false)
 }
 
 fn run_git_log_for_path(repo_dir: &Path, rel_path: &str) -> Option<String> {
@@ -1123,6 +1136,7 @@ pub fn self_heal_rsi_note(
         "duplicate_merge" => "归并重复笔记",
         "bloat_compact" => "精简超长笔记",
         "global_scope_audit" => "审计通用笔记边界",
+        "low_read_rescue" => "优化笔记触发词",
         _ => "合并复发笔记",
     };
     let _guard = SingleFlightGuard::acquire_labeled(label)?;
@@ -1398,9 +1412,32 @@ pub fn self_heal_rsi_note(
                 context_block.push('\n');
             }
         }
+        "low_read_rescue" => {
+            let known_projects: Vec<String> = store
+                .list_projects()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p != &note.project)
+                .collect();
+            context_block.push_str(&format!(
+                "## 体检问题类型：高曝光零点阅触发词救治\n- 该非置顶笔记已在开场按需查阅目录曝光 {} 场，但至今 0 次被 `sevo_read` 点阅。\n- 当前 `trigger_hint`：{}\n",
+                note.exposed_count,
+                if note.trigger_hint.trim().is_empty() {
+                    "未设置"
+                } else {
+                    note.trigger_hint.trim()
+                }
+            ));
+            if !known_projects.is_empty() {
+                context_block.push_str(&format!(
+                    "- 库内其他项目名：{}\n",
+                    known_projects.join(", ")
+                ));
+            }
+        }
         other => {
             return Err(format!(
-                "不支持的自愈类型: {other}（仅支持 stale_anchor / recurrence / repo_or_skill_dup / duplicate_merge / bloat_compact / global_scope_audit）"
+                "不支持的自愈类型: {other}（仅支持 stale_anchor / recurrence / repo_or_skill_dup / duplicate_merge / bloat_compact / global_scope_audit / low_read_rescue）"
             ));
         }
     }
@@ -1438,6 +1475,12 @@ pub fn self_heal_rsi_note(
             prompt.push_str(
                 &format!("{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库作用域边界审编。请核查这篇位于 `[通用]` 下的个人笔记，结合命中特征与现存项目清单做四态裁决并输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"keep\" — 确属跨项目通用规范，仅顺带拿某项目举例且无特定项目硬绑定：设 `after_text` 为 `\"\"`，`scene` 写明跨项目通用理由；\n2. \"decision\": \"re_route\" — 整篇实为某个具体项目专属经验（误放在 `通用`）：设 `target_project` 为精确项目名，`after_text` 可填去除多余通用修饰后的整篇 Markdown（或留空保持正文）；\n3. \"decision\": \"split_scope\" — 通用原则中混杂了某项目专属句子或源码路径：在 `after_text` 输出净化后的纯通用笔记 Markdown（含 `# 标题`），并在 `split_note: {{ project, title, trigger_hint, content }}` 中输出剥离出的该项目专属笔记；\n4. \"decision\": \"delete\" — （仅限非置顶笔记）过时或已被项目文档覆盖。\n\n"),
             );
+        }
+        "low_read_rescue" => {
+            prompt.push_str(&format!(
+                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库召回与触发词总编。该非置顶笔记已在开场按需查阅目录累计曝光 {} 场但 0 次被 `sevo_read` 点阅，请结合当前 `trigger_hint` 与正文全文做四态裁决，并仅输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"update\" — 笔记仍有跨会话价值，请将 `trigger_hint` 重写为「动手前的前置动作条件」（≤38 字，严禁写「遇某某报错后查阅」），`after_text` 可保留或顺手精炼正文；若属于模型事先无法意识到的隐式环境底线，请精炼正文至 **≤200 字**并设 `pinned: true`；\n2. \"decision\": \"re_route\" — 笔记放错项目（或误放 `通用`）导致持续无效曝光：设 `target_project` 为精确项目名，并同步优化 `trigger_hint`；\n3. \"decision\": \"delete\" — 确属一次性记录、已过时或无独立保留价值的内容：设 `after_text` 为 `\"\"`，`title` 填 `清理沉睡笔记：《{}》`，`scene` 写明清理依据；\n4. \"decision\": \"keep\" — 确系低频但关键的冷门经验且当前 `trigger_hint` 已足够准确无需改动：设 `after_text` 为 `\"\"`，`scene` 写明保留理由。\n\n",
+                note.exposed_count, note.title
+            ));
         }
         _ => {
             prompt.push_str(&format!(
@@ -1504,7 +1547,8 @@ pub fn self_heal_rsi_note(
     let raw_stdout = inv_out.raw_stdout;
     let raw_stderr = inv_out.raw_stderr;
 
-    let parsed = parse_self_heal_output(&raw_stdout).map_err(|err| {
+    let parsed = parse_self_heal_output_with_options(&raw_stdout, heal_kind == "low_read_rescue")
+        .map_err(|err| {
         save_editor_error_log(
             &data_dir,
             &chosen_engine.id,
@@ -1554,6 +1598,10 @@ pub fn self_heal_rsi_note(
             let fp = build_global_scope_fingerprint(&note.id, note.version);
             store.record_auto_heal_fingerprint(&fp);
         }
+        "low_read_rescue" => {
+            let fp = build_low_read_rescue_fingerprint(&note.id);
+            store.record_auto_heal_fingerprint(&fp);
+        }
         _ => {}
     };
 
@@ -1565,6 +1613,7 @@ pub fn self_heal_rsi_note(
             | "bloat_compact"
             | "recurrence"
             | "global_scope_audit"
+            | "low_read_rescue"
     ) && decision == "keep"
     {
         if heal_kind == "stale_anchor" {
@@ -1710,7 +1759,12 @@ pub fn self_heal_rsi_note(
 
     if matches!(
         heal_kind,
-        "stale_anchor" | "repo_or_skill_dup" | "bloat_compact" | "recurrence" | "global_scope_audit"
+        "stale_anchor"
+            | "repo_or_skill_dup"
+            | "bloat_compact"
+            | "recurrence"
+            | "global_scope_audit"
+            | "low_read_rescue"
     ) && decision == "delete"
     {
         if note.pinned {
@@ -1787,6 +1841,7 @@ pub fn self_heal_rsi_note(
             "duplicate_merge" => "同项目重复笔记融合精炼".to_string(),
             "bloat_compact" => "超长笔记自动脱水瘦身".to_string(),
             "global_scope_audit" => "调整通用笔记作用域边界".to_string(),
+            "low_read_rescue" => "高曝光零点阅笔记触发词救治".to_string(),
             _ => "RSI 同类踩坑复发强化修订".to_string(),
         }
     } else {
@@ -1834,7 +1889,11 @@ pub fn self_heal_rsi_note(
 
     let raw_before = parsed.before_text.trim();
     let raw_after = parsed.after_text.trim();
-    let after_text = if raw_after.is_empty() && (target_project_opt.is_some() || parsed.pinned.is_some()) {
+    let after_text = if raw_after.is_empty()
+        && (target_project_opt.is_some()
+            || parsed.pinned.is_some()
+            || (heal_kind == "low_read_rescue" && !parsed.trigger_hint.trim().is_empty()))
+    {
         note.content.clone()
     } else {
         raw_after.to_string()
@@ -2016,6 +2075,10 @@ pub fn build_bloat_compact_fingerprint(note_id: &str, version: u32) -> String {
 
 pub fn build_global_scope_fingerprint(note_id: &str, version: u32) -> String {
     format!("global_scope:{}:v{}", note_id.trim(), version)
+}
+
+pub fn build_low_read_rescue_fingerprint(note_id: &str) -> String {
+    format!("trigger_rescue:{}", note_id.trim())
 }
 
 pub fn build_skill_issue_fingerprint(
@@ -2915,6 +2978,32 @@ pub fn run_autonomous_rsi_self_heal_pass(
                 clue_id: None,
             });
         }
+
+        // Priority 7: 高曝光零点阅笔记触发词救治（单轮最多 2 篇；每篇仅自动救治一次，满 25 场未救治者优先救治而非直接删除）
+        if let Ok(rescue_cands) = store.list_low_read_rescue_candidates(8) {
+            let mut rescue_queued = 0usize;
+            for item in rescue_cands {
+                if rescue_queued >= 2 {
+                    break;
+                }
+                let note_key = item.note_id.trim();
+                if note_key.is_empty() || seen_note_ids.contains(note_key) {
+                    continue;
+                }
+                let fp = build_low_read_rescue_fingerprint(&item.note_id);
+                if store.has_auto_heal_fingerprint(&fp) {
+                    continue;
+                }
+                seen_note_ids.insert(note_key.to_string());
+                candidates.push(AutoHealCandidate::Note {
+                    fp,
+                    kind: "low_read_rescue".to_string(),
+                    note_id: item.note_id,
+                    clue_id: None,
+                });
+                rescue_queued += 1;
+            }
+        }
     }
 
     let mut self_heal_hints: Vec<String> = Vec::new();
@@ -2924,6 +3013,9 @@ pub fn run_autonomous_rsi_self_heal_pass(
     }
     if !report.stale_anchors.is_empty() {
         diag_parts.push(format!("{} 项失效锚点", report.stale_anchors.len()));
+    }
+    if report.funnel.low_read_rescue_count > 0 {
+        diag_parts.push(format!("{} 项待优化触发词", report.funnel.low_read_rescue_count));
     }
     if !report.dormant_notes.is_empty() {
         diag_parts.push(format!("{} 项沉睡笔记", report.dormant_notes.len()));
@@ -3023,6 +3115,14 @@ pub fn run_autonomous_rsi_self_heal_pass(
                     out.proposals_created += 1;
                     let (act, tone) = if cand_kind == "bloat_compact" {
                         ("精简压缩", "good")
+                    } else if cand_kind == "low_read_rescue" {
+                        if heal_res.action == "delete_proposed" {
+                            ("清理笔记", "warn")
+                        } else if heal_res.action == "re_routed" {
+                            ("迁移项目", "info")
+                        } else {
+                            ("优化触发词", "good")
+                        }
                     } else if cand_kind == "duplicate_merge" {
                         ("合并更新", "good")
                     } else if cand_kind.starts_with("skill:") || heal_res.action == "promote_skill" {
@@ -3053,8 +3153,9 @@ pub fn run_autonomous_rsi_self_heal_pass(
         }
     }
 
-    // Priority 4: 自主演进模式下，对满足曝光阈值且零命中的沉睡笔记生成清理提案（每次最多 2 篇）
+    // Priority 8: 自主演进模式下，对满足曝光阈值且零命中的沉睡笔记生成清理提案（每次最多 2 篇；若有高质量模型则先确保给过一次触发词救治机会）
     if settings.mode == "autonomous" && !cancel_requested(&cancel) {
+        let dismissed_pairs = store.list_dismissed_rsi_pairs_pub();
         let mut dormant_created = 0usize;
         for item in &report.dormant_notes {
             if dormant_created >= 2 || cancel_requested(&cancel) {
@@ -3070,6 +3171,14 @@ pub fn run_autonomous_rsi_self_heal_pass(
             }
             let note_key = item.note_id.trim();
             if note_key.is_empty() || seen_note_ids.contains(note_key) {
+                continue;
+            }
+            let rescue_fp = build_low_read_rescue_fingerprint(note_key);
+            if has_quality_engine
+                && !store.has_auto_heal_fingerprint(&rescue_fp)
+                && !dismissed_pairs
+                    .contains(&format!("low_read_rescue:{}", note_key.to_ascii_lowercase()))
+            {
                 continue;
             }
             let fp = format!("dormant:{note_key}");
