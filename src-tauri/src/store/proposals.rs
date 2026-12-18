@@ -1308,6 +1308,7 @@ impl SevoStore {
                 prev_project: note.project.clone(),
                 prev_trigger_hint: note.trigger_hint.clone(),
                 prev_title: note.title.clone(),
+                prev_lifecycle: note.lifecycle.clone(),
                 applied_max_usage_rowid: max_usage_rowid,
                 applied_max_clue_rowid: max_clue_rowid,
                 ..Default::default()
@@ -1866,6 +1867,7 @@ impl SevoStore {
         if proposal.after_text.trim().is_empty()
             && proposal.target_pinned.is_none()
             && proposal.target_project.trim().is_empty()
+            && proposal.lifecycle.trim().is_empty()
         {
             return Err("提案生成正文为空".to_string());
         }
@@ -1930,8 +1932,12 @@ impl SevoStore {
             || (!proposal.target_project.trim().is_empty()
                 && proposal.target_project.trim() != note.project);
         let updated_content = if proposal.before_text.is_empty() {
-            if proposal.after_text.trim().is_empty() && has_meta_mutation {
-                note.content.clone()
+            if proposal.after_text.trim().is_empty() {
+                if has_meta_mutation {
+                    note.content.clone()
+                } else {
+                    return Err("待替换原文与新内容不能同时为空".to_string());
+                }
             } else {
                 let base = note.content.trim_end_matches('\n');
                 format!("{base}\n\n{}\n", proposal.after_text.trim_end())

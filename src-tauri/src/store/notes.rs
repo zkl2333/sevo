@@ -211,10 +211,12 @@ impl SevoStore {
     pub fn toggle_note_pin(&self, note_id: &str, pinned: bool) -> Result<NoteDetail, String> {
         let existing = self.read_note(note_id)?;
         let pinned_int: i64 = if pinned { 1 } else { 0 };
+        let next_version = existing.version.max(1) + 1;
+        let now = now_str();
         self.conn
             .execute(
-                "UPDATE notes SET pinned = ?1 WHERE id = ?2",
-                params![pinned_int, existing.id],
+                "UPDATE notes SET pinned = ?1, version = ?2, updated_at = ?3 WHERE id = ?4",
+                params![pinned_int, next_version, now, existing.id],
             )
             .map_err(|e| format!("更新笔记置顶状态失败: {e}"))?;
         self.maybe_auto_sync_skills();
@@ -224,18 +226,20 @@ impl SevoStore {
     pub fn set_note_status(&self, note_id: &str, status: &str) -> Result<NoteDetail, String> {
         let existing = self.read_note(note_id)?;
         let next_status = super::normalize_note_status(status);
+        let next_version = existing.version.max(1) + 1;
+        let now = now_str();
         if next_status == "active" {
             self.conn
                 .execute(
-                    "UPDATE notes SET status = 'active', exposed_count = 0 WHERE id = ?1",
-                    params![existing.id],
+                    "UPDATE notes SET status = 'active', exposed_count = 0, version = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![existing.id, next_version, now],
                 )
                 .map_err(|e| format!("恢复笔记活跃状态失败: {e}"))?;
         } else {
             self.conn
                 .execute(
-                    "UPDATE notes SET status = 'dormant' WHERE id = ?1",
-                    params![existing.id],
+                    "UPDATE notes SET status = 'dormant', version = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![existing.id, next_version, now],
                 )
                 .map_err(|e| format!("设置笔记休眠状态失败: {e}"))?;
         }
@@ -246,10 +250,12 @@ impl SevoStore {
     pub fn set_note_lifecycle(&self, note_id: &str, lifecycle: &str) -> Result<NoteDetail, String> {
         let existing = self.read_note(note_id)?;
         let next_lifecycle = super::normalize_note_lifecycle(lifecycle);
+        let next_version = existing.version.max(1) + 1;
+        let now = now_str();
         self.conn
             .execute(
-                "UPDATE notes SET lifecycle = ?1 WHERE id = ?2",
-                params![next_lifecycle, existing.id],
+                "UPDATE notes SET lifecycle = ?1, version = ?2, updated_at = ?3 WHERE id = ?4",
+                params![next_lifecycle, next_version, now, existing.id],
             )
             .map_err(|e| format!("更新笔记生命周期分级失败: {e}"))?;
         self.maybe_auto_sync_skills();
@@ -259,10 +265,12 @@ impl SevoStore {
     pub fn update_note_trigger(&self, note_id: &str, trigger_hint: &str) -> Result<NoteDetail, String> {
         let existing = self.read_note(note_id)?;
         let clean_hint = clean_inline_trigger_text(trigger_hint);
+        let next_version = existing.version.max(1) + 1;
+        let now = now_str();
         self.conn
             .execute(
-                "UPDATE notes SET trigger_hint = ?1, exposed_count = 0 WHERE id = ?2",
-                params![clean_hint, existing.id],
+                "UPDATE notes SET trigger_hint = ?1, exposed_count = 0, version = ?2, updated_at = ?3 WHERE id = ?4",
+                params![clean_hint, next_version, now, existing.id],
             )
             .map_err(|e| format!("更新笔记适用场景失败: {e}"))?;
         self.upsert_fts(

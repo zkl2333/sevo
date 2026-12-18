@@ -1506,15 +1506,36 @@ impl SevoStore {
                         }
 
                         if meta_changed {
+                            let next_version = local.version.max(remote.version).max(1);
+                            let remote_ts = remote.updated_at.trim();
+                            let next_updated_at = if remote_ts > local.updated_at.as_str() {
+                                remote_ts
+                            } else {
+                                local.updated_at.as_str()
+                            };
                             self.conn
                                 .execute(
-                                    "UPDATE notes SET title = ?1, trigger_hint = ?2, pinned = ?3, lifecycle = ?4, status = ?5 WHERE id = ?6",
+                                    "UPDATE notes
+                                     SET title = ?1,
+                                         trigger_hint = ?2,
+                                         pinned = ?3,
+                                         lifecycle = ?4,
+                                         status = ?5,
+                                         version = ?6,
+                                         updated_at = ?7,
+                                         exposed_count = CASE
+                                             WHEN ?5 = 'active' AND COALESCE(NULLIF(status, ''), 'active') != 'active' THEN 0
+                                             ELSE exposed_count
+                                         END
+                                     WHERE id = ?8",
                                     params![
                                         new_title,
                                         new_hint,
                                         if new_pinned { 1i64 } else { 0i64 },
                                         new_lifecycle,
                                         new_status,
+                                        next_version,
+                                        next_updated_at,
                                         local.id
                                     ],
                                 )
@@ -1547,7 +1568,11 @@ impl SevoStore {
                             .execute(
                                 "UPDATE notes
                                  SET title = ?1, content = ?2, trigger_hint = ?3, pinned = ?4, version = ?5, updated_at = ?6,
-                                     lifecycle = ?7, status = ?8
+                                     lifecycle = ?7, status = ?8,
+                                     exposed_count = CASE
+                                         WHEN ?8 = 'active' AND COALESCE(NULLIF(status, ''), 'active') != 'active' THEN 0
+                                         ELSE exposed_count
+                                     END
                                  WHERE id = ?9",
                                 params![
                                     remote_title,

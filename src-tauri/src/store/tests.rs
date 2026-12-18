@@ -7163,11 +7163,22 @@
                 params![dormant_note.id],
             )
             .unwrap();
+        let pre_dormant_version = store.read_note(&dormant_note.id).unwrap().version;
         let dormant_before_boot = store
             .set_note_status(&dormant_note.id, "dormant")
             .expect("set note dormant");
         assert_eq!(dormant_before_boot.status, "dormant");
-        assert_eq!(dormant_before_boot.updated_at, "2026-11-01 08:00:00");
+        assert!(dormant_before_boot.version > pre_dormant_version);
+        // Reset updated_at to historical baseline to verify `read_note` does not touch it
+        // while `record_session_note_read` advances both updated_at & version on wakeup.
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET updated_at = '2026-11-01 08:00:00' WHERE id = ?1",
+                params![dormant_note.id],
+            )
+            .unwrap();
+        let dormant_ver_before_read = store.read_note(&dormant_note.id).unwrap().version;
 
         // 1. bootstrap_project must skip dormant notes
         let boot = store
@@ -7226,8 +7237,10 @@
         let ui_read = store.read_note(&dormant_note.id).expect("ui read_note");
         assert_eq!(ui_read.status, "dormant");
         assert_eq!(ui_read.exposed_count, 26);
+        assert_eq!(ui_read.version, dormant_ver_before_read);
+        assert_eq!(ui_read.updated_at, "2026-11-01 08:00:00");
 
-        // 5. Real session read (`record_session_note_read`) wakes dormant -> active, resets exposed_count = 0, preserves updated_at
+        // 5. Real session read (`record_session_note_read`) wakes dormant -> active, resets exposed_count = 0, and advances updated_at/version for sync
         let counted = store
             .record_session_note_read("sess-wake-dormant", "", &dormant_note.id)
             .expect("session read wakes dormant");
@@ -7236,7 +7249,8 @@
         assert_eq!(woken.status, "active");
         assert_eq!(woken.exposed_count, 0);
         assert_eq!(woken.hit_count, 1);
-        assert_eq!(woken.updated_at, "2026-11-01 08:00:00");
+        assert!(woken.version > dormant_ver_before_read);
+        assert!(woken.updated_at.as_str() > "2026-11-01 08:00:00");
 
         let boot_after = store
             .bootstrap_project(Some("sevo"), None)
@@ -7291,4 +7305,210 @@
         let report = store.refresh_rsi_diagnostics().expect("refresh rsi");
         assert_eq!(report.funnel.low_read_rescue_count, 0);
         assert_eq!(report.funnel.pending_dormant_count, 0);
+    }
+
+    #[test]
+    fn test_pure_lifecycle_proposal_autonomous_admission_and_apply() {
+        let tmp = TempDirGuard::new("pure-lifecycle-admission");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let orig_content = "# 界面交互基线\n\n- 保持界面文案克制直白。\n";
+        let note = store
+            .create_note("sevo", "界面交互基线", orig_content)
+            .expect("create note");
+        assert_eq!(note.lifecycle, "long_term");
+
+        // Pure metadata-only proposal updating only `lifecycle` (with empty after_text) must pass autonomous admission
+        let sub = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "界面交互基线升级为长期偏好".to_string(),
+                scene: "用户明确将其确认为长期偏好规范".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: None,
+                after_text: "".to_string(),
+                trigger_hint: None,
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: Some(vec!["将经验分级升级为 preference".to_string()]),
+                lifecycle: Some("preference".to_string()),
+                ..Default::default()
+            })
+            .expect("submit pure lifecycle proposal");
+        assert_eq!(sub.proposal.lifecycle, "preference");
+
+        let gate = store
+            .process_autonomous_proposals_detailed()
+            .expect("process autonomous proposals");
+        assert_eq!(gate.applied, 1);
+        assert_eq!(gate.held, 0);
+
+        let updated = store.read_note(&note.id).expect("read updated note");
+        assert_eq!(updated.lifecycle, "preference");
+        assert_eq!(updated.content, orig_content);
+
+        // No-op metadata proposal with empty after_text must still be held (not appended blank lines)
+        let empty_prop = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "修正".to_string(),
+                title: "空变更拦截检查".to_string(),
+                scene: "校验空变更不得通过自动准入".to_string(),
+                note_id: Some(note.id.clone()),
+                target_slug: None,
+                before_text: None,
+                after_text: "   ".to_string(),
+                trigger_hint: None,
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: None,
+                target_project: Some("sevo".to_string()),
+                ..Default::default()
+            })
+            .expect("submit empty proposal");
+        let gate2 = store
+            .process_autonomous_proposals_detailed()
+            .expect("process noop proposal");
+        assert_eq!(gate2.applied, 0);
+        assert_eq!(gate2.held, 1);
+        let held = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == empty_prop.proposal.id)
+            .expect("held proposal listed");
+        assert_eq!(held.status, "pending");
+        assert!(!held.gate_hold_reason.is_empty());
+    }
+
+    #[test]
+    fn test_status_lifecycle_and_wakeup_propagate_via_personal_sync() {
+        let tmp = TempDirGuard::new("sync-status-lifecycle");
+        let store_a = SevoStore::open(tmp.path.join("node-a")).expect("open node A");
+        let store_b = SevoStore::open(tmp.path.join("node-b")).expect("open node B");
+
+        let note_a = store_a
+            .create_note("sevo", "同步生命周期验证", "# 同步生命周期验证\n\n- 原文保持不变。\n")
+            .expect("create note A");
+        let snap_init = store_a
+            .export_personal_sync_snapshot()
+            .expect("export init snapshot");
+        let rep1 = store_b
+            .apply_personal_sync_snapshot("NodeA", &snap_init)
+            .expect("apply init snapshot on B");
+        assert_eq!(rep1.added_notes, 1);
+
+        let note_b = store_b
+            .search_notes(Some("同步生命周期验证"), Some("personal"), Some("sevo"))
+            .expect("find note B")
+            .into_iter()
+            .next()
+            .expect("note B exists");
+        assert_eq!(note_b.lifecycle, "long_term");
+        assert_eq!(note_b.status, "active");
+
+        // Node A changes lifecycle -> short_term and status -> dormant without modifying markdown body
+        let after_lc = store_a
+            .set_note_lifecycle(&note_a.id, "short_term")
+            .expect("set short_term on A");
+        assert!(after_lc.version > note_a.version);
+        let after_dormant = store_a
+            .set_note_status(&note_a.id, "dormant")
+            .expect("set dormant on A");
+        assert!(after_dormant.version > after_lc.version);
+
+        // Give Node B high exposed_count first so we also verify dormant->active sync clears it
+        store_b
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 26 WHERE id = ?1",
+                params![note_b.id],
+            )
+            .unwrap();
+
+        let snap_dormant = store_a
+            .export_personal_sync_snapshot()
+            .expect("export dormant snapshot");
+        store_b
+            .apply_personal_sync_snapshot("NodeA", &snap_dormant)
+            .expect("apply dormant meta on B");
+        let synced_b = store_b.read_note(&note_b.id).expect("read B after dormant sync");
+        assert_eq!(synced_b.lifecycle, "short_term");
+        assert_eq!(synced_b.status, "dormant");
+        assert_eq!(synced_b.version, after_dormant.version);
+
+        // Node B wakes the dormant note via real session read (`sevo_read`) -> status active + version bump
+        assert!(store_b
+            .record_session_note_read("sess-node-b-wake", "", &note_b.id)
+            .expect("wake on Node B"));
+        let woken_b = store_b.read_note(&note_b.id).expect("read woken B");
+        assert_eq!(woken_b.status, "active");
+        assert_eq!(woken_b.exposed_count, 0);
+        assert!(woken_b.version > after_dormant.version);
+
+        // Sync Node B back to Node A -> Node A must wake up too and preserve metadata cleanly
+        let snap_woken = store_b
+            .export_personal_sync_snapshot()
+            .expect("export woken snapshot");
+        store_a
+            .apply_personal_sync_snapshot("NodeB", &snap_woken)
+            .expect("apply wakeup on Node A");
+        let synced_a = store_a.read_note(&note_a.id).expect("read A after wakeup sync");
+        assert_eq!(synced_a.lifecycle, "short_term");
+        assert_eq!(synced_a.status, "active");
+        assert_eq!(synced_a.exposed_count, 0);
+        assert_eq!(synced_a.version, woken_b.version);
+    }
+
+    #[test]
+    fn test_cleanup_proposal_undo_preserves_original_lifecycle() {
+        let tmp = TempDirGuard::new("cleanup-undo-lifecycle");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+        let note = store
+            .create_note(
+                "sevo",
+                "阶段性迁移开关清理说明",
+                "# 阶段性迁移开关清理说明\n\n- 仅 v0.9 迁移期保留。\n",
+            )
+            .expect("create short_term note");
+        let short_note = store
+            .set_note_lifecycle(&note.id, "short_term")
+            .expect("set short_term");
+        assert_eq!(short_note.lifecycle, "short_term");
+
+        let sub = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "清理".to_string(),
+                title: "清理过时笔记：《阶段性迁移开关清理说明》".to_string(),
+                scene: "临时迁移开关已移除".to_string(),
+                note_id: Some(short_note.id.clone()),
+                target_slug: Some(short_note.slug.clone()),
+                before_text: Some(short_note.content.clone()),
+                after_text: "".to_string(),
+                trigger_hint: Some(short_note.trigger_hint.clone()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: Some(vec!["删除已过期的短期经验".to_string()]),
+                ..Default::default()
+            })
+            .expect("submit cleanup proposal");
+
+        store
+            .approve_proposal(&sub.proposal.id)
+            .expect("approve cleanup proposal");
+        assert!(store.read_note(&short_note.id).is_err());
+
+        let undone = store
+            .undo_proposal(&sub.proposal.id)
+            .expect("undo cleanup proposal");
+        assert_eq!(undone.status, "undone");
+
+        let restored = store
+            .read_note(&short_note.id)
+            .expect("restored note exists");
+        assert_eq!(restored.lifecycle, "short_term");
+        assert_eq!(restored.status, "active");
+        assert_eq!(restored.content, short_note.content);
     }

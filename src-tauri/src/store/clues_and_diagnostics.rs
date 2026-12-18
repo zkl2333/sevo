@@ -1304,7 +1304,9 @@ impl SevoStore {
                          SET hit_count = hit_count + 1,
                              last_hit_at = ?2,
                              status = 'active',
-                             exposed_count = 0
+                             exposed_count = 0,
+                             version = COALESCE(version, 1) + 1,
+                             updated_at = ?2
                          WHERE id = ?1",
                         params![clean_id, now],
                     )
@@ -1322,8 +1324,13 @@ impl SevoStore {
         }
         if is_dormant {
             let _ = self.conn.execute(
-                "UPDATE notes SET status = 'active', exposed_count = 0 WHERE id = ?1",
-                params![clean_id],
+                "UPDATE notes
+                 SET status = 'active',
+                     exposed_count = 0,
+                     version = COALESCE(version, 1) + 1,
+                     updated_at = ?2
+                 WHERE id = ?1",
+                params![clean_id, now],
             );
         }
         Ok(false)
