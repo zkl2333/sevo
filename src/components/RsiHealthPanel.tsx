@@ -31,6 +31,7 @@ interface RsiHealthPanelProps {
   onOpenPendingClues?: () => void
   onOpenSkills?: (slug?: string) => void
   onCleanupNote?: (noteId: string, title: string) => void
+  onRestoreDormantNote?: (noteId: string) => void
   onDismissRecurrence?: (clueId: string, targetId: string) => void
   onSelfHealNote?: (kind: 'stale_anchor' | 'recurrence', noteId: string, clueId?: string) => void
   onSelfHealSkill?: (item: RsiSkillIssueItem) => void
@@ -52,6 +53,7 @@ export function RsiHealthPanel({
   onOpenPendingClues,
   onOpenSkills,
   onCleanupNote,
+  onRestoreDormantNote,
   onDismissRecurrence,
   onSelfHealNote,
   onSelfHealSkill,
@@ -64,10 +66,11 @@ export function RsiHealthPanel({
   const staleCount = report?.staleAnchors.length ?? 0
   const skillIssues = report?.skillIssues ?? []
   const skillIssueCount = skillIssues.length
-  const dormantCount = report?.dormantNotes.length ?? 0
+  const dormantCount = report?.funnel?.dormantNoteCount ?? report?.dormantNotes.length ?? 0
+  const pendingDormantCount = report?.funnel?.pendingDormantCount ?? 0
   const postHitCount =
     report?.recurringPitfalls.filter((i) => i.recurrenceKind === 'post_hit_recurrence').length ?? 0
-  const issueTotal = recurringCount + staleCount + skillIssueCount + dormantCount
+  const issueTotal = recurringCount + staleCount + skillIssueCount
   const aiLocked = aiBusy || healingNoteKey !== null || healingSkillKey !== null
   const aiLockedTitle = aiBusyLabel || '当前已有提炼任务正在执行'
 
@@ -120,6 +123,18 @@ export function RsiHealthPanel({
                   <span>待优化触发词 {report.funnel.lowReadRescueCount} 篇</span>
                 </>
               )}
+              {pendingDormantCount > 0 && (
+                <>
+                  <span className="text-border">·</span>
+                  <span>待休眠 {pendingDormantCount} 篇</span>
+                </>
+              )}
+              {dormantCount > 0 && (
+                <>
+                  <span className="text-border">·</span>
+                  <span>已休眠 {dormantCount} 篇</span>
+                </>
+              )}
               {report.funnel &&
                 report.funnel.observationVerifiedCount +
                   report.funnel.observationRolledBackCount +
@@ -165,10 +180,10 @@ export function RsiHealthPanel({
       </div>
 
       {/* 体检结果区 */}
-      {report && issueTotal === 0 ? (
+      {report && issueTotal === 0 && dormantCount === 0 ? (
         <div className="flex items-center gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/8 px-3.5 py-2.5 text-xs text-emerald-700 dark:border-emerald-400/20 dark:bg-emerald-500/10 dark:text-emerald-300">
           <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.9} />
-          <span>所有已绑定仓库的笔记路径均有效，暂未发现踩坑复发、疑似过时或长期未用条目。</span>
+          <span>所有已绑定仓库的笔记路径均有效，暂未发现踩坑复发或疑似过时条目。</span>
         </div>
       ) : report ? (
         <div className="space-y-2.5">
@@ -229,7 +244,7 @@ export function RsiHealthPanel({
                 ? '笔记提到的代码文件已移动或删除；主分支干净稳定时会自动核查源码，也可点「AI 核查代码」立即生成修订或清理建议。'
                 : effectiveTab === 'skills'
                   ? '近期实战发现了关联全局工作流 Skill 的新经验或副本漂移；点升级将在待处理生成新版说明供你确认。'
-                  : '在同项目开局目录累计曝光满 25 场仍 0 次点阅；点「一键清理」将移除条目并自动在本地留存原稿备份。'}
+                  : '满 25 场曝光仍 0 点阅的笔记会自动休眠，不占用开场目录，可通过主动检索找回并在真实点阅后唤醒。'}
           </p>
 
           {effectiveTab === 'recurring' && (
@@ -673,6 +688,13 @@ export function RsiHealthPanel({
                       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                         <Clock className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.8} />
                         <Badge tone="zinc">{item.project}</Badge>
+                        <Badge tone={item.lifecycle === 'short_term' ? 'amber' : item.lifecycle === 'preference' ? 'violet' : 'zinc'}>
+                          {item.lifecycle === 'short_term'
+                            ? '短期经验'
+                            : item.lifecycle === 'preference'
+                              ? '长期偏好'
+                              : '长期经验'}
+                        </Badge>
                         <button
                           type="button"
                           onClick={() => onOpenNote?.(item.project, item.noteId)}
@@ -681,10 +703,19 @@ export function RsiHealthPanel({
                           {item.title}
                         </button>
                         <span className="text-[11px] tabular-nums text-muted-foreground">
-                          目录曝光 {item.exposedCount ?? 25} 场 · 0 次点阅
+                          已休眠 · 休眠前曝光 {item.exposedCount ?? 25} 场 · 0 次点阅
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
+                        {onRestoreDormantNote && (
+                          <button
+                            type="button"
+                            onClick={() => onRestoreDormantNote(item.noteId)}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-emerald-500/30 hover:bg-emerald-500/10 hover:text-emerald-700 dark:hover:text-emerald-400"
+                          >
+                            <span>恢复活跃</span>
+                          </button>
+                        )}
                         {onCleanupNote && (
                           <button
                             type="button"

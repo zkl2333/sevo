@@ -22,6 +22,30 @@ static SESSION_USAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 static INITIALIZED_DB_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static OVERVIEW_OBS_REFRESH_AT: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
 
+pub fn normalize_note_lifecycle(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "short_term" => "short_term".to_string(),
+        "preference" => "preference".to_string(),
+        _ => "long_term".to_string(),
+    }
+}
+
+pub fn parse_optional_note_lifecycle(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(normalize_note_lifecycle(trimmed))
+    }
+}
+
+pub fn normalize_note_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dormant" => "dormant".to_string(),
+        _ => "active".to_string(),
+    }
+}
+
 const OVERVIEW_OBS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 fn initialized_db_paths() -> &'static Mutex<HashSet<PathBuf>> {
@@ -417,6 +441,8 @@ impl SevoStore {
                     hit_count INTEGER NOT NULL DEFAULT 0,
                     exposed_count INTEGER NOT NULL DEFAULT 0,
                     last_hit_at TEXT NOT NULL DEFAULT '',
+                    lifecycle TEXT NOT NULL DEFAULT 'long_term',
+                    status TEXT NOT NULL DEFAULT 'active',
                     UNIQUE(scope, project, slug)
                 );
 
@@ -469,7 +495,8 @@ impl SevoStore {
                     applied_note_version INTEGER NOT NULL DEFAULT 0,
                     observation_status TEXT NOT NULL DEFAULT '',
                     observed_sessions INTEGER NOT NULL DEFAULT 0,
-                    rollback_reason TEXT NOT NULL DEFAULT ''
+                    rollback_reason TEXT NOT NULL DEFAULT '',
+                    lifecycle TEXT NOT NULL DEFAULT ''
                 );
 
                 DROP TABLE IF EXISTS habits;
@@ -775,6 +802,22 @@ impl SevoStore {
                 )
                 .map_err(|e| format!("迁移 notes.exposed_count 失败: {e}"))?;
         }
+        if !cols.iter().any(|c| c == "lifecycle") {
+            self.conn
+                .execute(
+                    "ALTER TABLE notes ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'long_term'",
+                    [],
+                )
+                .map_err(|e| format!("迁移 notes.lifecycle 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "status") {
+            self.conn
+                .execute(
+                    "ALTER TABLE notes ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+                    [],
+                )
+                .map_err(|e| format!("迁移 notes.status 失败: {e}"))?;
+        }
         Ok(())
     }
 
@@ -932,6 +975,14 @@ impl SevoStore {
                     [],
                 )
                 .map_err(|e| format!("迁移 proposals.rollback_reason 失败: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "lifecycle") {
+            self.conn
+                .execute(
+                    "ALTER TABLE proposals ADD COLUMN lifecycle TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("迁移 proposals.lifecycle 失败: {e}"))?;
         }
         Ok(())
     }

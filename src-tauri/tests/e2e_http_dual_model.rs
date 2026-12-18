@@ -916,8 +916,13 @@ fn test_autonomous_rsi_self_heal_pass_dedups_note_across_recurrence_and_dormant(
         "note should appear in recurring_pitfalls"
     );
     assert!(
-        report.dormant_notes.iter().any(|d| d.note_id == target_note_id),
-        "note should also appear in dormant_notes"
+        report.funnel.pending_dormant_count == 1
+            && store
+                .list_pending_dormancy_candidates(10)
+                .unwrap()
+                .iter()
+                .any(|d| d.note_id == target_note_id),
+        "note should also enter pending dormancy candidates"
     );
 
     let (mock_base, _handle) = spawn_mock_http_server(|_method, _head, _body| {
@@ -974,8 +979,10 @@ fn test_autonomous_rsi_self_heal_pass_dedups_note_across_recurrence_and_dormant(
     let res = run_autonomous_rsi_self_heal_pass(temp_dir.clone(), 2, 0, None).unwrap();
     assert_eq!(
         res.proposals_created, 1,
-        "same note_id in both recurring_pitfalls and dormant_notes must only create 1 proposal in the same pass"
+        "same note_id in both recurring_pitfalls and pending dormancy must only create 1 proposal in the same pass"
     );
+    assert_eq!(res.silent_resolved_count, 0);
+    assert_eq!(store.read_note(&target_note_id).unwrap().status, "active");
     let proposals = store.list_proposals().unwrap();
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].kind, "修正");

@@ -31,7 +31,9 @@ impl SevoStore {
 
         if let Some(fts_expr) = build_fts_query(q_trimmed) {
             let mut sql = String::from(
-                "SELECT n.id, n.scope, n.project, n.slug, n.title, n.content, n.file_path, n.version, n.updated_at, n.trigger_hint, n.pinned, n.hit_count, n.last_hit_at, n.exposed_count
+                "SELECT n.id, n.scope, n.project, n.slug, n.title, n.content, n.file_path, n.version, n.updated_at, n.trigger_hint, n.pinned, n.hit_count, n.last_hit_at, n.exposed_count,
+                        COALESCE(NULLIF(n.lifecycle, ''), 'long_term'),
+                        COALESCE(NULLIF(n.status, ''), 'active')
                  FROM notes_fts f
                  JOIN notes n ON n.id = f.note_id
                  WHERE notes_fts MATCH ?1",
@@ -49,7 +51,7 @@ impl SevoStore {
                 param_values.push(p.to_string());
             }
             sql.push_str(
-                " ORDER BY n.pinned DESC, bm25(notes_fts, 0.0, 0.0, 1.5, 6.0, 4.0, 1.0), n.updated_at DESC",
+                " ORDER BY n.pinned DESC, bm25(notes_fts, 0.0, 0.0, 1.5, 6.0, 4.0, 1.0), CASE WHEN COALESCE(NULLIF(n.status, ''), 'active') = 'dormant' THEN 1 ELSE 0 END ASC, n.updated_at DESC",
             );
 
             let mut stmt = self
@@ -65,6 +67,8 @@ impl SevoStore {
                     let content: String = row.get(5)?;
                     let raw_hint: String = row.get(9)?;
                     let pinned: i64 = row.get(10)?;
+                    let lifecycle: String = row.get(14).unwrap_or_default();
+                    let status: String = row.get(15).unwrap_or_default();
                     Ok(NoteSummary {
                         id: row.get(0)?,
                         scope: row.get(1)?,
@@ -80,6 +84,8 @@ impl SevoStore {
                         hit_count: row.get::<_, u32>(11).unwrap_or(0),
                         exposed_count: row.get::<_, u32>(13).unwrap_or(0),
                         last_hit_at: row.get(12).unwrap_or_default(),
+                        lifecycle: super::normalize_note_lifecycle(&lifecycle),
+                        status: super::normalize_note_status(&status),
                     })
                 })
                 .map_err(|e| format!("执行全文搜索失败: {e}"))?;
@@ -91,7 +97,9 @@ impl SevoStore {
         }
 
         let mut sql = String::from(
-            "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, hit_count, last_hit_at, exposed_count
+            "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, hit_count, last_hit_at, exposed_count,
+                    COALESCE(NULLIF(lifecycle, ''), 'long_term'),
+                    COALESCE(NULLIF(status, ''), 'active')
              FROM notes WHERE 1=1",
         );
         let mut param_values: Vec<String> = Vec::new();
@@ -106,7 +114,9 @@ impl SevoStore {
             sql.push_str(&format!(" AND project = ?{idx}"));
             param_values.push(p.to_string());
         }
-        sql.push_str(" ORDER BY pinned DESC, updated_at DESC, rowid ASC");
+        sql.push_str(
+            " ORDER BY pinned DESC, CASE WHEN COALESCE(NULLIF(status, ''), 'active') = 'dormant' THEN 1 ELSE 0 END ASC, updated_at DESC, rowid ASC",
+        );
 
         let mut stmt = self
             .conn
@@ -121,6 +131,8 @@ impl SevoStore {
                 let content: String = row.get(5)?;
                 let raw_hint: String = row.get(9)?;
                 let pinned: i64 = row.get(10)?;
+                let lifecycle: String = row.get(14).unwrap_or_default();
+                let status: String = row.get(15).unwrap_or_default();
                 Ok(NoteSummary {
                     id: row.get(0)?,
                     scope: row.get(1)?,
@@ -136,6 +148,8 @@ impl SevoStore {
                     hit_count: row.get::<_, u32>(11).unwrap_or(0),
                     exposed_count: row.get::<_, u32>(13).unwrap_or(0),
                     last_hit_at: row.get(12).unwrap_or_default(),
+                    lifecycle: super::normalize_note_lifecycle(&lifecycle),
+                    status: super::normalize_note_status(&status),
                 })
             })
             .map_err(|e| format!("查询笔记列表失败: {e}"))?;
@@ -150,12 +164,16 @@ impl SevoStore {
         let (mut detail, raw_hint): (NoteDetail, String) = self
             .conn
             .query_row(
-                "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, hit_count, last_hit_at, exposed_count
+                "SELECT id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, hit_count, last_hit_at, exposed_count,
+                        COALESCE(NULLIF(lifecycle, ''), 'long_term'),
+                        COALESCE(NULLIF(status, ''), 'active')
                  FROM notes WHERE id = ?1",
                 params![note_id],
                 |row| {
                     let raw_hint: String = row.get(9)?;
                     let pinned: i64 = row.get(10)?;
+                    let lifecycle: String = row.get(14).unwrap_or_default();
+                    let status: String = row.get(15).unwrap_or_default();
                     Ok((
                         NoteDetail {
                             id: row.get(0)?,
@@ -172,6 +190,8 @@ impl SevoStore {
                             hit_count: row.get::<_, u32>(11).unwrap_or(0),
                             exposed_count: row.get::<_, u32>(13).unwrap_or(0),
                             last_hit_at: row.get(12).unwrap_or_default(),
+                            lifecycle: super::normalize_note_lifecycle(&lifecycle),
+                            status: super::normalize_note_status(&status),
                         },
                         raw_hint,
                     ))
@@ -197,6 +217,41 @@ impl SevoStore {
                 params![pinned_int, existing.id],
             )
             .map_err(|e| format!("更新笔记置顶状态失败: {e}"))?;
+        self.maybe_auto_sync_skills();
+        self.read_note(&existing.id)
+    }
+
+    pub fn set_note_status(&self, note_id: &str, status: &str) -> Result<NoteDetail, String> {
+        let existing = self.read_note(note_id)?;
+        let next_status = super::normalize_note_status(status);
+        if next_status == "active" {
+            self.conn
+                .execute(
+                    "UPDATE notes SET status = 'active', exposed_count = 0 WHERE id = ?1",
+                    params![existing.id],
+                )
+                .map_err(|e| format!("恢复笔记活跃状态失败: {e}"))?;
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE notes SET status = 'dormant' WHERE id = ?1",
+                    params![existing.id],
+                )
+                .map_err(|e| format!("设置笔记休眠状态失败: {e}"))?;
+        }
+        self.maybe_auto_sync_skills();
+        self.read_note(&existing.id)
+    }
+
+    pub fn set_note_lifecycle(&self, note_id: &str, lifecycle: &str) -> Result<NoteDetail, String> {
+        let existing = self.read_note(note_id)?;
+        let next_lifecycle = super::normalize_note_lifecycle(lifecycle);
+        self.conn
+            .execute(
+                "UPDATE notes SET lifecycle = ?1 WHERE id = ?2",
+                params![next_lifecycle, existing.id],
+            )
+            .map_err(|e| format!("更新笔记生命周期分级失败: {e}"))?;
         self.maybe_auto_sync_skills();
         self.read_note(&existing.id)
     }
@@ -1137,6 +1192,7 @@ impl SevoStore {
                     "SELECT id, scope, title, content, file_path, updated_at, trigger_hint, pinned
                      FROM notes
                      WHERE project = ?1
+                       AND COALESCE(NULLIF(status, ''), 'active') = 'active'
                      ORDER BY pinned DESC,
                               CASE WHEN exposed_count >= 15 AND hit_count = 0 THEN 1 ELSE 0 END ASC,
                               hit_count DESC,
@@ -1228,6 +1284,7 @@ impl SevoStore {
                     "SELECT id, scope, title, content, file_path, updated_at, trigger_hint, pinned
                      FROM notes
                      WHERE project = '通用'
+                       AND COALESCE(NULLIF(status, ''), 'active') = 'active'
                      ORDER BY CASE WHEN scope = 'personal' THEN 0 ELSE 1 END,
                               pinned DESC,
                               CASE WHEN exposed_count >= 15 AND hit_count = 0 THEN 1 ELSE 0 END ASC,

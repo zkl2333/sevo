@@ -1587,8 +1587,11 @@ const notesDb: NoteDetail[] = [
     filePath: '.sevo/personal/desktop-client/client-identity.md',
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
-    hitCount: 0,
-    lastHitAt: '',
+    hitCount: 3,
+    exposedCount: 5,
+    lastHitAt: '2026-12-02 14:20:00',
+    lifecycle: 'preference',
+    status: 'active',
   },
   {
     id: 'personal-cloud-console-elk-domains',
@@ -1604,23 +1607,29 @@ const notesDb: NoteDetail[] = [
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
     hitCount: 0,
+    exposedCount: 6,
     lastHitAt: '',
+    lifecycle: 'long_term',
+    status: 'active',
   },
   {
     id: 'personal-mobile-app-gray-release-check',
     scope: 'personal',
     project: '移动端 App',
     slug: 'gray-release-check',
-    title: '灰度上线核查步骤',
+    title: '灰度上线临时核查步骤',
     content:
-      '# 灰度上线核查步骤\n\n每次发版后需人工打开后台逐项核对以下指标：\n\n1. 进入日志平台筛选 `app_version`\n2. 手动对比近 30 分钟错误率与崩溃率\n3. 确认无批量 `401` 掉线告警后通知群里放量\n',
+      '# 灰度上线临时核查步骤\n\n每次发版后需人工打开后台逐项核对以下指标：\n\n1. 进入日志平台筛选 `app_version`\n2. 手动对比近 30 分钟错误率与崩溃率\n3. 确认无批量 `401` 掉线告警后通知群里放量\n',
     triggerHint: '移动端灰度发版或检查批量 401 掉线告警时阅读',
     pinned: false,
     filePath: '.sevo/personal/mobile-app/gray-release-check.md',
     version: 1,
     updatedAt: '2026-12-02 10:00:00',
     hitCount: 0,
+    exposedCount: 26,
     lastHitAt: '',
+    lifecycle: 'short_term',
+    status: 'dormant',
   },
   {
     id: 'team-desktop-client-ws-error-codes',
@@ -1637,6 +1646,8 @@ const notesDb: NoteDetail[] = [
     updatedAt: '2026-12-02 10:00:00',
     hitCount: 0,
     lastHitAt: '',
+    lifecycle: 'long_term',
+    status: 'active',
   },
 ]
 
@@ -2432,6 +2443,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
               updatedAt: '刚刚',
               hitCount: 0,
               lastHitAt: '',
+              lifecycle: p.lifecycle || 'long_term',
+              status: 'active',
             },
             rebasedWithModel: false,
           } satisfies ApproveResult
@@ -2479,6 +2492,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           updatedAt: '刚刚',
           hitCount: 0,
           lastHitAt: '',
+          lifecycle: p.lifecycle || 'long_term',
+          status: 'active',
         })
       } else if (p.targetNoteId && p.beforeText) {
         const n = notesDb.find((x) => x.id === p.targetNoteId)
@@ -2782,6 +2797,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           updatedAt: '刚刚',
           hitCount: 0,
           lastHitAt: '',
+          lifecycle: 'long_term',
+          status: 'active',
         }
         notesDb.unshift(detail)
         revisionsDb.unshift({
@@ -2836,6 +2853,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           hitCount: n.hitCount ?? 0,
           exposedCount: n.exposedCount ?? 0,
           lastHitAt: n.lastHitAt ?? '',
+          lifecycle: n.lifecycle ?? 'long_term',
+          status: n.status ?? 'active',
         }))
     }
     case 'read_note':
@@ -2845,6 +2864,26 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       const n = notesDb.find((x) => x.id === noteId)
       if (!n) throw new Error(`未找到笔记: ${noteId}`)
       n.pinned = Boolean(args.pinned)
+      return { ...n }
+    }
+    case 'set_note_status': {
+      const noteId = String(args.noteId ?? '')
+      const n = notesDb.find((x) => x.id === noteId)
+      if (!n) throw new Error(`未找到笔记: ${noteId}`)
+      const status = String(args.status ?? '').trim() === 'dormant' ? 'dormant' : 'active'
+      n.status = status
+      if (status === 'active') {
+        n.exposedCount = 0
+      }
+      return { ...n }
+    }
+    case 'set_note_lifecycle': {
+      const noteId = String(args.noteId ?? '')
+      const n = notesDb.find((x) => x.id === noteId)
+      if (!n) throw new Error(`未找到笔记: ${noteId}`)
+      const raw = String(args.lifecycle ?? '').trim()
+      n.lifecycle =
+        raw === 'short_term' || raw === 'preference' || raw === 'long_term' ? raw : 'long_term'
       return { ...n }
     }
     case 'update_note_trigger': {
@@ -2886,7 +2925,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
       }
       const matchedNotes = resolvedProject
         ? notesDb
-            .filter((n) => n.project === resolvedProject)
+            .filter((n) => n.project === resolvedProject && (n.status ?? 'active') === 'active')
             .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt))
         : []
       return {
@@ -2969,6 +3008,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         hitCount: 0,
         exposedCount: 0,
         lastHitAt: '',
+        lifecycle: 'long_term',
+        status: 'active',
       }
       notesDb.unshift(n)
       revisionsDb.unshift({ id: revisionsDb.length + 1, noteId: id, version: 1, content: n.content, summary: '新建笔记', createdAt: '刚刚' })
@@ -3098,6 +3139,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
             updatedAt: nowHhmm(),
             hitCount: 0,
             lastHitAt: '',
+            lifecycle: 'long_term',
+            status: 'active',
           })
         }
       }
@@ -3848,6 +3891,17 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
             : lowReadRescueCount > 0
               ? 'low_read_rate'
               : 'healthy'
+      const dormantNotes = notesDb
+        .filter((n) => n.scope === 'personal' && n.status === 'dormant')
+        .map((n) => ({
+          noteId: n.id,
+          project: n.project,
+          title: n.title,
+          updatedAt: n.updatedAt,
+          exposedCount: n.exposedCount ?? 25,
+          lifecycle: n.lifecycle ?? 'long_term',
+          status: n.status ?? 'dormant',
+        }))
       return {
         checkedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
         totalNotes: notesDb.filter((n) => n.scope === 'personal').length,
@@ -3857,7 +3911,7 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
         dirtyClueCount: 0,
         staleAnchors: [],
         recurringPitfalls: sampleRecurring,
-        dormantNotes: [],
+        dormantNotes,
         skillIssues: [],
         funnel: {
           totalExposed: 148,
@@ -3872,6 +3926,8 @@ export async function runBrowserFallback(cmd: string, args: Record<string, unkno
           observationVerifiedCount: 5,
           observationRolledBackCount: 1,
           observationPendingCount: 1,
+          pendingDormantCount: 0,
+          dormantNoteCount: dormantNotes.length,
           weakestStage,
         },
       } satisfies RsiHealthReport

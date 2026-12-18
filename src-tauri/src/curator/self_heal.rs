@@ -1420,7 +1420,8 @@ pub fn self_heal_rsi_note(
                 .filter(|p| p != &note.project)
                 .collect();
             context_block.push_str(&format!(
-                "## 体检问题类型：高曝光零点阅触发词救治\n- 该非置顶笔记已在开场按需查阅目录曝光 {} 场，但至今 0 次被 `sevo_read` 点阅。\n- 当前 `trigger_hint`：{}\n",
+                "## 体检问题类型：高曝光零点阅触发词救治\n- 该非置顶笔记（生命周期：`{}`）已在开场按需查阅目录曝光 {} 场，但至今 0 次被 `sevo_read` 点阅。\n- 当前 `trigger_hint`：{}\n",
+                note.lifecycle,
                 note.exposed_count,
                 if note.trigger_hint.trim().is_empty() {
                     "未设置"
@@ -1477,8 +1478,13 @@ pub fn self_heal_rsi_note(
             );
         }
         "low_read_rescue" => {
+            let short_term_hint = if note.lifecycle == "short_term" {
+                "- 注意：该笔记标记为 `short_term`（短期经验），若结合上方仓库/版本锚点确认临时过渡条件已过期，可选 `delete`。\n"
+            } else {
+                ""
+            };
             prompt.push_str(&format!(
-                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库召回与触发词总编。该非置顶笔记已在开场按需查阅目录累计曝光 {} 场但 0 次被 `sevo_read` 点阅，请结合当前 `trigger_hint` 与正文全文做四态裁决，并仅输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"update\" — 笔记仍有跨会话价值，请将 `trigger_hint` 重写为「动手前的前置动作条件」（≤38 字，严禁写「遇某某报错后查阅」），`after_text` 可保留或顺手精炼正文；若属于模型事先无法意识到的隐式环境底线，请精炼正文至 **≤200 字**并设 `pinned: true`；\n2. \"decision\": \"re_route\" — 笔记放错项目（或误放 `通用`）导致持续无效曝光：设 `target_project` 为精确项目名，并同步优化 `trigger_hint`；\n3. \"decision\": \"delete\" — 确属一次性记录、已过时或无独立保留价值的内容：设 `after_text` 为 `\"\"`，`title` 填 `清理沉睡笔记：《{}》`，`scene` 写明清理依据；\n4. \"decision\": \"keep\" — 确系低频但关键的冷门经验且当前 `trigger_hint` 已足够准确无需改动：设 `after_text` 为 `\"\"`，`scene` 写明保留理由。\n\n",
+                "{INTERNAL_RUN_MARKER}\n你是 Sevo 知识库召回与触发词总编。该非置顶笔记已在开场按需查阅目录累计曝光 {} 场但 0 次被 `sevo_read` 点阅，请结合当前 `trigger_hint` 与正文全文做四态裁决，并仅输出严格 JSON（严禁返回 JSON 以外的解释文字）：\n1. \"decision\": \"update\" — 笔记仍有跨会话价值，请将 `trigger_hint` 重写为「动手前的前置动作条件」（≤38 字，严禁写「遇某某报错后查阅」），`after_text` 可保留或顺手精炼正文；若属于模型事先无法意识到的隐式环境底线，请精炼正文至 **≤200 字**并设 `pinned: true`；\n2. \"decision\": \"re_route\" — 笔记放错项目（或误放 `通用`）导致持续无效曝光：设 `target_project` 为精确项目名，并同步优化 `trigger_hint`；\n3. \"decision\": \"delete\" — **严禁仅凭 0 次点阅删除**；仅当具备明确失效证据时使用：仓库文件路径/符号确认已移除且无替代、已被更高阶 Skill 或同义规则完整吸收、新规则明确推翻旧规则，或 `short_term` 临时条件已确认过期。设 `after_text` 为 `\"\"`，`title` 填 `清理失效笔记：《{}》`，`scene` 写明具体失效实证；\n4. \"decision\": \"keep\" — 确系低频但关键的冷门经验且当前 `trigger_hint` 已足够准确无需改动：设 `after_text` 为 `\"\"`，`scene` 写明保留理由；后续若仍零点阅将自动转入休眠而非删除。\n{short_term_hint}\n",
                 note.exposed_count, note.title
             ));
         }
@@ -1489,8 +1495,8 @@ pub fn self_heal_rsi_note(
         }
     }
     prompt.push_str(&format!(
-        "## 目标笔记\n- note_id: `{}`\n- project: `{}`\n- title: {}\n- 当前 trigger_hint: {}\n- 命中次数: {} · 置顶: {}\n",
-        note.id, note.project, note.title, note.trigger_hint, note.hit_count, note.pinned
+        "## 目标笔记\n- note_id: `{}`\n- project: `{}`\n- title: {}\n- 当前 trigger_hint: {}\n- lifecycle: `{}` · status: `{}`\n- 命中次数: {} · 置顶: {}\n",
+        note.id, note.project, note.title, note.trigger_hint, note.lifecycle, note.status, note.hit_count, note.pinned
     ));
     if !repo_dirs.is_empty() {
         prompt.push_str(&format!("- 绑定本地目录: {}\n", repo_dirs.join(" , ")));
@@ -1770,6 +1776,9 @@ pub fn self_heal_rsi_note(
         if note.pinned {
             return Err("置顶笔记受保护，不支持自动生成清理提案".to_string());
         }
+        if heal_kind == "low_read_rescue" && note.lifecycle == "preference" {
+            return Err("长期偏好受保护，不因低点阅触发清理提案".to_string());
+        }
         let title = if parsed.title.trim().is_empty() {
             format!("清理过时笔记：《{}》", note.title)
         } else {
@@ -1959,6 +1968,7 @@ pub fn self_heal_rsi_note(
         target_pinned: parsed.pinned,
         target_project: target_project_opt.clone(),
         split_note: split_note_opt.clone(),
+        lifecycle: None,
     };
 
     let submit_res = match store.submit_change(make_input(false)) {
@@ -3017,8 +3027,11 @@ pub fn run_autonomous_rsi_self_heal_pass(
     if report.funnel.low_read_rescue_count > 0 {
         diag_parts.push(format!("{} 项待优化触发词", report.funnel.low_read_rescue_count));
     }
-    if !report.dormant_notes.is_empty() {
-        diag_parts.push(format!("{} 项沉睡笔记", report.dormant_notes.len()));
+    if report.funnel.pending_dormant_count > 0 {
+        diag_parts.push(format!("{} 项待休眠", report.funnel.pending_dormant_count));
+    }
+    if report.funnel.dormant_note_count > 0 {
+        diag_parts.push(format!("{} 篇已休眠", report.funnel.dormant_note_count));
     }
     if !report.skill_issues.is_empty() {
         diag_parts.push(format!("{} 项 Skill 问题", report.skill_issues.len()));
@@ -3153,20 +3166,13 @@ pub fn run_autonomous_rsi_self_heal_pass(
         }
     }
 
-    // Priority 8: 自主演进模式下，对满足曝光阈值且零命中的沉睡笔记生成清理提案（每次最多 2 篇；若有高质量模型则先确保给过一次触发词救治机会）
+    // Priority 8: 自主演进模式下，救治后仍满足曝光阈值且零命中的非置顶/非偏好笔记确定性转入休眠（不再生成清理提案，保留检索与唤醒通道）
     if settings.mode == "autonomous" && !cancel_requested(&cancel) {
         let dismissed_pairs = store.list_dismissed_rsi_pairs_pub();
-        let mut dormant_created = 0usize;
-        for item in &report.dormant_notes {
-            if dormant_created >= 2 || cancel_requested(&cancel) {
-                break;
-            }
-            let current_pending = store
-                .list_proposals()?
-                .into_iter()
-                .filter(|p| p.status == "pending")
-                .count();
-            if current_pending >= settings.max_pending_proposals as usize {
+        let pending_dormant = store.list_pending_dormancy_candidates(8).unwrap_or_default();
+        let mut dormant_count = 0usize;
+        for item in &pending_dormant {
+            if dormant_count >= 4 || cancel_requested(&cancel) {
                 break;
             }
             let note_key = item.note_id.trim();
@@ -3181,50 +3187,29 @@ pub fn run_autonomous_rsi_self_heal_pass(
             {
                 continue;
             }
-            let fp = format!("dormant:{note_key}");
-            if store.has_auto_heal_fingerprint(&fp) {
-                continue;
-            }
             let Ok(note) = store.read_note(&item.note_id) else {
                 continue;
             };
-            if note.scope != "personal" || note.pinned {
+            if note.scope != "personal"
+                || note.pinned
+                || note.lifecycle == "preference"
+                || note.status == "dormant"
+                || note.hit_count > 0
+            {
                 continue;
             }
-            let title = format!("清理沉睡笔记：《{}》", item.title);
-            let scene = format!(
-                "累计曝光 {} 场仍保持 0 次命中，自动归档精简上下文",
-                item.exposed_count
-            );
-            let summary_points = vec!["累计曝光满 25 场仍零命中，自动归档精简上下文".to_string()];
-            let make_input = |force_draft: bool| SubmitChangeInput {
-                project: note.project.clone(),
-                kind: "清理".to_string(),
-                title: title.clone(),
-                scene: scene.clone(),
-                note_id: Some(note.id.clone()),
-                target_slug: None,
-                before_text: Some(note.content.clone()),
-                after_text: String::new(),
-                trigger_hint: None,
-                force_draft: Some(force_draft),
-                source_clue_ids: None,
-                summary_points: Some(summary_points.clone()),
-                ..Default::default()
-            };
-            let submit_res = match store.submit_change(make_input(false)) {
-                Ok(res) => Ok(res),
-                Err(_) => store.submit_change(make_input(true)),
-            };
-            if submit_res.is_ok() {
-                store.record_auto_heal_fingerprint(&fp);
-                out.proposals_created += 1;
-                dormant_created += 1;
+            if store.set_note_status(&note.id, "dormant").is_ok() {
+                out.silent_resolved_count += 1;
+                dormant_count += 1;
+                let detail = format!(
+                    "累计曝光 {} 场仍零点阅，已自动休眠并保留主动检索找回",
+                    item.exposed_count
+                );
                 out.step_items.push(RunStepItem {
-                    action: "清理笔记".to_string(),
-                    tone: "warn".to_string(),
+                    action: "休眠笔记".to_string(),
+                    tone: "info".to_string(),
                     title: item.title.clone(),
-                    detail: scene,
+                    detail,
                     project: note.project.clone(),
                 });
             }

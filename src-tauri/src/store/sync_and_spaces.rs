@@ -1108,7 +1108,9 @@ impl SevoStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, project, slug, title, content, file_path, trigger_hint, pinned, version, updated_at
+                "SELECT id, project, slug, title, content, file_path, trigger_hint, pinned, version, updated_at,
+                        COALESCE(NULLIF(lifecycle, ''), 'long_term'),
+                        COALESCE(NULLIF(status, ''), 'active')
                  FROM notes
                  WHERE scope = 'personal'
                  ORDER BY project ASC, slug ASC",
@@ -1128,13 +1130,15 @@ impl SevoStore {
                     row.get::<_, i64>(7)? != 0,
                     row.get::<_, u32>(8)?,
                     row.get::<_, String>(9)?,
+                    crate::store::normalize_note_lifecycle(&row.get::<_, String>(10)?),
+                    crate::store::normalize_note_status(&row.get::<_, String>(11)?),
                 ))
             })
             .map_err(|e| format!("映射个人同步笔记失败: {e}"))?;
 
         let mut notes = Vec::new();
         for row in raw_notes {
-            let (id, project, slug, title, db_content, file_path, trigger_hint, pinned, version, updated_at) =
+            let (id, project, slug, title, db_content, file_path, trigger_hint, pinned, version, updated_at, lifecycle, status) =
                 row.map_err(|e| format!("读取个人同步笔记失败: {e}"))?;
             let content = fs::read_to_string(&file_path).unwrap_or(db_content);
             let c_hash = content_hash(&content);
@@ -1150,6 +1154,8 @@ impl SevoStore {
                 version,
                 updated_at,
                 revision_hashes,
+                lifecycle,
+                status,
             });
         }
 
@@ -1224,6 +1230,8 @@ impl SevoStore {
             pinned: bool,
             version: u32,
             updated_at: String,
+            lifecycle: String,
+            status: String,
             revision_hashes: HashSet<String>,
         }
 
@@ -1232,7 +1240,9 @@ impl SevoStore {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, project, slug, title, content, file_path, trigger_hint, pinned, version, updated_at
+                    "SELECT id, project, slug, title, content, file_path, trigger_hint, pinned, version, updated_at,
+                            COALESCE(NULLIF(lifecycle, ''), 'long_term'),
+                            COALESCE(NULLIF(status, ''), 'active')
                      FROM notes
                      WHERE scope = 'personal'",
                 )
@@ -1250,12 +1260,14 @@ impl SevoStore {
                         row.get::<_, i64>(7)? != 0,
                         row.get::<_, u32>(8)?,
                         row.get::<_, String>(9)?,
+                        crate::store::normalize_note_lifecycle(&row.get::<_, String>(10)?),
+                        crate::store::normalize_note_status(&row.get::<_, String>(11)?),
                     ))
                 })
                 .map_err(|e| format!("映射本机个人笔记失败: {e}"))?;
 
             for row in rows {
-                let (id, project, slug, title, db_content, file_path, trigger_hint, pinned, version, updated_at) =
+                let (id, project, slug, title, db_content, file_path, trigger_hint, pinned, version, updated_at, lifecycle, status) =
                     row.map_err(|e| format!("读取本机个人笔记失败: {e}"))?;
                 let content = fs::read_to_string(&file_path).unwrap_or(db_content);
                 let c_hash = content_hash(&content);
@@ -1275,6 +1287,8 @@ impl SevoStore {
                         pinned,
                         version,
                         updated_at,
+                        lifecycle,
+                        status,
                         revision_hashes: rev_hashes,
                     },
                 );
@@ -1409,11 +1423,13 @@ impl SevoStore {
                         remote.updated_at.trim()
                     };
                     let pinned_int: i64 = if remote.pinned { 1 } else { 0 };
+                    let remote_lifecycle = crate::store::normalize_note_lifecycle(&remote.lifecycle);
+                    let remote_status = crate::store::normalize_note_status(&remote.status);
 
                     self.conn
                         .execute(
-                            "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned)
-                             VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                            "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, lifecycle, status)
+                             VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                             params![
                                 note_id,
                                 project,
@@ -1424,7 +1440,9 @@ impl SevoStore {
                                 version,
                                 updated_at,
                                 clean_remote_hint,
-                                pinned_int
+                                pinned_int,
+                                remote_lifecycle,
+                                remote_status
                             ],
                         )
                         .map_err(|e| format!("写入同步笔记失败: {e}"))?;
@@ -1449,12 +1467,16 @@ impl SevoStore {
                     notes_changed = true;
                 }
                 Some(local) => {
+                    let remote_lifecycle = crate::store::normalize_note_lifecycle(&remote.lifecycle);
+                    let remote_status = crate::store::normalize_note_status(&remote.status);
                     if local.content_hash == remote_hash {
-                        // Content identical -> idempotent skip (only propagate pin/trigger if remote is newer or fills empty hint)
+                        // Content identical -> idempotent skip (only propagate pin/trigger/lifecycle/status if remote is newer or fills empty hint)
                         let mut meta_changed = false;
                         let mut new_hint = local.trigger_hint.clone();
                         let mut new_pinned = local.pinned;
                         let mut new_title = local.title.clone();
+                        let mut new_lifecycle = local.lifecycle.clone();
+                        let mut new_status = local.status.clone();
 
                         let remote_newer = remote.updated_at.as_str() > local.updated_at.as_str()
                             || remote.version > local.version;
@@ -1474,15 +1496,25 @@ impl SevoStore {
                             new_title = remote_title.to_string();
                             meta_changed = true;
                         }
+                        if remote_lifecycle != local.lifecycle && remote_newer {
+                            new_lifecycle = remote_lifecycle.clone();
+                            meta_changed = true;
+                        }
+                        if remote_status != local.status && remote_newer {
+                            new_status = remote_status.clone();
+                            meta_changed = true;
+                        }
 
                         if meta_changed {
                             self.conn
                                 .execute(
-                                    "UPDATE notes SET title = ?1, trigger_hint = ?2, pinned = ?3 WHERE id = ?4",
+                                    "UPDATE notes SET title = ?1, trigger_hint = ?2, pinned = ?3, lifecycle = ?4, status = ?5 WHERE id = ?6",
                                     params![
                                         new_title,
                                         new_hint,
                                         if new_pinned { 1i64 } else { 0i64 },
+                                        new_lifecycle,
+                                        new_status,
                                         local.id
                                     ],
                                 )
@@ -1514,8 +1546,9 @@ impl SevoStore {
                         self.conn
                             .execute(
                                 "UPDATE notes
-                                 SET title = ?1, content = ?2, trigger_hint = ?3, pinned = ?4, version = ?5, updated_at = ?6
-                                 WHERE id = ?7",
+                                 SET title = ?1, content = ?2, trigger_hint = ?3, pinned = ?4, version = ?5, updated_at = ?6,
+                                     lifecycle = ?7, status = ?8
+                                 WHERE id = ?9",
                                 params![
                                     remote_title,
                                     remote.content,
@@ -1523,6 +1556,8 @@ impl SevoStore {
                                     if remote.pinned { 1i64 } else { 0i64 },
                                     next_version,
                                     now,
+                                    remote_lifecycle,
+                                    remote_status,
                                     local.id
                                 ],
                             )
@@ -1648,7 +1683,9 @@ impl SevoStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, project, slug, title, content, file_path, trigger_hint, version, updated_at
+                "SELECT id, project, slug, title, content, file_path, trigger_hint, version, updated_at,
+                        COALESCE(NULLIF(lifecycle, ''), 'long_term'),
+                        COALESCE(NULLIF(status, ''), 'active')
                  FROM notes
                  WHERE scope = 'team'
                  ORDER BY project ASC, slug ASC",
@@ -1667,13 +1704,15 @@ impl SevoStore {
                     row.get::<_, String>(6)?,
                     row.get::<_, u32>(7)?,
                     row.get::<_, String>(8)?,
+                    crate::store::normalize_note_lifecycle(&row.get::<_, String>(9)?),
+                    crate::store::normalize_note_status(&row.get::<_, String>(10)?),
                 ))
             })
             .map_err(|e| format!("映射项目共享笔记失败: {e}"))?;
 
         let mut list = Vec::new();
         for row in rows {
-            let (id, project, slug, title, db_content, file_path, trigger_hint, version, updated_at) =
+            let (id, project, slug, title, db_content, file_path, trigger_hint, version, updated_at, lifecycle, status) =
                 row.map_err(|e| format!("读取项目共享笔记失败: {e}"))?;
             if let Some(ref set) = allowed_set {
                 if !set.contains(project.as_str()) {
@@ -1693,6 +1732,8 @@ impl SevoStore {
                 version,
                 updated_at,
                 revision_hashes,
+                lifecycle,
+                status,
             });
         }
         Ok(list)
@@ -1739,11 +1780,15 @@ impl SevoStore {
             };
             let remote_hash = content_hash(&remote.content);
             let clean_hint = clean_inline_trigger_text(&remote.trigger_hint);
+            let remote_lifecycle = crate::store::normalize_note_lifecycle(&remote.lifecycle);
+            let remote_status = crate::store::normalize_note_status(&remote.status);
 
-            let existing: Option<(String, String, String, String, String, u32, String)> = self
+            let existing: Option<(String, String, String, String, String, u32, String, String, String)> = self
                 .conn
                 .query_row(
-                    "SELECT id, title, content, file_path, trigger_hint, version, updated_at
+                    "SELECT id, title, content, file_path, trigger_hint, version, updated_at,
+                            COALESCE(NULLIF(lifecycle, ''), 'long_term'),
+                            COALESCE(NULLIF(status, ''), 'active')
                      FROM notes
                      WHERE scope = 'team' AND project = ?1 AND slug = ?2",
                     params![project, slug],
@@ -1756,6 +1801,8 @@ impl SevoStore {
                             row.get(4)?,
                             row.get(5)?,
                             row.get(6)?,
+                            crate::store::normalize_note_lifecycle(&row.get::<_, String>(7)?),
+                            crate::store::normalize_note_status(&row.get::<_, String>(8)?),
                         ))
                     },
                 )
@@ -1777,8 +1824,8 @@ impl SevoStore {
 
                     self.conn
                         .execute(
-                            "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned)
-                             VALUES (?1, 'team', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+                            "INSERT INTO notes (id, scope, project, slug, title, content, file_path, version, updated_at, trigger_hint, pinned, lifecycle, status)
+                             VALUES (?1, 'team', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)",
                             params![
                                 team_note_id,
                                 project,
@@ -1788,7 +1835,9 @@ impl SevoStore {
                                 path_str,
                                 ver,
                                 updated_at,
-                                clean_hint
+                                clean_hint,
+                                remote_lifecycle,
+                                remote_status
                             ],
                         )
                         .map_err(|e| format!("落盘项目共享笔记失败: {e}"))?;
@@ -1811,11 +1860,13 @@ impl SevoStore {
                     report.added_notes += 1;
                     changed = true;
                 }
-                Some((id, local_title, db_content, file_path, local_hint, local_ver, local_updated_at)) => {
+                Some((id, local_title, db_content, file_path, local_hint, local_ver, local_updated_at, local_lifecycle, local_status)) => {
                     let local_content = fs::read_to_string(&file_path).unwrap_or(db_content);
                     let local_hash = content_hash(&local_content);
                     if local_hash == remote_hash
                         && local_title == title
+                        && local_lifecycle == remote_lifecycle
+                        && local_status == remote_status
                         && (clean_hint.is_empty() || local_hint == clean_hint)
                     {
                         continue;
@@ -1902,9 +1953,19 @@ impl SevoStore {
                     self.conn
                         .execute(
                             "UPDATE notes
-                             SET title = ?1, content = ?2, trigger_hint = ?3, version = ?4, updated_at = ?5
-                             WHERE id = ?6",
-                            params![title, remote.content, merged_hint, next_ver, updated_at, id],
+                             SET title = ?1, content = ?2, trigger_hint = ?3, version = ?4, updated_at = ?5,
+                                 lifecycle = ?6, status = ?7
+                             WHERE id = ?8",
+                            params![
+                                title,
+                                remote.content,
+                                merged_hint,
+                                next_ver,
+                                updated_at,
+                                remote_lifecycle,
+                                remote_status,
+                                id
+                            ],
                         )
                         .map_err(|e| format!("更新项目共享笔记失败: {e}"))?;
                     self.upsert_fts(&id, "team", project, title, &remote.content)?;

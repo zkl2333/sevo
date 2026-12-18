@@ -1107,7 +1107,9 @@ impl SevoStore {
 
         let mut sql = String::from(
             "SELECT n.id, n.scope, n.project, n.title, n.content, n.file_path, n.updated_at, n.trigger_hint, n.pinned,
-                    bm25(notes_fts, 0.0, 0.0, 1.5, 6.0, 4.0, 1.0) AS rank
+                    bm25(notes_fts, 0.0, 0.0, 1.5, 6.0, 4.0, 1.0) AS rank,
+                    COALESCE(NULLIF(n.lifecycle, ''), 'long_term'),
+                    COALESCE(NULLIF(n.status, ''), 'active')
              FROM notes_fts f
              JOIN notes n ON n.id = f.note_id
              WHERE notes_fts MATCH ?1",
@@ -1154,14 +1156,28 @@ impl SevoStore {
                     row.get::<_, String>(7)?,
                     row.get::<_, i64>(8)? != 0,
                     row.get::<_, f64>(9).unwrap_or(0.0),
+                    super::normalize_note_lifecycle(&row.get::<_, String>(10).unwrap_or_default()),
+                    super::normalize_note_status(&row.get::<_, String>(11).unwrap_or_default()),
                 ))
             })
             .map_err(|e| format!("执行动态召回查询失败: {e}"))?;
 
         let mut scored: Vec<RecallMemoryItem> = Vec::new();
         for row in rows {
-            let (id, item_scope, item_project, title, db_content, file_path, updated_at, raw_hint, pinned, bm25_raw) =
-                row.map_err(|e| format!("读取动态召回结果失败: {e}"))?;
+            let (
+                id,
+                item_scope,
+                item_project,
+                title,
+                db_content,
+                file_path,
+                updated_at,
+                raw_hint,
+                pinned,
+                bm25_raw,
+                lifecycle,
+                status,
+            ) = row.map_err(|e| format!("读取动态召回结果失败: {e}"))?;
             let content = fs::read_to_string(&file_path).unwrap_or(db_content);
             let trigger_hint = effective_trigger_hint(&raw_hint, &title, &content);
 
@@ -1228,13 +1244,23 @@ impl SevoStore {
                 score: (score * 1000.0).round() / 1000.0,
                 pinned,
                 updated_at,
+                lifecycle,
+                status,
             });
         }
 
+        let effective_sort_score = |item: &RecallMemoryItem| -> f64 {
+            if item.status == "dormant" {
+                (item.score - 0.04).max(0.0)
+            } else {
+                item.score
+            }
+        };
         scored.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
+            effective_sort_score(b)
+                .partial_cmp(&effective_sort_score(a))
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| (a.status == "dormant").cmp(&(b.status == "dormant")))
                 .then_with(|| b.pinned.cmp(&a.pinned))
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });

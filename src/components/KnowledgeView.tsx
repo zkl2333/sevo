@@ -18,6 +18,7 @@ import {
   FolderInput,
   FolderOpen,
   History,
+  Moon,
   Pencil,
   Pin,
   RotateCcw,
@@ -29,7 +30,13 @@ import {
 } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../api'
-import type { ImportFileInput, NoteDetail, NoteRevision, NoteSummary } from '../types'
+import type {
+  ImportFileInput,
+  NoteDetail,
+  NoteLifecycle,
+  NoteRevision,
+  NoteSummary,
+} from '../types'
 import { MarkdownViewer } from './MarkdownViewer'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -65,6 +72,34 @@ type ViewMode = 'read' | 'source'
 const ALL_PROJECT = '全部'
 const DEFAULT_IMPORT_PROJECT = '通用'
 const SUPPORTED_IMPORT_EXT = /\.(markdown|md|txt)$/i
+
+const LIFECYCLE_OPTIONS: { value: NoteLifecycle; label: string }[] = [
+  { value: 'short_term', label: '短期经验' },
+  { value: 'long_term', label: '长期经验' },
+  { value: 'preference', label: '长期偏好' },
+]
+
+function lifecycleLabel(lifecycle?: NoteLifecycle | string): string {
+  switch (lifecycle) {
+    case 'short_term':
+      return '短期经验'
+    case 'preference':
+      return '长期偏好'
+    default:
+      return '长期经验'
+  }
+}
+
+function lifecycleBadgeTone(lifecycle?: NoteLifecycle | string): 'amber' | 'violet' | 'zinc' {
+  switch (lifecycle) {
+    case 'short_term':
+      return 'amber'
+    case 'preference':
+      return 'violet'
+    default:
+      return 'zinc'
+  }
+}
 
 async function copyToClipboard(text: string): Promise<boolean> {
   try {
@@ -184,6 +219,8 @@ export function KnowledgeView({
   const [copiedContent, setCopiedContent] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
   const [togglingPin, setTogglingPin] = useState(false)
+  const [updatingStatus, setUpdatingStatus] = useState(false)
+  const [updatingLifecycle, setUpdatingLifecycle] = useState(false)
   const [editingTrigger, setEditingTrigger] = useState(false)
   const [triggerDraft, setTriggerDraft] = useState('')
   const [savingTrigger, setSavingTrigger] = useState(false)
@@ -370,6 +407,53 @@ export function KnowledgeView({
       showNotice(getErrorMessage(err, '更新置顶状态失败'), 'error')
     } finally {
       setTogglingPin(false)
+    }
+  }
+
+  const handleToggleStatus = async () => {
+    if (!detail || detail.scope !== 'personal' || updatingStatus) return
+    const nextStatus = detail.status === 'dormant' ? 'active' : 'dormant'
+    setUpdatingStatus(true)
+    try {
+      const updated = await api.setNoteStatus(detail.id, nextStatus)
+      setDetail(updated)
+      setNotes((prev) =>
+        prev.map((item) =>
+          item.id === updated.id
+            ? { ...item, status: updated.status, exposedCount: updated.exposedCount }
+            : item
+        )
+      )
+      onNotesChanged()
+      showNotice(
+        updated.status === 'dormant' ? '已设为休眠，开场不再自动注入' : '已恢复活跃状态',
+        updated.status === 'dormant' ? 'info' : 'success'
+      )
+    } catch (err) {
+      showNotice(getErrorMessage(err, '更新休眠状态失败'), 'error')
+    } finally {
+      setUpdatingStatus(false)
+    }
+  }
+
+  const handleChangeLifecycle = async (nextLifecycle: NoteLifecycle) => {
+    if (!detail || detail.scope !== 'personal' || updatingLifecycle) return
+    if ((detail.lifecycle || 'long_term') === nextLifecycle) return
+    setUpdatingLifecycle(true)
+    try {
+      const updated = await api.setNoteLifecycle(detail.id, nextLifecycle)
+      setDetail(updated)
+      setNotes((prev) =>
+        prev.map((item) =>
+          item.id === updated.id ? { ...item, lifecycle: updated.lifecycle } : item
+        )
+      )
+      onNotesChanged()
+      showNotice(`已切换为${lifecycleLabel(updated.lifecycle)}`, 'success')
+    } catch (err) {
+      showNotice(getErrorMessage(err, '更新经验类型失败'), 'error')
+    } finally {
+      setUpdatingLifecycle(false)
     }
   }
 
@@ -834,26 +918,37 @@ export function KnowledgeView({
             ) : (
               sortedNotes.map((item) => {
                 const active = item.id === selectedId
+                const isDormant = item.status === 'dormant'
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => void selectNote(item.id)}
                     className={clsx(
-                      'w-full rounded-xl border px-3.5 py-3 text-left transition-[border-color,background-color,box-shadow] duration-150',
+                      'w-full rounded-xl border px-3.5 py-3 text-left transition-[border-color,background-color,box-shadow,opacity] duration-150',
                       active
                         ? 'border-foreground/15 bg-accent shadow-[0_1px_2px_rgba(15,23,42,0.04)]'
-                        : 'border-border bg-card/80 shadow-[0_1px_2px_rgba(15,23,42,0.015)] hover:border-foreground/15 hover:bg-card'
+                        : isDormant
+                          ? 'border-border/80 bg-muted/35 opacity-75 hover:border-foreground/15 hover:bg-card/85 hover:opacity-100'
+                          : 'border-border bg-card/80 shadow-[0_1px_2px_rgba(15,23,42,0.015)] hover:border-foreground/15 hover:bg-card'
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <Badge
                           tone="zinc"
                           className={clsx(active && 'bg-card/90 text-foreground/80')}
                         >
                           {item.project}
                         </Badge>
+                        <Badge tone={lifecycleBadgeTone(item.lifecycle)}>
+                          {lifecycleLabel(item.lifecycle)}
+                        </Badge>
+                        {isDormant && (
+                          <Badge tone="zinc" className="text-zinc-500 dark:text-zinc-400">
+                            已休眠
+                          </Badge>
+                        )}
                         {item.pinned && (
                           <span className="inline-flex shrink-0 items-center justify-center gap-1 rounded-md bg-amber-500/[0.1] px-1.5 py-[3px] text-[11px] leading-none font-medium text-amber-800/90 dark:text-amber-400/90">
                             <Pin
@@ -924,6 +1019,26 @@ export function KnowledgeView({
                         : `个人 · v${detail.version}`}
                     </Badge>
                     <Badge tone="zinc">{detail.project}</Badge>
+                    {detail.scope === 'personal' ? (
+                      <UiSelect
+                        ariaLabel="经验类型"
+                        size="xs"
+                        disabled={updatingLifecycle}
+                        className="w-auto min-w-[5.25rem]"
+                        value={detail.lifecycle || 'long_term'}
+                        onValueChange={(val) => void handleChangeLifecycle(val as NoteLifecycle)}
+                        options={LIFECYCLE_OPTIONS}
+                      />
+                    ) : (
+                      <Badge tone={lifecycleBadgeTone(detail.lifecycle)}>
+                        {lifecycleLabel(detail.lifecycle)}
+                      </Badge>
+                    )}
+                    {detail.status === 'dormant' && (
+                      <Badge tone="zinc" className="text-zinc-500 dark:text-zinc-400">
+                        已休眠
+                      </Badge>
+                    )}
                   </div>
 
                   <div
@@ -951,6 +1066,27 @@ export function KnowledgeView({
                       />
                       <span>{detail.pinned ? '已置顶' : '置顶'}</span>
                     </button>
+
+                    {detail.scope === 'personal' && (
+                      <button
+                        type="button"
+                        disabled={updatingStatus}
+                        onClick={() => void handleToggleStatus()}
+                        className={clsx(
+                          'inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs leading-none font-medium transition-colors duration-150 disabled:opacity-50',
+                          detail.status === 'dormant'
+                            ? 'bg-emerald-500/[0.1] text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/[0.16]'
+                            : 'text-zinc-600 dark:text-zinc-400 hover:bg-accent hover:text-zinc-900 dark:hover:text-zinc-100'
+                        )}
+                      >
+                        {detail.status === 'dormant' ? (
+                          <RotateCcw className="size-3.5 shrink-0" strokeWidth={1.75} />
+                        ) : (
+                          <Moon className="size-3.5 shrink-0" strokeWidth={1.75} />
+                        )}
+                        <span>{detail.status === 'dormant' ? '恢复活跃' : '设为休眠'}</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"

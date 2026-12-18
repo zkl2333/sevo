@@ -122,6 +122,10 @@ pub fn build_curator_json_schema() -> Value {
                         "pinned": {
                             "type": ["boolean", "null"]
                         },
+                        "lifecycle": {
+                            "type": ["string", "null"],
+                            "enum": ["short_term", "long_term", "preference", null]
+                        },
                         "target_project": { "type": "string" },
                         "split_note": {
                             "type": ["object", "null"],
@@ -621,6 +625,7 @@ pub(super) fn build_curator_prompt_with_causal_context(
     prompt.push_str("8. 对照下方「用户近期忽略记录」与「用户标记无关对照对」：若线索命中同类噪音则直接 `dismiss`；被用户标记无关的对照对严禁再强行关联。\n");
     prompt.push_str("9. **改动要点（`summary_points`）**：每条非 `dismiss` 动作均应附带 2~3 条简明中文 `summary_points`（每条 ≤40 字），直接点明新增、修订、迁移、拆分或升格的核心内容（`dismiss` 时传 `[]`）。\n");
     prompt.push_str("10. **时间先后演进原则**：严格遵循「新事实覆盖旧结论，旧线索不得回退新笔记」；当线索 `occurred_at` 早于已有目标笔记 `updated_at`（或同批中更新线索的 `occurred_at`）且内容已被后续更新取代时，必须判 `decision: \"dismiss\"`，严禁用旧历史内容覆盖/回退更新的笔记或为废弃方案新建重复笔记。\n");
+    prompt.push_str("11. **经验生命周期分级（可选字段 `lifecycle`）**：新建或需显式重分类已有笔记时标注 `lifecycle`：\n   - `\"short_term\"`：特定版本/工具链的临时绕过方案、阶段性迁移过渡规则、限时临时补丁；\n   - `\"long_term\"`（默认）：架构边界约束、发布流程、跨模块排障根因、构建/签名环境约定；\n   - `\"preference\"`：用户明确纠正或拍板的长期个人工作偏好与审美/交互习惯（一旦设为长期偏好，默认受保护不因低点阅自动休眠）。\n");
 
     if !dismissal_feedback.is_empty() {
         prompt.push_str("\n## 用户近期忽略记录（同类内容请勿再提议案）\n");
@@ -1993,6 +1998,9 @@ pub fn curate_clues_with_cli(
                     target_pinned: action.pinned,
                     target_project: target_project_opt.clone(),
                     split_note: split_note_opt.clone(),
+                    lifecycle: crate::store::parse_optional_note_lifecycle(
+                        action.lifecycle.as_deref(),
+                    ),
                 };
 
                 match store.submit_change(make_input(false)) {

@@ -361,21 +361,42 @@
             report.dormant_notes
         );
 
-        // ② 当目录曝光累计达到 >= 25 次且 hit_count == 0 时精准进入 dormant_notes
+        // ② 当目录曝光累计达到 >= 25 次且 hit_count == 0 时进入待休眠计数，转入 dormant 状态后进入 dormant_notes
         for _ in 3..DORMANT_EXPOSURE_THRESHOLD {
             store
                 .record_note_exposures(&["personal-desktop-client-reconnect-guide".to_string()])
                 .expect("accumulate exposures to threshold");
         }
+        let report_pending_dormant = store.get_rsi_health_report().expect("rsi pending dormant report");
+        assert_eq!(report_pending_dormant.funnel.pending_dormant_count, 1);
+        assert!(
+            !report_pending_dormant
+                .dormant_notes
+                .iter()
+                .any(|n| n.note_id == "personal-desktop-client-reconnect-guide"),
+            "active note awaiting dormancy must not appear in dormant_notes yet"
+        );
+        store
+            .set_note_status("personal-desktop-client-reconnect-guide", "dormant")
+            .expect("mark dormant");
         let report_dormant = store.get_rsi_health_report().expect("rsi dormant report");
+        assert_eq!(report_dormant.funnel.dormant_note_count, 1);
         let dormant_item = report_dormant
             .dormant_notes
             .iter()
             .find(|n| n.note_id == "personal-desktop-client-reconnect-guide")
-            .expect("0-hit note with >=25 exposures should enter dormant_notes");
+            .expect("dormant note should enter dormant_notes");
         assert_eq!(dormant_item.exposed_count, DORMANT_EXPOSURE_THRESHOLD);
+        assert_eq!(dormant_item.status, "dormant");
 
-        // 被命中过的笔记即使曝光 >= 25 且时间很老也不应列为沉睡
+        // 恢复活跃后清零曝光并移出 dormant_notes
+        let restored = store
+            .set_note_status("personal-desktop-client-reconnect-guide", "active")
+            .expect("restore active");
+        assert_eq!(restored.status, "active");
+        assert_eq!(restored.exposed_count, 0);
+
+        // 被命中过的笔记即使曝光 >= 25 且时间很老也不应列为待休眠或沉睡
         store
             .toggle_note_pin("personal-desktop-client-client-identity", false)
             .expect("unpin for hit exclusion test");
@@ -396,8 +417,12 @@
             .dormant_notes
             .iter()
             .any(|n| n.note_id == "personal-desktop-client-client-identity"));
+        assert!(store
+            .list_pending_dormancy_candidates(10)
+            .unwrap()
+            .is_empty());
 
-        // ③ 修改 trigger_hint 后 exposed_count 归零并移出 dormant_notes
+        // ③ 修改 trigger_hint 后 exposed_count 归零并保持活跃
         let after_trigger = store
             .update_note_trigger(
                 "personal-desktop-client-reconnect-guide",
@@ -2995,6 +3020,8 @@
                 version: 2,
                 updated_at: "2099-01-01 00:00:00".to_string(),
                 revision_hashes: vec![],
+                lifecycle: "long_term".to_string(),
+                status: "active".to_string(),
             }],
             project_identities: vec![],
             deleted_notes: vec![],
@@ -5914,6 +5941,8 @@
                 version: note_sync.version + 1,
                 updated_at: "2026-12-08 10:00:00".to_string(),
                 revision_hashes: vec![content_hash(&note_sync.content)],
+                lifecycle: "long_term".to_string(),
+                status: "active".to_string(),
             }],
             deleted_notes: vec![],
             project_identities: vec![],
@@ -6784,9 +6813,11 @@
 
         let report = store.refresh_rsi_diagnostics().expect("refresh rsi");
         assert_eq!(report.funnel.low_read_rescue_count, 1);
+        assert_eq!(report.funnel.pending_dormant_count, 1);
+        let pending_dormancy = store.list_pending_dormancy_candidates(10).unwrap();
         assert!(
-            report.dormant_notes.iter().any(|d| d.note_id == note_high.id),
-            "note_high (>=25 exposures, already rescued once) must enter dormant_notes"
+            pending_dormancy.iter().any(|d| d.note_id == note_high.id),
+            "note_high (>=25 exposures, already rescued once) must enter pending dormancy queue"
         );
 
         // Dismissing low_read_rescue:<id> excludes note_low
@@ -6976,4 +7007,288 @@
             .query_row("SELECT COUNT(*) FROM note_session_usage", [], |r| r.get(0))
             .expect("count usage");
         assert_eq!(count, 6101);
+    }
+
+    #[test]
+    fn test_note_lifecycle_migration_normalization_and_sync_roundtrip() {
+        let tmp = TempDirGuard::new("lifecycle-migration-sync");
+        let data_dir = tmp.path.join("sevo-data");
+        fs::create_dir_all(&data_dir).expect("mkdir sevo-data");
+        let db_path = data_dir.join("sevo.db");
+
+        // Pre-populate legacy schema without lifecycle/status columns
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open legacy sqlite");
+            conn.execute_batch(
+                "CREATE TABLE notes (
+                    id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    trigger_hint TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    last_hit_at TEXT NOT NULL DEFAULT '',
+                    exposed_count INTEGER NOT NULL DEFAULT 0,
+                    deleted_at TEXT
+                );
+                INSERT INTO notes (id, scope, project, slug, title, file_path, content, trigger_hint, pinned, version, updated_at, hit_count, last_hit_at, exposed_count, deleted_at)
+                VALUES ('legacy-note-1', 'personal', 'sevo', 'legacy-note', '旧版迁移笔记', '.sevo/personal/sevo/legacy-note.md', '# 旧版迁移笔记\n\n- 旧内容。\n', '启动前查阅', 0, 1, '2026-10-01 10:00:00', 0, '', 0, NULL);
+                CREATE TABLE proposals (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    target_note_id TEXT NOT NULL,
+                    target_file_path TEXT NOT NULL,
+                    source_context TEXT NOT NULL,
+                    before_text TEXT NOT NULL,
+                    after_text TEXT NOT NULL,
+                    trigger_hint TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    reject_reason TEXT,
+                    revision_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );"
+            )
+            .expect("create legacy schema");
+        }
+
+        let store = SevoStore::open(data_dir).expect("migrate store");
+        let legacy = store.read_note("legacy-note-1").expect("read migrated note");
+        assert_eq!(legacy.lifecycle, "long_term");
+        assert_eq!(legacy.status, "active");
+
+        // Verify normalization on invalid inputs
+        let updated_life = store
+            .set_note_lifecycle("legacy-note-1", "unknown_value")
+            .expect("normalize invalid lifecycle");
+        assert_eq!(updated_life.lifecycle, "long_term");
+        let updated_short = store
+            .set_note_lifecycle("legacy-note-1", "short_term")
+            .expect("set short_term");
+        assert_eq!(updated_short.lifecycle, "short_term");
+        let updated_dormant = store
+            .set_note_status("legacy-note-1", "dormant")
+            .expect("set dormant");
+        assert_eq!(updated_dormant.status, "dormant");
+
+        // Verify PersonalSyncSnapshot preserves lifecycle & status and defaults missing fields cleanly
+        let snap = store.export_personal_sync_snapshot().expect("export sync");
+        let exported = snap
+            .notes
+            .iter()
+            .find(|n| n.slug == "legacy-note")
+            .expect("exported legacy note");
+        assert_eq!(exported.lifecycle, "short_term");
+        assert_eq!(exported.status, "dormant");
+
+        let legacy_json_note: PersonalSyncNote = serde_json::from_str(
+            r##"{
+                "project": "sevo",
+                "slug": "remote-compat",
+                "title": "远端兼容笔记",
+                "content": "# 远端兼容笔记\n\n- 兼容默认值。\n",
+                "contentHash": "hash-1",
+                "triggerHint": "",
+                "pinned": false,
+                "version": 1,
+                "updatedAt": "2026-12-01 10:00:00",
+                "revisionHashes": []
+            }"##,
+        )
+        .expect("deserialize legacy PersonalSyncNote JSON");
+        assert_eq!(legacy_json_note.lifecycle, "long_term");
+        assert_eq!(legacy_json_note.status, "active");
+
+        let tmp2 = TempDirGuard::new("lifecycle-sync-target");
+        let store2 = SevoStore::open(tmp2.path.join("sevo-data")).expect("open target store");
+        store2
+            .apply_personal_sync_snapshot("NodeA", &snap)
+            .expect("apply sync snapshot");
+        let synced = store2
+            .search_notes(Some("旧版迁移笔记"), Some("personal"), Some("sevo"))
+            .expect("search synced")
+            .into_iter()
+            .find(|n| n.slug == "legacy-note")
+            .expect("synced note present");
+        assert_eq!(synced.lifecycle, "short_term");
+        assert_eq!(synced.status, "dormant");
+    }
+
+    #[test]
+    fn test_dormant_note_bootstrap_isolation_search_recall_and_read_wakeup() {
+        let tmp = TempDirGuard::new("dormant-isolation-wakeup");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        let dormant_note = store
+            .create_note(
+                "sevo",
+                "打包签名密钥检查",
+                "# 打包签名密钥检查\n\n- 遇到 `signtool` 证书缓存问题时清理临时凭证。\n",
+            )
+            .expect("create dormant note");
+        let active_note = store
+            .create_note(
+                "sevo",
+                "签名证书轮换与 signtool 脚本",
+                "# 签名证书轮换与 signtool 脚本\n\n- 统一使用 `signtool` 校验时间戳。\n",
+            )
+            .expect("create active note");
+        let global_note = store
+            .create_note("通用", "全局构建约定", "# 全局构建约定\n\n- 保持产物可复现。\n")
+            .expect("create global note");
+        for i in 0..4 {
+            let _ = store
+                .create_note(
+                    "sevo",
+                    &format!("无关填充规范 {i}"),
+                    &format!("# 无关填充规范 {i}\n\n- 常规检查项 {i}。\n"),
+                )
+                .expect("create filler note");
+        }
+
+        store
+            .set_note_lifecycle(&dormant_note.id, "short_term")
+            .expect("set short_term");
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 26, updated_at = '2026-11-01 08:00:00' WHERE id = ?1",
+                params![dormant_note.id],
+            )
+            .unwrap();
+        let dormant_before_boot = store
+            .set_note_status(&dormant_note.id, "dormant")
+            .expect("set note dormant");
+        assert_eq!(dormant_before_boot.status, "dormant");
+        assert_eq!(dormant_before_boot.updated_at, "2026-11-01 08:00:00");
+
+        // 1. bootstrap_project must skip dormant notes
+        let boot = store
+            .bootstrap_project(Some("sevo"), None)
+            .expect("bootstrap sevo");
+        assert!(
+            !boot.note_map.iter().any(|n| n.note_id == dormant_note.id),
+            "dormant note must not appear in bootstrap note_map: {:?}",
+            boot.note_map
+        );
+        assert!(boot.note_map.iter().any(|n| n.note_id == active_note.id));
+        assert!(boot.note_map.iter().any(|n| n.note_id == global_note.id));
+
+        // 2. search_notes & recall still find dormant notes, with active sorted ahead when similar
+        let search_hits = store
+            .search_notes(Some("signtool"), Some("personal"), Some("sevo"))
+            .expect("search_notes");
+        assert!(
+            search_hits
+                .iter()
+                .any(|n| n.id == dormant_note.id && n.status == "dormant" && n.lifecycle == "short_term"),
+            "search_notes must retain dormant notes with status & lifecycle"
+        );
+        let active_pos = search_hits
+            .iter()
+            .position(|n| n.id == active_note.id)
+            .expect("active hit");
+        let dormant_pos = search_hits
+            .iter()
+            .position(|n| n.id == dormant_note.id)
+            .expect("dormant hit");
+        assert!(active_pos < dormant_pos, "active note should rank ahead of dormant note");
+
+        let recalled = store
+            .recall_memories("signtool", Some("sevo"), None, None, 10, false)
+            .expect("recall memories");
+        let recalled_dormant = recalled
+            .items
+            .iter()
+            .find(|i| i.id == dormant_note.id)
+            .expect("dormant note must be recoverable via recall");
+        assert_eq!(recalled_dormant.status, "dormant");
+        assert_eq!(recalled_dormant.lifecycle, "short_term");
+
+        // 3. Dormant notes must NEVER accumulate exposed_count
+        let added = store
+            .record_session_note_exposures("sess-recall-dormant", "", std::slice::from_ref(&dormant_note.id))
+            .expect("record exposures");
+        assert_eq!(added, 0);
+        assert_eq!(
+            store.read_note(&dormant_note.id).unwrap().exposed_count,
+            26
+        );
+
+        // 4. UI pure read (`read_note`) MUST NOT wake dormant note
+        let ui_read = store.read_note(&dormant_note.id).expect("ui read_note");
+        assert_eq!(ui_read.status, "dormant");
+        assert_eq!(ui_read.exposed_count, 26);
+
+        // 5. Real session read (`record_session_note_read`) wakes dormant -> active, resets exposed_count = 0, preserves updated_at
+        let counted = store
+            .record_session_note_read("sess-wake-dormant", "", &dormant_note.id)
+            .expect("session read wakes dormant");
+        assert!(counted);
+        let woken = store.read_note(&dormant_note.id).expect("read woken note");
+        assert_eq!(woken.status, "active");
+        assert_eq!(woken.exposed_count, 0);
+        assert_eq!(woken.hit_count, 1);
+        assert_eq!(woken.updated_at, "2026-11-01 08:00:00");
+
+        let boot_after = store
+            .bootstrap_project(Some("sevo"), None)
+            .expect("bootstrap after wakeup");
+        assert!(boot_after.note_map.iter().any(|n| n.note_id == dormant_note.id));
+    }
+
+    #[test]
+    fn test_preference_lifecycle_immunity_and_submit_proposal_persistence() {
+        let tmp = TempDirGuard::new("preference-immunity");
+        let store = SevoStore::open(tmp.path.join("sevo-data")).expect("open store");
+
+        // Submit & approve a `preference` note (non-pinned)
+        let sub = store
+            .submit_change(SubmitChangeInput {
+                project: "sevo".to_string(),
+                kind: "新增".to_string(),
+                title: "回复风格保持克制中文".to_string(),
+                scene: "用户明确纠正长期偏好".to_string(),
+                note_id: None,
+                target_slug: None,
+                before_text: None,
+                after_text: "# 回复风格保持克制中文\n\n- 禁止使用说明性全角括号。\n".to_string(),
+                trigger_hint: Some("撰写界面文案或用户可见回复前查阅".to_string()),
+                force_draft: Some(true),
+                source_clue_ids: None,
+                summary_points: Some(vec!["沉淀长期偏好".to_string()]),
+                lifecycle: Some("preference".to_string()),
+                ..Default::default()
+            })
+            .expect("submit preference proposal");
+        assert_eq!(sub.proposal.lifecycle, "preference");
+
+        let approved = store
+            .approve_proposal(&sub.proposal.id)
+            .expect("approve preference proposal");
+        assert_eq!(approved.updated_note.lifecycle, "preference");
+        assert_eq!(approved.updated_note.status, "active");
+        assert!(!approved.updated_note.pinned);
+
+        // Even with 30 unread exposures and pinned = 0, preference note is immune to low_read_rescue and dormancy
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 30, hit_count = 0 WHERE id = ?1",
+                params![approved.updated_note.id],
+            )
+            .unwrap();
+        assert!(store.list_low_read_rescue_candidates(10).unwrap().is_empty());
+        assert!(store.list_pending_dormancy_candidates(10).unwrap().is_empty());
+
+        let report = store.refresh_rsi_diagnostics().expect("refresh rsi");
+        assert_eq!(report.funnel.low_read_rescue_count, 0);
+        assert_eq!(report.funnel.pending_dormant_count, 0);
     }

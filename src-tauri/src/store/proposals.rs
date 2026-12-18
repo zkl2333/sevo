@@ -99,7 +99,7 @@ impl SevoStore {
                         COALESCE(p.gate_hold_reason, ''), COALESCE(p.undone_at, ''),
                         p.target_pinned, COALESCE(p.target_project, ''), COALESCE(p.split_payload_json, ''),
                         COALESCE(p.observation_status, ''), COALESCE(p.observed_sessions, 0),
-                        COALESCE(p.rollback_reason, '')
+                        COALESCE(p.rollback_reason, ''), COALESCE(p.lifecycle, '')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.status != 'dismissed'
@@ -136,6 +136,10 @@ impl SevoStore {
                 let observation_status: String = row.get(24)?;
                 let observed_sessions: u32 = row.get::<_, i64>(25)?.max(0) as u32;
                 let rollback_reason: String = row.get(26)?;
+                let lifecycle: String = super::parse_optional_note_lifecycle(
+                    Some(row.get::<_, String>(27)?.as_str()),
+                )
+                .unwrap_or_default();
                 let split_spec = Self::parse_split_payload(&split_payload_json);
                 let split_target_project = split_spec
                     .as_ref()
@@ -211,6 +215,7 @@ impl SevoStore {
                     observation_status,
                     observed_sessions,
                     rollback_reason,
+                    lifecycle,
                 })
             })
             .map_err(|e| format!("映射建议列表失败: {e}"))?;
@@ -332,7 +337,7 @@ impl SevoStore {
                         COALESCE(p.undone_at, ''), p.target_pinned, COALESCE(p.target_project, ''),
                         COALESCE(p.split_payload_json, ''),
                         COALESCE(p.observation_status, ''), COALESCE(p.observed_sessions, 0),
-                        COALESCE(p.rollback_reason, '')
+                        COALESCE(p.rollback_reason, ''), COALESCE(p.lifecycle, '')
                  FROM proposals p
                  LEFT JOIN notes n ON n.id = p.target_note_id
                  WHERE p.id = ?1",
@@ -362,6 +367,10 @@ impl SevoStore {
                     let observation_status: String = row.get(25)?;
                     let observed_sessions: u32 = row.get::<_, i64>(26)?.max(0) as u32;
                     let rollback_reason: String = row.get(27)?;
+                    let lifecycle: String = super::parse_optional_note_lifecycle(
+                        Some(row.get::<_, String>(28)?.as_str()),
+                    )
+                    .unwrap_or_default();
                     let split_spec = Self::parse_split_payload(&split_payload_json);
                     let split_target_project = split_spec
                         .as_ref()
@@ -442,6 +451,7 @@ impl SevoStore {
                             observation_status,
                             observed_sessions,
                             rollback_reason,
+                            lifecycle,
                         },
                         row.get::<_, String>(15)?,
                         target_slug,
@@ -904,7 +914,7 @@ impl SevoStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, kind, before_text, after_text, target_pinned, COALESCE(target_project, '')
+                "SELECT id, kind, before_text, after_text, target_pinned, COALESCE(target_project, ''), COALESCE(lifecycle, '')
                  FROM proposals
                  WHERE status = 'pending'
                    AND COALESCE(target_type, 'note') != 'skill'
@@ -913,7 +923,7 @@ impl SevoStore {
                    AND id NOT LIKE 'prop-sync-%'",
             )
             .map_err(|e| format!("查询同笔记待审提案失败: {e}"))?;
-        let rows: Vec<(String, String, String, String, Option<i64>, String)> = stmt
+        let rows: Vec<(String, String, String, String, Option<i64>, String, String)> = stmt
             .query_map(params![note_id, exclude_proposal_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -922,6 +932,7 @@ impl SevoStore {
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<i64>>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             })
             .map_err(|e| format!("读取同笔记待审提案失败: {e}"))?
@@ -929,9 +940,11 @@ impl SevoStore {
             .map_err(|e| format!("解析同笔记待审提案失败: {e}"))?;
 
         let mut requeued_total = 0usize;
-        for (other_id, kind, before_text, after_text, target_pinned, target_project) in rows {
+        for (other_id, kind, before_text, after_text, target_pinned, target_project, lifecycle) in rows {
             let is_delete_cleanup = kind == "清理" && after_text.trim().is_empty();
-            let has_meta_mutation = target_pinned.is_some() || !target_project.trim().is_empty();
+            let has_meta_mutation = target_pinned.is_some()
+                || !target_project.trim().is_empty()
+                || !lifecycle.trim().is_empty();
             let is_invalid_empty = before_text.is_empty()
                 && after_text.trim().is_empty()
                 && !is_delete_cleanup
@@ -1109,6 +1122,8 @@ impl SevoStore {
                 hit_count: 0,
                 exposed_count: 0,
                 last_hit_at: String::new(),
+                lifecycle: "long_term".to_string(),
+                status: "active".to_string(),
             };
             return Ok(ApproveResult {
                 proposal: updated_proposal,
@@ -1134,6 +1149,8 @@ impl SevoStore {
                     hit_count: 0,
                     exposed_count: 0,
                     last_hit_at: String::new(),
+                    lifecycle: super::normalize_note_lifecycle(&proposal.lifecycle),
+                    status: "active".to_string(),
                 };
                 return Ok(ApproveResult {
                     proposal,
@@ -1184,13 +1201,17 @@ impl SevoStore {
                 &format!("{summary_prefix}：{}", proposal.title),
                 Some(&proposal.trigger_hint),
             )?;
-            if proposal.target_pinned == Some(true) {
+            if proposal.target_pinned == Some(true) || !proposal.lifecycle.trim().is_empty() {
+                let effective_lifecycle =
+                    super::parse_optional_note_lifecycle(Some(&proposal.lifecycle))
+                        .unwrap_or_else(|| "long_term".to_string());
+                let pinned_val: i64 = if proposal.target_pinned == Some(true) { 1 } else { 0 };
                 self.conn
                     .execute(
-                        "UPDATE notes SET pinned = 1 WHERE id = ?1",
-                        params![created_note.id],
+                        "UPDATE notes SET pinned = ?1, lifecycle = ?2 WHERE id = ?3",
+                        params![pinned_val, effective_lifecycle, created_note.id],
                     )
-                    .map_err(|e| format!("设置新增笔记置顶失败: {e}"))?;
+                    .map_err(|e| format!("设置新增笔记元数据失败: {e}"))?;
             }
             let created_note = self.read_note(&created_note.id)?;
             let (max_usage_rowid, max_clue_rowid) = self.current_observation_watermarks();
@@ -1361,6 +1382,8 @@ impl SevoStore {
                 hit_count: note.hit_count,
                 exposed_count: note.exposed_count,
                 last_hit_at: note.last_hit_at,
+                lifecycle: note.lifecycle,
+                status: note.status,
             };
             return Ok(ApproveResult {
                 proposal: updated_proposal,
@@ -1370,6 +1393,7 @@ impl SevoStore {
         }
 
         let has_meta_mutation = proposal.target_pinned.is_some()
+            || !proposal.lifecycle.trim().is_empty()
             || (!proposal.target_project.trim().is_empty()
                 && proposal.target_project.trim() != note.project);
         let updated_content = if proposal.before_text.is_empty() {
@@ -1410,6 +1434,7 @@ impl SevoStore {
             prev_project: note.project.clone(),
             prev_trigger_hint: raw_db_hint.clone(),
             prev_title: note.title.clone(),
+            prev_lifecycle: note.lifecycle.clone(),
             ..Default::default()
         };
 
@@ -1439,10 +1464,13 @@ impl SevoStore {
             }
         };
 
+        let next_lifecycle = super::parse_optional_note_lifecycle(Some(&proposal.lifecycle))
+            .unwrap_or_else(|| super::normalize_note_lifecycle(&note.lifecycle));
+
         if should_update_trigger {
             self.conn
                 .execute(
-                    "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, trigger_hint = ?5, pinned = ?6, exposed_count = 0 WHERE id = ?7",
+                    "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, trigger_hint = ?5, pinned = ?6, lifecycle = ?7, exposed_count = 0 WHERE id = ?8",
                     params![
                         effective_title,
                         updated_content,
@@ -1450,6 +1478,7 @@ impl SevoStore {
                         now,
                         clean_proposal_hint,
                         next_pinned_int,
+                        next_lifecycle,
                         note.id
                     ],
                 )
@@ -1457,13 +1486,14 @@ impl SevoStore {
         } else {
             self.conn
                 .execute(
-                    "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, pinned = ?5, exposed_count = 0 WHERE id = ?6",
+                    "UPDATE notes SET title = ?1, content = ?2, version = ?3, updated_at = ?4, pinned = ?5, lifecycle = ?6, exposed_count = 0 WHERE id = ?7",
                     params![
                         effective_title,
                         updated_content,
                         next_version,
                         now,
                         next_pinned_int,
+                        next_lifecycle,
                         note.id
                     ],
                 )
@@ -1896,6 +1926,7 @@ impl SevoStore {
         }
 
         let has_meta_mutation = proposal.target_pinned.is_some()
+            || !proposal.lifecycle.trim().is_empty()
             || (!proposal.target_project.trim().is_empty()
                 && proposal.target_project.trim() != note.project);
         let updated_content = if proposal.before_text.is_empty() {
@@ -2395,6 +2426,10 @@ impl SevoStore {
                 .as_ref()
                 .map(|m| if m.prev_pinned { 1 } else { 0 })
                 .unwrap_or(0);
+            let restored_lifecycle = pre_apply_meta
+                .as_ref()
+                .map(|m| super::normalize_note_lifecycle(&m.prev_lifecycle))
+                .unwrap_or_else(|| "long_term".to_string());
             let max_rev: u32 = self
                 .conn
                 .query_row(
@@ -2409,8 +2444,9 @@ impl SevoStore {
                 .execute(
                     "INSERT OR REPLACE INTO notes (
                         id, scope, project, slug, title, content, file_path,
-                        version, updated_at, trigger_hint, pinned, hit_count, exposed_count, last_hit_at
-                     ) VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, '')",
+                        version, updated_at, trigger_hint, pinned, hit_count, exposed_count, last_hit_at,
+                        lifecycle, status
+                     ) VALUES (?1, 'personal', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, '', ?11, 'active')",
                     params![
                         note_id,
                         project,
@@ -2421,7 +2457,8 @@ impl SevoStore {
                         next_version,
                         now,
                         restored_hint,
-                        restored_pinned
+                        restored_pinned,
+                        restored_lifecycle
                     ],
                 )
                 .map_err(|e| format!("恢复已清理笔记记录失败: {e}"))?;
@@ -2473,11 +2510,16 @@ impl SevoStore {
                 self.write_note_file(Path::new(&note.file_path), &snapshot_text)?;
                 if let Some(ref meta) = pre_apply_meta {
                     let prev_pinned_int: i64 = if meta.prev_pinned { 1 } else { 0 };
+                    let prev_lifecycle = if meta.prev_lifecycle.trim().is_empty() {
+                        super::normalize_note_lifecycle(&note.lifecycle)
+                    } else {
+                        super::normalize_note_lifecycle(&meta.prev_lifecycle)
+                    };
                     self.conn
                         .execute(
                             "UPDATE notes
-                             SET title = ?1, content = ?2, version = ?3, updated_at = ?4, pinned = ?5, trigger_hint = ?6
-                             WHERE id = ?7",
+                             SET title = ?1, content = ?2, version = ?3, updated_at = ?4, pinned = ?5, trigger_hint = ?6, lifecycle = ?7
+                             WHERE id = ?8",
                             params![
                                 restored_title,
                                 snapshot_text,
@@ -2485,6 +2527,7 @@ impl SevoStore {
                                 now,
                                 prev_pinned_int,
                                 meta.prev_trigger_hint,
+                                prev_lifecycle,
                                 note.id
                             ],
                         )
@@ -3386,6 +3429,8 @@ impl SevoStore {
             .map(str::trim)
             .unwrap_or("")
             .to_string();
+        let proposal_lifecycle =
+            super::parse_optional_note_lifecycle(input.lifecycle.as_deref()).unwrap_or_default();
         let split_payload_json = if let Some(ref sp) = input.split_note {
             let sp_proj = sp.project.trim().to_string();
             let sp_content = sp.content.trim().to_string();
@@ -3425,7 +3470,8 @@ impl SevoStore {
                          created_at = ?11,
                          target_pinned = ?12,
                          target_project = ?13,
-                         split_payload_json = ?14
+                         split_payload_json = ?14,
+                         lifecycle = ?15
                      WHERE id = ?1",
                     params![
                         proposal_id,
@@ -3441,7 +3487,8 @@ impl SevoStore {
                         now,
                         target_pinned_db,
                         target_project_clean,
-                        split_payload_json
+                        split_payload_json,
+                        proposal_lifecycle
                     ],
                 )
                 .map_err(|e| format!("更新同目标待审建议失败: {e}"))?;
@@ -3452,8 +3499,8 @@ impl SevoStore {
                         id, kind, title, project, target_note_id, target_slug,
                         source_context, before_text, after_text, compact_after_text, trigger_hint,
                         summary_json, status, reject_reason, needs_rewrite, revision_count, created_at,
-                        target_pinned, target_project, split_payload_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, 'pending', NULL, 0, 0, ?12, ?13, ?14, ?15)",
+                        target_pinned, target_project, split_payload_json, lifecycle
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, 'pending', NULL, 0, 0, ?12, ?13, ?14, ?15, ?16)",
                     params![
                         proposal_id,
                         kind,
@@ -3469,7 +3516,8 @@ impl SevoStore {
                         now,
                         target_pinned_db,
                         target_project_clean,
-                        split_payload_json
+                        split_payload_json,
+                        proposal_lifecycle
                     ],
                 )
                 .map_err(|e| format!("写入待处理建议失败: {e}"))?;

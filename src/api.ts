@@ -32,7 +32,9 @@ import type {
   IngestState,
   McpServerConfigInput,
   NoteDetail,
+  NoteLifecycle,
   NoteRevision,
+  NoteStatus,
   NoteSummary,
   Overview,
   P2pState,
@@ -116,6 +118,10 @@ export const api = {
   readNote: (noteId: string) => callCommand<NoteDetail>('read_note', { noteId }),
   toggleNotePin: (noteId: string, pinned: boolean) =>
     callCommand<NoteDetail>('toggle_note_pin', { noteId, pinned }),
+  setNoteStatus: (noteId: string, status: NoteStatus) =>
+    callCommand<NoteDetail>('set_note_status', { noteId, status }),
+  setNoteLifecycle: (noteId: string, lifecycle: NoteLifecycle) =>
+    callCommand<NoteDetail>('set_note_lifecycle', { noteId, lifecycle }),
   updateNoteTrigger: (noteId: string, triggerHint: string) =>
     callCommand<NoteDetail>('update_note_trigger', { noteId, triggerHint }),
   bootstrapProject: (project?: string, projectPath?: string) =>

@@ -33,6 +33,10 @@ export interface ProposalSourceClue {
   createdAt: string
 }
 
+export type NoteLifecycle = 'short_term' | 'long_term' | 'preference'
+
+export type NoteStatus = 'active' | 'dormant'
+
 export interface Proposal {
   id: string
   kind: '修正' | '新增' | '清理' | string
@@ -64,6 +68,7 @@ export interface Proposal {
   observationStatus?: '' | 'observing' | 'verified' | 'auto_rolled_back' | 'manual_undone' | 'superseded' | string
   observedSessions?: number
   rollbackReason?: string
+  lifecycle?: NoteLifecycle | '' | string
 }
 
 export interface SelfCheckItem {
@@ -96,6 +101,8 @@ export interface NoteSummary {
   hitCount: number
   exposedCount?: number
   lastHitAt: string
+  lifecycle?: NoteLifecycle | string
+  status?: NoteStatus | string
 }
 
 export interface NoteDetail {
@@ -113,6 +120,8 @@ export interface NoteDetail {
   hitCount: number
   exposedCount?: number
   lastHitAt: string
+  lifecycle?: NoteLifecycle | string
+  status?: NoteStatus | string
 }
 
 export interface NoteRevision {
@@ -466,6 +475,8 @@ export interface RsiDormantNoteItem {
   title: string
   updatedAt: string
   exposedCount?: number
+  lifecycle?: NoteLifecycle | string
+  status?: NoteStatus | string
 }
 
 export type RsiWeakestStage =
@@ -489,6 +500,8 @@ export interface RsiFunnelMetrics {
   observationVerifiedCount: number
   observationRolledBackCount: number
   observationPendingCount: number
+  pendingDormantCount?: number
+  dormantNoteCount?: number
   weakestStage: RsiWeakestStage
 }
 

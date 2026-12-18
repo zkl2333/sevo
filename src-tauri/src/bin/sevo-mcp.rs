@@ -266,6 +266,11 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "可选，2~4 条简明中文改动要点（每条 ≤42 字），直白说明本次新增、修订或清理的核心内容"
+                    },
+                    "lifecycle": {
+                        "type": "string",
+                        "enum": ["short_term", "long_term", "preference"],
+                        "description": "可选，经验生命周期分级：short_term（特定版本临时绕过/迁移过渡/临时补丁）、long_term（默认，长期架构约束/发布流程/排障根因）、preference（用户明确拍板的长期偏好）"
                     }
                 },
                 "required": ["project", "kind", "title", "scene", "after_text"],
@@ -476,7 +481,7 @@ fn handle_tool_call_with_session(
                     let recalled_ids: Vec<String> = res
                         .items
                         .iter()
-                        .filter(|item| !item.pinned)
+                        .filter(|item| !item.pinned && item.status != "dormant")
                         .map(|item| item.id.clone())
                         .collect();
                     if !recalled_ids.is_empty() {
@@ -529,6 +534,8 @@ fn handle_tool_call_with_session(
                                 "excerpt": n.excerpt,
                                 "triggerHint": n.trigger_hint,
                                 "pinned": n.pinned,
+                                "lifecycle": n.lifecycle,
+                                "status": n.status,
                                 "filePath": n.file_path,
                                 "version": n.version,
                                 "updatedAt": n.updated_at,
@@ -551,8 +558,15 @@ fn handle_tool_call_with_session(
             match store.read_note(note_id) {
                 Ok(note) => {
                     let fallback_cwd = current_process_cwd();
-                    let _ = store.record_session_note_read(session_id, &fallback_cwd, &note.id);
-                    Ok(tool_ok(json!(note)))
+                    let recorded = store
+                        .record_session_note_read(session_id, &fallback_cwd, &note.id)
+                        .unwrap_or(false);
+                    let final_note = if recorded || note.status == "dormant" {
+                        store.read_note(&note.id).unwrap_or(note)
+                    } else {
+                        note
+                    };
+                    Ok(tool_ok(json!(final_note)))
                 }
                 Err(err) => Ok(tool_err(err)),
             }
@@ -617,6 +631,7 @@ fn handle_tool_call_with_session(
                 force_draft: args.get("force_draft").and_then(|v| v.as_bool()),
                 source_clue_ids: optional_str_vec(args, "source_clue_ids"),
                 summary_points: optional_str_vec(args, "summary_points"),
+                lifecycle: optional_str(args, "lifecycle"),
                 ..Default::default()
             };
             match store.submit_change(input) {

@@ -435,6 +435,24 @@ fn toggle_note_pin(
 }
 
 #[tauri::command]
+fn set_note_status(
+    state: State<AppState>,
+    note_id: String,
+    status: String,
+) -> Result<NoteDetail, String> {
+    lock_store(&state)?.set_note_status(&note_id, &status)
+}
+
+#[tauri::command]
+fn set_note_lifecycle(
+    state: State<AppState>,
+    note_id: String,
+    lifecycle: String,
+) -> Result<NoteDetail, String> {
+    lock_store(&state)?.set_note_lifecycle(&note_id, &lifecycle)
+}
+
+#[tauri::command]
 fn update_note_trigger(
     state: State<AppState>,
     note_id: String,
@@ -3476,6 +3494,8 @@ pub fn run() {
             search_notes,
             read_note,
             toggle_note_pin,
+            set_note_status,
+            set_note_lifecycle,
             update_note_trigger,
             bootstrap_project,
             get_skill_sync_state,

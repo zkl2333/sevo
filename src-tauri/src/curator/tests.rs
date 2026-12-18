@@ -2887,6 +2887,7 @@ while True:
             observation_status: String::new(),
             observed_sessions: 0,
             rollback_reason: String::new(),
+            lifecycle: String::new(),
         };
         let prompt = build_drift_merge_prompt(
             "校验规范",
@@ -3066,7 +3067,7 @@ while True:
         assert_eq!(approved.updated_note.exposed_count, 0);
 
         // Simulate another 25 exposures with 0 reads -> now `trigger_rescue:<id>` is already consumed,
-        // so Pass 2 MUST fall through to `dormant` cleanup proposal ("清理").
+        // so Pass 2 MUST deterministically transition the note to `dormant` (0 cleanup proposals).
         for i in 0..crate::store::DORMANT_EXPOSURE_THRESHOLD {
             store
                 .record_session_note_exposures(
@@ -3078,22 +3079,75 @@ while True:
         }
         let pass2 = run_autonomous_rsi_self_heal_pass(base.clone(), 4, 0, None)
             .expect("autonomous self heal pass 2");
-        assert_eq!(pass2.proposals_created, 1);
+        assert_eq!(pass2.proposals_created, 0);
+        assert_eq!(pass2.silent_resolved_count, 1);
         assert!(
             pass2
                 .step_items
                 .iter()
-                .any(|item| item.action == "清理笔记"),
-            "after rescue fingerprint is consumed, 25 exposures must enter dormant cleanup: {:?}",
+                .any(|item| item.action == "休眠笔记"),
+            "after rescue fingerprint is consumed, 25 exposures must transition note to dormant: {:?}",
             pass2.step_items
         );
         let props2 = store.list_proposals().unwrap();
         assert!(
-            props2
+            !props2
                 .iter()
-                .any(|p| p.status == "pending" && p.kind == "清理" && p.target_note_id == note.id),
-            "pending dormant cleanup proposal must be created"
+                .any(|p| p.kind == "清理" && p.target_note_id == note.id),
+            "must NOT create delete proposal solely for 0-read exposures"
         );
+        let dormant_note = store.read_note(&note.id).expect("read dormant note");
+        assert_eq!(dormant_note.status, "dormant");
+
+        // Still searchable, skipped in bootstrap
+        let search_hits = store
+            .search_notes(Some("导出"), Some("personal"), Some("sevo"))
+            .expect("search dormant");
+        assert!(search_hits.iter().any(|n| n.id == note.id && n.status == "dormant"));
+        let boot = store.bootstrap_project(Some("sevo"), None).expect("bootstrap");
+        assert!(!boot.note_map.iter().any(|n| n.note_id == note.id));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_preference_note_immune_to_autonomous_low_read_rescue_and_dormancy() {
+        let base = std::env::temp_dir().join(format!(
+            "sevo-pref-immunity-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = SevoStore::open(base.clone()).expect("open store");
+        let note = store
+            .create_note(
+                "sevo",
+                "长期偏好规则",
+                "# 长期偏好规则\n\n- 严格禁止自动删除长期偏好。\n",
+            )
+            .expect("create preference note");
+        store
+            .set_note_lifecycle(&note.id, "preference")
+            .expect("set preference");
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET exposed_count = 30, hit_count = 0 WHERE id = ?1",
+                rusqlite::params![note.id],
+            )
+            .unwrap();
+        let mut settings = store.get_automation_settings().unwrap();
+        settings.mode = "autonomous".to_string();
+        store.save_automation_settings(&settings).unwrap();
+
+        let pass = run_autonomous_rsi_self_heal_pass(base.clone(), 4, 0, None)
+            .expect("run autonomous pass");
+        assert_eq!(pass.proposals_created, 0);
+        assert_eq!(pass.silent_resolved_count, 0);
+        let refreshed = store.read_note(&note.id).expect("read preference note");
+        assert_eq!(refreshed.status, "active");
+        assert_eq!(refreshed.lifecycle, "preference");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -196,6 +196,8 @@ pub(crate) struct CuratorAction {
     pub summary_points: Vec<String>,
     #[serde(default)]
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub lifecycle: Option<String>,
     #[serde(default, alias = "targetProject")]
     pub target_project: String,
     #[serde(default, alias = "splitNote")]

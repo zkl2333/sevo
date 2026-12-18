@@ -381,6 +381,7 @@ export function DashboardView({
   const recentReadRatePct =
     recentExposed > 0 ? Math.min(100, Math.round((recentReads / recentExposed) * 100)) : null
   const lowReadRescueCount = funnel?.lowReadRescueCount ?? 0
+  const dormantNoteCount = funnel?.dormantNoteCount ?? rsiReport?.dormantNotes.length ?? 0
   const obsVerifiedCount = funnel?.observationVerifiedCount ?? 0
   const obsRolledBackCount = funnel?.observationRolledBackCount ?? 0
   const obsPendingCount = funnel?.observationPendingCount ?? 0
@@ -963,7 +964,9 @@ export function DashboardView({
                       ? `${lowReadRescueCount} 篇待优化触发词`
                       : recentReadRatePct !== null
                         ? `近 ${recentWindowDays} 天点阅 ${recentReads} / ${recentExposed} 场`
-                        : '长期不用的笔记会自动归档'}
+                        : dormantNoteCount > 0
+                          ? `已休眠 ${dormantNoteCount} 篇长期未用笔记`
+                          : '长期不用的笔记会自动休眠'}
                   </p>
                 </div>
               </div>
@@ -971,8 +974,8 @@ export function DashboardView({
               <div className="mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-border/65 pt-2.5 text-[11px] tabular-nums text-muted-foreground">
                 <span>
                   {recentExposed > 0
-                    ? `近 ${recentWindowDays} 天目录曝光 ${recentExposed} 场 · 点阅 ${recentReads} 次`
-                    : `活跃笔记 ${activeNotePct}% · 累计曝光 ${(funnel?.totalExposed ?? 0).toLocaleString()} 场`}
+                    ? `近 ${recentWindowDays} 天目录曝光 ${recentExposed} 场 · 点阅 ${recentReads} 次${dormantNoteCount > 0 ? ` · 已休眠 ${dormantNoteCount} 篇` : ''}`
+                    : `活跃笔记 ${activeNotePct}% · 累计曝光 ${(funnel?.totalExposed ?? 0).toLocaleString()} 场${dormantNoteCount > 0 ? ` · 已休眠 ${dormantNoteCount} 篇` : ''}`}
                 </span>
                 <span>
                   {obsTotalCount > 0

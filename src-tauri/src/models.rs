@@ -81,6 +81,8 @@ pub struct ProposalPreApplyMeta {
     #[serde(default)]
     pub prev_title: String,
     #[serde(default)]
+    pub prev_lifecycle: String,
+    #[serde(default)]
     pub created_split_note_id: String,
     #[serde(default)]
     pub created_split_note_version: u32,
@@ -174,6 +176,16 @@ pub struct Proposal {
     pub observed_sessions: u32,
     #[serde(default)]
     pub rollback_reason: String,
+    #[serde(default)]
+    pub lifecycle: String,
+}
+
+fn default_note_lifecycle() -> String {
+    "long_term".to_string()
+}
+
+fn default_note_status() -> String {
+    "active".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +228,10 @@ pub struct NoteSummary {
     pub exposed_count: u32,
     #[serde(default)]
     pub last_hit_at: String,
+    #[serde(default = "default_note_lifecycle")]
+    pub lifecycle: String,
+    #[serde(default = "default_note_status")]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +254,10 @@ pub struct NoteDetail {
     pub exposed_count: u32,
     #[serde(default)]
     pub last_hit_at: String,
+    #[serde(default = "default_note_lifecycle")]
+    pub lifecycle: String,
+    #[serde(default = "default_note_status")]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,6 +390,8 @@ pub struct SubmitChangeInput {
     pub target_project: Option<String>,
     #[serde(default, alias = "split_note")]
     pub split_note: Option<SplitNotePayload>,
+    #[serde(default)]
+    pub lifecycle: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -814,6 +836,10 @@ pub struct PersonalSyncNote {
     pub version: u32,
     pub updated_at: String,
     pub revision_hashes: Vec<String>,
+    #[serde(default = "default_note_lifecycle")]
+    pub lifecycle: String,
+    #[serde(default = "default_note_status")]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -858,6 +884,10 @@ pub struct TeamSyncNote {
     pub updated_at: String,
     #[serde(default)]
     pub revision_hashes: Vec<String>,
+    #[serde(default = "default_note_lifecycle")]
+    pub lifecycle: String,
+    #[serde(default = "default_note_status")]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1130,6 +1160,10 @@ pub struct RsiDormantNoteItem {
     pub updated_at: String,
     #[serde(default)]
     pub exposed_count: u32,
+    #[serde(default = "default_note_lifecycle")]
+    pub lifecycle: String,
+    #[serde(default = "default_note_status")]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1166,6 +1200,10 @@ pub struct RsiFunnelMetrics {
     pub observation_verified_count: u32,
     pub observation_rolled_back_count: u32,
     pub observation_pending_count: u32,
+    #[serde(default)]
+    pub pending_dormant_count: u32,
+    #[serde(default)]
+    pub dormant_note_count: u32,
     pub weakest_stage: String,
 }
 
@@ -1265,6 +1303,10 @@ pub struct RecallMemoryItem {
     pub score: f64,
     pub pinned: bool,
     pub updated_at: String,
+    #[serde(default = "default_note_lifecycle")]
+    pub lifecycle: String,
+    #[serde(default = "default_note_status")]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

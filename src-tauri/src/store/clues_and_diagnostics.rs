@@ -1214,17 +1214,21 @@ impl SevoStore {
             if id.is_empty() || !seen.insert(id) {
                 continue;
             }
-            let is_unpinned = self
+            let can_track_exposure = self
                 .conn
                 .query_row(
-                    "SELECT pinned FROM notes WHERE id = ?1",
+                    "SELECT pinned, COALESCE(NULLIF(status, ''), 'active') FROM notes WHERE id = ?1",
                     params![id],
-                    |r| Ok(r.get::<_, i64>(0)? == 0),
+                    |r| {
+                        let unpinned = r.get::<_, i64>(0)? == 0;
+                        let status = super::normalize_note_status(&r.get::<_, String>(1)?);
+                        Ok(unpinned && status != "dormant")
+                    },
                 )
                 .optional()
                 .unwrap_or(None)
                 .unwrap_or(false);
-            if !is_unpinned {
+            if !can_track_exposure {
                 continue;
             }
             let inserted = self
@@ -1240,7 +1244,11 @@ impl SevoStore {
                 let affected = self
                     .conn
                     .execute(
-                        "UPDATE notes SET exposed_count = exposed_count + 1 WHERE id = ?1 AND pinned = 0",
+                        "UPDATE notes
+                         SET exposed_count = exposed_count + 1
+                         WHERE id = ?1
+                           AND pinned = 0
+                           AND COALESCE(NULLIF(status, ''), 'active') = 'active'",
                         params![id],
                     )
                     .map_err(|e| format!("记录笔记曝光失败: {e}"))?;
@@ -1265,15 +1273,19 @@ impl SevoStore {
         if clean_sid.is_empty() || clean_id.is_empty() || is_ephemeral_or_internal_cwd(cwd) {
             return Ok(false);
         }
-        let exists = self
+        let existing_status = self
             .conn
-            .query_row("SELECT 1 FROM notes WHERE id = ?1", params![clean_id], |_| Ok(true))
+            .query_row(
+                "SELECT COALESCE(NULLIF(status, ''), 'active') FROM notes WHERE id = ?1",
+                params![clean_id],
+                |r| r.get::<_, String>(0),
+            )
             .optional()
-            .unwrap_or(None)
-            .unwrap_or(false);
-        if !exists {
+            .unwrap_or(None);
+        let Some(raw_status) = existing_status else {
             return Ok(false);
-        }
+        };
+        let is_dormant = super::normalize_note_status(&raw_status) == "dormant";
         let clean_cwd = normalize_dir_path(cwd);
         let now = now_str();
         let inserted = self
@@ -1285,15 +1297,34 @@ impl SevoStore {
             )
             .map_err(|e| format!("记录会话点阅失败: {e}"))?;
         if inserted == 1 {
-            let affected = self
-                .conn
-                .execute(
-                    "UPDATE notes SET hit_count = hit_count + 1, last_hit_at = ?2 WHERE id = ?1",
-                    params![clean_id, now],
-                )
-                .map_err(|e| format!("记录笔记命中失败: {e}"))?;
+            let affected = if is_dormant {
+                self.conn
+                    .execute(
+                        "UPDATE notes
+                         SET hit_count = hit_count + 1,
+                             last_hit_at = ?2,
+                             status = 'active',
+                             exposed_count = 0
+                         WHERE id = ?1",
+                        params![clean_id, now],
+                    )
+                    .map_err(|e| format!("唤醒并记录笔记命中失败: {e}"))?
+            } else {
+                self.conn
+                    .execute(
+                        "UPDATE notes SET hit_count = hit_count + 1, last_hit_at = ?2 WHERE id = ?1",
+                        params![clean_id, now],
+                    )
+                    .map_err(|e| format!("记录笔记命中失败: {e}"))?
+            };
             self.trim_note_session_usage_if_needed()?;
             return Ok(affected > 0);
+        }
+        if is_dormant {
+            let _ = self.conn.execute(
+                "UPDATE notes SET status = 'active', exposed_count = 0 WHERE id = ?1",
+                params![clean_id],
+            );
         }
         Ok(false)
     }
@@ -2214,11 +2245,15 @@ impl SevoStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, project, title, updated_at, exposed_count
+                "SELECT id, project, title, updated_at, exposed_count,
+                        COALESCE(NULLIF(lifecycle, ''), 'long_term'),
+                        COALESCE(NULLIF(status, ''), 'active')
                  FROM notes
                  WHERE scope = 'personal'
                    AND pinned = 0
                    AND hit_count = 0
+                   AND COALESCE(NULLIF(status, ''), 'active') = 'active'
+                   AND COALESCE(NULLIF(lifecycle, ''), 'long_term') != 'preference'
                    AND exposed_count >= ?1
                  ORDER BY exposed_count DESC, updated_at ASC",
             )
@@ -2231,6 +2266,8 @@ impl SevoStore {
                     title: row.get(2)?,
                     updated_at: row.get(3)?,
                     exposed_count: row.get(4)?,
+                    lifecycle: super::normalize_note_lifecycle(&row.get::<_, String>(5).unwrap_or_default()),
+                    status: super::normalize_note_status(&row.get::<_, String>(6).unwrap_or_default()),
                 })
             })
             .map_err(|e| format!("映射待优化触发词候选失败: {e}"))?;
@@ -2260,6 +2297,70 @@ impl SevoStore {
         let (pending_note_ids, _, _) = self.collect_pending_proposal_targets();
         let dismissed_pairs = self.list_dismissed_rsi_pairs();
         self.list_low_read_rescue_candidates_with_ctx(&pending_note_ids, &dismissed_pairs, limit)
+    }
+
+    fn list_pending_dormancy_candidates_with_ctx(
+        &self,
+        pending_note_ids: &HashSet<String>,
+        dismissed_pairs: &HashSet<String>,
+        limit: usize,
+    ) -> Result<Vec<RsiDormantNoteItem>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, project, title, updated_at, exposed_count,
+                        COALESCE(NULLIF(lifecycle, ''), 'long_term'),
+                        COALESCE(NULLIF(status, ''), 'active')
+                 FROM notes
+                 WHERE scope = 'personal'
+                   AND pinned = 0
+                   AND hit_count = 0
+                   AND COALESCE(NULLIF(status, ''), 'active') = 'active'
+                   AND COALESCE(NULLIF(lifecycle, ''), 'long_term') != 'preference'
+                   AND exposed_count >= ?1
+                 ORDER BY exposed_count DESC, updated_at ASC",
+            )
+            .map_err(|e| format!("查询待休眠笔记候选失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![DORMANT_EXPOSURE_THRESHOLD], |row| {
+                Ok(RsiDormantNoteItem {
+                    note_id: row.get(0)?,
+                    project: row.get(1)?,
+                    title: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    exposed_count: row.get(4)?,
+                    lifecycle: super::normalize_note_lifecycle(&row.get::<_, String>(5).unwrap_or_default()),
+                    status: super::normalize_note_status(&row.get::<_, String>(6).unwrap_or_default()),
+                })
+            })
+            .map_err(|e| format!("映射待休眠笔记候选失败: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows.flatten() {
+            let id_trimmed = item.note_id.trim();
+            let id_lower = id_trimmed.to_ascii_lowercase();
+            if pending_note_ids.contains(id_trimmed)
+                || dismissed_pairs.contains(&format!("dormant:{id_lower}"))
+            {
+                continue;
+            }
+            out.push(item);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_pending_dormancy_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RsiDormantNoteItem>, String> {
+        let (pending_note_ids, _, _) = self.collect_pending_proposal_targets();
+        let dismissed_pairs = self.list_dismissed_rsi_pairs();
+        self.list_pending_dormancy_candidates_with_ctx(&pending_note_ids, &dismissed_pairs, limit)
     }
 
     /// 显式刷新知识库健康与自进化持久化诊断表 `rsi_diagnostics`（仅检查确定性路径锚点、复发线索与 Skill 非漂移问题）
@@ -2970,45 +3071,56 @@ impl SevoStore {
                 .then_with(|| b.note_hit_count.cmp(&a.note_hit_count))
         });
 
-        // 沉睡条目直接由 SQLite 实时过滤查询
+        // 已休眠笔记直接由 SQLite 实时过滤查询（正常休眠态，可通过主动检索找回并唤醒）
         let mut dormant_notes: Vec<RsiDormantNoteItem> = Vec::new();
         {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, project, title, updated_at, exposed_count
+                    "SELECT id, project, title, updated_at, exposed_count,
+                            COALESCE(NULLIF(lifecycle, ''), 'long_term'),
+                            COALESCE(NULLIF(status, ''), 'active')
                      FROM notes
                      WHERE scope = 'personal'
-                       AND pinned = 0
-                       AND hit_count = 0
-                       AND exposed_count >= ?1
-                     ORDER BY exposed_count DESC, updated_at ASC",
+                       AND COALESCE(NULLIF(status, ''), 'active') = 'dormant'
+                     ORDER BY updated_at DESC, exposed_count DESC",
                 )
-                .map_err(|e| format!("查询沉睡笔记失败: {e}"))?;
+                .map_err(|e| format!("查询已休眠笔记失败: {e}"))?;
             let rows = stmt
-                .query_map(params![DORMANT_EXPOSURE_THRESHOLD], |row| {
+                .query_map([], |row| {
                     Ok(RsiDormantNoteItem {
                         note_id: row.get(0)?,
                         project: row.get(1)?,
                         title: row.get(2)?,
                         updated_at: row.get(3)?,
                         exposed_count: row.get(4)?,
+                        lifecycle: super::normalize_note_lifecycle(&row.get::<_, String>(5).unwrap_or_default()),
+                        status: super::normalize_note_status(&row.get::<_, String>(6).unwrap_or_default()),
                     })
                 })
-                .map_err(|e| format!("映射沉睡笔记失败: {e}"))?;
+                .map_err(|e| format!("映射已休眠笔记失败: {e}"))?;
             for item in rows.flatten() {
-                if pending_note_ids.contains(&item.note_id)
-                    || dismissed_pairs
-                        .contains(&format!("dormant:{}", item.note_id.to_ascii_lowercase()))
-                {
-                    continue;
-                }
                 dormant_notes.push(item);
                 if dormant_notes.len() >= 30 {
                     break;
                 }
             }
         }
+        let dormant_note_count: u32 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM notes
+                 WHERE scope = 'personal'
+                   AND COALESCE(NULLIF(status, ''), 'active') = 'dormant'",
+                [],
+                |row| row.get::<_, i64>(0).map(|v| v.max(0) as u32),
+            )
+            .unwrap_or(dormant_notes.len() as u32);
+        let pending_dormant_count = self
+            .list_pending_dormancy_candidates_with_ctx(&pending_note_ids, &dismissed_pairs, usize::MAX)
+            .map(|list| list.len() as u32)
+            .unwrap_or(0);
 
         // 合并轻量实时计算的托管 Skill 副本 drift 项
         let home_dir = self.resolve_home_dir();
@@ -3017,11 +3129,12 @@ impl SevoStore {
             &home_dir,
         ));
 
-        // 确定性实时漏斗统计（O(1) SQLite 聚合）
+        // 确定性实时漏斗统计（O(1) SQLite 聚合；活跃区曝光排除已休眠笔记）
         let (total_exposed, total_reads): (u32, u32) = self
             .conn
             .query_row(
-                "SELECT COALESCE(SUM(exposed_count), 0), COALESCE(SUM(hit_count), 0)
+                "SELECT COALESCE(SUM(CASE WHEN COALESCE(NULLIF(status, ''), 'active') = 'active' THEN exposed_count ELSE 0 END), 0),
+                        COALESCE(SUM(hit_count), 0)
                  FROM notes
                  WHERE scope = 'personal' AND pinned = 0",
                 [],
@@ -3121,6 +3234,8 @@ impl SevoStore {
             observation_verified_count,
             observation_rolled_back_count,
             observation_pending_count,
+            pending_dormant_count,
+            dormant_note_count,
             weakest_stage,
         };
 
